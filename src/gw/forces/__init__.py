@@ -27,9 +27,12 @@ Theory: docs/theory/rpa-forces.md, docs/theory/exciton-forces.md.
 from __future__ import annotations
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ForceSession": ("gw.forces.driver", "ForceSession"),
+    "ForceStateSpec": ("gw.forces.driver", "ForceStateSpec"),
     "exciton_weights": ("gw.forces.driver", "exciton_weights"),
     "forces_enabled": ("gw.forces.driver", "forces_enabled"),
     "read_weights": ("gw.forces.driver", "read_weights"),
+    "resolve_state_specs": ("gw.forces.driver", "resolve_state_specs"),
     "run_forces": ("gw.forces.driver", "run_forces"),
     "without_small": ("gw.forces.driver", "without_small"),
     "write_forces": ("gw.forces.driver", "write_forces"),

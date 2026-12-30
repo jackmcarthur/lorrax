@@ -3921,6 +3921,11 @@ _GW_OUTPUT_GUIDE: tuple[tuple[str, str], ...] = (
         "gw_density_forces.dat",
         "Analytic GW carrier or BSE exciton force gradients (eV/Angstrom).",
     ),
+    (
+        "forces.h5",
+        "Structured HDF5 force results (Schema v1): geometry, basis/band-tail provenance, "
+        "forces (Ry/bohr & eV/A), components, energies, and ASR/CG diagnostics.",
+    ),
 )
 
 

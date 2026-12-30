@@ -475,6 +475,7 @@ class ExcitonGradient:
     rotation_first: int = 0
     #: ``H_QP`` between filled and empty bands, where the states come from either kind alone.
     rotation_between: np.ndarray | None = None
+    exciton_weights: np.ndarray | None = None
 
     @property
     def stop(self) -> int:
@@ -545,13 +546,22 @@ def read_exciton_gradient(
             turned = (np.asarray(f["rotation"][()]), np.asarray(f["rotation_energy"][()]),
                       int(of["rotation_first"]), np.asarray(f["rotation_between"][()]) if "rotation_between" in f else None
                       ) if "rotation" in f else None
-            return numbers, first_b, kgrid_t, kpts_h, dm_h, vir_h, slope_h, slope_shape, slope_is_dataset, turned
+            ew_h = (
+                np.asarray(f["exciton_weights"][()], dtype=np.float64)
+                if "exciton_weights" in f
+                else (
+                    np.asarray(f.attrs["exciton_weights"], dtype=np.float64)
+                    if "exciton_weights" in f.attrs
+                    else None
+                )
+            )
+            return numbers, first_b, kgrid_t, kpts_h, dm_h, vir_h, slope_h, slope_shape, slope_is_dataset, turned, ew_h
 
     found = (_read() if mesh is None
              else rank0_read_payload(path, stage="bse.exciton_gradient.read", read=_read, mesh=mesh))
     if found is None:
         return None
-    numbers, first, kgrid, k, p, virial, slope, slope_shape, slope_is_dataset, turned = found
+    numbers, first, kgrid, k, p, virial, slope, slope_shape, slope_is_dataset, turned, ew_h = found
     k_order = None
     if k_crys is not None:
         try:
@@ -585,6 +595,7 @@ def read_exciton_gradient(
         path=path, first=first, **numbers, kgrid=kgrid,
         kpts=k, density_matrix=p, psi_slope=slope, virial=virial,
         k_order=k_order, psi_slope_shape=slope_shape, psi_slope_is_dataset=slope_is_dataset,
+        exciton_weights=ew_h,
         **({} if turned is None else dict(zip(("rotation", "rotation_energy", "rotation_first", "rotation_between"), turned))),
     )
 

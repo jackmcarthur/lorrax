@@ -1,7 +1,10 @@
 """From the deck to the force files: the weights of the carriers, the two energies, the output."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
+import time
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -19,7 +22,26 @@ _NET_FORCE = 0.05
 
 def forces_enabled(config) -> bool:
     group = getattr(config, "forces", None)
-    return group is not None and (group.rpa or bool(group.density_file))
+    return group is not None and (
+        bool(group.rpa)
+        or bool(getattr(group, "density_file", ""))
+        or bool(getattr(group, "density_files", ()))
+    )
+
+
+@dataclass(frozen=True)
+class ForceStateSpec:
+    """One carrier or exciton state resolved from the deck for :class:`ForceSession`."""
+
+    name: str
+    carriers: np.ndarray
+    kind: str = "carriers"
+    description: str = ""
+    kernel: object = None
+    states: object = None
+    source_file: str = ""
+    density_state: int | None = None
+    bse_omega_ry: float | None = None
 
 
 def exciton_weights(amplitude, n_occ: int) -> np.ndarray:
@@ -70,10 +92,72 @@ def without_small(p, share: float = 2.0e-3, *, n_occ: int | None = None) -> np.n
     return out
 
 
+def _normalize_weights_array(
+    p_in, k_in, *, path: str, k_crys, energy, has_kernel: bool = False, has_rotation: bool = False,
+) -> np.ndarray:
+    """Align ``p_in`` to ``k_crys`` and enforce multiplet degeneracy averaging/checks."""
+    from common.kpoint_utils import match_kpoints_periodic
+    from ..degen_average import TOL_DEGENERACY_RY, average_within_degenerate_sets
+
+    p = np.asarray(p_in)
+    if p.ndim == 3:
+        p = np.einsum("knn->kn", p)
+    p = np.real(p).astype(np.float64, copy=False)
+    if len(p) != len(k_crys):
+        raise ValueError(
+            f"GATE gw_density_file: got: {len(p)} k points in {path} that are not the {len(k_crys)} of the "
+            "WFN's full zone; want: the same grid; why: every state has its own weight; fix: rebuild the "
+            "file with this WFN.")
+    if k_in is not None:
+        try:
+            order, _ = match_kpoints_periodic(
+                np.asarray(k_crys, float), np.asarray(k_in, float).reshape(-1, 3),
+                sign=-1, tol=1.0e-5, require_bijection=True,
+            )
+        except ValueError:
+            raise ValueError(
+                f"GATE gw_density_file: got: {len(p)} k points in {path} that are not the {len(k_crys)} of the "
+                "WFN's full zone; want: the same grid; why: every state has its own weight; fix: rebuild the "
+                "file with this WFN.") from None
+        p = p[order]
+    energy = np.asarray(energy)
+    _refuse_empty_weights(p, path)
+    if has_kernel:
+        if has_rotation:
+            return p
+        # Exciton gradient files carry a coupled density_matrix: never silently average p independently
+        # of kernel.density_matrix. Verify p does not split a degenerate DFT multiplet and keep p exact.
+        e_sub = energy[:, :p.shape[1]]
+        even_k = average_within_degenerate_sets(p, e_sub, TOL_DEGENERACY_RY)
+        p_scale = max(float(np.abs(p).max()), 1.0e-30)
+        split_tail = (
+            p.shape[1] < energy.shape[1]
+            and bool(np.any(np.abs(energy[:, p.shape[1]] - energy[:, p.shape[1] - 1]) < TOL_DEGENERACY_RY))
+            and bool(np.any(np.abs(p[:, p.shape[1] - 1]) > 1.0e-12 * p_scale))
+        )
+        if split_tail or float(np.abs(even_k - p).max()) > 1.0e-3 * p_scale:
+            raise ValueError(
+                f"GATE exciton_weights_degeneracy: got: {path} splits a degenerate DFT multiplet "
+                f"(within {TOL_DEGENERACY_RY:.1e} Ry); want: uniform exciton weights across degenerate "
+                "DFT bands; why: silently averaging p would desynchronize GW weights from "
+                "kernel.density_matrix; fix: assign equal exciton_weights to every member of the "
+                "degenerate exciton multiplet and align BSE nval/ncond to closed multiplets.")
+        return p
+    stop = p.shape[1]                                               # up to the end of a degenerate set
+    while stop < energy.shape[1] and np.any(energy[:, stop] - energy[:, stop - 1] < TOL_DEGENERACY_RY):
+        stop += 1
+    p = np.pad(p, ((0, 0), (0, stop - p.shape[1])))
+    even = average_within_degenerate_sets(p, energy[:, :stop], TOL_DEGENERACY_RY)
+    _refuse_empty_weights(even, path)
+    if np.abs(even - p).max() > 1.0e-3 * np.abs(p).max():
+        log.warning("gw_density_file treats degenerate bands differently; only the slope of all of them "
+                    "together is defined, so they get the same weight")
+    return even
+
+
 def read_weights(path: str, state: int, *, n_occ: int, k_crys, energy, mesh) -> tuple:
     """``(p (n_k, n), its name)`` in the order ``k_crys`` of the full zone, even among degenerate bands."""
     from file_io.commit_state import open_h5_settled, rank0_read_payload
-    from ..degen_average import TOL_DEGENERACY_RY, average_within_degenerate_sets
 
     def read():
         with open_h5_settled(path, "r") as f:
@@ -99,65 +183,163 @@ def read_weights(path: str, state: int, *, n_occ: int, k_crys, energy, mesh) -> 
     has_kernel = has_rotation = False
     if found is not None:
         (p, k, has_kernel, has_rotation), name = found, "weights"
-        if p.ndim == 3:                                             # a matrix between bands: its diagonal
-            p = np.einsum("knn->kn", p)
-        p = np.real(p)
     else:
         from bse.absorption_common import load_eigenvectors_h5
         omega, a, params = load_eigenvectors_h5(path, state_slice=(state - 1, state), mesh=mesh)
         p, k = exciton_weights(np.asarray(a)[0], n_occ), params["kpts"]
         name = f"exciton {state} at {float(omega[0]) * RYD_TO_EV:.4f} eV"
-    from common.kpoint_utils import match_kpoints_periodic
-    if len(p) != len(k_crys):
-        raise ValueError(
-            f"GATE gw_density_file: got: {len(p)} k points in {path} that are not the {len(k_crys)} of the "
-            "WFN's full zone; want: the same grid; why: every state has its own weight; fix: rebuild the "
-            "file with this WFN.")
-    if k is not None:
-        try:
-            order, _ = match_kpoints_periodic(
-                np.asarray(k_crys, float), np.asarray(k, float).reshape(-1, 3),
-                sign=-1, tol=1.0e-5, require_bijection=True,
-            )
-        except ValueError:
-            raise ValueError(
-                f"GATE gw_density_file: got: {len(p)} k points in {path} that are not the {len(k_crys)} of the "
-                "WFN's full zone; want: the same grid; why: every state has its own weight; fix: rebuild the "
-                "file with this WFN.") from None
-        p = p[order]
-    energy = np.asarray(energy)
-    _refuse_empty_weights(p, path)
-    if has_kernel:
-        if has_rotation:
-            return p, name
-        # Exciton gradient files carry a coupled density_matrix: never silently average p independently
-        # of kernel.density_matrix. Verify p does not split a degenerate DFT multiplet and keep p exact.
-        e_sub = energy[:, :p.shape[1]]
-        even_k = average_within_degenerate_sets(p, e_sub, TOL_DEGENERACY_RY)
-        p_scale = max(float(np.abs(p).max()), 1.0e-30)
-        split_tail = (
-            p.shape[1] < energy.shape[1]
-            and bool(np.any(np.abs(energy[:, p.shape[1]] - energy[:, p.shape[1] - 1]) < TOL_DEGENERACY_RY))
-            and bool(np.any(np.abs(p[:, p.shape[1] - 1]) > 1.0e-12 * p_scale))
-        )
-        if split_tail or float(np.abs(even_k - p).max()) > 1.0e-3 * p_scale:
-            raise ValueError(
-                f"GATE exciton_weights_degeneracy: got: {path} splits a degenerate DFT multiplet "
-                f"(within {TOL_DEGENERACY_RY:.1e} Ry); want: uniform exciton weights across degenerate "
-                "DFT bands; why: silently averaging p would desynchronize GW weights from "
-                "kernel.density_matrix; fix: assign equal exciton_weights to every member of the "
-                "degenerate exciton multiplet and align BSE nval/ncond to closed multiplets.")
-        return p, name
-    stop = p.shape[1]                                               # up to the end of a degenerate set
-    while stop < energy.shape[1] and np.any(energy[:, stop] - energy[:, stop - 1] < TOL_DEGENERACY_RY):
-        stop += 1
-    p = np.pad(p, ((0, 0), (0, stop - p.shape[1])))
-    even = average_within_degenerate_sets(p, energy[:, :stop], TOL_DEGENERACY_RY)
-    _refuse_empty_weights(even, path)
-    if np.abs(even - p).max() > 1.0e-3 * np.abs(p).max():
-        log.warning("gw_density_file treats degenerate bands differently; only the slope of all of them "
-                    "together is defined, so they get the same weight")
-    return even, name
+    p_norm = _normalize_weights_array(
+        p, k, path=path, k_crys=k_crys, energy=energy, has_kernel=has_kernel, has_rotation=has_rotation,
+    )
+    return p_norm, name
+
+
+def _probe_density_file(path: str, *, mesh) -> tuple[str, Any]:
+    """Rank-0-broadcast probe distinguishing multi-state ``/states/<label>/density``, ``eigenvectors.h5``, and single."""
+    import h5py
+    from file_io.commit_state import open_h5_settled, rank0_read_payload
+
+    def _read():
+        with open_h5_settled(path, "r") as f:
+            if "states" in f and isinstance(f["states"], h5py.Group) and "density" not in f and "exciton_data" not in f:
+                root_k = np.asarray(f["kpts"][()]) if "kpts" in f else None
+                entries = []
+                for lbl in sorted(f["states"].keys()):
+                    sg = f["states"][lbl]
+                    if not isinstance(sg, h5py.Group) or "density" not in sg:
+                        continue
+                    k_lbl = np.asarray(sg["kpts"][()]) if "kpts" in sg else root_k
+                    desc = str(sg.attrs.get("description", f"state {lbl}"))
+                    entries.append((str(lbl), np.asarray(sg["density"][()]), k_lbl, desc))
+                if not entries:
+                    raise ValueError(
+                        f"GATE gw_density_file: got: {path} with /states group but no /states/<label>/density datasets; "
+                        "want: at least one /states/<label>/density dataset; why: each subgroup defines a carrier state; "
+                        "fix: write /states/<label>/density (n_k, n) datasets."
+                    )
+                return ("multi_states", entries)
+            if "exciton_data" in f:
+                return ("eigenvectors", None)
+            return ("single", None)
+
+    return rank0_read_payload(path, stage="forces.density.probe", read=_read, mesh=mesh)
+
+
+def resolve_state_specs(config, wfns, wfn, meta, sym, *, mesh_xy) -> list[ForceStateSpec]:
+    """Resolve all carrier/exciton states declared in ``config.forces`` into validated :class:`ForceStateSpec`s."""
+    from file_io.forces_output import sanitize_state_name
+    from .._bank_quadrature import response_weights
+    from ..gw_config import _parse_density_files
+    from .active import States
+    from .kernel import read_kernel
+
+    group = config.forces
+    raw_files = tuple(getattr(group, "density_files", ()) or ())
+    if not raw_files and getattr(group, "density_file", ""):
+        raw_files = _parse_density_files(group.density_file)
+    if not raw_files:
+        return []
+    raw_states = tuple(getattr(group, "density_states", ()) or (int(getattr(group, "density_state", 1)),))
+    base = Path(getattr(config, "input_dir", None) or ".")
+
+    rw = response_weights(wfns, meta)
+    energy, f = rw[0], rw[1]
+    census = rw[4] if len(rw) >= 5 and isinstance(rw[4], dict) else None
+    e_arr = np.asarray(energy, dtype=np.float64)
+    n_occ_d = int(np.flatnonzero((f > 0.5).any(axis=0)).max()) + 1
+    top_ry = float(e_arr[:, :n_occ_d].max())
+    k_crys = np.asarray(wfn.kvecs(k="full_bz"), float)
+
+    n_stored_candidates = [int(e_arr.shape[1])]
+    if census is not None and census.get("band_stop") is not None:
+        n_stored_candidates.append(int(census["band_stop"]))
+    for attr in ("b_id_4_chi_user", "b_id_4_user", "b_id_4"):
+        val = getattr(meta, attr, None)
+        if val is not None and int(val) > 0:
+            n_stored_candidates.append(int(val))
+    n_fitted = min(int(meta.b_id_3), min(n_stored_candidates))
+
+    specs: list[ForceStateSpec] = []
+    seen_names: list[str] = []
+    multi_file = len(raw_files) > 1
+
+    from file_io.commit_state import agreed_path_exists
+
+    for raw_f in raw_files:
+        path = str(base / raw_f)
+        if agreed_path_exists(path, is_file=True, mesh=mesh_xy):
+            kind_tag, payload = _probe_density_file(path, mesh=mesh_xy)
+        else:
+            kind_tag, payload = "single", None
+        stem = Path(raw_f).stem
+        if kind_tag == "multi_states":
+            for lbl, p_raw, k_raw, desc in payload:
+                clean = sanitize_state_name(lbl, allow_rpa=False, existing=seen_names)
+                seen_names.append(clean)
+                p = _normalize_weights_array(p_raw, k_raw, path=path, k_crys=k_crys, energy=energy)
+                p = without_small(p, n_occ=n_occ_d)
+                _refuse_empty_weights(p, path)
+                _refuse_symmetry(wfn, sym, p, energy=energy)
+                _refuse_unfitted(p, n_fitted)
+                specs.append(ForceStateSpec(
+                    name=clean, carriers=p, kind="carriers", description=desc, source_file=str(raw_f),
+                ))
+        elif kind_tag == "eigenvectors":
+            for st_id in raw_states:
+                p, desc = read_weights(path, int(st_id), n_occ=n_occ_d, k_crys=k_crys, energy=energy, mesh=mesh_xy)
+                p = without_small(p, n_occ=n_occ_d)
+                _refuse_empty_weights(p, path)
+                _refuse_symmetry(wfn, sym, p, energy=energy)
+                _refuse_unfitted(p, n_fitted)
+                raw_name = f"{stem}_exciton_{int(st_id)}" if multi_file else f"exciton_{int(st_id)}"
+                clean = sanitize_state_name(raw_name, allow_rpa=False, existing=seen_names)
+                seen_names.append(clean)
+                specs.append(ForceStateSpec(
+                    name=clean, carriers=p, kind="exciton", description=desc,
+                    source_file=str(raw_f), density_state=int(st_id),
+                ))
+        else:
+            st_id0 = int(raw_states[0])
+            p, desc = read_weights(path, st_id0, n_occ=n_occ_d, k_crys=k_crys, energy=energy, mesh=mesh_xy)
+            kernel = read_kernel(path, k_crys, mesh_xy)
+            states = None
+            if kernel is not None:
+                if kernel.rotation is not None:
+                    rot_first = int(kernel.rotation_first)
+                    rot_stop = rot_first + int(kernel.rotation.shape[1])
+                    _refuse_split_kernel_window(kernel, energy, first=rot_first, stop=rot_stop)
+                    states = States.of(kernel, e_arr - top_ry, mesh=mesh_xy)
+                    p = states.diagonal()
+                else:
+                    _refuse_split_kernel_window(kernel, energy)
+                    _refuse_split_kernel_degeneracy(kernel, energy)
+            else:
+                p = without_small(p, n_occ=n_occ_d)
+            _refuse_empty_weights(p, path)
+            _refuse_symmetry(wfn, sym, p, energy=energy)
+            _refuse_unfitted(p, n_fitted)
+            if multi_file:
+                raw_name = stem
+            elif kernel is not None:
+                ew = getattr(kernel, "exciton_weights", None)
+                nz = np.flatnonzero(np.asarray(ew, dtype=np.float64) > 0.0) if ew is not None else np.array([], int)
+                raw_name = f"exciton_{int(nz[0]) + 1}" if nz.size == 1 else "exciton"
+            else:
+                raw_name = "carriers"
+            clean = sanitize_state_name(raw_name, allow_rpa=False, existing=seen_names)
+            seen_names.append(clean)
+            specs.append(ForceStateSpec(
+                name=clean,
+                carriers=p,
+                kind=("exciton" if kernel is not None else "carriers"),
+                description=(f"excitons of mean energy {kernel.omega * RYD_TO_EV:.5f} eV" if kernel is not None else desc),
+                kernel=kernel,
+                states=states,
+                source_file=str(raw_f),
+                density_state=(None if kernel is not None else st_id0),
+                bse_omega_ry=(float(kernel.omega) if kernel is not None else None),
+            ))
+    return specs
 
 
 def write_forces(path: str, wfn, columns: dict, header) -> None:
@@ -177,6 +359,430 @@ def write_forces(path: str, wfn, columns: dict, header) -> None:
     log.info(f"  wrote {path}")
 
 
+def _spec_max_depth(spec: ForceStateSpec, energy: np.ndarray, gap: float) -> float:
+    if spec.states is not None:
+        return float(max(spec.states.depth(gap)))
+    p = np.zeros(energy.shape, dtype=np.float64)
+    n = min(energy.shape[1], spec.carriers.shape[1])
+    p[:, :n] = spec.carriers[:, :n]
+    return float(max(
+        float(max(np.max(np.where(p != 0.0, energy - gap, 0.0)), 0.0)),
+        float(max(np.max(np.where(p != 0.0, -energy, 0.0)), 0.0)),
+    ))
+
+
+def _snapshot_receipt(receipt: dict) -> tuple[int, int, int]:
+    return (
+        len(receipt.get("response_steps", ())),
+        len(receipt.get("steps_border", ())),
+        len(receipt.get("closure_error", ())),
+    )
+
+
+def _extract_state_diag(
+    receipt: dict, before: tuple[int, int, int], *, wall_s: float, include_above: bool = False,
+) -> dict[str, Any]:
+    r0, b0, c0 = before
+    diag: dict[str, Any] = {"wall_s": float(wall_s)}
+    resp_steps = receipt.get("response_steps", ())[r0:]
+    resp_res = receipt.get("response_residuals", ())[r0:]
+    if resp_steps:
+        diag["cg_response_steps"] = int(sum(int(s) for s in resp_steps))
+    if resp_res:
+        diag["cg_response_residual"] = float(max(float(r) for r in resp_res))
+    bord_steps = receipt.get("steps_border", ())[b0:]
+    bord_res = receipt.get("border_residuals", ())[b0:]
+    if bord_steps:
+        diag["cg_border_steps"] = int(sum(int(s) for s in bord_steps))
+    if bord_res:
+        diag["cg_border_residual"] = float(max(float(r) for r in bord_res))
+    if include_above and "steps_above" in receipt:
+        diag["cg_above_steps"] = int(receipt["steps_above"])
+        if "above_residual" in receipt:
+            diag["cg_above_residual"] = float(receipt["above_residual"])
+    clos_errs = receipt.get("closure_error", ())[c0:]
+    if clos_errs:
+        diag["closure_error"] = float(max(float(e) for e in clos_errs))
+    return diag
+
+
+def _build_run_metadata(prep, work, config, *, wfn, meta) -> Any:
+    from file_io.forces_output import ForceRunMetadata
+
+    rule = getattr(work, "rule", None)
+    nu = np.asarray(getattr(rule, "nu", ()), dtype=np.float64) if rule is not None else np.zeros((0,), dtype=np.float64)
+    nu_w = np.asarray(getattr(rule, "weight", ()), dtype=np.float64) if rule is not None else None
+    tau = np.asarray(getattr(rule, "tau", ()), dtype=np.float64) if rule is not None else np.zeros((0,), dtype=np.float64)
+    head_cfg = getattr(config, "head", None)
+    raw_hc = getattr(head_cfg, "correction", "full") if head_cfg is not None else "full"
+    hc_str = str(getattr(raw_hc, "value", raw_hc) or "full")
+    paths = getattr(config, "paths", None)
+    forces_cfg = getattr(config, "forces", None)
+    receipt = getattr(prep, "receipt", {}) or {}
+    levels = getattr(prep, "levels", None)
+    edge_ry = float(getattr(levels, "edge_ry", 0.0))
+    top_ry = float(getattr(levels, "top_ry", 0.0))
+    energy = getattr(prep, "energy", None)
+    stored_edge_ev = float(energy[:, -1].min()) * RYD_TO_EV if (energy is not None and np.size(energy)) else 0.0
+    kgrid_src = getattr(meta, "kgrid", getattr(wfn, "kgrid", (1, 1, 1)))
+    fft_src = getattr(meta, "fft_grid", getattr(wfn, "fft_grid", (1, 1, 1)))
+    q_ids = getattr(prep, "qids", None)
+    q_weights = getattr(prep, "q_weight", None)
+    q_is_real = getattr(prep, "real", None)
+    tail_mask = receipt.get("tail_kept_mask", None)
+    return ForceRunMetadata(
+        n_k=(int(len(energy)) if energy is not None else 0),
+        n_q=int(getattr(prep, "n_q", 0)),
+        n_occ=int(getattr(prep, "n_occ", 0)),
+        n_stored=int(getattr(levels, "n_stored", 0)),
+        n_mu=int(getattr(prep, "n_mu", 0)),
+        n_nu=int(nu.size),
+        n_tau=int(tau.size),
+        kgrid=tuple(int(x) for x in list(kgrid_src)[:3]),
+        fft_grid=tuple(int(x) for x in list(fft_src)[:3]),
+        force_frequencies_requested=int(getattr(forces_cfg, "frequencies", 0) if forces_cfg is not None else 0),
+        head_correction=hc_str,
+        gap_ry=float(getattr(prep, "gap", 0.0)),
+        vbm_ry=top_ry,
+        stored_band_edge_ev=stored_edge_ev,
+        frequency_error=float(getattr(rule, "frequency_error", 0.0)) if rule is not None else 0.0,
+        time_fit_error=float(getattr(rule, "error", 0.0)) if rule is not None else 0.0,
+        sigma_regularization_ev=float(getattr(getattr(config, "sigma", None), "regularization_ev", 0.0)),
+        nlcc=bool(getattr(config, "nlcc", False)),
+        level_shift=str(getattr(config, "level_shift", "") or ""),
+        energy_pseudo_dir=str(getattr(forces_cfg, "energy_pseudos", "") or "") if forces_cfg is not None else "",
+        start_potential_active=(getattr(getattr(work, "field", None), "other", None) is not None),
+        wfn_file=str(getattr(paths, "wfn_file", "") or "") if paths is not None else "",
+        centroids_file=str(getattr(paths, "centroids_file", "") or "") if paths is not None else "",
+        host_gb_per_rank=float(receipt.get("host_gb_per_rank", 0.0)),
+        q_ids=(None if q_ids is None else np.asarray(q_ids, dtype=np.int64)),
+        q_weights=(None if q_weights is None else np.asarray(q_weights, dtype=np.float64)),
+        q_is_real=(None if q_is_real is None else np.asarray(q_is_real, dtype=bool)),
+        nu_ry=(nu if nu.size else None),
+        nu_weights_ry=(nu_w if (nu_w is not None and nu_w.size) else None),
+        tau_ry_inv=(tau if tau.size else None),
+        edge_ry=edge_ry,
+        tail_kept_mask=(None if tail_mask is None else np.asarray(tail_mask, dtype=bool)),
+        band_tail_receipt={
+            k: v for k, v in receipt.items()
+            if k not in ("seconds", "tail_kept_mask", "cell_tensor",
+                         "response_steps", "response_residuals", "steps_border", "border_residuals",
+                         "steps_above", "above_residual", "closure_error")
+        },
+        timings_s=dict(receipt.get("seconds", {})),
+    )
+
+
+class ForceSession:
+    """Context manager amortizing one :class:`Preparation` + :class:`Workspace` across RPA and M carrier states."""
+
+    def __init__(
+        self,
+        wfns,
+        wfn,
+        meta,
+        config,
+        *,
+        sym,
+        V_q,
+        zeta_source,
+        mesh_xy,
+        specs: Sequence[ForceStateSpec] = (),
+        rpa: bool = False,
+        frequencies: int = 0,
+        return_handoff: bool = False,
+        handoff_defer_frame: bool = False,
+    ):
+        self.wfns, self.wfn, self.meta, self.config = wfns, wfn, meta, config
+        self.sym, self.V_q, self.zeta_source, self.mesh_xy = sym, V_q, zeta_source, mesh_xy
+        self.specs: tuple[ForceStateSpec, ...] = tuple(specs)
+        self.rpa = bool(rpa)
+        self.frequencies = int(frequencies)
+        self.return_handoff = bool(return_handoff)
+        self.handoff_defer_frame = bool(handoff_defer_frame)
+        self.prep = None
+        self.work = None
+        self.note = ""
+        self.records: list[Any] = []
+        self.gradients: dict[str, np.ndarray] = {}
+
+    def __enter__(self) -> "ForceSession":
+        from . import energies as _energies, preparation as _prep_mod, quadrature as _quad
+
+        first_spec = self.specs[0] if self.specs else None
+        multi_state = len(self.specs) > 1
+        prep_kw: dict[str, Any] = {}
+        if self.return_handoff:
+            prep_kw["keep_handoff"] = True
+            prep_kw["handoff_defer_frame"] = bool(self.handoff_defer_frame)
+        if multi_state:
+            prep_kw["keep_carrier_reuse"] = True
+        try:
+            self.prep = _prep_mod.Preparation(
+                self.wfns, self.wfn, self.meta, self.config,
+                sym=self.sym, V_q=self.V_q, zeta_source=self.zeta_source, mesh_xy=self.mesh_xy,
+                carriers=(None if first_spec is None else first_spec.carriers),
+                states=(None if first_spec is None else first_spec.states),
+                **prep_kw,
+            )
+            work_kw: dict[str, Any] = {"kernel": (None if first_spec is None else first_spec.kernel)}
+            if multi_state:
+                depths = [_spec_max_depth(sp, self.prep.energy, self.prep.gap) for sp in self.specs]
+                work_kw["max_depth_override"] = max(depths)
+                if self.frequencies <= 0:
+                    work_kw["freq_tol_override"] = min(
+                        _quad.frequency_tolerance(self.prep.gap, has_carriers=True, max_depth=d)
+                        for d in depths
+                    )
+            self.work = _energies.Workspace.of(self.prep, self.frequencies, **work_kw)
+            self.note = (
+                f"{self.prep.levels.n_stored} stored bands and the closure above them, {self.prep.n_mu} interpolation "
+                f"points, {len(self.work.rule.nu)} frequencies, {len(self.work.rule.tau)} times"
+            )
+            check_edge(float(self.prep.energy[:, -1].min()) * RYD_TO_EV)
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def close(self) -> None:
+        work, self.work = self.work, None
+        prep, self.prep = self.prep, None
+        if work is not None:
+            work.release()
+        if prep is not None and hasattr(prep, "release"):
+            prep.release()
+
+    def extract_handoff(self):
+        return self.prep.extract_handoff()
+
+    def _gradient(self, label: str, slope, *, symmetrize: bool = True) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        from .energies import _eval_field_force
+        found, parts = _eval_field_force(self.work.field, slope, symmetrize=symmetrize, return_parts=True)
+        self.prep.lap(f"response, {label}")
+        check_net_force(label, 1000.0 * RYD_TO_EV * found)
+        return found, parts
+
+    def _record_rpa(
+        self, e_c: float, rpa_slope, *, t0: float, snap: tuple[int, int, int],
+    ) -> dict[str, Any]:
+        from file_io.forces_output import ForceStateRecord
+        from . import energies as _energies
+
+        g_corr, p_corr = self._gradient("RPA correlation force", rpa_slope, symmetrize=True)
+        del rpa_slope
+        e_x, ex_slope = _energies.exchange_minus_xc(self.work)
+        g_ex, p_ex = self._gradient("force of E_x - E_xc", ex_slope, symmetrize=True)
+        del ex_slope
+        g_tot = g_corr + g_ex
+        wall_s = time.monotonic() - t0
+        receipt = self.prep.receipt
+        diag = _extract_state_diag(receipt, snap, wall_s=wall_s, include_above=False)
+        comps = {
+            "exchange_minus_xc": -g_ex,
+            "rpa_correlation": -g_corr,
+        }
+        identities = ["total_force == exchange_minus_xc + rpa_correlation"]
+        if p_corr and p_ex:
+            for k in ("local_ionic_nlcc", "nonlocal", "nonlocal_explicit"):
+                if k in p_corr and k in p_ex:
+                    comps[k] = -(p_corr[k] + p_ex[k])
+            if "local_ionic_nlcc" in comps and "nonlocal" in comps:
+                identities.append("total_force == local_ionic_nlcc + nonlocal")
+        en_ry: dict[str, float] = {
+            "e_c": float(e_c),
+            "e_x": float(e_x),
+            "e_total": float(e_c + e_x),
+        }
+        if "cell_energy_ev" in receipt:
+            en_ry["cell"] = float(receipt["cell_energy_ev"]) / RYD_TO_EV
+        if "start_ev" in receipt and getattr(self.work.field, "other", None) is not None:
+            en_ry["start_potential"] = float(receipt["start_ev"]) / RYD_TO_EV
+        head_inc = "cell_energy_ev" in receipt
+        sym_applied = bool(self.wfn is not None and int(getattr(self.wfn, "ntran", 1)) > 1)
+        rec = ForceStateRecord(
+            name="rpa",
+            kind="rpa",
+            total_force_ry_bohr=-g_tot,
+            description="RPA ground-state correction (E_x - E_xc + E_c[RPA]) at DFT orbitals",
+            includes_dft_forces=False,
+            includes_ground_state=True,
+            symmetrized=sym_applied,
+            head_included=head_inc,
+            components_ry_bohr=comps,
+            decomposition_identities=tuple(identities),
+            energies_ry=en_ry,
+            diagnostics=diag,
+        )
+        self.records.append(rec)
+        self.gradients["rpa"] = g_tot
+        return {
+            "rpa": g_tot,
+            "rpa_correlation": g_corr,
+            "rpa_exchange": g_ex,
+            "e_c": float(e_c),
+            "e_x": float(e_x),
+            "record": rec,
+        }
+
+    def _record_carrier(
+        self, spec: ForceStateSpec, parts: dict[str, float], carrier_slope, *,
+        t0: float, snap: tuple[int, int, int],
+    ) -> dict[str, Any]:
+        from file_io.forces_output import ForceStateRecord
+
+        total_ry = float(sum(parts.values()))
+        kernel = spec.kernel
+        desc = spec.description
+        if kernel is not None:
+            desc = f"excitons of mean energy {kernel.omega * RYD_TO_EV:.5f} eV"
+            log.info(f"  excitons: {total_ry * RYD_TO_EV:.5f} eV here, {kernel.omega * RYD_TO_EV:.5f} eV in the BSE run")
+            if abs(total_ry - kernel.omega) * RYD_TO_EV > _OTHER_ENERGIES:
+                log.warning("gw_density_file: the BSE run had other band energies than this GW run; its excitons "
+                            "are not eigenstates here, and the force is not the slope of their energy.  Give it "
+                            "eqp_corrections = eqp0.dat")
+        g_car, f_parts = self._gradient("force of the carriers", carrier_slope, symmetrize=False)
+        del carrier_slope
+        wall_s = time.monotonic() - t0
+        receipt = self.prep.receipt
+        diag = _extract_state_diag(receipt, snap, wall_s=wall_s, include_above=True)
+        comps: dict[str, np.ndarray] = {}
+        identities: list[str] = []
+        if f_parts:
+            for k in ("local_ionic_nlcc", "nonlocal", "nonlocal_explicit"):
+                if k in f_parts:
+                    comps[k] = -f_parts[k]
+            if "local_ionic_nlcc" in comps and "nonlocal" in comps:
+                identities.append("total_force == local_ionic_nlcc + nonlocal")
+        en_ry: dict[str, float] = {str(k): float(v) for k, v in parts.items()}
+        en_ry["total"] = total_ry
+        if kernel is not None:
+            en_ry["bse_omega"] = float(kernel.omega)
+        n_occ = int(getattr(self.prep, "n_occ", 0))
+        p_arr = np.asarray(spec.carriers, dtype=np.float64)
+        n_e = float(p_arr[:, n_occ:].sum()) if p_arr.shape[1] > n_occ else 0.0
+        n_h = float(-p_arr[:, :min(n_occ, p_arr.shape[1])].sum()) if n_occ > 0 else 0.0
+        extra_attrs: dict[str, Any] = {
+            "source_file": str(spec.source_file),
+            "has_kernel": bool(kernel is not None),
+            "has_rotation": bool(spec.states is not None),
+            "n_electrons": n_e,
+            "n_holes": n_h,
+        }
+        if spec.density_state is not None:
+            extra_attrs["density_state"] = int(spec.density_state)
+        if kernel is not None:
+            extra_attrs["bse_omega_ry"] = float(kernel.omega)
+            extra_attrs["bse_omega_ev"] = float(kernel.omega) * RYD_TO_EV
+            if getattr(kernel, "exciton_weights", None) is not None:
+                extra_attrs["exciton_weights"] = np.asarray(kernel.exciton_weights, dtype=np.float64)
+        for rk in ("carrier_depth_ev", "carrier_rule_error", "n_line", "n_near"):
+            if rk in receipt:
+                extra_attrs[rk] = receipt[rk]
+        rec = ForceStateRecord(
+            name=spec.name,
+            kind=spec.kind,
+            total_force_ry_bohr=-g_car,
+            description=desc,
+            includes_dft_forces=False,
+            includes_ground_state=False,
+            symmetrized=False,
+            head_included=("head" in parts),
+            components_ry_bohr=comps,
+            decomposition_identities=tuple(identities),
+            energies_ry=en_ry,
+            diagnostics=diag,
+            attrs=extra_attrs,
+        )
+        self.records.append(rec)
+        self.gradients[spec.name] = g_car
+        return {
+            "name": spec.name,
+            "description": desc,
+            "grad": g_car,
+            "parts": parts,
+            "total": total_ry,
+            "spec": spec,
+            "record": rec,
+        }
+
+    def run_rpa(self) -> dict[str, Any]:
+        from . import energies as _energies
+        t0 = time.monotonic()
+        snap = _snapshot_receipt(self.prep.receipt)
+        e_c, rpa_slope = _energies.rpa_correlation(self.work)
+        return self._record_rpa(e_c, rpa_slope, t0=t0, snap=snap)
+
+    def run_rpa_and_first(self, spec0: ForceStateSpec, *, broadening: float) -> tuple[dict[str, Any], dict[str, Any]]:
+        from . import energies as _energies
+        t0 = time.monotonic()
+        snap_rpa = _snapshot_receipt(self.prep.receipt)
+        (e_c, rpa_slope), (parts, carrier_slope) = _energies.rpa_and_carrier_energies(
+            self.work, broadening=broadening, kernel=spec0.kernel)
+        rpa_res = self._record_rpa(e_c, rpa_slope, t0=t0, snap=snap_rpa)
+        snap_car = _snapshot_receipt(self.prep.receipt)
+        car_res = self._record_carrier(spec0, parts, carrier_slope, t0=time.monotonic(), snap=snap_car)
+        return rpa_res, car_res
+
+    def run_state(self, spec: ForceStateSpec, *, broadening: float, is_first: bool = False) -> dict[str, Any]:
+        from . import energies as _energies
+        t0 = time.monotonic()
+        if not is_first:
+            self.prep.update_carriers(spec.carriers, states=spec.states)
+        snap = _snapshot_receipt(self.prep.receipt)
+        parts, carrier_slope = _energies.carrier_energy(self.work, broadening=broadening, kernel=spec.kernel)
+        return self._record_carrier(spec, parts, carrier_slope, t0=t0, snap=snap)
+
+
+def _write_rpa_dat(base: Path, wfn, prep, work, rpa_res: dict[str, Any], note: str) -> str:
+    path = str(base / "rpa_forces.dat")
+    e_c, e_x = rpa_res["e_c"], rpa_res["e_x"]
+    write_forces(path, wfn, {
+        "to add to the DFT forces": -rpa_res["rpa"],
+        "of E_x - E_xc[DFT]": -rpa_res["rpa_exchange"],
+        "of E_c[RPA]": -rpa_res["rpa_correlation"],
+    }, (
+        "Forces of the RPA energy at the PBE orbitals, eV/Angstrom: E_DFT - E_xc + E_x + E_c.",
+        "Not in the file: the forces of the DFT run itself.",
+        f"E_c = {e_c * RYD_TO_EV:.8f} eV per cell, E_x = {e_x * RYD_TO_EV:.8f} eV without its "
+        "q + G = 0 term",
+        "The cell around q = 0, for E_x and E_c together, "
+        + (f"is in E_c: {prep.receipt['cell_energy_ev']:.7f} eV" if "cell_energy_ev" in prep.receipt
+           else "is left out: head_correction = off"),
+        "Note: columns 2 (E_x - E_xc[DFT]) and 3 (E_c[RPA]) individually omit the cancelling "
+        "finite-Gamma q + G = 0 exchange/trace term; their sum (column 1) is the physical RPA force.",
+        *([f"The DFT run had other local potentials: {prep.receipt['start_ev']:.8f} eV per cell to add to its "
+           "energy"] if getattr(work.field, "other", None) is not None else []),
+        note,
+    ))
+    return path
+
+
+def _write_carrier_dat(path: str, wfn, car_res: dict[str, Any], note: str) -> str:
+    spec: ForceStateSpec = car_res["spec"]
+    parts = car_res["parts"]
+    total = car_res["total"]
+    kernel = spec.kernel
+    write_forces(path, wfn, {"force": -car_res["grad"]}, (
+        f"Minus the gradient of {'sum p_n E^GW_n' if kernel is None else 'the exciton energy'}, eV/Angstrom: "
+        f"{car_res['description']} of {spec.source_file}",
+        "Not in the file: " + ("the attraction of electron and hole, and " if kernel is None else "") + (
+            "the forces of the ground state."),
+        "Energies count from the highest occupied state; the force is that of absolute energies.",
+        ("Sums of p_n times " if kernel is None else "Its parts: ")
+        + ", ".join(f"{k} {v * RYD_TO_EV:.6f}" for k, v in parts.items())
+        + f"; together {total * RYD_TO_EV:.6f} eV" + (
+            "" if "head" in parts else ", without the terms of q + G = 0" if kernel is None
+            else "; the terms of q + G = 0 cancel"),
+        note,
+    ))
+    return path
+
+
 def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                return_handoff: bool = False, handoff_defer_frame: bool = False):
     """What the deck asks for; the gradients (Ry / bohr) by name.
@@ -185,136 +791,92 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
     :class:`gw.band_tail.BandTailHandoff` owning the reusable ground-state crystal,
     frame, fields, and moments for :func:`gw.band_tail.build_band_tail`.
     """
-    from .._bank_quadrature import response_weights
-    from .energies import (
-        Workspace, carrier_energy, exchange_minus_xc, rpa_and_carrier_energies, rpa_correlation)
-    from .kernel import read_kernel
-    from .preparation import Preparation
-    from .active import States
-    group, out, carriers, kernel, states, name = config.forces, {}, None, None, None, ""
+    from common.production_report import emit_file_written, emit_milestone
+    from file_io.forces_output import (
+        FORCES_H5_FILENAME,
+        ForceSystem,
+        format_forces_state_card,
+        write_forces_h5,
+    )
+
+    group, out = config.forces, {}
     base = Path(getattr(config, "input_dir", None) or ".")
-    if group.density_file:
-        rw = response_weights(wfns, meta)
-        energy, f = rw[0], rw[1]
-        census = rw[4] if len(rw) >= 5 and isinstance(rw[4], dict) else None
-        e_arr = np.asarray(energy, dtype=np.float64)
-        n_occ_d = int(np.flatnonzero((f > 0.5).any(axis=0)).max()) + 1
-        top_ry = float(e_arr[:, :n_occ_d].max())
-        path, k_crys = str(base / group.density_file), np.asarray(wfn.kvecs(k="full_bz"), float)
-        carriers, name = read_weights(
-            path, group.density_state, n_occ=n_occ_d, k_crys=k_crys, energy=energy, mesh=mesh_xy)
-        kernel = read_kernel(path, k_crys, mesh_xy)
-        if kernel is not None:
-            if kernel.rotation is not None:
-                rot_first = int(kernel.rotation_first)
-                rot_stop = rot_first + int(kernel.rotation.shape[1])
-                _refuse_split_kernel_window(kernel, energy, first=rot_first, stop=rot_stop)
-                states = States.of(kernel, e_arr - top_ry, mesh=mesh_xy)
-                carriers = states.diagonal()
-            else:
-                _refuse_split_kernel_window(kernel, energy)
-                _refuse_split_kernel_degeneracy(kernel, energy)
-        else:
-            carriers = without_small(carriers, n_occ=n_occ_d)
-        _refuse_empty_weights(carriers, path)
-        _refuse_symmetry(wfn, sym, carriers, energy=energy)
-        n_stored_candidates = [int(e_arr.shape[1])]
-        if census is not None and census.get("band_stop") is not None:
-            n_stored_candidates.append(int(census["band_stop"]))
-        for attr in ("b_id_4_chi_user", "b_id_4_user", "b_id_4"):
-            val = getattr(meta, attr, None)
-            if val is not None and int(val) > 0:
-                n_stored_candidates.append(int(val))
-        _refuse_unfitted(carriers, min(int(meta.b_id_3), min(n_stored_candidates)))
-    prep = work = handoff = None
+    specs = resolve_state_specs(config, wfns, wfn, meta, sym, mesh_xy=mesh_xy)
+    broadening = config.sigma.regularization_ev / RYD_TO_EV if specs else 0.0
+    handoff = None
     try:
-        prep_kw = (
-            dict(keep_handoff=True, handoff_defer_frame=bool(handoff_defer_frame))
-            if return_handoff else {}
-        )
-        prep = Preparation(wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source, mesh_xy=mesh_xy,
-                           carriers=carriers, states=states, **prep_kw)
-        work = Workspace.of(prep, group.frequencies, kernel=kernel)
-        note = (f"{prep.levels.n_stored} stored bands and the closure above them, {prep.n_mu} interpolation "
-                f"points, {len(work.rule.nu)} frequencies, {len(work.rule.tau)} times")
+        with ForceSession(
+            wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source, mesh_xy=mesh_xy,
+            specs=specs, rpa=bool(group.rpa), frequencies=int(group.frequencies),
+            return_handoff=return_handoff, handoff_defer_frame=handoff_defer_frame,
+        ) as session:
+            prep, work, note = session.prep, session.work, session.note
+            car_results: list[dict[str, Any]] = []
+            if group.rpa and specs:
+                rpa_res, car0 = session.run_rpa_and_first(specs[0], broadening=broadening)
+                car_results.append(car0)
+            elif group.rpa:
+                rpa_res = session.run_rpa()
+            elif specs:
+                rpa_res = None
+                car_results.append(session.run_state(specs[0], broadening=broadening, is_first=True))
+            else:
+                rpa_res = None
+            for extra_spec in specs[1:]:
+                car_results.append(session.run_state(extra_spec, broadening=broadening, is_first=False))
 
-        check_edge(float(prep.energy[:, -1].min()) * RYD_TO_EV)
+            if rpa_res is not None:
+                out["rpa_correlation"] = rpa_res["rpa_correlation"]
+                out["rpa_exchange"] = rpa_res["rpa_exchange"]
+                out["rpa"] = rpa_res["rpa"]
+                rpa_dat = _write_rpa_dat(base, wfn, prep, work, rpa_res, note)
+                emit_file_written("rpa_forces.dat", rpa_dat, note="RPA ground-state force table (eV/A)")
+            if car_results:
+                out["carriers"] = car_results[0]["grad"]
+                dat0 = _write_carrier_dat(str(base / "gw_density_forces.dat"), wfn, car_results[0], note)
+                emit_file_written("gw_density_forces.dat", dat0, note=f"{car_results[0]['name']} force table (eV/A)")
+                if len(car_results) > 1:
+                    for cres in car_results:
+                        fname = f"gw_density_forces_{cres['name']}.dat"
+                        p_i = _write_carrier_dat(str(base / fname), wfn, cres, note)
+                        emit_file_written(fname, p_i, note=f"{cres['name']} force table (eV/A)")
 
-        def gradient(label, slope, *, symmetrize: bool = True):
-            found = work.field.force(slope, symmetrize=symmetrize)
-            prep.lap(f"response, {label}")
-            check_net_force(label, 1000.0 * RYD_TO_EV * found)
-            return found
-        broadening = config.sigma.regularization_ev / RYD_TO_EV if carriers is not None else 0.0
-        if group.rpa and carriers is not None:
-            (e_c, rpa_slope), (parts, carrier_slope) = rpa_and_carrier_energies(
-                work, broadening=broadening, kernel=kernel)
-        elif group.rpa:
-            e_c, rpa_slope = rpa_correlation(work)
-            parts = carrier_slope = None
-        elif carriers is not None:
-            e_c = rpa_slope = None
-            parts, carrier_slope = carrier_energy(work, broadening=broadening, kernel=kernel)
-        else:
-            e_c = rpa_slope = parts = carrier_slope = None
-        if group.rpa:
-            out["rpa_correlation"] = gradient("RPA correlation force", rpa_slope)
-            del rpa_slope
-            e_x, slope = exchange_minus_xc(work)
-            out["rpa_exchange"] = gradient("force of E_x - E_xc", slope)
-            out["rpa"] = out["rpa_correlation"] + out["rpa_exchange"]
-            write_forces(str(base / "rpa_forces.dat"), wfn, {
-                "to add to the DFT forces": -out["rpa"], "of E_x - E_xc[DFT]": -out["rpa_exchange"],
-                "of E_c[RPA]": -out["rpa_correlation"]}, (
-                "Forces of the RPA energy at the PBE orbitals, eV/Angstrom: E_DFT - E_xc + E_x + E_c.",
-                "Not in the file: the forces of the DFT run itself.",
-                f"E_c = {e_c * RYD_TO_EV:.8f} eV per cell, E_x = {e_x * RYD_TO_EV:.8f} eV without its "
-                "q + G = 0 term", "The cell around q = 0, for E_x and E_c together, "
-                + (f"is in E_c: {prep.receipt['cell_energy_ev']:.7f} eV" if "cell_energy_ev" in prep.receipt
-                   else "is left out: head_correction = off"),
-                "Note: columns 2 (E_x - E_xc[DFT]) and 3 (E_c[RPA]) individually omit the cancelling "
-                "finite-Gamma q + G = 0 exchange/trace term; their sum (column 1) is the physical RPA force.",
-                *([f"The DFT run had other local potentials: {prep.receipt['start_ev']:.8f} eV per cell to add to its "
-                   "energy"] if getattr(work.field, "other", None) is not None else []),
-                note))
-        if carriers is not None:
-            total = sum(parts.values())
-            if kernel is not None:
-                name = f"excitons of mean energy {kernel.omega * RYD_TO_EV:.5f} eV"
-                log.info(f"  excitons: {total * RYD_TO_EV:.5f} eV here, {kernel.omega * RYD_TO_EV:.5f} eV in the BSE run")
-                if abs(total - kernel.omega) * RYD_TO_EV > _OTHER_ENERGIES:
-                    log.warning("gw_density_file: the BSE run had other band energies than this GW run; its excitons "
-                                "are not eigenstates here, and the force is not the slope of their energy.  Give it "
-                                "eqp_corrections = eqp0.dat")
-            out["carriers"] = gradient("force of the carriers", carrier_slope, symmetrize=False)
-            del carrier_slope
-            write_forces(str(base / "gw_density_forces.dat"), wfn, {"force": -out["carriers"]}, (
-                f"Minus the gradient of {'sum p_n E^GW_n' if kernel is None else 'the exciton energy'}, eV/Angstrom: "
-                f"{name} of {group.density_file}",
-                "Not in the file: " + ("the attraction of electron and hole, and " if kernel is None else "") + (
-                    "the forces of the ground state."),
-                "Energies count from the highest occupied state; the force is that of absolute energies.",
-                ("Sums of p_n times " if kernel is None else "Its parts: ")
-                + ", ".join(f"{k} {v * RYD_TO_EV:.6f}" for k, v in parts.items())
-                + f"; together {total * RYD_TO_EV:.6f} eV" + (
-                    "" if "head" in parts else ", without the terms of q + G = 0" if kernel is None
-                    else "; the terms of q + G = 0 cancel"), note))
-        seconds = prep.receipt["seconds"]
-        log.info("  forces, seconds: " + ", ".join(f"{k} {v:.1f}" for k, v in seconds.items() if v >= 0.5))
-        out["receipt"] = prep.receipt
+            out["states"] = dict(session.gradients)
+            out["forces_h5"] = None
+            if wfn is not None and session.records and hasattr(wfn, "avec"):
+                system = ForceSystem.from_wfn(wfn, meta=meta, sym=sym)
+                run_meta = _build_run_metadata(prep, work, config, wfn=wfn, meta=meta)
+                h5_path = write_forces_h5(
+                    base / FORCES_H5_FILENAME, system, run_meta, session.records,
+                    mode="replace", mesh=mesh_xy,
+                )
+                out["forces_h5"] = str(h5_path)
+                for rec in session.records:
+                    title, details, raw_lines = format_forces_state_card(rec.name, rec, system, run_meta)
+                    emit_milestone(
+                        title,
+                        elapsed_s=rec.diagnostics.get("wall_s"),
+                        details=details,
+                        raw_lines=raw_lines,
+                    )
+                emit_file_written(
+                    FORCES_H5_FILENAME,
+                    str(h5_path),
+                    note=f"Schema v1 · {len(session.records)} state(s): {', '.join(r.name for r in session.records)}",
+                )
+
+            seconds = prep.receipt["seconds"]
+            log.info("  forces, seconds: " + ", ".join(f"{k} {v:.1f}" for k, v in seconds.items() if v >= 0.5))
+            out["receipt"] = prep.receipt
+            if return_handoff:
+                handoff = session.extract_handoff()
         if return_handoff:
-            handoff = prep.extract_handoff()
             return out, handoff
         return out
     except BaseException:
         if handoff is not None:
             handoff.release()
         raise
-    finally:
-        if work is not None:
-            work.release()
-        if prep is not None and hasattr(prep, "release"):
-            prep.release()
 
 
 def check_edge(edge: float) -> None:

@@ -2758,6 +2758,16 @@ def _forces_file_rows(*, args, config, input_dir, tensors_filename, report):
                 "written" if os.path.exists(dens_path) else "absent",
                 dens_path,
             ))
+        forces_h5_path = os.path.join(base_dir, "forces.h5")
+        if (
+            forces_cfg is not None
+            and (bool(getattr(forces_cfg, "rpa", False)) or bool(getattr(forces_cfg, "density_file", "")))
+        ) or os.path.exists(forces_h5_path):
+            rows.append((
+                "Structured forces (HDF5)",
+                "written" if os.path.exists(forces_h5_path) else "absent",
+                forces_h5_path,
+            ))
         if report is not None and getattr(report, "path", None):
             rows.append(("calculation report", "written", report.path))
         return rows
@@ -3026,6 +3036,7 @@ def _report_file_rows_rank0(args, config, input_dir, report, sigma_omega_h5_path
     for _force_role, _force_name in (
         ("RPA ground-state forces", "rpa_forces.dat"),
         ("GW carrier/exciton forces", "gw_density_forces.dat"),
+        ("Structured forces (HDF5)", "forces.h5"),
     ):
         _force_p = os.path.join(input_dir, _force_name)
         if os.path.exists(_force_p):

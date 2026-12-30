@@ -414,9 +414,9 @@ class Closure:
             self._c_host = np.asarray(collectives.gather_to_host(self.c_own), dtype=np.float64)[:self.share.n_atoms]
         return self._c_host
 
-    def _atoms_host_arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _atoms_host_arrays(self, atoms=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return host ``(index, position, basis)`` for both ``ShardedAtoms`` and legacy ``Atoms``."""
-        atoms = self.crystal.atoms
+        atoms = self.crystal.atoms if atoms is None else atoms
         if isinstance(atoms, btf.ShardedAtoms):
             n_at = int(atoms.n_atoms)
             idx_h = np.asarray(collectives.gather_to_host(atoms.index), dtype=np.int32)[:n_at]
@@ -489,10 +489,15 @@ class Closure:
             and not jnp.iscomplexobj(ham.v_scf)
         )
         operands = (orbitals.rows, self.index, self.k_crys, e_dev, w_dev, ham)
-        if isinstance(crystal.atoms, btf.ShardedAtoms):
-            n_at, n_s, rank = int(crystal.atoms.n_atoms), int(crystal.atoms.n_s), int(crystal.atoms.rank)
+        atoms_src = (
+            getattr(prep, "_atoms_set1", None)
+            if (int(row) >= 4 and getattr(prep, "_atoms_set1", None) is not None)
+            else (getattr(prep, "_atoms_set0", None) if getattr(prep, "_atoms_set0", None) is not None else crystal.atoms)
+        )
+        if isinstance(atoms_src, btf.ShardedAtoms):
+            n_at, n_s, rank = int(atoms_src.n_atoms), int(atoms_src.n_s), int(atoms_src.rank)
         else:
-            n_at, n_s, rank = (int(d) for d in crystal.atoms.basis.shape)
+            n_at, n_s, rank = (int(d) for d in atoms_src.basis.shape)
         per_atom = max(1, btf.half_pull_bytes(1, n_s, rank))
         group = max(1, min(n_at, int(_HALF_SHARE * prep.device_budget / per_atom)))
         group = -(-n_at // -(-n_at // group))                       # equal ones, for one compiled program
@@ -511,11 +516,11 @@ class Closure:
                 if use_replicated:
                     # Fast unpadded replicated path: zero atom padding (e.g. 2->4, 38->48),
                     # zero all_to_all/all_gather inside lax.scan, and hoisted right_b!
-                    if isinstance(crystal.atoms, btf.ShardedAtoms):
-                        idx_rep, own_i = _gather_atoms_replicated(crystal.atoms.index, n_at, mesh)
+                    if isinstance(atoms_src, btf.ShardedAtoms):
+                        idx_rep, own_i = _gather_atoms_replicated(atoms_src.index, n_at, mesh)
                         if own_i:
                             owned_temps.append(idx_rep)
-                        bas_rep, own_b = _gather_atoms_replicated(crystal.atoms.basis, n_at, mesh)
+                        bas_rep, own_b = _gather_atoms_replicated(atoms_src.basis, n_at, mesh)
                         if own_b:
                             owned_temps.append(bas_rep)
                         if self._sharded_proj:
@@ -530,7 +535,7 @@ class Closure:
                             owned_temps.append(pos_rep)
                         atoms_use = btf.Atoms(idx_rep, pos_rep, bas_rep, None)
                     else:
-                        idx_h, pos_h, bas_h = self._atoms_host_arrays()
+                        idx_h, pos_h, bas_h = self._atoms_host_arrays(atoms_src)
                         idx_rep = put(idx_h)
                         owned_temps.append(idx_rep)
                         pos_rep = put(pos_h)
@@ -544,11 +549,11 @@ class Closure:
                     c_use, own_cu = _gather_atoms_replicated(self.c_own, n_at, mesh)
                     if own_cu:
                         owned_temps.append(c_use)
-                elif isinstance(crystal.atoms, btf.ShardedAtoms) and self._sharded_proj:
-                    atoms_use = btf.Atoms(crystal.atoms.index, ham.projectors.position, crystal.atoms.basis, None)
+                elif isinstance(atoms_src, btf.ShardedAtoms) and self._sharded_proj:
+                    atoms_use = btf.Atoms(atoms_src.index, ham.projectors.position, atoms_src.basis, None)
                     b_use, c_use = self.b_own, self.c_own
                 else:
-                    idx_h, pos_h, bas_h = self._atoms_host_arrays()
+                    idx_h, pos_h, bas_h = self._atoms_host_arrays(atoms_src)
                     p_sz = int(mesh.size)
                     idx_sh = collectives.device_put_process_local(
                         btf._pad_leading_to_mesh(idx_h, p_sz, 0), NamedSharding(mesh, btf._AT_SHARD_2D))
@@ -653,7 +658,7 @@ class Closure:
 
         if getattr(self, "_dual_reuse", None) is not None:
             self.clear_dual_reuse()
-        atoms_idx_all, atoms_pos_all, atoms_bas_all = self._atoms_host_arrays()
+        atoms_idx_all, atoms_pos_all, atoms_bas_all = self._atoms_host_arrays(atoms_src)
 
         def _atoms_group(start: int):
             first = min(start, n_at - group)

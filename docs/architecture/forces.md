@@ -102,6 +102,17 @@ Duplicated helpers were removed in favour of LorraX's own routines: `load_orbita
    realignment (`preparation._behind_program`), preserving zero-replication $O(N^3/P)$ scaling. `start_levels` (`level_shift`),
    `energy_pseudo_dir`, and `nlcc = true` (`MeanField._replaced_ground_rep` on both REP and host paths) integrate cleanly without
    breaking single-pass forces or `ForceGroundCache`.
+6. **Structured `forces.h5` (Schema v1), 92-col report cards, and multi-state `ForceSession` amortization (landed).**
+   `src/file_io/forces_output.py` publishes atomic, commit-receipt-guarded (`create_aligned_h5`, `set_commit_state`,
+   `open_h5_settled`, `agreed_path_exists`, `rank0_atomic_file_transaction`) `forces.h5` archives with geometry, basis/band-tail
+   metadata (`tail_kept_mask`), canonical forces (`F = -dE/dR` in `Ry/bohr` and `eV/A`), additive decompositions
+   (`MeanField.force(..., return_parts=True)` at zero extra GPU ops), energies, ASR/CG diagnostics (`conjugate_gradients(..., stats=...)`),
+   and `system_basis_fingerprint`-checked `mode="merge"` / `merge_forces_h5`. `gw.forces.driver.ForceSession` amortizes one
+   `Preparation` + `Workspace` across RPA and $M$ carrier/exciton states using opt-in `build_crystal(..., keep_own_atoms=True)`
+   and `Preparation.update_carriers` (recomputing only rows `4..7` via `btf.moment_program(..., n_sets=1)` and
+   `bt._stored_moments(..., only_set1=True)` while keeping set-0 and set-1 atomic bases cleanly separated in `Closure`).
+   Per-group `whole` routing in `Preparation.run`, `energies._screen`, and `band_tail.py` routes partial tail groups (`len(rows) < P`)
+   to distributed faces so no GPUs sit idle on non-multiple $N_q$.
 
 Every landed step preserves the force outputs to the last printed digit where no sum is reordered.
 

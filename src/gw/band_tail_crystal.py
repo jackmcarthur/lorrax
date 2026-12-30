@@ -311,6 +311,11 @@ class ForceGroundCache:
     z_own_host: np.ndarray | None = None
     b_own_host: np.ndarray | None = None
     c_own_host: np.ndarray | None = None
+    own_atoms: object = None
+    index_host: np.ndarray | None = None
+    pos_host: np.ndarray | None = None
+    counts_all: np.ndarray | None = None
+    alias_free: bool = False
 
     def release(self) -> None:
         """Drop all host buffers and cached references cleanly."""
@@ -329,6 +334,11 @@ class ForceGroundCache:
         self.z_own_host = None
         self.b_own_host = None
         self.c_own_host = None
+        self.own_atoms = None
+        self.index_host = None
+        self.pos_host = None
+        self.counts_all = None
+        self.alias_free = False
 
 
 @dataclass
@@ -1326,7 +1336,8 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
                   kernel_tol: float = _KERNEL_TOL,
                   handoff_base: Crystal | None = None,
                   keep_ground_cache: bool = False,
-                  vnl_derivatives: bool = False):
+                  vnl_derivatives: bool = False,
+                  keep_own_atoms: bool = False):
     """Potential of the WFN's own density, projectors, G-sharded tables; and the test of all three.
 
     When ``handoff_base`` is supplied, takes ownership of it and builds set-1 (``levels.window``)
@@ -1512,6 +1523,17 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
                     k_star = replace(k_star, orbits=orbits, sym_spheres=sym_spheres)
                 receipt.update(found)
             if keep_ground_cache:
+                own_host = (
+                    btm.OwnAtoms(
+                        own.numbers,
+                        np.array(own.index, dtype=np.int32, copy=True),
+                        np.array(own.position, dtype=np.float64, copy=True),
+                        np.asarray(own.b),
+                        np.asarray(own.c),
+                    )
+                    if (keep_own_atoms and own is not None)
+                    else None
+                )
                 ground_cache = ForceGroundCache(
                     species_list=list(species_list),
                     slab=bool(slab),
@@ -1521,6 +1543,10 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
                     core_g_host=core_g_host,
                     has_core=has_core,
                     setup=setup,
+                    own_atoms=own_host,
+                    index_host=(np.array(index_host, dtype=np.int32, copy=True) if (keep_own_atoms and index_host is not None) else None),
+                    pos_host=(np.array(pos_host, dtype=np.float64, copy=True) if (keep_own_atoms and pos_host is not None) else None),
+                    counts_all=(np.array(counts_all, dtype=np.int32, copy=True) if (keep_own_atoms and counts_all is not None) else None),
                     **(proj_cache or {}),
                 )
             ham = btm.Hamiltonian(g_cart_dev, jnp.asarray(cart), v_scf, projectors)
@@ -1570,6 +1596,8 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         # reduces/streams directly into compressed O(N_{2z}/P) sharded theta_G (42 or 65 ch)!
         alias_free = is_alias_free_wfn_grid(
             blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
+        if ground_cache is not None and keep_own_atoms:
+            ground_cache.alias_free = bool(alias_free)
         if (not is_handoff) or need_spatial_sym or g_grid is None or g_tables is None:
             g_grid = S2ZetaGrid.from_cutoff(
                 grid, cart, _resolve_ecut_zeta_ry(config, wfn), p_sz, long_waves=long_waves,
