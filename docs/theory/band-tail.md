@@ -555,6 +555,19 @@ Small cells with a k grid pay more, because matrices are complex at a general q 
 do not get cheaper. Second runs on 4 GPUs: GaAs $4^3$ 27 s on top of 105, silicon $4^3$ 13 on 47,
 MoS$_2$ $6\times6$ with spin–orbit coupling 15 on 33.
 
+**The additions of 5a to 5c.** Hackmanite with 46 atoms, $2\times2\times1$ k, four 40 GB A100, complete
+run without compilation. The error is the largest mean deviation of $\Sigma_x+\Sigma_c$ among four groups
+of states (upper 10 eV of the valence bands, S$_2$ level, cage state, lowest 8 eV of the empty bands):
+
+| bands | $N_\mu$ | additions | wall (s) | GB per GPU | error (meV) |
+|---|---|---|---|---|---|
+| 450 | 4000 | none | 96 | 12 | 114 |
+| 450 | 4000 | outside | 99 | 12 | 32 |
+| 450 | 2700 | all | 101 | 16 | 14 |
+| 450 | 4000 | all | 138 | 23 | 5 |
+| 907 | 7213 | none | 276 | 22 | 56 |
+| 907 | 7213 | all | 356 | 22 | reference |
+
 ## 7 Limits
 
 - One-shot, scalar charge RPA, time reversal, nonmagnetic PBE start. QSGW needs the
