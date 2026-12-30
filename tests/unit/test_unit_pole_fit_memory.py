@@ -267,6 +267,48 @@ def test_iteration_leaves_a_spectrum_without_decay_to_the_eigensolver(mesh):
     np.testing.assert_array_equal(np.asarray(gram), flat)
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_deflation_takes_the_basis_in_pieces(mesh, monkeypatch, dtype):
+    """24 orthonormal columns, the rows of 8 at a time on a rank: what is left of 16 others is orthogonal to all."""
+    from gw import tangential_execution as te
+    rng, put = np.random.default_rng(5), lambda a: jax.device_put(a, NamedSharding(mesh, FACE))
+    draw = lambda k: (rng.normal(size=(2, 96, k)) + 1j * rng.normal(size=(2, 96, k))).astype(dtype) if dtype == np.complex128 \
+        else rng.normal(size=(2, 96, k))
+    q, c = np.linalg.qr(draw(24))[0], draw(16)
+    monkeypatch.setattr(te, "DEFLATION_COLUMNS", 8)
+    te._subspace_programs.cache_clear()
+    try:
+        left = np.asarray(te._subspace_programs(mesh).deflate(put(q), put(c)))
+    finally:
+        te._subspace_programs.cache_clear()
+    np.testing.assert_allclose(left, c - q @ (np.swapaxes(q.conj(), 1, 2) @ c), atol=1e-13)
+    np.testing.assert_allclose(np.swapaxes(q.conj(), 1, 2) @ left, 0, atol=1e-14)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("apart", [0.0, 1e-8, 1e-10, 1e-14])
+def test_nearly_dependent_columns_get_an_orthonormal_basis(mesh, dtype, apart):
+    """Two of 32 columns repeat others up to ``apart``, one within its panel of 8 and one across panels. One pass
+    leaves overlaps of rounding over ``apart``; the basis handed on is exact, zero where nothing is left."""
+    from gw import tangential_execution as te
+    rng, put = np.random.default_rng(7), lambda a: jax.device_put(a, NamedSharding(mesh, FACE))
+    draw = lambda *k: rng.normal(size=k) + (1j * rng.normal(size=k) if dtype == np.complex128 else 0.0)
+    y = draw(1, 96, 32).astype(dtype)
+    for twin, column in ((6, 5), (20, 3)):
+        y[..., twin] = y[..., column] + apart * draw(1, 96)
+    run = te._subspace_programs(mesh)
+    if apart == 1e-10:
+        once = np.asarray(te._orthonormal_columns(put(y), run, 8))[0]
+        assert abs(once.conj().T @ once - np.eye(32)).max() > 1e-9
+    q, defect = te._orthonormal_basis(put(y), run, 8)
+    q = np.asarray(q)[0]
+    unit = np.linalg.norm(q, axis=0) > 0.5
+    assert unit.sum() == (32 if apart > 1e-12 else 30)
+    assert (defect > te.BASIS_DEFECT) == (apart > 1e-12)                # found, and only then done again
+    np.testing.assert_allclose(q.conj().T @ q, np.diag(unit.astype(float)), atol=1e-13)
+    np.testing.assert_allclose(q @ (q.conj().T @ y[0]), y[0], atol=1e-12)
+
+
 def test_shifts_are_the_least_polynomial_that_suffices():
     from gw.tangential_execution import SUBSPACE_ERROR, _next_shifts
     x = np.linspace(0, 1, 2001)[:, None]
