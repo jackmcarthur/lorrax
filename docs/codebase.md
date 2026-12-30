@@ -409,7 +409,7 @@ A namespace package (no `__init__.py`).
 | `run_dense_h.py` | The complete-basis WFN: dense $H_k$, full eigh, every band ([complete-basis WFN](how-to/complete-basis-wfn.md)). |
 | `run_nscf.py` | NSCF driver: Davidson eigenstates and pseudobands → `WFN.h5`. |
 | `run_sternheimer.py` | Insulating Sternheimer driver for the $G = 0$ source column $\chi_{G'0}(q, 0)$. |
-| `scf_potential.py` | Builds the self-consistent DFT potential. |
+| `scf_potential.py` | Builds the self-consistent DFT potential, and the ionic potential of `kin_ion`, with `nlcc` including the xc of the core charge. |
 | `species.py` | Radial data from UPF files. |
 | `vnl_ops.py` | The nonlocal pseudopotential operator and its analytic k derivative. |
 | `xc.py` | Exchange–correlation potentials by automatic differentiation. |

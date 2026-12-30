@@ -37,6 +37,7 @@ __all__ = [
     "ExactHartreeMatrices",
     "can_retain_occupied_psi_G",
     "clear_retained_psi_G",
+    "density_for_core_xc",
     "direct_field_matrices",
     "hartree_k_chunk_size",
     "hartree_potential_from_rho",
@@ -475,6 +476,33 @@ def k_sub_spec(k_spec, k0: int, k1: int):
 
 
 _k_sub_spec = k_sub_spec
+
+
+def density_for_core_xc(wfn, sym, meta, pseudos, *, mesh) -> jax.Array:
+    """``rho_val(r)`` (e/bohr^3) for :func:`psp.scf_potential.ionic_potential` (deck key ``nlcc``).
+
+    The density of :func:`direct_field_matrices` from the WFN's own occupations, one star-wedge k at a
+    time, bands shared out over the mesh.  A run whose V_xc is not that of nonmagnetic PBE refuses.
+    """
+    from common.wfn_layout import band_sphere_spec
+    from gw.qsgw_density import rho_from_wfns
+    from psp.operator_checks import validate_pbe_hamiltonian_inputs
+    from symmetry_maps import symmetrize_scalar_fft_field
+    validate_pbe_hamiltonian_inputs(wfn, pseudos, require_nonmagnetic=True, mesh=mesh, gate="nlcc",
+                                    fix="set nlcc = false")
+    k_spec, _, n_k = star_wedge_kspec(wfn, sym)
+    stop = int(wfn.physical_density_band_stop)
+    occ, weights = wedge_density_occupations(wfn, sym, k_spec, stop, stop)
+    index, rho = wfn.box_index(k=k_spec), 0.0
+    for i in range(n_k):
+        psi = wfn.load(bands=(0, stop), k=k_sub_spec(k_spec, i, i + 1), sharding=band_sphere_spec())
+        rho = rho + rho_from_wfns(
+            psi, occ[i:i + 1], weights[i:i + 1], mesh=mesh, box_index=index[i:i + 1],
+            fft_grid=tuple(int(n) for n in meta.fft_grid), cell_volume=float(wfn.cell_volume),
+            spin_degeneracy=float(wfn.occupation_state_capacity))
+        jax.block_until_ready(rho)
+        psi.delete()
+    return symmetrize_scalar_fft_field(rho, sym)
 
 
 def hartree_k_chunk_size(*, nk_irr: int, nb_load: int, ns: int,

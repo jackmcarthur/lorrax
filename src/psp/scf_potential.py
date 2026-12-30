@@ -1,6 +1,6 @@
 """psp/scf_potential.py — Build the DFT self-consistent potential V_scf.
 
-Two public entry points, one helper:
+Public entry points:
 
 - ``build_dft_potentials(mf, pseudos, rho_val, *, truncation_2d, verbose)``:
     Assemble (V_scf, V_loc, vnl_setup) from a duck-typed mean-field
@@ -16,6 +16,9 @@ Two public entry points, one helper:
     (``k_ir`` with star weights) and symmetrizing once via
     ``symmetry_maps.symmetrize_scalar_fft_field`` (matching ``gw.hartree``
     with ``r_k×`` fewer 3D IFFTs and WFN reads).
+
+- ``ionic_potential(mf, pseudos, fft_grid, *, rho_val)``:
+    V_loc of the one-body matrix ``kin_ion``, on request with the xc of the core charge.
 
 Lifted from ``psp/run_nscf._build_potentials`` so both the NSCF driver and
 the Sternheimer driver can share the pipeline without CrystalData
@@ -34,6 +37,7 @@ from psp.ionic_gspace import _ionic_from_radial_impl, _prepare_ionic_inputs
 from psp.dft_operators import (
     _compute_V_H_and_V_xc_core,
     build_V_scf,
+    compute_V_H_and_V_xc,
     compute_V_scf_from_V_loc,
     compute_V_scf_from_V_loc_noncollinear,
 )
@@ -333,4 +337,26 @@ def build_rho_val_from_wfn(wfn, sym, meta, n_occ: int, *, verbose: bool = True) 
     return rho_r
 
 
-__all__ = ["build_dft_potentials", "build_rho_val_from_wfn"]
+def ionic_potential(mf, pseudos: dict, fft_grid, *, truncation_2d: bool, species_list=None,
+                    rho_val: jax.Array | None = None) -> jax.Array:
+    """``V_loc(r)`` (Ry) of the one-body Hamiltonian that GW builds on.
+
+    With ``rho_val`` (deck key ``nlcc``) it also holds ``V_xc[rho_val + rho_core] - V_xc[rho_val]``, the
+    xc between the valence electrons and the core charge of the pseudopotentials.  Sigma sums valence
+    bands only, so it replaces ``V_xc[rho_val]`` and this rest stays as DFT has it.  BerkeleyGW does the
+    same: ``pw2bgw`` writes its ``V_xc`` without the core charge (``vxc_zero_rho_core``).
+    """
+    from psp.ionic_gspace import build_ionic_and_core
+    v_loc, core, core_g = build_ionic_and_core(
+        mf, pseudos, fft_grid, truncation_2d=bool(truncation_2d), need_core=rho_val is not None,
+        species_list=species_list)
+    if rho_val is None:
+        return v_loc
+    cell = [jnp.asarray(np.asarray(x, dtype=np.float64)) for x in (mf.bdot, mf.bvec, mf.blat)]
+    with_core, without = (
+        compute_V_H_and_V_xc(rho_val, *charge, None, *cell, truncation_2d=bool(truncation_2d))[1]
+        for charge in ((core, core_g), (None, None)))
+    return v_loc + with_core - without
+
+
+__all__ = ["build_dft_potentials", "build_rho_val_from_wfn", "ionic_potential"]

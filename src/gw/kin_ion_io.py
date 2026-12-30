@@ -225,7 +225,7 @@ def _generator_commit() -> str:
 
 def _kin_ion_provenance(*, args, wfn, wfn_path, sym, meta, nb, nk_irr,
                         sys_dim, ctx, pseudos, nval, ncond, nband, bispinor,
-                        vnl_setup, rank) -> dict:
+                        vnl_setup, rank, nlcc=False) -> dict:
     """The ``kin_ion`` dataset's attributes: what it is and what made it.
 
     ``nk`` is the LOGICAL full-BZ count every consumer means by nk; ``nrk``
@@ -240,7 +240,9 @@ def _kin_ion_provenance(*, args, wfn, wfn_path, sym, meta, nb, nk_irr,
     from common.parallel_transport import (
         WFN_FINGERPRINT_SCHEME, wfn_fingerprint)
     return {
-        "description": "T + V_loc + V_NL matrix elements",
+        "description": "T + V_loc + V_NL matrix elements"
+                       + (" with the xc of the core charge" if nlcc else ""),
+        "nlcc": bool(nlcc),
         "nk": sym.nk_tot,
         "nb": nb,
         "sys_dim": sys_dim,
@@ -299,7 +301,8 @@ def _report_run_facts(report, *, wfn, wfn_path, sym, meta, ctx, params, bispinor
     ))
     report.heading("Method")
     report.emit_lines(kv_block_lines((
-        ("operator", "T + V_loc + V_NL"),
+        ("operator", "T + V_loc + V_NL"
+                     + (" + V_xc[rho_val + rho_core] - V_xc[rho_val]" if params.get("nlcc") else "")),
         ("bands", f"[1:{nb_eff}] ({nb_eff} of {int(wfn.nbands)})"),
     )))
     _kg = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
@@ -483,17 +486,18 @@ def main(argv=None):
             from psp.species import extract_species
             species_list = extract_species(pseudos) if pseudos else []
             with timing.section("build_V_loc") as _sec_vloc:
-                from psp.ionic_gspace import build_ionic_and_core
+                from gw.hartree import density_for_core_xc
+                from psp.scf_potential import ionic_potential
                 if not species_list:
                     V_loc_r = jnp.zeros((nx, ny, nz), dtype=jnp.float64)
                 else:
-                    V_loc_raw, _, _ = build_ionic_and_core(
+                    V_loc_r = jnp.asarray(ionic_potential(
                         wfn, pseudos, (nx, ny, nz),
                         truncation_2d=ctx.truncation_2d,
-                        need_core=False,
                         species_list=species_list,
-                    )
-                    V_loc_r = jnp.asarray(V_loc_raw, dtype=jnp.float64)
+                        rho_val=(density_for_core_xc(wfn, sym, meta, pseudos, mesh=mesh_xy)
+                                 if params.get("nlcc") else None),
+                    ), dtype=jnp.float64)
 
             vnl_setup = None
             _sec_vnl_elapsed = 0.0
@@ -573,7 +577,8 @@ def main(argv=None):
                         args=args, wfn=wfn, wfn_path=wfn_path, sym=sym, meta=meta,
                         nb=nb_eff, nk_irr=nk_irr, sys_dim=sys_dim, ctx=ctx,
                         pseudos=pseudos, nval=nval, ncond=ncond, nband=nband,
-                        bispinor=bispinor, vnl_setup=vnl_setup, rank=rank))
+                        bispinor=bispinor, vnl_setup=vnl_setup, rank=rank,
+                        nlcc=params.get("nlcc", False)))
             del H_kin_ion
             with timing.section("degeneracy_check"):
                 size_bytes, degeneracy = _post_write_check_agreed(

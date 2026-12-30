@@ -7281,6 +7281,7 @@ def validate_kin_ion_against_run(
 	expected_fft_grid=None,
 	expected_ngkmax: int | None = None,
 	expected_pseudopotentials=None,
+	expected_nlcc: bool | None = None,
 	allow_legacy: bool | None = None,
 	print_fn=print,
 ) -> dict:
@@ -7430,7 +7431,17 @@ def validate_kin_ion_against_run(
 				f"GATE kin_ion_provenance: {raw_path} has pseudopotentials={got_psp!r} "
 				f"but this run uses {want_psp!r}; regenerate kin_ion.h5.")
 
-	print_fn("  kin_ion: pristine T+V_loc+V_NL; Hartree is built live in G-space.")
+	# A file without the stamp was written before the key existed: no core term.
+	nlcc = bool(attrs.get("nlcc", False))
+	if expected_nlcc is not None and nlcc != bool(expected_nlcc):
+		raise ValueError(
+			f"GATE kin_ion_nlcc: got: {raw_path} made with nlcc = {str(nlcc).lower()}; want: "
+			f"nlcc = {str(bool(expected_nlcc)).lower()} as in this deck; why: the xc of the core charge "
+			"is in this file or nowhere; fix: rewrite the file from this deck (lorrax onebody or "
+			"gw.kin_ion_io), or change the key.")
+
+	print_fn(f"  kin_ion: pristine T+V_loc+V_NL{' with the xc of the core charge' if nlcc else ''}; "
+	         "Hartree is built live in G-space.")
 	return attrs
 
 

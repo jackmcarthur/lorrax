@@ -84,6 +84,11 @@ $E_x-E_{xc}$ needs no pass through $K$. It changes with the occupied orbitals an
 $\vert R_i\rangle=(g_s/N_k)\,(\Sigma_x-V_{xc})\,\vert i\rangle$ and $\bar\rho(r)=-V_{xc}(r)\,\delta\Omega$,
 with $\delta\Omega$ the volume of one grid point.
 
+With `nlcc = true` the energies keep $E_{xc}[\rho_{\rm val}+\rho_{\rm core}]-E_{xc}[\rho_{\rm val}]$ of DFT, and
+exact exchange and correlation replace $E_{xc}[\rho_{\rm val}]$ only. The $V_{xc}$ taken out in $\vert R_i\rangle$
+and in (RF 3) is then that of $\rho_{\rm val}$, and so is $K_{xc}[\bar V_{xc}]$ in (RF 18). It does not see the
+core charge: $\bar\rho=0$, and $\bar V_{xc}$ drops out of the factor of $d\rho_{\rm core}$ in (RF 19).
+
 ## 3 Frequencies and times {#quadrature}
 
 **Frequencies.** Gauss–Legendre points $t_j$ on $(-1,1)$ give $\nu_j=\nu_0\,(1+t_j)/(1-t_j)$ with

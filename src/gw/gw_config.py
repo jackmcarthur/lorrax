@@ -1354,6 +1354,9 @@ _DEFAULTS = {
     # consumer call; a WFN whose QE schema declares DFT+U refuses without them.
     "hubbard_input": "",
     "hubbard_occupations": "",
+    # DFT's xc between the valence electrons and the core charge of the pseudopotentials stays in the
+    # one-body matrix, as in BerkeleyGW (psp.scf_potential.ionic_potential).
+    "nlcc": False,
     # Self-consistency loop knobs (read only when qp_solver=self_consistent).
     # Input keys only (the LORRAX_SC_* env twins are gone).  sc_max_iter counts GW map calls; one-evaluation Anderson
     # spends one per iterate (13 on CrI3 8x8 and Fe 4x4x4, claims 2686-2687).
@@ -2942,6 +2945,7 @@ def _assemble_input_config(
         bispinor_semicore_fold=bool(params["bispinor_semicore_fold"]),
         hubbard_input=str(params["hubbard_input"] or ""),
         hubbard_occupations=str(params["hubbard_occupations"] or ""),
+        nlcc=bool(params["nlcc"]),
         do_G0=_resolved_do_g0,
         self_consistent=(_qpsolver_raw == QPSolver.SELF_CONSISTENT.value),
         use_ppm_sigma=(_cmode_raw in (ComputeMode.GN_PPM.value, ComputeMode.HL_PPM.value, "auto")),
@@ -4990,6 +4994,7 @@ class LorraxConfig:
     #: of use by ``psp.hubbard_ops.resolve_hubbard_input``.
     hubbard_input: str
     hubbard_occupations: str
+    nlcc: bool                    # the xc of the core charge in kin_ion.h5
     do_G0: bool
     self_consistent: bool         # deprecated alias; ``qp_solver`` is canonical
     use_ppm_sigma: bool           # legacy mirror; ``compute_mode`` is canonical

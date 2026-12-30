@@ -265,6 +265,10 @@ class MeanField:
     #: V_loc[energy] - V_loc[start].  The orbitals follow the start; the energy has its own potential.
     other, missing = None, 0.0
 
+    #: The xc of the core charge stays in the energy (deck key ``nlcc``): Sigma replaces that of the valence
+    #: electrons, at ``replaced_density``.
+    nlcc = False
+
     def __init__(self, prep, stored):
         from file_io.qe_save_reader import dft_sys_dim
         from psp.dft_operators import build_G_cart
@@ -324,6 +328,8 @@ class MeanField:
         self.ground = (rho, core, core_g, build_G_cart(*self.grid, b_cart),
                        jnp.asarray(np.asarray(wfn.bdot, float)), jnp.asarray(np.asarray(wfn.bvec, float)),
                        jnp.asarray(float(wfn.blat)))
+        self.nlcc = bool(getattr(config, "nlcc", False))
+        self.replaced_density = (rho, None, None, *self.ground[3:]) if self.nlcc else self.ground
         self.v_ks = put(np.asarray(here(crystal.hamiltonian.v_scf)))
         n_k, n_r = len(k), int(np.prod(self.grid))
         #: A weight ``w`` of a plain sum over points as a density: ``dn = scale w`` for one orbital per k.
@@ -444,13 +450,13 @@ class MeanField:
         left = self.psi if orbitals is self.occupied else orbitals.rows
         return np.asarray(here(self._density(left, chi, self.index)))
 
-    def kernel(self, weight) -> tuple:
+    def kernel(self, weight, ground=None) -> tuple:
         """First-order Hartree and xc potential (Ry) of ``weight`` taken as a density: ``(hartree, xc)``.
 
-        Symmetric: ``sum_r a K[b] = sum_r b K[a]``.
+        Symmetric: ``sum_r a K[b] = sum_r b K[a]``.  ``ground``: at another density than that of the start.
         """
         from psp.dft_operators import compute_V_H_and_V_xc_jvp
-        return compute_V_H_and_V_xc_jvp(jnp.asarray(weight).reshape(self.grid), *self.ground,
+        return compute_V_H_and_V_xc_jvp(jnp.asarray(weight).reshape(self.grid), *(ground or self.ground),
                                         truncation_2d=self.slab)
 
     def replaced(self) -> np.ndarray:
@@ -458,8 +464,9 @@ class MeanField:
         return self.v_xc() - self.missing
 
     def v_xc(self) -> np.ndarray:
+        """The xc potential that Sigma replaces."""
         from psp.dft_operators import compute_V_H_and_V_xc
-        return np.asarray(compute_V_H_and_V_xc(*self.ground, truncation_2d=self.slab)[1]).reshape(-1)
+        return np.asarray(compute_V_H_and_V_xc(*self.replaced_density, truncation_2d=self.slab)[1]).reshape(-1)
 
     def on(self, v, orbitals: Orbitals):
         """``v psi_n`` as rows for one function ``v`` ``(n_r,)`` of the grid."""
@@ -495,7 +502,7 @@ class MeanField:
 
         def feedback(weight, extra=0.0):
             hartree, exchange = self.kernel(weight)
-            more = self.kernel(extra)[1] if np.any(extra) else 0.0
+            more = self.kernel(extra, self.replaced_density)[1] if np.any(extra) else 0.0
             return self.on(self.scale * (hartree + exchange + more), self.occupied)
 
         room = memory.room_or_none(bucketed=True)
@@ -540,8 +547,10 @@ class MeanField:
             for _, chi, owned in merged_all:
                 if owned:
                     owned_temps.append(chi)
-            # The core charge moves with the atoms too and is seen through the xc potential.
-            core = np.asarray(self.kernel(local + slope.xc)[1]).reshape(-1) + slope.core
+            # The core charge moves with the atoms too and is seen through the xc potential: that of the
+            # start, and that taken out of the energy unless it is the valence electrons' own.
+            seen = local if self.nlcc else local + slope.xc
+            core = np.asarray(self.kernel(seen)[1]).reshape(-1) + slope.core
             out = ionic_gradient(wfn, self.species, self.grid, local.reshape(self.grid), core.reshape(self.grid),
                                  truncation_2d=self.slab)
             if self.other is not None:
