@@ -68,15 +68,9 @@ def _combine_program(mesh, conj: bool, mirrored: bool = False):
     in_spec = MIRRORED_ROWS if mirrored else ROWS
 
     def local(matrix, rows):
-        _, n, n_g = rows.shape
-        n_rows = n if mirrored else p * n
-        width, starts = _wave_chunks(n_g, float(rows.dtype.itemsize) * float(n_rows + matrix.shape[1]))
-
         def one(args):                                              # the work space of one k at a time
             a, x = args
-            return _apply_face_to_wave_rows(
-                jnp.conj(a) if conj else a, _padded(x, width), starts, width, p, already_mirrored=mirrored,
-            )[:, :n_g]
+            return _apply_face_to_wave_rows(jnp.conj(a) if conj else a, x, p, already_mirrored=mirrored)
         return lax.map(one, (matrix, rows))
     return _compiled(mesh, local, (FACE, in_spec), ROWS)
 

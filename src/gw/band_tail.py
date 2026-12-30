@@ -60,6 +60,8 @@ from .stage_inventory import (
     BAND_TAIL_FFT_TILE_FRAC,
     BAND_TAIL_PARK_HOST_FRAC,
     BAND_TAIL_STORED_DEV_FRAC,
+    BAND_TAIL_TURNED_CEIL,
+    BAND_TAIL_TURNED_FRAC,
     BAND_TAIL_V_DEV_FRAC,
 )
 
@@ -621,10 +623,6 @@ def _wedge_q(op, meta) -> np.ndarray:
     return np.asarray(op.q_irr_frac, dtype=np.float64)
 
 
-#: Share of the device budget that fields times matrices may take at a time.
-_TURNED_SHARE = 0.3
-
-
 class Potentials:
     """``F_nu = v sum_mu zeta_mu (h^-1)^+_(mu nu)`` for the rows of V, against the tables.
 
@@ -747,11 +745,11 @@ class Potentials:
         return btf.atom_projection_program(self.mesh, self.plan, block, paired)(f, waves, atoms.index, atoms.basis)
 
     def row_parts(self, f, paired: bool) -> list:
-        """``[(start, rows)]``: the fields of every rank in parts whose products with four matrices fit the device."""
-        from runtime.tiles import tile_units
+        """``[(start, rows)]``: the fields of every rank in parts whose products with four matrices fill a tile."""
+        from runtime.tiles import static_cap_bytes, tile_units
         n = int(f.shape[1]) // int(self.mesh.size)
-        n_rows = tile_units((8.0 if paired else 16.0) * 5 * int(f.shape[2]), n, balanced=True,
-                            cap_bytes=int(_TURNED_SHARE * device_budget_bytes()))
+        n_rows = tile_units((8.0 if paired else 16.0) * 4 * int(f.shape[2]), n, balanced=True,
+                            cap_bytes=static_cap_bytes(BAND_TAIL_TURNED_FRAC, ceil=BAND_TAIL_TURNED_CEIL))
         return [(collectives.replicate_to_mesh(np.int32(i), self.mesh), n_rows) for i in range(0, n, n_rows)]
 
     def empty_pull(self):
