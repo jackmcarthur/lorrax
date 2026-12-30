@@ -225,7 +225,7 @@ def _generator_commit() -> str:
 
 def _kin_ion_provenance(*, args, wfn, wfn_path, sym, meta, nb, nk_irr,
                         sys_dim, ctx, pseudos, nval, ncond, nband, bispinor,
-                        vnl_setup, rank) -> dict:
+                        vnl_setup, rank, core_xc) -> dict:
     """The ``kin_ion`` dataset's attributes: what it is and what made it.
 
     ``nk`` is the LOGICAL full-BZ count every consumer means by nk; ``nrk``
@@ -239,8 +239,10 @@ def _kin_ion_provenance(*, args, wfn, wfn_path, sym, meta, nb, nk_irr,
     _load_deps()
     from common.parallel_transport import (
         WFN_FINGERPRINT_SCHEME, wfn_fingerprint)
+    from file_io.kin_ion import CORE_XC_ATTR
     return {
         "description": "T + V_loc + V_NL matrix elements",
+        CORE_XC_ATTR: core_xc,
         "nk": sym.nk_tot,
         "nb": nb,
         "sys_dim": sys_dim,
@@ -480,20 +482,13 @@ def main(argv=None):
             # ---- build V_loc on the FFT grid (k-independent) ----
             stages.begin(1, "Ionic potentials", name="kin_ion.potentials", emit_result=False)
             log.debug("Building V_loc...")
+            from gw.hartree import deck_ionic_potential
             from psp.species import extract_species
             species_list = extract_species(pseudos) if pseudos else []
             with timing.section("build_V_loc") as _sec_vloc:
-                from psp.ionic_gspace import build_ionic_and_core
-                if not species_list:
-                    V_loc_r = jnp.zeros((nx, ny, nz), dtype=jnp.float64)
-                else:
-                    V_loc_raw, _, _ = build_ionic_and_core(
-                        wfn, pseudos, (nx, ny, nz),
-                        truncation_2d=ctx.truncation_2d,
-                        need_core=False,
-                        species_list=species_list,
-                    )
-                    V_loc_r = jnp.asarray(V_loc_raw, dtype=jnp.float64)
+                V_loc_r, core_xc = deck_ionic_potential(
+                    wfn, sym, meta, pseudos, params, truncation_2d=ctx.truncation_2d, mesh=mesh_xy,
+                    species_list=species_list)
 
             vnl_setup = None
             _sec_vnl_elapsed = 0.0
@@ -521,6 +516,7 @@ def main(argv=None):
                 details=(
                     ("grid", f"{nx} x {ny} x {nz}"),
                     ("V_NL", vnl_desc),
+                    ("xc of the core charge", core_xc),
                 ),
             )
 
@@ -573,7 +569,8 @@ def main(argv=None):
                         args=args, wfn=wfn, wfn_path=wfn_path, sym=sym, meta=meta,
                         nb=nb_eff, nk_irr=nk_irr, sys_dim=sys_dim, ctx=ctx,
                         pseudos=pseudos, nval=nval, ncond=ncond, nband=nband,
-                        bispinor=bispinor, vnl_setup=vnl_setup, rank=rank))
+                        bispinor=bispinor, vnl_setup=vnl_setup, rank=rank,
+                        core_xc=core_xc))
             del H_kin_ion
             with timing.section("degeneracy_check"):
                 size_bytes, degeneracy = _post_write_check_agreed(

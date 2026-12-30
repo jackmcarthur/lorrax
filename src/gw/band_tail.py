@@ -847,7 +847,8 @@ def _stored_moments(wfns, meta, config, levels, qids, mesh_xy, *,
                 for q0 in (min(q, n_q - width) for q in range(0, n_q, width)):
                     moments = stored_band_moments(
                         wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(int(q) for q in qids[q0:q0 + width]),
-                        execute=_bank_execution(meta, mesh_xy, receipt, config), **kw)
+                        execute=_bank_execution(meta, mesh_xy, receipt, config),
+                        dft_energy=levels.band_energy, **kw)
                     for idx in range(int(moments.shape[0])):
                         writer.submit(store, (row0 + idx) * n_q + q0, moments[idx], delete=True)
                     safe_delete(moments)

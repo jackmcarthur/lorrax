@@ -112,7 +112,7 @@ order in the difference.
 
 Backwards, $dJ_c$ has two parts. In ${\rm Tr}[\bar K_s\,dK_s]$ the outer states are the occupied ones, as in the RPA
 energy. In ${\rm Tr}[S_s\,dL_s]$ they are the carriers, and $\Sigma_x$ joins them as one more term. When `rpa_forces` and
-`gw_density_file` run together (`energies._screen_both`, `matrices.frequency_stage_both`), $K$, $S$, and the tail trial
+`gw_density_file` run together (`energies._screen(..., both=True)`, `matrices.frequency_stage_both`), $K$, $S$, and the tail trial
 vectors $t$ are evaluated once per imaginary frequency, and RPA reuses $g_s$ times the carrier omitted-band pull
 `carrier_pull` by exact linearity of `solvers.moment_tail.pull` (adding any $\Gamma$-cell head pull strictly to RPA).
 
@@ -226,16 +226,76 @@ exciton energies of the BSE run are the same to $2\cdot10^{-5}$ eV with `head_co
 the heads out for an exciton, value and slope.
 
 **Degenerate excitons**, for example those of two valleys, have one defined slope, that of their sum. Give them equal weights;
-the BSE run warns otherwise.
+the BSE run refuses otherwise (`GATE exciton_weights_degeneracy`).
 
-## 6 What is missing {#missing}
+## 6 Excitons between quasiparticle states {#active}
+
+Sections 1 to 5 give every band its own GW energy. A one-shot GW run also writes the whole matrix $H^{QP}_{ij}$ between the bands of its $\Sigma$ window, and the BSE with
+`qp_rotations_file` takes its eigenstates $\vert n'\rangle=\sum_iU_{in'}\vert i\rangle$. Then an orbital of the DFT run with a wrong shape is put right by the mixing, and the result
+depends much less on the DFT start. The energy of the exciton is
+
+$$
+\Omega={\rm Tr}[\rho\,H^{QP}]+\langle\mathcal S\vert K_{eh}\vert\mathcal S\rangle,\qquad
+\rho=\sum_{m'n'}\vert m'\rangle P_{m'n'}\langle n'\vert=\sum_ap_a\vert a\rangle\langle a\vert ,
+\tag{EF 10}
+$$
+
+with the whole matrix $P$ of (EF 8), electrons positive and holes negative. Few of its eigenstates $\vert a\rangle$ have a weight.
+
+**What follows the atoms.** $\Omega$ depends on the orbitals through the space of the bands of the window, because $H^{QP}$ is diagonalized in it, and on the operators.
+
+* A rotation of the bands inside the window changes nothing. Inside the exciton's own electrons, or holes, the amplitude $A$ is stationary. So the derivative of the
+  rotation is never needed.
+* Bands of the window mix with bands outside: $\vert di\rangle=\sum_{m\ {\rm outside}}\vert m\rangle\langle m\vert dH\vert i\rangle/(\varepsilon_i-\varepsilon_m)$, stored and omitted ones as in
+  [section 4](#following).
+* $H^{QP}$ changes as an operator: the states $\vert a\rangle$ with the weights $p_a$ take the place of the carriers of section 1, and $\Sigma_c$ is read at
+  $\langle a\vert H\vert a\rangle$. Deeper than
+  $0.7\,E_{\rm gap}$ inside the bands it is a straight line in that energy, because up to there the imaginary frequencies of [section 2](#rule) are enough.
+* Exchange and attraction mix $n'$ with quasiparticle states that the exciton does not contain, further up or across the gap. That is first order in
+  $\langle m'\vert\kappa_{n'}\rangle/(E_{n'}-E_{m'})$, and $dH^{QP}$ is taken as $dH$ there.
+
+**Approximations.** The omitted bands see only the diagonal of $\rho$ between bands. LorraX's matrix is $\frac12[\Sigma_{ij}(\varepsilon_i)+\Sigma_{ij}(\varepsilon_j)]$, not $\Sigma$ at
+$\langle a\vert H\vert a\rangle$. Both make the energy of the force pass differ a little from that of the BSE run; rank 0 prints the two.
+
+**Test.** 46 atoms with an S₂ pair and an empty chlorine site (hackmanite), 2×2×1 k points, along the path on which a sodium ion follows the electron from S₂ into the empty site. The DFT start holds the
+gap open with a potential in the empty site (`energy_pseudo_dir`). The reference is the energy of the same excitons in two GW and BSE runs 0.23 Å apart:
+
+| place on the path, gap of the start | excitons | energy difference | force |
+|---|---|---|---|
+| beginning, 2.4 eV | sum of the four lowest, S₂ and charge transfer, which cross there | 0.615 eV/Å | 0.608, 1.2 % less |
+| a quarter | mean of the eight lowest, charge transfer | 1.416 | 1.471, 3.8 % more |
+| end, 0.5 eV | the two lowest at 300 K | 1.470 | 1.572, 7.0 % more |
+
+Single excitons that cross within the step have no such reference; compare sums over them.
+
+**Filled and empty states apart.** The BSE excites the determinant of the filled DFT bands, and the RPA gives the energy of the same determinant. $H^{QP}$ also has elements
+$V_{ai}=\langle a\vert H^{QP}\vert i\rangle$ between empty and filled bands. Diagonalizing the whole matrix turns filled bands into empty ones by $V_{ai}/(E_a-E_i)$, which is nothing at a gap of
+several eV and too much next to a crossing of two localized levels, where an electron is transferred. `python -m bse.qp_apart` diagonalizes the filled and the empty block alone and keeps $V$ for the
+forces. The two spaces then follow the DFT orbitals. With $\vert di\rangle=\sum_a\vert a\rangle\langle a\vert dH\vert i\rangle/(\varepsilon_i-\varepsilon_a)$,
+
+$$
+d\Omega\big\vert_{\rm spaces}=2\,{\rm Re}\sum_{ai}\frac{\langle i\vert dH\vert a\rangle}{\varepsilon_i-\varepsilon_a}\Big[(V\rho-\rho V)_{ai}+\langle a\vert\kappa_i\rangle-\langle i\vert\kappa_a\rangle^*\Big],
+\tag{EF 11}
+$$
+
+with $\langle a\vert\kappa_i\rangle$ the slope of exchange and attraction, turned from the quasiparticle states to the bands. It takes the place of the mixing across the gap in the list above.
+
+Hackmanite, 184 atoms, electron moved: the levels of S₂ and of the empty site are 0.09 eV apart in GW and couple by 0.03 eV. The whole matrix mixed them by 5 %; it put the second exciton 0.6 eV
+too high and gave every atom 2.3 times the force of ΔSCF. At a gap of 3.7 eV the lowest excitons differ by 9 meV. With the spaces apart the force along the path of the sodium ion is 3.07 eV/Å, the slope of the exciton
+energies 3.10. ΔSCF gives 2.10: near that end PBE has the filled level 0.02 eV below its conduction band, and one-shot GW inherits the orbitals. At 60 % of the path the two methods differ by 11 %, with a correlation of 0.998 over all atoms.
+
+**The DFT start.** One-shot GW keeps the density and the orbitals of the DFT run, and with them the slopes. The same cell from a start without any potential, $\mathrm{S}_2^{2-}$
+[filled by hand](../how-to/forces.md#no-gap) and self-consistent: the exciton forces change by 20 % rms, their part along the path by 10 % at the beginning and 5 % at the end, the stretch of S–S at the end by 24 %. The
+lowest exciton is 0.2 to 0.3 eV lower at both ends. This is larger than the error of the derivative, so quote it with the forces.
+
+## 7 What is missing {#missing}
 
 * **Coherences between excitons.** A mixture has probabilities only. During a light pulse, $\langle\mathcal S\vert dH_{\rm BSE}\vert\mathcal S'\rangle$ would add
   terms that oscillate with $\Omega_{\mathcal S}-\Omega_{\mathcal S'}$.
 * **The full BSE** (`full_bse`), a pair momentum $Q\ne0$, and a finer k grid for the BSE (`kgrid_fine`).
 * **The ground state.** The file holds only what the excitation adds to its forces.
 
-## 7 Accuracy {#accuracy}
+## 8 Accuracy {#accuracy}
 
 Cells with displaced atoms, against the derivative of the same energy by finite differences.
 
@@ -285,17 +345,18 @@ States deeper than $0.75\,E_{\rm gap}$ use the points next to the real axis. Wit
 the largest error is 3.8 % and the rms error 13 meV/bohr. A 16-atom GaAs cell with two holes 3 eV deep and an electron, folded from the 2-atom one and with
 its atoms in another order, gives the force of the small cell on every atom to 0.04 %.
 
-## 8 Limits {#limits}
+## 9 Limits {#limits}
 
 The [limits of the backward pass](rpa-forces.md#limits), and:
 
 | the run needs | else |
 |---|---|
-| weights between DFT bands, finite and nonzero, on the k grid of the WFN. Amplitudes between quasiparticle states (`qp_rotations_file`) do not fit | `GATE gw_density_file` |
+| weights between DFT bands, finite and nonzero, on the k grid of the WFN; `eigenvectors.h5` refuses quasiparticle-rotated amplitudes (use `exciton_gradient.h5` with `qp_rotations_file` / `bse.qp_apart` per [section 6](#active)) | `GATE gw_density_file` |
 | no crystal symmetry in the WFN, and weights that are even in k | `GATE gw_density_symmetry` |
 | a time rule for the deepest carrier | `GATE carrier_times`, `GATE carrier_rule` |
 | no weight above the bands of $\Sigma$ (`ncond`), to whose pairs the interpolation is fitted | `GATE gw_density_window` |
-| for the kernel, a BSE run without `full_bse`, `local_fields`, `kgrid_fine` and `qp_rotations_file` | `GATE exciton_gradient` |
+| equal weights on degenerate excitons in `exciton_weights` | `GATE exciton_weights_degeneracy` |
+| for the kernel, a BSE run without `full_bse`, `local_fields`, `kgrid_fine`, or shifted $k_0$, with one spin channel, time reversal, insulator occupations, real static $W(0)$, and an in-bounds QP rotation window | `GATE exciton_gradient`, `exciton_gradient_q0_head`, `_spin`, `_trs`, `_occupations`, `_complex_w`, `_qp_rotation` |
 | eigenvectors good enough that the energy which is differentiated is the solver's to $10^{-5}$ Ry | `GATE exciton_gradient_energy` |
 
 * The smallest weights are left out, as many as together make 0.2 % of the electrons, or of the holes. The others

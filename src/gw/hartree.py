@@ -37,6 +37,8 @@ __all__ = [
     "ExactHartreeMatrices",
     "can_retain_occupied_psi_G",
     "clear_retained_psi_G",
+    "deck_ionic_potential",
+    "density_for_core_xc",
     "direct_field_matrices",
     "hartree_k_chunk_size",
     "hartree_potential_from_rho",
@@ -475,6 +477,67 @@ def k_sub_spec(k_spec, k0: int, k1: int):
 
 
 _k_sub_spec = k_sub_spec
+
+
+def density_for_core_xc(wfn, sym, meta, *, mesh) -> jax.Array:
+    """``rho_val(r)`` (e/bohr^3) for :func:`psp.scf_potential.ionic_potential` (deck key ``nlcc``).
+
+    The density of :func:`direct_field_matrices` from the WFN's own occupations, one star-wedge k at a
+    time, bands shared out over the mesh.
+    """
+    from common.host_spill import safe_delete
+    from common.sphere_fft import SphereBoxPlan
+    from common.wfn_layout import band_sphere_spec
+    from gw.qsgw_density import rho_from_wfns
+    from symmetry_maps import symmetrize_scalar_fft_field
+    k_spec, _, n_k = star_wedge_kspec(wfn, sym)
+    grid = tuple(int(n) for n in meta.fft_grid)
+    if int(n_k) <= 0:
+        return jnp.zeros(grid, dtype=jnp.float64)
+    stop = int(wfn.physical_density_band_stop)
+    occ, weights = wedge_density_occupations(wfn, sym, k_spec, stop, stop)
+    index, rho = wfn.box_index(k=k_spec), None
+    sphere = SphereBoxPlan.from_box_index(index, grid)
+    try:
+        for i in range(int(n_k)):
+            psi = wfn.load(bands=(0, stop), k=k_sub_spec(k_spec, i, i + 1), sharding=band_sphere_spec())
+            try:
+                part = rho_from_wfns(
+                    psi, occ[i:i + 1], weights[i:i + 1], mesh=mesh, box_index=index[i:i + 1],
+                    fft_grid=grid, cell_volume=float(wfn.cell_volume),
+                    spin_degeneracy=float(wfn.occupation_state_capacity), sphere_tx=sphere)
+                if rho is None:
+                    rho = part
+                else:
+                    prev = rho
+                    rho = prev + part
+                    safe_delete(prev, part)
+                jax.block_until_ready(rho)
+            finally:
+                safe_delete(psi)
+    finally:
+        rel_fn = getattr(wfn, "release_read_staging", None)
+        if callable(rel_fn):
+            rel_fn()
+    return symmetrize_scalar_fft_field(rho, sym)
+
+
+def deck_ionic_potential(wfn, sym, meta, pseudos, params, *, truncation_2d: bool, mesh,
+                         species_list=None) -> tuple:
+    """``(V_loc(r), core_xc)`` of the one-body matrix of a deck.
+
+    ``core_xc`` says what the potential holds of the xc of the core charge (deck key ``nlcc``,
+    :func:`psp.scf_potential.core_xc_state`) and goes with the matrix into its file.
+    """
+    from file_io.kin_ion import CORE_XC_INCLUDED
+    from gw.gw_config import _DECK_NAMED_KEYS
+    from psp.scf_potential import core_xc_state, ionic_potential
+    core_xc = core_xc_state(wfn, pseudos, nlcc=bool(params["nlcc"]), named="nlcc" in params[_DECK_NAMED_KEYS],
+                            mesh=mesh)
+    rho = density_for_core_xc(wfn, sym, meta, mesh=mesh) if core_xc == CORE_XC_INCLUDED else None
+    potential = ionic_potential(wfn, pseudos, tuple(int(n) for n in meta.fft_grid), truncation_2d=truncation_2d,
+                                species_list=species_list, rho_val=rho)
+    return jnp.asarray(potential, dtype=jnp.float64), core_xc
 
 
 def hartree_k_chunk_size(*, nk_irr: int, nb_load: int, ns: int,

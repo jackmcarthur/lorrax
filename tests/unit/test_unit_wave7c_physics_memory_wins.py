@@ -301,6 +301,8 @@ def test_prepare_carriers_head_charge_classification(monkeypatch, weights, expec
         n_occ=n_occ,
         gap=0.5,
         carriers=weights,
+        states=None,
+        shift=0.0,
         levels=NS(edge_ry=3.0),
         config={},
         band_sums=lambda terms, n: _DummyStack(n),
@@ -358,7 +360,7 @@ def test_real_gamma_gauge_compat_with_carriers_and_kernel_and_finish_fallback(cp
             g_s=2.0, q_weight=np.array([1.0]), levels=NS(n_stored=n_b), even=True,
             device_budget=1e9, fields=fields_dev, frame=NS(all_q=lambda row: frame_dev),
             potentials=NS(q=spheres.k_crys, g=np.moveaxis(spheres.g, 1, 2), live=spheres.live),
-            carriers=carriers, lap=lambda *_a, **_kw: None,
+            carriers=carriers, states=None, shift=0.0, lap=lambda *_a, **_kw: None,
         )
 
     # A. RPA-only (carriers=None): RealGammaGauge active!

@@ -1124,3 +1124,131 @@ def test_wave7_critic_stored_bands_qstore_fields_device_qstore_aside_and_tail_mu
     w_clean_tail = np.array([[1.0, 0.0]])  # band 1 is 0 -> matches implicit 0 on band 2!
     assert prep_mod.uneven_in_time(wfn_trim, w_split_tail, energy=e_full) == pytest.approx(1.0)
     assert prep_mod.uneven_in_time(wfn_trim, w_clean_tail, energy=e_full) < 1e-12
+
+
+# ---------------------------------------------------------------------------
+# 10. ForceGroundCache v_loc_host + energy_pseudo_dir + MeanField REP nlcc
+# ---------------------------------------------------------------------------
+
+def test_force_ground_cache_v_loc_host_energy_pseudos_and_meanfield_rep_nlcc(cpu_mesh_1x1, tmp_path, monkeypatch):
+    """ForceGroundCache stores v_loc_host ONLY when energy_pseudos is set; MeanField uses v_loc_host
+    and _replaced_ground_rep on the REP on-device path for nlcc=True vs nlcc=False."""
+    import psp.ionic_gspace as ionic_gspace
+    from gw.gw_config import HeadCorrection
+    from wfn_loader import WfnLoader
+
+    mesh = cpu_mesh_1x1
+    na_dir = FIXTURES / "fixture_na"
+    wfn = WfnLoader(str(na_dir / "WFN.h5"), backend="eager")
+    grid = tuple(int(x) for x in wfn.fft_grid)
+    sym_full = wfn.symmetry()
+    scf_occ = np.asarray(wfn.physical_density_occupations(k="full_bz"), dtype=np.float64)
+    rows_k = np.asarray(sym_full.irr_idx_k)
+    e_all = np.asarray(wfn.energies)[0][rows_k].copy()
+    e_all[:, -1] += 2.0
+    n_k, nb = int(e_all.shape[0]), int(e_all.shape[1])
+    n_occ = int(np.flatnonzero((scf_occ > 1e-3).any(axis=0)).max()) + 1
+    top_ry = float(e_all[scf_occ > 1e-3].max())
+    edge_ry = float(e_all[:, nb - 1].min()) - top_ry
+    levels = btc.Levels(
+        band_energy=e_all, energy=e_all[:, : scf_occ.shape[1]], occupation=scf_occ, scf_occupation=scf_occ,
+        window=None, top_ry=top_ry, edge_ry=edge_ry, n_stored=nb, n_internal=nb, first_ry=edge_ry,
+    )
+    meta = NS(fft_grid=grid, sys_dim=3, nspinor_wfnfile=int(wfn.nspinor))
+
+    def _cfg(energy_pseudos: str, nlcc: bool = True):
+        return NS(
+            input_dir=str(na_dir), _pseudo_dir=str(na_dir), nlcc=nlcc,
+            forces=NS(energy_pseudos=energy_pseudos),
+            head=NS(correction=HeadCorrection.FULL, bare_coulomb_cutoff=None, screened_coulomb_cutoff=None),
+        )
+
+    # 1. Without energy_pseudos: ForceGroundCache.v_loc_host MUST stay None!
+    c0, gc0 = btc.build_crystal(
+        wfn, meta, _cfg(""), levels, mesh_xy=mesh, receipt=dict(seconds={}),
+        keep_ground_cache=True, vnl_derivatives=True,
+    )
+    assert gc0.v_loc_host is None
+    c0.release()
+    gc0.release()
+
+    # 2. With energy_pseudos set: ForceGroundCache.v_loc_host IS populated as host ndarray & cleared on release().
+    c1, gc1 = btc.build_crystal(
+        wfn, meta, _cfg(str(na_dir)), levels, mesh_xy=mesh, receipt=dict(seconds={}),
+        keep_ground_cache=True, vnl_derivatives=True,
+    )
+    assert isinstance(gc1.v_loc_host, np.ndarray) and gc1.v_loc_host.shape == grid
+    # Attach a smooth non-zero NLCC core density onto gc1 so MeanField exercises the REP nlcc=True vs False branch.
+    core_syn = np.full(grid, 0.08, dtype=np.float64)
+    core_g_syn = np.fft.fftn(core_syn).astype(np.complex128)
+    gc1.core_host = core_syn
+    gc1.core_g_host = core_g_syn
+
+    # Build minimal Spheres + occupied Orbitals so MeanField initializes from gc1 with energy_pseudos & nlcc.
+    k_crys = np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64)
+    g_raw = np.asarray(wfn.gvecs(k="full_bz"), dtype=np.int32)
+    ngk_v = np.asarray(wfn.ngk_valid(k="full_bz"), dtype=np.int32)
+    live_g = np.arange(g_raw.shape[1])[None, :] < ngk_v[:, None]
+    g_clean = np.where(live_g[:, :, None], g_raw, 0)
+    spheres = pw.Spheres(
+        grid=grid, kgrid=tuple(int(x) for x in wfn.kgrid), k_crys=k_crys,
+        place=np.arange(n_k, dtype=np.int32), g=g_clean, live=live_g,
+        partner=None, spins=int(wfn.nspinor),
+    )
+    occ_np = np.asarray(wfn.load_process_local(bands=(0, n_occ), k=list(range(n_k))), dtype=np.complex128)
+    occ_rows = _rows(occ_np.reshape(n_k, n_occ, -1), mesh)
+    occ_orb = pw.Orbitals(occ_rows, None, e_all[:, :n_occ] - top_ry, 0, n_occ)
+    stored = NS(spheres=spheres, occupied=occ_orb)
+
+    # Count build_ionic_and_core calls: only 1 call (for self.other, NOT for starting v_loc since gc1.v_loc_host is cached!).
+    ionic_calls = []
+    real_ionic = ionic_gspace.build_ionic_and_core
+
+    def _spy_ionic(*a, **kw):
+        ionic_calls.append(kw.get("need_core"))
+        return real_ionic(*a, **kw)
+
+    class _PrepMini:
+        def __init__(self, crys, gc, cfg):
+            self.wfn, self.config, self.crystal, self.mesh = wfn, cfg, crys, mesh
+            self.meta, self.levels, self.g_s = meta, levels, 2.0 / int(wfn.nspinor)
+            self.sym = NS(nk_tot=n_k)
+            self.device_budget = float(32 << 30)
+            self.receipt = {}
+            self._ground_cache = gc
+            self._meanfield_share = None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ionic_gspace, "build_ionic_and_core", _spy_ionic)
+        mf_nlcc = meanfield_mod.MeanField(_PrepMini(c1, gc1, _cfg(str(na_dir), nlcc=True)), stored)
+
+    assert len(ionic_calls) == 1  # starting v_loc came from gc1.v_loc_host; only other pseudos built once!
+    assert mf_nlcc.other is not None and mf_nlcc.missing is not None
+    assert mf_nlcc.nlcc is True
+    assert mf_nlcc._replaced_ground_rep[1] is None and mf_nlcc._replaced_ground_rep[2] is None
+    assert mf_nlcc._ground_rep[1] is not None
+
+    # Verify MeanField.kernel(..., ground=self.replaced_density) matches valence-only XC on REP path and differs from full core XC.
+    rng = np.random.default_rng(791)
+    probe = rng.normal(scale=1e-2, size=int(np.prod(grid)))
+    _, k_full = mf_nlcc.kernel(probe)
+    _, k_val = mf_nlcc.kernel(probe, mf_nlcc.replaced_density)
+    assert float(np.max(np.abs(np.asarray(k_full) - np.asarray(k_val)))) > 1e-6
+
+    # Also verify MeanField with nlcc=False sets _replaced_ground_rep is _ground_rep.
+    c2, gc2 = btc.build_crystal(
+        wfn, meta, _cfg("", nlcc=False), levels, mesh_xy=mesh, receipt=dict(seconds={}),
+        keep_ground_cache=True, vnl_derivatives=True,
+    )
+    gc2.core_host = core_syn
+    gc2.core_g_host = core_g_syn
+    mf_off = meanfield_mod.MeanField(_PrepMini(c2, gc2, _cfg("", nlcc=False)), stored)
+    assert mf_off.nlcc is False and mf_off._replaced_ground_rep is mf_off._ground_rep
+
+    mf_nlcc.release()
+    mf_off.release()
+    c1.release()
+    gc1.release()
+    assert gc1.v_loc_host is None
+    c2.release()
+    gc2.release()

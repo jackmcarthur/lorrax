@@ -93,11 +93,12 @@ def read_weights(path: str, state: int, *, n_occ: int, k_crys, energy, mesh) -> 
                 np.asarray(f["density"][()]),
                 np.asarray(f["kpts"][()]) if "kpts" in f else None,
                 "pair_distribution" in f,
+                "rotation" in f,
             )
     found = rank0_read_payload(path, stage="forces.density", read=read, mesh=mesh)
-    has_kernel = False
+    has_kernel = has_rotation = False
     if found is not None:
-        (p, k, has_kernel), name = found, "weights"
+        (p, k, has_kernel, has_rotation), name = found, "weights"
         if p.ndim == 3:                                             # a matrix between bands: its diagonal
             p = np.einsum("knn->kn", p)
         p = np.real(p)
@@ -127,6 +128,8 @@ def read_weights(path: str, state: int, *, n_occ: int, k_crys, energy, mesh) -> 
     energy = np.asarray(energy)
     _refuse_empty_weights(p, path)
     if has_kernel:
+        if has_rotation:
+            return p, name
         # Exciton gradient files carry a coupled density_matrix: never silently average p independently
         # of kernel.density_matrix. Verify p does not split a degenerate DFT multiplet and keep p exact.
         e_sub = energy[:, :p.shape[1]]
@@ -187,25 +190,35 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         Workspace, carrier_energy, exchange_minus_xc, rpa_and_carrier_energies, rpa_correlation)
     from .kernel import read_kernel
     from .preparation import Preparation
-    group, out, carriers, kernel, name = config.forces, {}, None, None, ""
+    from .active import States
+    group, out, carriers, kernel, states, name = config.forces, {}, None, None, None, ""
     base = Path(getattr(config, "input_dir", None) or ".")
     if group.density_file:
         rw = response_weights(wfns, meta)
         energy, f = rw[0], rw[1]
         census = rw[4] if len(rw) >= 5 and isinstance(rw[4], dict) else None
+        e_arr = np.asarray(energy, dtype=np.float64)
         n_occ_d = int(np.flatnonzero((f > 0.5).any(axis=0)).max()) + 1
+        top_ry = float(e_arr[:, :n_occ_d].max())
         path, k_crys = str(base / group.density_file), np.asarray(wfn.kvecs(k="full_bz"), float)
         carriers, name = read_weights(
             path, group.density_state, n_occ=n_occ_d, k_crys=k_crys, energy=energy, mesh=mesh_xy)
         kernel = read_kernel(path, k_crys, mesh_xy)
         if kernel is not None:
-            _refuse_split_kernel_window(kernel, energy)
-            _refuse_split_kernel_degeneracy(kernel, energy)
+            if kernel.rotation is not None:
+                rot_first = int(kernel.rotation_first)
+                rot_stop = rot_first + int(kernel.rotation.shape[1])
+                _refuse_split_kernel_window(kernel, energy, first=rot_first, stop=rot_stop)
+                states = States.of(kernel, e_arr - top_ry, mesh=mesh_xy)
+                carriers = states.diagonal()
+            else:
+                _refuse_split_kernel_window(kernel, energy)
+                _refuse_split_kernel_degeneracy(kernel, energy)
         else:
             carriers = without_small(carriers, n_occ=n_occ_d)
         _refuse_empty_weights(carriers, path)
         _refuse_symmetry(wfn, sym, carriers, energy=energy)
-        n_stored_candidates = [int(np.asarray(energy).shape[1])]
+        n_stored_candidates = [int(e_arr.shape[1])]
         if census is not None and census.get("band_stop") is not None:
             n_stored_candidates.append(int(census["band_stop"]))
         for attr in ("b_id_4_chi_user", "b_id_4_user", "b_id_4"):
@@ -220,7 +233,7 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
             if return_handoff else {}
         )
         prep = Preparation(wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source, mesh_xy=mesh_xy,
-                           carriers=carriers, **prep_kw)
+                           carriers=carriers, states=states, **prep_kw)
         work = Workspace.of(prep, group.frequencies, kernel=kernel)
         note = (f"{prep.levels.n_stored} stored bands and the closure above them, {prep.n_mu} interpolation "
                 f"points, {len(work.rule.nu)} frequencies, {len(work.rule.tau)} times")
@@ -261,6 +274,8 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                    else "is left out: head_correction = off"),
                 "Note: columns 2 (E_x - E_xc[DFT]) and 3 (E_c[RPA]) individually omit the cancelling "
                 "finite-Gamma q + G = 0 exchange/trace term; their sum (column 1) is the physical RPA force.",
+                *([f"The DFT run had other local potentials: {prep.receipt['start_ev']:.8f} eV per cell to add to its "
+                   "energy"] if getattr(work.field, "other", None) is not None else []),
                 note))
         if carriers is not None:
             total = sum(parts.values())
@@ -312,24 +327,27 @@ def check_edge(edge: float) -> None:
 
 
 def check_net_force(label: str, force) -> None:
-    """Forces ``(n_at, 3)`` in meV/bohr cancel over the atoms.  Symmetry can hide an error; a large sum shows one."""
+    """Forces ``(n_at, 3)`` in meV/bohr cancel over the atoms.  Symmetry can hide an error; a large sum shows one.
+
+    Independent errors of the atoms add up to a sum that grows with the root of their number, so it is divided by it.
+    """
     arr = np.asarray(force, dtype=np.float64)
     n_at = max(1, int(arr.shape[0]))
     total = arr.sum(axis=0)
     total_norm = float(np.linalg.norm(total))
     per_atom_norm = total_norm / n_at
     size = float(np.sqrt(np.mean(arr**2)))
-    net_per_atom = float(np.sqrt(np.mean((total / n_at) ** 2)))
+    net = float(np.sqrt(np.mean(total**2) / n_at))
     log.info(
         f"  {label}: largest component {np.abs(arr).max():.2f} meV/bohr, "
         f"net |sum F| {total_norm:.3f} meV/bohr ({per_atom_norm:.4f} meV/bohr/atom, "
-        f"{100.0 * net_per_atom / max(size, 1.0e-12):.1f} % of RMS force)"
+        f"per-atom RMS error {100.0 * net / max(size, 1.0e-12):.1f} % of RMS force)"
     )
-    if size > 1.0 and net_per_atom > _NET_FORCE * size:
+    if size > 1.0 and net > _NET_FORCE * size:
         log.warning(
             f"forces: the {label} has per-atom net force {per_atom_norm:.3f} meV/bohr/atom "
             f"(|sum F| = {total_norm:.3f} meV/bohr over {n_at} atoms, "
-            f"{100.0 * net_per_atom / size:.0f} % of RMS force), not zero; choose "
+            f"per-atom RMS error {100.0 * net / size:.0f} % of RMS force), not zero; choose "
             "the interpolation points for the stored bands of this run, or with a smaller tolerance"
         )
 
@@ -364,16 +382,18 @@ def _refuse_split_kernel_degeneracy(kernel, energy) -> None:
             "exciton_weights across the full degenerate exciton multiplet.")
 
 
-def _refuse_split_kernel_window(kernel, energy) -> None:
+def _refuse_split_kernel_window(kernel, energy, *, first: int | None = None, stop: int | None = None) -> None:
     """Fail closed if BSE kernel window ``[first, stop)`` splits a degenerate multiplet at any k."""
     from ..degen_average import TOL_DEGENERACY_RY
     e = np.asarray(energy, dtype=np.float64)
-    first, stop, n_b = int(kernel.first), int(kernel.stop), int(e.shape[1])
-    split_lo = 0 < first < n_b and bool(np.any(np.abs(e[:, first] - e[:, first - 1]) < TOL_DEGENERACY_RY))
-    split_hi = 0 < stop < n_b and bool(np.any(np.abs(e[:, stop] - e[:, stop - 1]) < TOL_DEGENERACY_RY))
+    lo = int(kernel.first if first is None else first)
+    hi = int(kernel.stop if stop is None else stop)
+    n_b = int(e.shape[1])
+    split_lo = 0 < lo < n_b and bool(np.any(np.abs(e[:, lo] - e[:, lo - 1]) < TOL_DEGENERACY_RY))
+    split_hi = 0 < hi < n_b and bool(np.any(np.abs(e[:, hi] - e[:, hi - 1]) < TOL_DEGENERACY_RY))
     if split_lo or split_hi:
         raise ValueError(
-            f"GATE exciton_gradient_orbitals: got: BSE window [{first}, {stop}) splitting a degenerate "
+            f"GATE exciton_gradient_orbitals: got: BSE window [{lo}, {hi}) splitting a degenerate "
             f"multiplet (within {TOL_DEGENERACY_RY:.1e} Ry); want: multiplet-closed BSE window; why: "
             "exciton slopes across a split degenerate multiplet mix omitted partners and are gauge-dependent; "
             "fix: align BSE nval/ncond to closed degenerate multiplet boundaries.")

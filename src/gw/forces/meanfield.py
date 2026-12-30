@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -57,6 +58,7 @@ class Slope:
     xc: np.ndarray | float = 0.0
     core: np.ndarray | float = 0.0
     projector: np.ndarray | float = 0.0             # (atoms with projectors, 3)
+    start: np.ndarray | float = 0.0                 # weight of V_loc[energy] - V_loc[start], see MeanField.other
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +452,14 @@ def conjugate_gradients(apply, rhs, precondition, mesh, *, what: str, tol: float
 class MeanField:
     """The Kohn-Sham Hamiltonian of the ground state, its response and its derivatives."""
 
+    #: A DFT start whose local potentials are not those of the energy: the species of the energy, and
+    #: V_loc[energy] - V_loc[start].  The orbitals follow the start; the energy has its own potential.
+    other, missing = None, 0.0
+
+    #: The xc of the core charge stays in the energy (deck key ``nlcc``): Sigma replaces that of the valence
+    #: electrons, at ``replaced_density``.
+    nlcc = False
+
     def __init__(self, prep, stored):
         from file_io.qe_save_reader import dft_sys_dim
         from psp.dft_operators import build_G_cart
@@ -465,12 +475,12 @@ class MeanField:
         cache = getattr(prep, "_ground_cache", None)
         head_cfg = getattr(config, "head", None)
         need_derivs = bool(head_wanted(config)) if getattr(head_cfg, "correction", None) is not None else False
+        base = getattr(config, "input_dir", None) or "."
         pseudos = None
 
         def _ensure_pseudos():
             nonlocal pseudos
             if pseudos is None:
-                base = getattr(config, "input_dir", None) or "."
                 pseudos, _ = load_pseudopotentials_agreed(
                     getattr(config, "_pseudo_dir", None) or base, base, mesh=prep.mesh)
             return pseudos
@@ -521,12 +531,26 @@ class MeanField:
                 crystal.blocks, prep.levels.scf_occupation, np.full(len(k), 1.0 / len(k)), wfn=wfn, mesh_xy=prep.mesh,
                 grid=self.grid, spin_deg=spin_degeneracy_factor(wfn), k_star=None, k_chunk=crystal.blocks.k_chunk_size()))
             crystal.blocks.release_device_cache()
+        v_loc = None
         if cache is not None and getattr(cache, "has_core", False):
             core = None if cache.core_host is None else jnp.asarray(cache.core_host, dtype=jnp.float64)
             core_g = None if cache.core_g_host is None else jnp.asarray(cache.core_g_host, dtype=jnp.complex128)
+            if getattr(cache, "v_loc_host", None) is not None:
+                v_loc = jnp.asarray(cache.v_loc_host, dtype=jnp.float64)
         else:
-            _, core, core_g = build_ionic_and_core(wfn, _ensure_pseudos(), self.grid, truncation_2d=self.slab,
-                                                   species_list=self.species)
+            v_loc, core, core_g = build_ionic_and_core(wfn, _ensure_pseudos(), self.grid, truncation_2d=self.slab,
+                                                       species_list=self.species)
+        energy_pseudos = str(getattr(getattr(config, "forces", None), "energy_pseudos", "") or "").strip()
+        if energy_pseudos:
+            if v_loc is None:
+                v_loc = build_ionic_and_core(wfn, _ensure_pseudos(), self.grid, truncation_2d=self.slab,
+                                             need_core=False, species_list=self.species)[0]
+            found, _ = load_pseudopotentials_agreed(
+                str(Path(base) / energy_pseudos), base, mesh=prep.mesh)
+            self.other = extract_species(found)
+            v_energy = build_ionic_and_core(wfn, found, self.grid, truncation_2d=self.slab, need_core=False,
+                                            species_list=self.other)[0]
+            self.missing = np.asarray(v_energy - v_loc).reshape(-1)
         n_k, n_r = len(k), int(np.prod(self.grid))
         ham = getattr(crystal, "hamiltonian", None)
         ham_g_cart = getattr(ham, "g_cart", None)
@@ -539,6 +563,11 @@ class MeanField:
                        jnp.asarray(np.asarray(wfn.bdot, float)), jnp.asarray(np.asarray(wfn.bvec, float)),
                        jnp.asarray(float(wfn.blat)))
         self._ground_rep = tuple(None if g is None else put(g) for g in self.ground)
+        self.nlcc = bool(getattr(config, "nlcc", False))
+        self.replaced_density = (rho, None, None, *self.ground[3:]) if self.nlcc else self.ground
+        self._replaced_ground_rep = (
+            (self._ground_rep[0], None, None, *self._ground_rep[3:]) if self.nlcc else self._ground_rep
+        )
         self.v_ks = put(np.asarray(here(crystal.hamiltonian.v_scf)))
         #: A weight ``w`` of a plain sum over points as a density: ``dn = scale w`` for one orbital per k.
         self.scale = prep.g_s * n_r / (n_k * float(wfn.cell_volume))
@@ -680,10 +709,10 @@ class MeanField:
     def density(self, orbitals: Orbitals, chi) -> np.ndarray:
         return np.asarray(here(self._density_dev(orbitals, chi)))
 
-    def kernel(self, weight) -> tuple:
+    def kernel(self, weight, ground=None) -> tuple:
         """First-order Hartree and xc potential (Ry) of ``weight`` taken as a density: ``(hartree, xc)``.
 
-        Symmetric: ``sum_r a K[b] = sum_r b K[a]``.
+        Symmetric: ``sum_r a K[b] = sum_r b K[a]``.  ``ground``: at another density than that of the start.
         """
         if (
             isinstance(weight, jax.Array)
@@ -692,14 +721,26 @@ class MeanField:
             and getattr(getattr(weight, "sharding", None), "spec", None) == REP
             and getattr(getattr(weight, "sharding", None), "mesh", None) == self.mesh
         ):
-            return _kernel_rep_program(self.mesh, self.grid, self.slab)(weight, *self._ground_rep)
+            if ground is None or ground is self.ground:
+                return _kernel_rep_program(self.mesh, self.grid, self.slab)(weight, *self._ground_rep)
+            if (ground is getattr(self, "replaced_density", None)
+                    and getattr(self, "_replaced_ground_rep", None) is not None):
+                return _kernel_rep_program(self.mesh, self.grid, self.slab)(weight, *self._replaced_ground_rep)
+            ground_rep = tuple(None if g is None else self.put(g) for g in ground)
+            return _kernel_rep_program(self.mesh, self.grid, self.slab)(weight, *ground_rep)
         from psp.dft_operators import compute_V_H_and_V_xc_jvp
-        return compute_V_H_and_V_xc_jvp(jnp.asarray(weight).reshape(self.grid), *self.ground,
+        return compute_V_H_and_V_xc_jvp(jnp.asarray(weight).reshape(self.grid), *(ground or self.ground),
                                         truncation_2d=self.slab)
 
+    def replaced(self) -> np.ndarray:
+        """The part of the potential of the start that is not in the energy: xc, and what its ions have too much."""
+        return self.v_xc() - self.missing
+
     def v_xc(self) -> np.ndarray:
+        """The xc potential that Sigma replaces."""
         from psp.dft_operators import compute_V_H_and_V_xc
-        return np.asarray(compute_V_H_and_V_xc(*self.ground, truncation_2d=self.slab)[1]).reshape(-1)
+        dens = getattr(self, "replaced_density", None) or self.ground
+        return np.asarray(compute_V_H_and_V_xc(*dens, truncation_2d=self.slab)[1]).reshape(-1)
 
     def on(self, v, orbitals: Orbitals):
         """``v psi_n`` as rows for one function ``v`` ``(n_r,)`` of the grid."""
@@ -775,7 +816,11 @@ class MeanField:
         def feedback(weight, extra=0.0):
             hartree, exchange = self.kernel(weight)
             has_extra = isinstance(extra, jax.Array) or bool(np.any(extra))
-            pot = hartree + exchange + self.kernel(extra)[1] if has_extra else hartree + exchange
+            if has_extra:
+                more = self.kernel(extra, self.replaced_density)[1] if self.nlcc else self.kernel(extra)[1]
+                pot = hartree + exchange + more
+            else:
+                pot = hartree + exchange
             return self.on(self.scale * pot, self.occupied)
 
         occ_energy = np.asarray(self.occupied.energy, float) + self.prep.levels.top_ry
@@ -823,10 +868,16 @@ class MeanField:
             for _, chi, owned in merged_all:
                 if owned:
                     owned_temps.append(chi)
-            # The core charge moves with the atoms too and is seen through the xc potential.
-            core = np.asarray(self.kernel(local + slope.xc)[1]).reshape(-1) + slope.core
+            # The core charge moves with the atoms too and is seen through the xc potential: that of the
+            # start, and that taken out of the energy unless it is the valence electrons' own.
+            seen = local if self.nlcc else local + slope.xc
+            core = np.asarray(self.kernel(seen)[1]).reshape(-1) + slope.core
             out = ionic_gradient(wfn, self.species, self.grid, local.reshape(self.grid), core.reshape(self.grid),
                                  truncation_2d=self.slab)
+            if self.other is not None:
+                weight = np.zeros(self.grid) + np.reshape(slope.start, self.grid if np.ndim(slope.start) else ())
+                for species, sign in ((self.other, 1.0), (self.species, -1.0)):
+                    out += sign * ionic_gradient(wfn, species, self.grid, weight, None, truncation_2d=self.slab)
             n_atoms = int(self.setup.atom_tau.shape[0])
             nonlocal_ = np.zeros((n_atoms, 3)) + slope.projector
             z_dense = self._get_dense_z()

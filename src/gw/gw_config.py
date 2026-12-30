@@ -1379,6 +1379,9 @@ _DEFAULTS = {
     # consumer call; a WFN whose QE schema declares DFT+U refuses without them.
     "hubbard_input": "",
     "hubbard_occupations": "",
+    # DFT's xc between the valence electrons and the core charge of the pseudopotentials stays in the
+    # one-body matrix (psp.scf_potential.ionic_potential); without a core charge it changes nothing.
+    "nlcc": True,
     # Self-consistency loop knobs (read only when qp_solver=self_consistent).
     # Input keys only (the LORRAX_SC_* env twins are gone).  sc_max_iter counts GW map calls; one-evaluation Anderson
     # spends one per iterate (13 on CrI3 8x8 and Fe 4x4x4, claims 2686-2687).
@@ -1545,6 +1548,10 @@ _DEFAULTS = {
     "gw_density_state": 1,
     # Imaginary frequencies of the forces; 0: as many as the gap needs.
     "force_frequencies": 0,
+    # Pseudopotentials of the energy, when the DFT run had other local potentials than these.
+    "energy_pseudo_dir": "",
+    # Filled levels that G and W see at another energy, "542-543: -2.0" (bands from 1, eV): gw.start_levels.
+    "level_shift": "",
     # End the run once the force files are written, without W and Sigma.
     "forces_only": False,
     # BerkeleyGW-compatible first-order Methfessel-Paxton width, in eV.
@@ -2963,6 +2970,7 @@ def _assemble_input_config(
         bispinor_semicore_fold=bool(params["bispinor_semicore_fold"]),
         hubbard_input=str(params["hubbard_input"] or ""),
         hubbard_occupations=str(params["hubbard_occupations"] or ""),
+        nlcc=bool(params["nlcc"]),
         do_G0=_resolved_do_g0,
         self_consistent=(_qpsolver_raw == QPSolver.SELF_CONSISTENT.value),
         use_ppm_sigma=(_cmode_raw in (ComputeMode.GN_PPM.value, ComputeMode.HL_PPM.value, "auto")),
@@ -2984,7 +2992,9 @@ def _assemble_input_config(
             density_file=str(params["gw_density_file"] or "").strip(),
             density_state=int(params["gw_density_state"]),
             frequencies=int(params["force_frequencies"]),
+            energy_pseudos=str(params["energy_pseudo_dir"] or "").strip(),
             only=bool(params["forces_only"])),
+        level_shift=str(params["level_shift"] or "").strip(),
         kpoints_crystal_b=params.get("kpoints_crystal_b"),
         input_dir=input_dir,
         input_file=os.path.abspath(filename),
@@ -4903,6 +4913,7 @@ class ForcesConfig:
     density_file: str = ""              # gw_density_file
     density_state: int = 1              # gw_density_state, from 1
     frequencies: int = 0                # force_frequencies
+    energy_pseudos: str = ""            # energy_pseudo_dir
     only: bool = False                  # forces_only: end the run after the force files
 
 
@@ -5008,6 +5019,7 @@ class LorraxConfig:
     #: of use by ``psp.hubbard_ops.resolve_hubbard_input``.
     hubbard_input: str
     hubbard_occupations: str
+    nlcc: bool                    # the xc of the core charge in kin_ion.h5
     do_G0: bool
     self_consistent: bool         # deprecated alias; ``qp_solver`` is canonical
     use_ppm_sigma: bool           # legacy mirror; ``compute_mode`` is canonical
@@ -5028,6 +5040,7 @@ class LorraxConfig:
     bse: BSEConfig
 
     # --- Optional parsed blocks ---
+    level_shift: str = ""               # filled levels of the start at another energy, gw.start_levels
     kpoints_crystal_b: dict | None = None
     forces: ForcesConfig = ForcesConfig()
 

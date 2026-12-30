@@ -610,7 +610,7 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
                 st.put(ch, range(iq, iq + 1), _face(mat, mesh))
         return st
 
-    prep.band_sums = lambda terms, n: make_psd_stack(n, 1000 + 37 * n + len(terms), near_mode=(deep and n == 3))
+    prep.band_sums = lambda terms, n, states=None: make_psd_stack(n, 1000 + 37 * n + len(terms), near_mode=(deep and n == 3))
     chi = Joined(make_psd_stack(len(rule.tau), 555), prep.stored, quadrature.N_POWERS)
 
     # Synthetic orbitals, StoredBands, MeanField, Closure.
@@ -664,6 +664,8 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
     v_xc_vec = np.linspace(0.1, 0.6, n_g)
 
     class _FakeField:
+        other = None
+
         def __init__(self):
             self.short_waves = jnp.asarray(1.0 / h_diag)[None, None, :]
 
@@ -672,6 +674,8 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
 
         def v_xc(self):
             return v_xc_vec
+
+        replaced = v_xc
 
         def on(self, v, orbitals):
             return orbitals.rows * jnp.asarray(v)[None, None, :]
@@ -1444,6 +1448,65 @@ def test_a_run_judges_its_own_settings(caplog):
     assert not warned(driver.check_net_force, "force", force)
     assert warned(driver.check_net_force, "force", force * [[1.0], [0.8]])
     assert not warned(driver.check_net_force, "force", 1.0e-3 * np.eye(2, 3))    # zero by symmetry
+    # Small errors of many atoms make a large sum, but no wrong force.
+    pairs = np.tile([[10.0, 0.0, 0.0], [-10.0, 0.0, 0.0]], (100, 1))
+    error = np.random.default_rng(3).normal(size=pairs.shape)
+    assert not warned(driver.check_net_force, "force", pairs + 0.1 * error)
+    assert warned(driver.check_net_force, "force", pairs + 2.0 * error)
+
+
+def test_the_states_of_an_exciton_between_quasiparticle_states():
+    """``rho`` in its eigenstates, on the bands of the window 1 .. 5; the exciton has the quasiparticle states 2 .. 4."""
+    from gw.forces.active import States
+    rng, n_k = np.random.default_rng(3), 2
+    u = np.linalg.qr(_random(rng, n_k, 5, 5))[0]
+    a = _random(rng, n_k, 2, 1)
+    a /= np.linalg.norm(a)
+    p = np.zeros((n_k, 3, 3), complex)
+    p[:, 0, 0], p[:, 1:, 1:] = -(np.abs(a) ** 2).sum(axis=(1, 2)), a @ _dagger(a)
+    energy = np.sort(rng.normal(size=(n_k, 9)), axis=1)
+    states = States.of(NS(first=2, rotation=u, rotation_first=1, density_matrix=p), energy)
+    assert states.weight.shape[1] == 2 and np.allclose(states.weight.sum(), 0.0)         # one electron, one hole
+    np.testing.assert_allclose((np.maximum(states.weight, 0.0)).sum(), 1.0)
+    own = u[:, :, 1:4]
+    rho = own @ p @ _dagger(own)
+    np.testing.assert_allclose((states.mix * states.weight[:, None]) @ _dagger(states.mix), rho, atol=1e-14)
+    np.testing.assert_allclose(states.diagonal()[:, 1:], np.einsum("kii->ki", rho).real, atol=1e-14)
+    assert states.diagonal().shape == (n_k, 6) and not states.diagonal()[:, 0].any()
+    np.testing.assert_allclose((states.weight * states.energy).sum(axis=1),
+                               np.einsum("kii,ki->k", rho, energy[:, 1:6]).real)          # Tr[rho H]
+
+
+def test_an_exciton_between_filled_and_empty_bands_apart():
+    """The energy of an exciton whose states are made of filled, or of empty, DFT orbitals alone, when these turn into each other."""
+    from gw.forces.active import across_the_gap
+    rng, n, n_occ = np.random.default_rng(8), 5, 2
+    h, x, qp, *q = (0.5 * (a + _dagger(a)) for a in _random(rng, 3 + n, n, n))
+    h = h + np.diag(np.where(np.arange(n) < n_occ, -4.0, 4.0))                          # a gap
+    filled, p = np.arange(n) < n_occ, np.zeros((n, n), complex)
+    for s, sign in ((filled, -1.0), (~filled, 1.0)):
+        a = _random(rng, s.sum())
+        p[np.ix_(s, s)] = sign * np.outer(a, a.conj()) / np.linalg.norm(a) ** 2
+    e, c = np.linalg.eigh(h)
+    u = np.zeros((n, n), complex)
+    for s in (filled, ~filled):
+        u[np.ix_(s, s)] = np.linalg.eigh((_dagger(c) @ qp @ c)[np.ix_(s, s)])[1]
+
+    def omega(t):
+        """``Tr[rho H_QP] + sum_n <n|q_n|n>``: the spaces of ``h + t x``, and in them what changes least."""
+        now = np.linalg.eigh(h + t * x)[1]
+        psi = np.zeros((n, n), complex)
+        for s in (filled, ~filled):
+            v, _, w = np.linalg.svd(now[:, s] @ _dagger(now[:, s]) @ c[:, s], full_matrices=False)
+            psi[:, s] = (v @ w) @ u[np.ix_(s, s)]
+        return np.trace(p @ _dagger(psi) @ qp @ psi).real + sum((psi[:, i].conj() @ q[i] @ psi[:, i]).real for i in range(n))
+    psi, m = c @ u, _dagger(c) @ qp @ c
+    r = np.stack([_dagger(psi) @ q[i] @ psi[:, i] for i in range(n)], axis=1)              # <m|Q_n>
+    between = np.where(filled[:, None] != filled[None], m, 0.0)
+    mixing = across_the_gap(between[None], (u @ p @ _dagger(u))[None], (r - _dagger(r))[None], u[None], e[None], filled)[0]
+    found = np.einsum("mn,nm->", mixing, _dagger(c) @ x @ c)
+    np.testing.assert_allclose(_dagger(mixing), mixing, atol=1e-13)
+    np.testing.assert_allclose(found, (omega(1e-5) - omega(-1e-5)) / 2e-5, rtol=1e-7)
 
 
 def test_weights_above_the_fitted_bands():

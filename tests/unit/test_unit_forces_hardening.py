@@ -547,6 +547,8 @@ def test_meanfield_force_applies_space_group_symmetrization(tmp_path, monkeypatc
             pass
 
     class _StubField:
+        other = None
+
         def force(self, slope, *, symmetrize: bool = True):
             force_calls.append((slope, bool(symmetrize)))
             return np.zeros_like(asym_force) if symmetrize else asym_force.copy()
@@ -1075,7 +1077,8 @@ def test_regime_gated_wide_gap_frequencies(monkeypatch):
         prep_stub = NS(
             gap=gap, energy=e_arr, n_occ=2, carriers=carriers, stored=None,
             lap=lambda *_a, **_kw: None,
-            band_sums=lambda terms, n: NS(release=lambda: None),
+            states=None,
+            band_sums=lambda terms, n, states=None: NS(release=lambda: None),
         )
         work = energies.Workspace.of(prep_stub, n_nu=0)
         assert len(work.rule.nu) == want_n, f"Workspace.of gap={g_ev} frac={frac}: got {len(work.rule.nu)}, want {want_n}"
@@ -1619,3 +1622,167 @@ def test_backward_add_mirror_exception_cleanup_and_complex_terms_skip_split_mirr
                  (out_mir.open, out_ref.open)):
         assert float(np.max(np.abs(np.asarray(b)))) > 1e-4
         np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-13, rtol=1e-13)
+
+
+@pytest.mark.parametrize("layout", ("face", "axis"))
+@pytest.mark.parametrize("both", (True, False))
+@pytest.mark.parametrize("nb,first,n_win,n_a", [
+    (8, 2, 5, 3),   # normal single-hop: window spans ranks, more=4 <= nb_loc
+    (8, 1, 6, 5),   # multi-hop edge case: more=8 > nb_loc=4 (for face)
+])
+def test_with_states_p4_shard_map_parity_zero_replication_and_cleanup(
+    cpu_mesh_2x2, monkeypatch, layout, both, nb, first, n_win, n_a,
+):
+    """P0-3: _with_states/_behind_program runs via explicit shard_map with zero all-gather replication
+    on P=4 (face & axis layouts, single- and multi-hop) and band_sums cleans up temp buffers on exit/error."""
+    from dataclasses import dataclass
+    from gw.forces import active, preparation as prep_mod
+    from gw.wavefunction_bundle import psi_specs
+
+    mesh = cpu_mesh_2x2
+    rng = np.random.default_rng(901 + 7 * nb + 3 * first + n_a)
+    n_k, n_s, n_mu = 2, 1, 8
+    by_band, by_point = psi_specs(layout)
+
+    psi_nmu_np = _random(rng, n_k, nb, n_s, n_mu)
+    psi_mun_np = np.moveaxis(psi_nmu_np, 1, 3).copy()
+    psi_nmu_dev = jax.device_put(jnp.asarray(psi_nmu_np), NamedSharding(mesh, by_band))
+    psi_mun_dev = (
+        jax.device_put(jnp.asarray(psi_mun_np), NamedSharding(mesh, by_point))
+        if both else None
+    )
+
+    mix_np = _random(rng, n_k, n_win, n_a)
+    weight_np = rng.normal(size=(n_k, n_a))
+    e_np = rng.normal(size=(n_k, n_a))
+    states = active.States(first=first, mix=mix_np, weight=weight_np, energy=e_np)
+
+    @dataclass(frozen=True)
+    class _Slices:
+        b4: int
+        full: slice
+        nb_full: int
+
+    @dataclass(frozen=True)
+    class _Parent:
+        layout: str
+        psi_nmu: object
+        psi_mun: object
+        enk: object
+        occ: object
+
+    @dataclass(frozen=True)
+    class _Wfns:
+        slices: _Slices
+        green_parent: _Parent
+        enk: object
+        occ: object
+
+    enk0 = jnp.zeros((n_k, nb), dtype=jnp.float64)
+    occ0 = jnp.zeros((n_k, nb), dtype=jnp.float64)
+    wfns0 = _Wfns(
+        slices=_Slices(b4=nb, full=slice(0, nb), nb_full=nb),
+        green_parent=_Parent(layout=layout, psi_nmu=psi_nmu_dev, psi_mun=psi_mun_dev, enk=enk0, occ=occ0),
+        enk=enk0,
+        occ=occ0,
+    )
+
+    prep = object.__new__(Preparation)
+    prep.mesh = mesh
+    prep.energy = np.zeros((n_k, nb), dtype=np.float64)
+    prep.wfns = wfns0
+
+    wfns_out, behind = prep._with_states(states)
+    assert behind == nb
+    more = -(-n_a // int(mesh.size)) * int(mesh.size)
+    mix_pad = np.zeros((n_k, n_win, more), dtype=np.complex128)
+    mix_pad[:, :, :n_a] = mix_np
+    new_nmu_ref = np.einsum("kisn,kia->kasn", psi_nmu_np[:, first:first + n_win], mix_pad)
+    ref_nmu = np.concatenate([psi_nmu_np, new_nmu_ref], axis=1)
+    np.testing.assert_allclose(np.asarray(wfns_out.green_parent.psi_nmu), ref_nmu, atol=1e-12, rtol=1e-12)
+    assert wfns_out.green_parent.psi_nmu.sharding.spec == by_band
+    if both:
+        ref_mun = np.moveaxis(ref_nmu, 1, 3)
+        np.testing.assert_allclose(np.asarray(wfns_out.green_parent.psi_mun), ref_mun, atol=1e-12, rtol=1e-12)
+        assert wfns_out.green_parent.psi_mun.sharding.spec == by_point
+    else:
+        assert wfns_out.green_parent.psi_mun is None
+
+    # Verify compiled HLO has ZERO full-band all-gather (no Trap-1 P-fold replication).
+    if layout == "face" and both:
+        prog = prep_mod._behind_program(mesh, by_band, by_point, True, first, n_win)
+        mix_dev = pw.everywhere(mix_pad, mesh)
+        hlo = prog.lower(psi_nmu_dev, psi_mun_dev, mix_dev).compile().as_text()
+        assert "all-gather" not in hlo, "Trap-1 regression: _behind_program must not emit all-gather"
+        mix_dev.delete()
+
+    # Verify band_sums deletes temporary wfns buffers in try/finally even when body raises.
+    if layout == "face" and both and n_a == 3:
+        captured = {}
+        orig_with = prep._with_states
+
+        def _spy_with(st):
+            res, bh = orig_with(st)
+            captured["wfns"] = res
+            return res, bh
+
+        prep._with_states = _spy_with
+        prep.meta = NS()
+        prep.config = NS()
+        with monkeypatch.context() as mp:
+            mp.setattr("gw.response_bank._bank_execution", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+            with pytest.raises(RuntimeError, match="boom"):
+                prep.band_sums([], 1, states=states)
+        tmp_w = captured["wfns"]
+        assert tmp_w.green_parent.psi_nmu.is_deleted()
+        assert tmp_w.green_parent.psi_mun.is_deleted()
+        assert tmp_w.enk.is_deleted() and tmp_w.occ.is_deleted()
+
+    wfns_out.green_parent.psi_nmu.delete()
+    if wfns_out.green_parent.psi_mun is not None:
+        wfns_out.green_parent.psi_mun.delete()
+
+
+def test_states_of_broadcasts_from_rank0_and_across_gap_guard(cpu_mesh_2x2, monkeypatch):
+    """P0-4 + P2-2: States.of broadcasts (n_a, mix, weight, energy) from rank 0 when mesh is passed,
+    and across_the_gap avoids 0/0 / inf on near-degenerate cross-gap eigenvalues."""
+    from common import collectives
+    from gw.forces import active
+
+    mesh = cpu_mesh_2x2
+    rng = np.random.default_rng(912)
+    n_k, n_w = 2, 4
+    # Build a degenerate density matrix (identical eigenvalues) where eigh eigenvectors could diverge across ranks.
+    dm = np.zeros((n_k, n_w, n_w), dtype=np.complex128)
+    for ik in range(n_k):
+        dm[ik] = np.diag([-0.5, -0.5, 0.5, 0.5])
+    u = np.broadcast_to(np.eye(n_w, dtype=np.complex128), (n_k, n_w, n_w)).copy()
+    energy = np.array([[-1.0, -0.8, 0.6, 0.9], [-0.9, -0.7, 0.5, 1.0]])
+    kernel = NS(first=0, rotation_first=0, rotation=u, density_matrix=dm)
+
+    bcast_shapes = []
+    real_bcast = collectives.broadcast_from_process
+
+    def _spy_bcast(arr, *, mesh=None, **kw):
+        bcast_shapes.append(tuple(np.shape(arr)))
+        return real_bcast(arr, mesh=mesh, **kw)
+
+    monkeypatch.setattr(collectives, "broadcast_from_process", _spy_bcast)
+    st_mesh = active.States.of(kernel, energy, mesh=mesh)
+    st_plain = active.States.of(kernel, energy)
+    assert len(bcast_shapes) == 4  # n_a, mix, weight, state_e
+    np.testing.assert_allclose(st_mesh.mix, st_plain.mix, atol=1e-14)
+    np.testing.assert_allclose(st_mesh.weight, st_plain.weight, atol=1e-14)
+    np.testing.assert_allclose(st_mesh.energy, st_plain.energy, atol=1e-14)
+
+    # P2-2: near-degenerate cross-gap eigenvalues (|e_v - e_c| <= _SAME_ENERGY) yield exact 0.0, never inf/nan.
+    e_cross = np.array([[-0.5, 0.0, 1.0e-6, 0.8]])  # band 1 (filled) & band 2 (empty) within _SAME_ENERGY=1e-4
+    filled = np.array([True, True, False, False])
+    between = _hermitian(rng, 1, 4, 4)
+    rho = _hermitian(rng, 1, 4, 4)
+    slope = _hermitian(rng, 1, 4, 4)
+    u1 = np.eye(4, dtype=np.complex128)[None]
+    mix_gap = active.across_the_gap(between, rho, slope, u1, e_cross, filled)
+    assert np.all(np.isfinite(mix_gap))
+    assert mix_gap[0, 1, 2] == 0.0 and mix_gap[0, 2, 1] == 0.0
+    assert abs(mix_gap[0, 0, 3]) > 0.0

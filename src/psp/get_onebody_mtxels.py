@@ -187,7 +187,7 @@ if TYPE_CHECKING:
     complete_parallel_transport = link_symmetry_reduction_applies = _LAZY
     publish_dft_velocity = wfn_link_stencil = dft_sys_dim = _LAZY
     BispinorGWMode = LorraxConfig = coerce_bispinor_gw_mode = read_cohsex_input = _LAZY
-    load_pseudopotentials_agreed = symbol_to_Z = upf_input_note = _LAZY
+    load_pseudopotentials_agreed = upf_input_note = _LAZY
     padded_gvectors = validate_operator_inputs = vnl_ops = hubbard_ops = _LAZY
 
 
@@ -295,7 +295,7 @@ def _load_deps():
         coerce_bispinor_gw_mode,
         read_lorrax_input as read_cohsex_input,
     )
-    from psp.pseudos import load_pseudopotentials_agreed, symbol_to_Z, upf_input_note
+    from psp.pseudos import load_pseudopotentials_agreed, upf_input_note
     from psp.dft_operators import padded_gvectors
     from psp.operator_checks import validate_operator_inputs
     import psp.vnl_ops as vnl_ops
@@ -592,9 +592,12 @@ def _kin_ion_attrs(
     *, input_path: Path, wfn, wfn_path: Path, sym, meta, nb_kin: int,
     nk_irr: int, sys_dim: int, truncation_2d: bool, pseudos: dict,
     nval: int, ncond: int, nband: int, bispinor: bool, vnl_setup, rank: int,
+    core_xc: str,
 ) -> dict:
+    from file_io.kin_ion import CORE_XC_ATTR
     return {
         "description": "T + V_loc + V_NL matrix elements",
+        CORE_XC_ATTR: core_xc,
         "nk": int(sym.nk_tot),
         "nb": int(nb_kin),
         "sys_dim": int(sys_dim),
@@ -940,41 +943,6 @@ def _should_cap_pt(
     return bool(
         (budget_est > 0.0 and (psi_est + hv_est) > 0.25 * budget_est)
         or (0 < int(dipole_band_rows) < int(nb_head))
-    )
-
-
-def _build_vloc_r(
-    wfn,
-    pseudos: dict,
-    fft_grid: tuple[int, int, int],
-    *,
-    truncation_2d: bool,
-    species_list=None,
-):
-    from psp.ionic_gspace import build_ionic_and_core
-
-    nx, ny, nz = (int(v) for v in fft_grid)
-    if species_list is None:
-        present_Z = {int(z) for z in np.asarray(wfn.atom_types).ravel()}
-        live_pseudos = {el: p for el, p in pseudos.items() if symbol_to_Z(el) in present_Z}
-        if not live_pseudos:
-            return jnp.zeros((nx, ny, nz), dtype=jnp.float64)
-        return jnp.asarray(
-            build_ionic_and_core(
-                wfn, live_pseudos, (nx, ny, nz),
-                truncation_2d=truncation_2d, need_core=False,
-            )[0],
-            dtype=jnp.float64,
-        )
-    if not species_list:
-        return jnp.zeros((nx, ny, nz), dtype=jnp.float64)
-    return jnp.asarray(
-        build_ionic_and_core(
-            wfn, pseudos, (nx, ny, nz),
-            truncation_2d=truncation_2d, need_core=False,
-            species_list=species_list,
-        )[0],
-        dtype=jnp.float64,
     )
 
 
@@ -1380,12 +1348,11 @@ def run_onebody_in_process(
 
         V_loc_r = None
         if want_kin_ion:
+            from gw.hartree import deck_ionic_potential
             with timing.section("build_V_loc"):
-                V_loc_r = _build_vloc_r(
-                    active_wfn, pseudos, meta.fft_grid,
-                    truncation_2d=truncation_2d,
-                    species_list=species_list,
-                )
+                V_loc_r, core_xc = deck_ionic_potential(
+                    active_wfn, active_sym, meta, pseudos, params, truncation_2d=truncation_2d, mesh=mesh,
+                    species_list=species_list)
 
         vnl_setup = None
         if pseudos and need_pseudos:
@@ -1423,7 +1390,7 @@ def run_onebody_in_process(
                 sym=active_sym, meta=meta, nb_kin=nb_kin, nk_irr=n_wedge,
                 sys_dim=resolved_sys_dim, truncation_2d=truncation_2d,
                 pseudos=pseudos, nval=nval, ncond=ncond, nband=nband,
-                bispinor=four_current_bispinor, vnl_setup=vnl_setup, rank=rank,
+                bispinor=four_current_bispinor, vnl_setup=vnl_setup, rank=rank, core_xc=core_xc,
             ) if want_kin_ion else None
         )
         dip_attrs = (

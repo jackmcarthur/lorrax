@@ -2,8 +2,8 @@
 
 The forces ([ground state](../theory/rpa-forces.md), [excitons](../theory/exciton-forces.md)) are one backward pass through
 $\chi^0$, W, the band tail, $\Sigma$ and the DFT ground state. This page says which part of that pass stands beside which
-routine, what stays in `gw/forces`, and how the code, memory plan, and shared stages fit together. State: 29 December 2026,
-band-tail branch `ag/band-tail-audit-20261227` (all 10 planned moves + Waves 1–4 landed and Perlmutter-verified).
+routine, what stays in `gw/forces`, and how the code, memory plan, and shared stages fit together. State: 30 December 2026,
+band-tail + forces integration (all 10 planned moves, Waves 1–7, quasiparticle-state excitons, `level_shift`, `energy_pseudo_dir`, and NLCC).
 
 ## What the forces need that a GW run does not make
 
@@ -35,13 +35,14 @@ All 10 moves from the original integration plan (the 7 immediate moves and the 3
 | matrix-free streamed nonlocal projectors & slopes (`VNLStreamingPack`, `apply_vnl_streamed`, `apply_vnl_velocity_streamed`, `vnl_projector_gradient_streamed_program`, `apply_H_k_streamed`) | `psp/vnl_ops.py` and `psp/dft_operators.py`; `< 2 MiB` pack eliminates monolithic host/GPU projector tables (`_z_host` deleted) | landed |
 | Hartree and xc kernel (`compute_V_H_and_V_xc_jvp`) | `psp/dft_operators.py`, below `compute_V_H_and_V_xc` | landed |
 | values at the points and their adjoint (`SphereBoxPlan.from_points`) | `common/sphere_fft.py`, beside `to_points` (on-grid pruned FFT and float64-split off-grid ES-NUFFT adjoint) | landed |
-| `exciton_gradient.h5` reader (`ExcitonGradient`, `read_exciton_gradient`, `read_pair_distribution`) + distributed `SlabIO` `psi_slope`, analytical Wirtinger backward in `_direct_program`, triplet exchange skip, `k_shift != 0` gate, device-streamed `dm` (`_dm_accum_program`), `shard_map` virial (`_virial_program`) | `bse/bse_gradient.py`, beside its writer | landed |
+| `exciton_gradient.h5` reader/writer (`ExcitonGradient`, `read_exciton_gradient`, `read_pair_distribution`, `read_between`, `turned` QP datasets), separate occupied/empty QP diagonalization (`bse/qp_apart.py`), rank-0 `rank0_read_payload` rotation reads, `GATE exciton_gradient_qp_rotation`, Wave 7A physics gates (`q0_head`, `spin`, `trs`, `occupations`, `complex_w`, `exciton_weights_degeneracy`), distributed `SlabIO` `psi_slope`, analytical Wirtinger backward in `_direct_program`, triplet exchange skip, device-streamed `dm` (`_dm_accum_program`), `shard_map` virial (`_virial_program`) | `bse/bse_gradient.py` and `bse/qp_apart.py`, beside the BSE solver | landed |
+| shifted DFT starting levels (`level_shift` parser & `GATE level_shift`) and NLCC core-charge XC (`nlcc = true` default, `core_xc_state`, `ionic_potential`, `density_for_core_xc`, `GATE nlcc`, `GATE kin_ion_nlcc`) | `gw/start_levels.py`, `psp/scf_potential.py`, and `gw/hartree.py` | landed |
 | average of the cell around Γ (`minibz_cell_nodes`) | `services/vcoul` (`vcoul/minibz.py`); exact radial integrals in the cell radius (LorraX's Monte Carlo average of $1/q^2$ is 0.84 % low) | landed |
 | reverse-mode transpose for pruned and native FFI FFT plans (`LocalFourierPlan._call_ffi` via `linear_call` + `_trailing_transpose_plan`) | `common/fourier_plan.py`; unlocks 11/15 pruned FFTs in closure differentiation and native FFI reverse mode including ROCm | landed |
-| pull with one leg on the sphere (`pull_program(..., with_half=True)` fused 1× IFFT, `turn_fields_program`, `half_pull_program`, `summed_half_pull_program(..., scatter_atoms=True)`, `ch65`/`ch42` G-space table compression) + real-at-$\Gamma$ 2-for-1 packing | `gw/band_tail_fields.py`, below `pull_program` | landed |
-| closure per orbital, value and slopes (`closure_orbital_pull`, `closure_orbital_pull_program`, `closure_orbital_pull_bytes`, `atom_closure_value`, `real_coupling`) | `gw/band_tail_electrons.py`, beside `_closure_part`; runs `orbital_functions_sharded` / `orbital_phi_sharded` on `ShardedProjectors`, sharded `half_own`/`b_own`/`c_own` via `all_to_all`, 1-pass `jax.vjp`, and Regime A/B `ch65`/`ch42` table streaming | landed |
-| public distributed row and real-row pairing helpers (`real_rows`, `real_rows_sharded_program`, `pad_leading_to_mesh`, `pair_rows`, `unpair_rows`, `from_real_rows`, `pair_real_rows`, `mirrored`, `wave_chunks`, `padded`, `compiled`, `apply_face_to_wave_rows`) | `gw/wave_rows.py`, shared by `gw/band_tail_fields`, `gw/band_tail_moments`, and `gw/forces/planewaves` | landed |
-| **stays:** stages of one frequency (and dual RPA+carrier screening), hybrid contiguous-occupied + cyclic-empty stored bands with zero-comm `cut_sums` and `float64` real-$\Gamma$ overlaps, separable 1D `Convolution.phase`, active-band Sternheimer CG, cell around Γ (`VNLStreamingPack`, SVD bypass, 2-for-1 real-$\Gamma$ waves), rule for $\Sigma_c$, `Stack` stores, order of steps, output files | `gw/forces/` (`preparation`, `quadrature`, `matrices`, `bands`, `closure`, `head`, `meanfield`, `planewaves`, `kernel`, `energies`, `driver`) | stays |
+| pull with one leg on the sphere (`pull_program(..., with_half=True)` fused 1× IFFT, lazy `_prep_fields`, `_FIELD_BOXES_SHARE`/`_FIELD_BOXES_MIN_BYTES`, in-place `turned(y)`/`turned(y_wide)`, `lax.optimization_barrier` super-batching, `turn_fields_program`, `half_pull_program`, `summed_half_pull_program(..., scatter_atoms=True)`, `ch65`/`ch42` G-space table compression) + real-at-$\Gamma$ 2-for-1 packing | `gw/band_tail_fields.py`, below `pull_program` | landed |
+| closure per orbital, value and slopes (`closure_orbital_pull`, `closure_orbital_pull_program`, `closure_orbital_pull_bytes`, `atom_closure_value`, `real_coupling`, Wall F4 shrunk FFT tape) | `gw/band_tail_electrons.py`, beside `_closure_part`; runs `orbital_functions_sharded` / `orbital_phi_sharded` on `ShardedProjectors`, sharded `half_own`/`b_own`/`c_own` via `all_to_all`, 1-pass `jax.vjp`, and Regime A/B `ch65`/`ch42` table streaming | landed |
+| public distributed row and real-row pairing helpers (`real_rows`, `real_rows_sharded_program`, `pad_leading_to_mesh`, `pair_rows`, `unpair_rows`, `from_real_rows`, `pair_real_rows`, `mirrored`, `wave_chunks`, `padded`, `compiled`, in-place `apply_face_to_wave_rows`) | `gw/wave_rows.py`, shared by `gw/band_tail_fields`, `gw/band_tail_moments`, and `gw/forces/planewaves` | landed |
+| **stays:** stages of one frequency (and 1-FACE streaming dual RPA+carrier screening), hybrid contiguous-occupied + cyclic-empty stored bands with zero-comm `cut_sums` and `float64` real-$\Gamma$ overlaps, separable 1D `Convolution.phase`, `QStore`-backed `prep.fields` (Wall F1), explicit `shard_map` zero-replication `_behind_program`, lazy `MeanField.psi` & `ForceGroundCache` (Wall F2, optional `v_loc_host` for `energy_pseudo_dir`), on-device `MeanField.relax` / `_kernel_rep_program` (`_replaced_ground_rep` for `nlcc`), `Closure.register_dual_reuse`, cell around Γ (`VNLStreamingPack`, SVD bypass, 2-for-1 real-$\Gamma$ waves), rule for $\Sigma_c$, `Stack` stores, order of steps, output files | `gw/forces/` (`preparation`, `quadrature`, `matrices`, `bands`, `closure`, `head`, `meanfield`, `planewaves`, `kernel`, `active` for excitons between quasiparticle states with rank-0 broadcast in `States.of`, `energies`, `driver`) | stays |
 
 Duplicated helpers were removed in favour of LorraX's own routines: `load_orbitals` reads directly via `WfnLoader.load` into `P(None, ('x', 'y'), None, None)`, `kernel.line` uses a distributed local k-FFT (`_to_momenta_program`), energy-difference quotients are unified in `_energy_diff_program`, and `Closure` differentiates `band_tail_orbitals.orbital_functions_sharded` (via `closure_orbital_pull`) directly on distributed `ShardedProjectors`. `band_tail_moments.orbital_functions` remains intact for non-forces callers and unit tests.
 
@@ -66,24 +67,41 @@ Duplicated helpers were removed in favour of LorraX's own routines: `load_orbita
    `orbital_functions_sharded` / `orbital_phi_sharded` via `band_tail_electrons.closure_orbital_pull` with distributed
    `ShardedProjectors` (`sharded_hoisted` and `sharded_stream` modes); `band_tail_moments.orbital_functions` remains intact for
    non-forces callers and unit tests.
-2. **Memory planning (`forces_plan`, landed).** `gw/stage_inventory.py:forces_plan` is wired into `common/memory_plan.py`
+2. **Memory planning (`forces_plan`) and Walls F1–F4 (landed).** `gw/stage_inventory.py:forces_plan` is wired into `common/memory_plan.py`
    (`MemoryPlan`) and `gw/production_report.py` (skipping GW screening and $\Sigma$ in `forces_only` runs). It models the persistent
    device pools (`fields_dev`, `orbitals_dev`), the `Stack` pool ($(2N_\tau+18)\,QM_{\rm eff}$ for RPA or
-   $(2N_\tau+2N_{\rm line}+37)\,QM_{\rm eff}$ with carriers, spilling to host/disk and parking `fields_aside` when remaining room
-   falls below `max(0.5 * budget, 80 * group_m)`), and peak per-rank HBM across the four sub-stages:
-   `forces.orbitals`, `forces.matrices`, `forces.bands`, and `forces.closure`.
+   $(2N_\tau+2N_{\rm line}+37)\,QM_{\rm eff}$ with carriers, spilling to host/disk and parking `fields_aside` via `QStore` when
+   remaining room falls below `max(0.5 * budget, 80 * group_m)`), and peak per-rank HBM across the four sub-stages:
+   `forces.orbitals`, `forces.matrices`, `forces.bands`, and `forces.closure`. Four memory-wall defenses bound peak HBM at scale:
+   - **Wall F1 (`QStore` `prep.fields`):** per-q fields stream from host/disk `QStore` rather than pinning all q-faces on GPU.
+   - **Wall F2 (lazy `MeanField.psi` & `ForceGroundCache`):** `band_tail_crystal` hands off `ForceGroundCache` (ground density,
+     potentials, and optional `v_loc_host` only when `energy_pseudo_dir` is set) directly to `MeanField`, which keeps `psi` lazy
+     until Sternheimer CG and runs 1-sync donated CG with `_kernel_rep_program` on device.
+   - **Wall F3 (1-FACE streaming & live `_can_pack_mm`):** `matrices.frequency_stage_both` and `energies._screen` stream one q-face
+     at a time and pack matrix multiplies only when live headroom permits.
+   - **Wall F4 (closure FFT tape shrink & dual reuse):** `closure_orbital_pull` shrinks its VJP FFT tape, and
+     `Closure.register_dual_reuse` reuses orbital closure across dual RPA+carrier runs.
 3. **Unified dual ground-state + carrier screening (landed).** When both `rpa_forces` and `gw_density_file` are active in one run,
-   `energies.rpa_and_carrier_energies` calls `energies._screen_both` and `matrices.frequency_stage_both`. The tail (`tail_stage`),
+   `energies.rpa_and_carrier_energies` calls `energies._screen(..., both=True)` and `matrices.frequency_stage_both`. The tail (`tail_stage`),
    trial vectors `t`, $K$, Cholesky factor of $1+K$, and $S=(1+K)^{-1}K$ are computed once per frequency while keeping RPA and
    carrier stacks separate. By exact linearity of `solvers.moment_tail.pull`, RPA's occupied-state tail pull reuses
    $g_s\times\texttt{carrier\_pull}$ off-$\Gamma$ (saving five $N_\mu^3$ GEMMs per frequency and $q$) and adds only the rank-3
    `head_pull` at $\Gamma$ when `head_correction = full`.
 4. **Host-RAM `Stack` operations and zero-copy D2H (landed).** Read-only stacks (`frame`, `closure`, `stored`, `band_sums`,
-   `kernel.line`) allocate `QHostSpill(readonly_ok=True)` in `common/host_spill.py` for zero-copy host read-back. On Tier-2 host
+   `kernel.line`) allocate `QHostSpill(readonly_ok=True)` in `common/host_spill.py` for zero-copy host read-back; cold `closure`
+   and `stored` stacks force host residency (`force_host=True`). On Tier-2 host
    stacks, `Stack.mixed` combines multiple host rows in parallel NumPy threads (`HostQStore.combine_slots_to_device` /
-   `_parallel_lincomb_2d`) before a single H2D transfer, and `Stack.add` D2Hs `parts` once and accumulates all active $N_\tau$ rows
+   `_parallel_lincomb_2d`) before a single H2D transfer, and async `Stack.add` D2Hs `parts` once and accumulates all active $N_\tau$ rows
    in host RAM via `axpy_slot` (reducing $2N_\tau$ PCIe transfers to `len(parts)`). `driver.run_forces`, `Workspace`, and
    `Preparation` wrap every `Stack` in `try/finally` release guards.
+5. **Physics gates, quasiparticle states, start-level shifts, and NLCC (landed).** Wave 7A startup and runtime gates enforce
+   `GATE forces_sys_dim`, `GATE forces_head_policy`, `GATE forces_spin`, `GATE forces_trs`, `GATE forces_magnetic_soc`,
+   `GATE forces_multiplet_split`, `GATE exciton_weights_degeneracy`, and `GATE exciton_gradient_{q0_head,spin,trs,occupations,complex_w,qp_rotation}`.
+   Excitons between quasiparticle states (`active.States`) broadcast degenerate density-matrix eigenvectors from rank 0
+   (`States.of(..., mesh=mesh_xy)`) and append rotated states to `band_sums` via explicit `shard_map` with bounded `lax.ppermute`
+   realignment (`preparation._behind_program`), preserving zero-replication $O(N^3/P)$ scaling. `start_levels` (`level_shift`),
+   `energy_pseudo_dir`, and `nlcc = true` (`MeanField._replaced_ground_rep` on both REP and host paths) integrate cleanly without
+   breaking single-pass forces or `ForceGroundCache`.
 
 Every landed step preserves the force outputs to the last printed digit where no sum is reordered.
 

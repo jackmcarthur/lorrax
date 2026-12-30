@@ -829,3 +829,54 @@ def test_orbit_syms_refuses_antiunitary_and_disabled_trs(cpu_mesh_2x2):
         symmetrize_band_tail_pull_g(arr, sym_notrs, fft_grid, g_int, partner, mesh=cpu_mesh_2x2)
     with pytest.raises(ValueError, match="GATE build_wyckoff_atom_orbits_trs"):
         build_wyckoff_atom_orbits(sym_notrs, atom_crys, atom_z, fft_grid)
+
+
+# ---------------------------------------------------------------------------
+# 9. kernel.rotation x Wave 7A gates & StoredBands real_gamma preservation
+# ---------------------------------------------------------------------------
+
+def test_kernel_rotation_with_wave7a_gates_and_real_gamma_stored_bands(cpu_mesh_2x2, tmp_path):
+    """Rotated exciton_gradient.h5 skips DFT-basis multiplet checks while still guarding the rotation
+    window edges and keeping StoredBands real-Gamma speedup on occupied/stored bands."""
+    import h5py
+    from gw.forces import bands as bands_mod, driver
+
+    mesh = cpu_mesh_2x2
+    k_crys = np.array([[0.0, 0.0, 0.0]])
+    # Bands 1 & 2 are degenerate, bands 4 & 5 are degenerate.
+    energy = np.array([[-1.0, -0.5, -0.5, 0.3, 0.8, 0.8, 1.5]])
+
+    # 1. read_weights: without "rotation", uneven weights across degenerate bands 1 & 2 refuse;
+    #    with "rotation" present, DFT-basis multiplet refusal is bypassed.
+    p_split = np.array([[0.0, -1.0, 0.0, 1.0, 0.0, 0.0]])
+    f_norot = str(tmp_path / "grad_norot.h5")
+    f_rot = str(tmp_path / "grad_rot.h5")
+    for path, with_rot in ((f_norot, False), (f_rot, True)):
+        with h5py.File(path, "w") as f:
+            f["density"] = p_split
+            f["kpts"] = k_crys
+            f["pair_distribution"] = np.zeros((1, 2, 2))
+            if with_rot:
+                f["rotation"] = np.eye(4, dtype=np.complex128)[None]
+    with pytest.raises(ValueError, match="GATE exciton_weights_degeneracy"):
+        driver.read_weights(f_norot, 1, n_occ=3, k_crys=k_crys, energy=energy, mesh=mesh)
+    got_p, _ = driver.read_weights(f_rot, 1, n_occ=3, k_crys=k_crys, energy=energy, mesh=mesh)
+    np.testing.assert_allclose(got_p, p_split)
+
+    # 2. _refuse_split_kernel_window with explicit rotation window [first, stop):
+    #    [1, 5) splits the (4, 5) multiplet at stop=5 -> MUST refuse; [1, 6) is multiplet-closed -> passes!
+    k_stub = NS(path=f_rot, first=1, stop=4)
+    with pytest.raises(ValueError, match="GATE exciton_gradient_orbitals"):
+        driver._refuse_split_kernel_window(k_stub, energy, first=1, stop=5)
+    driver._refuse_split_kernel_window(k_stub, energy, first=1, stop=6)
+
+    # 3. StoredBands keeps real-Gamma gauge on occupied/stored bands when prep.states is set (kernel.rotation).
+    #    Verify _real_gamma_gauge_compatible accepts carriers=None, kernel=None even if kernel has off-diag dm.
+    e_g = np.array([[-1.0, -0.5, -0.5, 0.8]])
+    assert bands_mod._real_gamma_gauge_compatible(
+        e_g, 4, 3, carriers=None, kernel=None,
+    ) is True
+    dm_cplx = np.array([[[0.0, 0.2j], [-0.2j, 0.0]]])
+    assert bands_mod._real_gamma_gauge_compatible(
+        e_g, 4, 3, carriers=None, kernel=NS(first=1, stop=3, density_matrix=dm_cplx),
+    ) is False

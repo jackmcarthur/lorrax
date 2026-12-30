@@ -1,6 +1,6 @@
 """psp/scf_potential.py — Build the DFT self-consistent potential V_scf.
 
-Two public entry points, one helper:
+Public entry points:
 
 - ``build_dft_potentials(mf, pseudos, rho_val, *, truncation_2d, verbose)``:
     Assemble (V_scf, V_loc, vnl_setup) from a duck-typed mean-field
@@ -16,6 +16,9 @@ Two public entry points, one helper:
     (``k_ir`` with star weights) and symmetrizing once via
     ``symmetry_maps.symmetrize_scalar_fft_field`` (matching ``gw.hartree``
     with ``r_k×`` fewer 3D IFFTs and WFN reads).
+
+- ``ionic_potential(mf, pseudos, fft_grid, *, rho_val)``:
+    V_loc of the one-body matrix ``kin_ion``, on request with the xc of the core charge.
 
 Lifted from ``psp/run_nscf._build_potentials`` so both the NSCF driver and
 the Sternheimer driver can share the pipeline without CrystalData
@@ -34,6 +37,7 @@ from psp.ionic_gspace import _ionic_from_radial_impl, _prepare_ionic_inputs
 from psp.dft_operators import (
     _compute_V_H_and_V_xc_core,
     build_V_scf,
+    compute_V_H_and_V_xc,
     compute_V_scf_from_V_loc,
     compute_V_scf_from_V_loc_noncollinear,
 )
@@ -361,4 +365,71 @@ def build_rho_val_from_wfn(wfn, sym, meta, n_occ: int, *, verbose: bool = True) 
     return rho_r
 
 
-__all__ = ["build_dft_potentials", "build_rho_val_from_wfn"]
+def _of_the_cell(wfn, pseudos: dict) -> dict:
+    """The pseudopotentials of elements that the cell contains; the folder can hold more."""
+    from psp.pseudos import symbol_to_Z
+    present = {int(z) for z in np.asarray(wfn.atom_types).ravel()}
+    return {element: p for element, p in pseudos.items() if symbol_to_Z(element) in present}
+
+
+def core_charge_elements(wfn, pseudos: dict) -> list[str]:
+    """Elements of the cell whose pseudopotential has a core charge."""
+    from psp.species import extract_species
+    return sorted(sp.element for sp in extract_species(_of_the_cell(wfn, pseudos)) if sp.has_nlcc)
+
+
+def core_xc_state(wfn, pseudos: dict, *, nlcc: bool, named: bool, mesh=None) -> str:
+    """What ``kin_ion`` holds of the xc of the core charge: one of ``file_io.kin_ion.CORE_XC_*``.
+
+    The term is rebuilt for nonmagnetic PBE only.  Another run goes on without it and says so, but
+    refuses if its deck names the key (``named``).
+    """
+    from file_io.kin_ion import CORE_XC_INCLUDED, CORE_XC_NO_CHARGE, CORE_XC_NOT_AVAILABLE, CORE_XC_OFF
+    from psp.operator_checks import validate_pbe_hamiltonian_inputs
+    elements = core_charge_elements(wfn, pseudos)
+    if not elements:
+        return CORE_XC_NO_CHARGE
+    if not nlcc:
+        return CORE_XC_OFF
+    try:
+        validate_pbe_hamiltonian_inputs(wfn, _of_the_cell(wfn, pseudos), require_nonmagnetic=True, mesh=mesh,
+                                        gate="nlcc", fix="set nlcc = false")
+    except ValueError as reason:
+        if named:
+            raise
+        log.warning(f"nlcc: the energies leave out the xc between the valence electrons and the core charge of "
+                    f"{', '.join(elements)}, which is rebuilt for nonmagnetic PBE only ({reason})")
+        return CORE_XC_NOT_AVAILABLE
+    return CORE_XC_INCLUDED
+
+
+def ionic_potential(mf, pseudos: dict, fft_grid, *, truncation_2d: bool, species_list=None,
+                    rho_val: jax.Array | None = None) -> jax.Array:
+    """``V_loc(r)`` (Ry) of the one-body Hamiltonian that GW builds on.
+
+    With ``rho_val`` (deck key ``nlcc``) it also holds ``V_xc[rho_val + rho_core] - V_xc[rho_val]``, the
+    xc between the valence electrons and the core charge of the pseudopotentials.  A pseudopotential
+    with a core charge does not contain that interaction, and Sigma sums valence bands only, so without
+    this term it is nowhere.  BerkeleyGW has it with ``vxc.dat`` (``pw2bgw`` leaves the core charge out
+    of the ``V_xc`` that Sigma replaces), but not with ``kih.dat``.
+    """
+    from psp.ionic_gspace import build_ionic_and_core
+    v_loc, core, core_g = build_ionic_and_core(
+        mf, pseudos, fft_grid, truncation_2d=bool(truncation_2d), need_core=rho_val is not None,
+        species_list=species_list)
+    if rho_val is None or core is None or not bool(jnp.any(core)):
+        return v_loc
+    rho_local = (
+        jnp.asarray(np.asarray(rho_val.addressable_data(0)), dtype=jnp.float64)
+        if isinstance(rho_val, jax.Array)
+        else jnp.asarray(rho_val, dtype=jnp.float64)
+    )
+    cell = [jnp.asarray(np.asarray(x, dtype=np.float64)) for x in (mf.bdot, mf.bvec, mf.blat)]
+    with_core, without = (
+        compute_V_H_and_V_xc(rho_local, *charge, None, *cell, truncation_2d=bool(truncation_2d))[1]
+        for charge in ((core, core_g), (None, None)))
+    return v_loc + with_core - without
+
+
+__all__ = ["build_dft_potentials", "build_rho_val_from_wfn", "core_charge_elements", "core_xc_state",
+           "ionic_potential"]
