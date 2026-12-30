@@ -1688,12 +1688,16 @@ def even_gram_action_program(mesh, keep_budget, width):
 
 #: The Gram matrix's kept subspace by iteration (``face_kept_subspace``): from this side on (below it a
 #: whole eigensolve takes seconds), the columns carried over the kept number, and the products with G
-#: before each check. The columns decide the convergence: on a 368-atom cell (20,000 centroids, side
-#: 52,736, kept 15,000) the Gram eigenvalue at 1.1 times the kept number is 0.47 of the last kept one,
-#: at 1.4 times 0.06, and every product gains that factor.
+#: before the first check. The columns decide the convergence: on a 368-atom cell (20,000 centroids,
+#: side 52,736, kept 15,000) the Gram eigenvalue at 1.1 times the kept number is 0.47 of the last kept
+#: one, at 1.4 times 0.06, and every product gains that factor.
 SUBSPACE_MIN_SIDE = 16384
 SUBSPACE_OVERSAMPLING = 1.4
-SUBSPACE_PRODUCTS = (5, 2, 2)
+SUBSPACE_PRODUCTS = 5
+#: A check costs as much as three products or more (its eigenproblem), so the first one tells how many
+#: products are missing (``_next_shifts``); more than SUBSPACE_ROUND cost what the eigensolver does.
+SUBSPACE_CHECKS = 3
+SUBSPACE_ROUND = 16
 #: The subspace is accepted when every kept eigenvalue is exact to this part of itself. The last one
 #: before the cut converges last; a multiplet across the cut is then still recognised (relative 1e-6).
 #: On the same cell 5e-7 (four products) moved no quasiparticle energy by more than 1.9e-6 eV, and 1.1
@@ -1757,6 +1761,7 @@ def _subspace_programs(mesh):
             _rsvd_face_probe_local, m_loc=n // p, k_loc=ell // p, seed=_SUBSPACE_SEED, dtype=jnp.float64), 1)),
         start=face_jit(lambda g, probe: mm(g, probe.astype(g.dtype)), donate_argnums=(1,)),
         product=product, deflate=face_jit(deflate, donate_argnums=(1,)),
+        shifted=jax.jit(lambda y, q, shift: y - shift[:, None, None] * q, out_shardings=named, donate_argnums=(0,)),
         halves=tiles(lambda t: tuple(jnp.split(t, 2, axis=-1)), 1, 2),
         join=tiles(lambda a, b: jnp.concatenate((a, b), axis=-1), 2),
         panel=face_jit(lambda y: distrib_la.face_chol_qr2(y, mesh, fallback_eigh=True, shifted=True)),
@@ -1794,7 +1799,27 @@ def _orthonormal_columns(y, programs, panel):
     return _spent(programs.join(first, second), first, second)
 
 
-def face_kept_subspace(gram, width, *, mesh, eigh_plan, cut, kept=None, columns=None):
+def _next_shifts(error, last, edge):
+    """Shifts [m,b] for the ``m`` products after a check of ``b`` matrices, None where SUBSPACE_ROUND are too few.
+
+    ``error`` is the relative error of the kept eigenvalues, ``last`` the smallest of them and ``edge``
+    the largest eigenvalue outside the block. A product with G shrinks the error by ``(edge/last)^2``.
+    With G - s, the s at the roots of the Chebyshev polynomial T_k on [0, edge], k products shrink it
+    by ``T_k(2 last/edge - 1)^2``, the most a polynomial of that degree can; for ``last`` far above
+    ``edge`` that is 16 times more a product. The first product of a round was done for the check,
+    without a shift. The count leaves a factor of four.
+    """
+    floor = np.maximum(edge, 1e-6 * last)
+    ratio = np.divide(last, floor, out=np.full_like(last, 1e6), where=floor > 0)
+    rate = np.arccosh(np.maximum(2 * ratio - 1, 1))
+    for k in range(SUBSPACE_ROUND):
+        if np.all((ratio * np.cosh(k * rate)) ** 2 >= 4 * error / SUBSPACE_ERROR):       # never for NaN
+            roots = (1 + np.cos(np.pi * (np.arange(k) + 0.5) / max(k, 1))) / 2
+            return np.concatenate((np.zeros((1, len(edge))), roots[:, None] * edge))
+    return None
+
+
+def face_kept_subspace(gram, width, *, mesh, eigh_plan, cut, kept=None, columns=None, products=None):
     """``(gamma, U, G U, receipt)`` of the ``width`` largest eigenvalues of a positive face stack ``gram`` [b,R,R],
     of which the caller keeps at most ``kept`` (default all; ``width`` pads them to the mesh).
 
@@ -1805,16 +1830,18 @@ def face_kept_subspace(gram, width, *, mesh, eigh_plan, cut, kept=None, columns=
 
     The reduction needs a subspace that holds G's large eigenvalues, not G's eigenvectors, so the
     result is judged by its eigenvalues. To second order a Ritz value lies ``|r|^2 / (theta -
-    theta_out)`` below its eigenvalue, ``r`` the residual of its vector and ``theta_out`` the smallest
-    Ritz value. The largest of these errors among the kept values (above ``cut`` times the largest),
-    relative to the value, has to stay below ``SUBSPACE_ERROR``. Further products follow while it does
-    not; after the last check the result is ``None`` beside the receipt and the caller's eigensolver
-    decides. The receipt also gives the sum of the errors, the weight of G the subspace misses, over
-    the trace the kept values leave out.
+    theta_out)`` below its eigenvalue, ``r`` the residual of its vector and ``theta_out`` the largest
+    eigenvalue outside the block, read from the block's own lowest Ritz values. The largest of these
+    errors among the kept values (above ``cut`` times the largest), relative to the value, has to stay
+    below ``SUBSPACE_ERROR``. While it does not, ``_next_shifts`` sets the products that are missing;
+    where they are too many, or after the last check, the result is ``None`` beside the receipt and the
+    caller's eigensolver decides. The receipt also gives the sum of the errors, the weight of G the
+    subspace misses, over the trace the kept values leave out.
 
     ``gamma`` [b,R] is replicated and ascending, zero where no eigenvalue was computed; ``U`` and ``G U``
     [b,R,width] belong to its last entries. ``gram`` is consumed when the subspace is accepted.
-    ``eigh_plan(l)`` plans the small problem. Largest live set: G and four panels of ``columns`` columns.
+    ``eigh_plan(l)`` plans the small problem, ``products`` (default SUBSPACE_PRODUCTS) come before the
+    first check. Largest live set: G and four panels of ``columns`` columns.
     """
     import math
     from common import collectives, timing
@@ -1828,11 +1855,14 @@ def face_kept_subspace(gram, width, *, mesh, eigh_plan, cut, kept=None, columns=
     trace = np.asarray(_face_diagonal_real(gram).addressable_data(0)).sum(axis=-1)
     with timing.section("subspace.products"):
         y, q = jax.block_until_ready(run.start(gram, run.probe(side, ell)(gram))), None
-    for products in (SUBSPACE_PRODUCTS[0] - 1, *SUBSPACE_PRODUCTS[1:]):
+    shifts, edge = np.zeros((int(products or SUBSPACE_PRODUCTS) - 1, 1)), 0.0
+    replicated = NamedSharding(mesh, P())
+    while shifts is not None:
         with timing.section("subspace.products"):
-            for _ in range(products):
+            for shift in shifts:
                 if q is not None:
-                    q.delete()
+                    y = _spent(run.shifted(y, q, collectives.device_put_process_local(shift, replicated))
+                               if shift.any() else y, q)
                 q = _orthonormal_columns(y, run, panel)
                 y = jax.block_until_ready(run.product(gram, q))
                 receipt["products"] += 1
@@ -1845,20 +1875,25 @@ def face_kept_subspace(gram, width, *, mesh, eigh_plan, cut, kept=None, columns=
             q, gu = None, run.product(y, s)
             residual2 = np.asarray(run.residual2(u, gu, theta).addressable_data(0))
             values = np.asarray(theta.addressable_data(0))
+        # Ritz values converge from below, the lowest last (at 0.85 of its eigenvalue where the spectrum
+        # falls slowly): the one a fifth into the extra columns stands for the edge.
+        edge = np.maximum(edge, values[:, (ell - kept) // 5])
         top, residual2 = values[:, -kept:], residual2[:, -kept:]
         live = top > cut * values[:, -1:]
-        below = np.where(live, residual2 / np.maximum(top - values[:, :1], np.finfo(float).tiny), 0)
+        below = np.where(live, residual2, 0) / np.where(live, np.maximum(top - edge[:, None], 1e-6 * top), 1)
         dropped = np.maximum(trace - np.where(live, top, 0).sum(axis=-1), cut * values[:, -1])
         # One decision for every process: the largest error any of them read.
-        error, missed = np.max(collectives.all_gather_processes(np.asarray(
-            [np.max(below / np.where(live, top, 1)), np.max(below.sum(axis=-1) / dropped)])), axis=0)
-        receipt["value_error"].append(float(error))
-        receipt["missed_weight"].append(float(missed))
-        if error <= SUBSPACE_ERROR:            # NaN is no acceptance
+        error, missed, edge, last = np.max(collectives.all_gather_processes(np.stack([
+            np.max(below / np.where(live, top, 1), axis=-1), below.sum(axis=-1) / dropped,
+            edge, -np.where(live, top, values[:, -1:]).min(axis=-1)])), axis=0)
+        receipt["value_error"].append(float(error.max()))
+        receipt["missed_weight"].append(float(missed.max()))
+        if error.max() <= SUBSPACE_ERROR:            # NaN is no acceptance
             _spent((u, gu), gram, y, s)
             receipt["dropped_weight"] = float(np.max(dropped / trace))
             return run.spectrum(side)(theta), u, gu, receipt
         _spent((u, gu), s, u, gu)
+        shifts = _next_shifts(error, -last, edge) if len(receipt["value_error"]) < SUBSPACE_CHECKS else None
     _spent((), y)
     return None, None, None, receipt
 

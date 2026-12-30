@@ -24,7 +24,10 @@ from lxkit import to_transpose_partner
 from common.collectives import device_put_process_local_cached, ordered_psum
 from common.device_index import device_index
 from common.host_spill import safe_delete, safe_delete_owned
+from common.log import get_logger
 from common.q_store import pad_q_array, slice_q_span
+
+log = get_logger(__name__)
 
 
 def device_points(mesh_xy, points):
@@ -1048,6 +1051,56 @@ def _leading_subspace_face_kernel(
 
 
 @lru_cache(maxsize=16)
+def _descending(mesh, width):
+    """``(gamma, u) -> `` the ``width`` largest values and their vectors, the largest first."""
+    def flip(gamma, u):
+        return gamma[:, ::-1][:, :width], u[..., ::-1]
+    return jax.jit(flip, out_shardings=(NamedSharding(mesh, P()), NamedSharding(mesh, P(None, "x", "y"))))
+
+
+#: Products with W before the first check of a wide selection. A check costs as much as five of them here
+#: (1.1 s and 0.24 s with 20,000 centroids on four A100), twice as much as for the pencil's Gram matrix.
+_WIDE_SUBSPACE_PRODUCTS = 8
+
+
+def _wide_subspace_kernel(mesh, n, width, *, parents, eigh_plan, column_extent, rcond, hermitian=None):
+    """``(kernel, width, columns)`` for more leading directions than :func:`_leading_subspace_face_kernel`
+    takes, whose small matrices sit whole on every process; None where the eigensolver is as good.
+
+    The imaginary supports ask for a quarter of the spectrum and infinity for an eighth. The kernel is
+    ``tangential_execution.face_kept_subspace`` with its own acceptance: the states W Q and dW Q are
+    exact for any directions Q, which only have to hold the weight of the leading ones. ``kernel(matrix,
+    sign)`` returns ``columns`` > ``width`` values, the largest first, their vectors and the verdict; a
+    refused result goes to the eigensolver.
+    """
+    from gw.tangential_capacity import _local_eigenplan
+    from gw.tangential_execution import SUBSPACE_ERROR, _mesh_eigh, face_kept_subspace, kept_by_iteration
+    columns = int(column_extent(int(width) + 1))       # one more at least, so that a cut multiplet shows
+    if not kept_by_iteration(mesh, n, width, eigh_plan, parents) or columns >= n // 2:
+        return None
+
+    def kernel(matrix, sign):
+        def small(m):
+            # Side 7,168 on 16 A100 (4 nodes): 0.8 s on one of them, 3.2 s over the mesh.
+            spread = distrib_la.mesh_is_faster("eigh", 1, m, mesh, matrix.dtype)
+            return _mesh_eigh(mesh, m, "auto") if spread else _local_eigenplan(mesh, m)
+        projected = hermitian(matrix) if hermitian is not None else _herm_sign_jit(matrix.sharding)(matrix, sign)
+        gamma, u, action, receipt = face_kept_subspace(
+            projected, columns, kept=int(width), mesh=mesh, cut=rcond, products=_WIDE_SUBSPACE_PRODUCTS,
+            eigh_plan=small)
+        found = (f"  pole fit: {int(width)} of {n} directions from {receipt['products']} products with "
+                 f"{receipt['columns']} columns, the last value uncertain by {receipt['value_error'][-1]:.1e} of itself")
+        if gamma is None:
+            log.info(f"{found} (accepted: {SUBSPACE_ERROR:.0e}); solving the whole eigenproblem")
+            safe_delete(projected)
+            return np.zeros((1, columns)), None, np.zeros(1, dtype=bool)
+        log.debug(found)
+        safe_delete(action)
+        return (*_descending(mesh, columns)(gamma, u), np.ones(1, dtype=bool))
+    return kernel, int(width), columns
+
+
+@lru_cache(maxsize=16)
 def _herm_sign_jit(out_sharding=None):
     """Cached Hermitian projection ``0.5 * sign * (a + a^H)`` preserving input sharding."""
     def _herm_sign_apply(a, sign):
@@ -1393,9 +1446,14 @@ def leading_response_directions(matrix, width, **kwargs):
         bucket = _subspace_face_bucket(
             mesh, n, max_w, room_bytes=_eff_room, itemsize=itemsize,
         )
+        wide = None
         if bucket is None:
-            return fallback()
-        cert_w, ell = bucket
+            wide = _wide_subspace_kernel(mesh, n, max_w, parents=n_flat, eigh_plan=eigh_plan,
+                                         column_extent=column_extent, rcond=float(rcond),
+                                         hermitian=herm_fallback) if herm_sign != 0.0 else None
+            if wide is None:
+                return fallback()
+        cert_w, ell = bucket or wide[1:]
         _sr_parallel = False
         if (n_flat >= 2
                 and n < _SUBSPACE_FACE_BATCH_MIN_N
@@ -1419,7 +1477,7 @@ def leading_response_directions(matrix, width, **kwargs):
         rep_sh = NamedSharding(mesh, P())
         herm_dev = device_put_process_local_cached(np.float64(herm_sign), rep_sh)
         dt_name = str(np.dtype(matrix.dtype))
-        kernel = _leading_subspace_face_kernel(
+        kernel = wide[0] if wide is not None else _leading_subspace_face_kernel(
             mesh, n, cert_w, ell, float(rcond), multiplet_tol, dt_name
         )
         v_rows: list = []
