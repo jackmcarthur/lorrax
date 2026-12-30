@@ -33,6 +33,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
+from lxkit import memory
 
 from common import collectives
 from common.fft_helpers import SphereBoxPlan
@@ -53,6 +54,8 @@ from .planewaves import Orbitals
 _PASS_SHARE, _ATOMS_SHARE = 0.35, 0.25
 #: The same for the fields on the atoms' spheres on their way to the owners.
 _SPHERE_SHARE = 0.05
+#: These are shares of the budget if this part of it is free, else of as much less.
+_FREE = 0.65
 #: The same for the table on the grid; a larger one stays in plane waves.
 _TABLE_SHARE = 0.15
 #: Atoms whose projectors in plane waves are made in one call.
@@ -119,6 +122,8 @@ class Closure:
         self.b, self.c = self._by_atom(b), self._by_atom(c)
         # The local functions, times the envelope that sphere_kernels takes out of the projectors.
         self.local = self._by_atom(prep.local_functions * btm._envelope_weights(b)[:, None, :])
+        safe_delete(prep.local_functions)                           # as large as all stored bands; only these are used
+        prep.local_functions = None
 
     def _projectors(self):
         """``(place, projectors)`` of the own atoms in plane waves, made for a few atoms at a time: 0.3 GB for each."""
@@ -162,6 +167,8 @@ class Closure:
         s_of = lambda iq, lowest: jnp.concatenate([pulls.get(row + kappa, range(iq, iq + 1)) for kappa in range(lowest, 4)])
         n_own, n_s = (int(d) for d in atoms.index.addressable_shards[0].data.shape)
         n_mix, n_local, n_r = int(self.c.shape[2]), int(self.local.shape[1]), int(np.prod(crystal.grid))
+        free = memory.room_or_none()                                # the least of all ranks
+        self.room = prep.device_budget if free is None else min(prep.device_budget, free / _FREE)
         # Atoms of a rank in one pass over the fields, and of these at a time in the passes over the orbitals.
         many = self._parts(n_own, 8.0 * n_s * 3 * int(atoms.rank), _PASS_SHARE)
         few = self._parts(many, 8.0 * n_s * 2 * len(bte._GROUPS) * n_mix**2 * n_local, _ATOMS_SHARE)
@@ -212,8 +219,8 @@ class Closure:
         return (*rows, (np.asarray(here(v_bar)) + potential).reshape(-1), force)
 
     def _parts(self, n: int, size: float, share: float) -> int:
-        """How many of ``n`` atoms with matrices of ``size`` bytes fit into this share of the device, in equal parts."""
-        fit = max(1, min(n, int(share * self.prep.device_budget / size)))
+        """How many of ``n`` atoms with matrices of ``size`` bytes fit into this share of the room, in equal parts."""
+        fit = max(1, min(n, int(share * self.room / size)))
         return -(-n // -(-n // fit))
 
     @staticmethod
@@ -235,9 +242,9 @@ class Closure:
             paired, f = bool(prep.real[iq]), prep.fields[iq:iq + 1]
             waves, s, block = fields.waves(iq)[0], s_of(iq, 0 if with_table else 1), fields._block_units(paired, 8.0)
             on_spheres = 8.0 * 4 * 2 * 2 * block * count * mesh.size * n_s      # there, and at the owners
-            for start, n_rows in fields.row_parts(f, paired):
+            for start, n_rows in fields.row_parts(f, paired, self.room):
                 many = max(1, min(-(-n_rows // ((2 if paired else 1) * block)),
-                                  int(_SPHERE_SHARE * prep.device_budget / on_spheres)))
+                                  int(_SPHERE_SHARE * self.room / on_spheres)))
                 turned = btf.turned_rows_program(mesh, paired, n_rows)(f, s, start)
                 if with_table:
                     acc = btf.turned_pull_program(mesh, fields.plan, fields.pull_block_size(paired), paired)(acc, turned, waves)

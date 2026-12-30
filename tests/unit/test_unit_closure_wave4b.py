@@ -183,7 +183,7 @@ class _Potentials:
     def _block_units(self, paired, fields_per_orb):
         return 1
 
-    def row_parts(self, f, paired):
+    def row_parts(self, f, paired, room):
         n = int(f.shape[1]) // int(self.mesh.size)
         return [(put(self.mesh, np.int32(i)), 2) for i in range(0, n, 2)]
 
@@ -268,7 +268,10 @@ def test_closure_class_equals_the_definition(request, monkeypatch, mesh_name, n_
         counts.clear()
         opened, slope, dv, df = cl(pulls, 3, orbitals, pb.weight)
         label = f"{many} atoms per pass, {few} at a time" + ", table in plane waves" * in_waves
-        assert counts == -(-n_own // many) * -(-many // few) * [few], label
+        done, calls = 0, 0                                          # a part whose atoms were all there before is left out
+        for first in (i + j for i in cl._starts(n_own, many) for j in cl._starts(many, few)):
+            calls, done = (calls, done) if done - first >= few else (calls + 1, first + few)
+        assert done == n_own and counts == calls * [few], label
         assert_same(dict(value=values[-1], opened=np.asarray(opened), slope=np.asarray(slope), dv=dv, force=df),
                     dict(want, dv=np.asarray(potential).reshape(-1), force=force), 1e-10, label)
 

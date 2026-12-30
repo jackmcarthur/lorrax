@@ -756,12 +756,12 @@ class Potentials:
         atoms, block = self.crystal.atoms, self._block_units(paired, 4.0)
         return btf.atom_projection_program(self.mesh, self.plan, block, paired)(f, waves, atoms.index, atoms.basis)
 
-    def row_parts(self, f, paired: bool) -> list:
-        """``[(start, rows)]``: the fields of every rank in parts whose products with four matrices fit the device."""
+    def row_parts(self, f, paired: bool, room: float | None = None) -> list:
+        """``[(start, rows)]``: the fields of every rank in parts whose products with four matrices fit ``room``, the device."""
         from runtime.tiles import tile_units
         n = int(f.shape[1]) // int(self.mesh.size)
         n_rows = tile_units((8.0 if paired else 16.0) * 5 * int(f.shape[2]), n, balanced=True,
-                            cap_bytes=int(_TURNED_SHARE * device_budget_bytes()))
+                            cap_bytes=int(_TURNED_SHARE * (device_budget_bytes() if room is None else room)))
         return [(collectives.replicate_to_mesh(np.int32(i), self.mesh), n_rows) for i in range(0, n, n_rows)]
 
     def empty_pull(self):

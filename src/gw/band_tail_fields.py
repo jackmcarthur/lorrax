@@ -458,7 +458,7 @@ def _compute_field_rows(zeta, h_inv, v, p: int):
     z = zeta[0]
     n, n_g = z.shape
     width, starts = _wave_chunks(n_g, 32.0 * p * n)
-    return _apply_face_to_wave_rows(jnp.conj(h_inv[0]), _padded(z, width), starts, width, p)[:, :n_g] * v
+    return _apply_face_to_wave_rows(jnp.conj(h_inv[0]), z, starts, width, p) * v
 
 
 @lru_cache(maxsize=4)
@@ -1397,9 +1397,13 @@ def _pull_101_delta_slab(e2_14_p, t_p):
     ], axis=0)
 
 
-def _by_point(x):
-    """``(function, b, n_pts)`` as small real matrices ``(n_pts, function, 2 b)``."""
-    return jnp.moveaxis(jnp.stack([x.real, x.imag], axis=2).reshape(x.shape[0], -1, x.shape[2]), 2, 0)
+def _products_by_point(x, y):
+    """``Re sum_b x[f, b] conj(y[g, b])`` ``(n_pts, f, g)`` of functions ``(f, b, n_pts)``: small matrices at every point.
+
+    Complex ones: to split them into real and imaginary parts on the way takes twice as long as the whole product.
+    """
+    x, y = jnp.transpose(x, (2, 0, 1)), jnp.transpose(y, (2, 1, 0))
+    return jnp.matmul(x, jnp.conj(y)).real
 
 
 def _pull_channels(m):
@@ -1915,7 +1919,7 @@ def _pull_program_pg_jit(
                     both_p = ctx.ifft_z(jnp.concatenate([e14_bc, y01_bc, t2_bc, t3_bc], axis=0)).reshape(
                         26, b_slab, n_pts_slab)
                     # Small matrices at every point: as loops the 101 sums read every function again for each of them.
-                    return products + _by_point(both_p[14:]) @ jnp.swapaxes(_by_point(both_p[:14]), 1, 2), None
+                    return products + _products_by_point(both_p[14:], both_p[:14]), None
 
                 products, _ = lax.scan(_ib_step, jnp.zeros((n_pts_slab, 12, 14), dtype=jnp.float64), xy_abc)
                 acc_p_pad = jnp.concatenate([_pull_channels(products), jnp.zeros((1, n_pts_slab), dtype=jnp.float64)], axis=0)
@@ -1960,8 +1964,8 @@ def turned_rows_program(mesh, paired: bool, n_rows: int):
         at = start + jnp.arange(n_rows)
         s = jnp.take(s.reshape(k, p, n, p * n), at, axis=2, mode="fill", fill_value=0)
         s = jnp.transpose(s, (1, 0, 2, 3)).reshape(p * k * n_rows, p * n)
-        y = _apply_face_to_wave_rows(s, _padded(f, width), starts, width, p).reshape(k, n_rows, -1)
-        return jnp.concatenate([jnp.take(f, at, axis=0, mode="fill", fill_value=0)[None], y[..., :n_g]], axis=0)
+        y = _apply_face_to_wave_rows(s, f, starts, width, p).reshape(k, n_rows, n_g)
+        return jnp.concatenate([jnp.take(f, at, axis=0, mode="fill", fill_value=0)[None], y], axis=0)
     return _compiled(mesh, local, (_BY_ROW, _FACE, P()), _BY_ROW)
 
 

@@ -91,26 +91,23 @@ core charge: $\bar\rho=0$, and $\bar V_{xc}$ drops out of the factor of $d\rho_{
 
 ## 3 Frequencies and times {#quadrature}
 
-**Frequencies.** Gauss–Legendre points $t_j$ on $(-1,1)$ give $\nu_j=\nu_0\,(1+t_j)/(1-t_j)$ with
-$\nu_0=\sqrt{E_{\rm gap}\cdot60\ {\rm Ry}}$. The test is a product of two transitions $x_1$, $x_2$ between the gap
-and 60 Ry,
+**Frequencies.** Two transitions $x_1$, $x_2$ ask for
 
 $$
 \int_0^\infty\!\frac{d\nu}{2\pi}\,\frac{4x_1x_2}{(x_1^2+\nu^2)(x_2^2+\nu^2)}=\frac1{x_1+x_2}.
 \tag{RF 5}
 $$
 
-The code takes the smallest even number $N_\nu$ of points, from 8 to 64, whose integral error stays below a
-regime-gated tolerance (`quadrature.frequency_tolerance`, `response_rule`): $10^{-3}$ for small gaps
-($60\ {\rm Ry}/E_{\rm gap}>500$, such as silicon), relaxed to $9.5\times10^{-3}$ (below the $10^{-2}$ warning floor)
-for wide gaps ($60\ {\rm Ry}/E_{\rm gap}\le500$, i.e. $E_{\rm gap}\ge0.12\ {\rm Ry}\approx1.63\ {\rm eV}$) whenever
-no carrier lies in the mid-gap band $(0.35, 0.75]\,E_{\rm gap}$ (cutting $N_\nu$ from 16 to 12 in MoS$_2$ and 14 to 10
-in hBN while changing forces by 0.02–0.03 %), and tightened to $6\times10^{-4}$ when a carrier sits in that mid-gap
-band so the [carrier rule](exciton-forces.md#rule) stays well inside its 5 % bound.
-A transition at the gap is the hard case, because its pole comes close to the end of the interval. The error
-falls like $\exp[-2N_\nu\sqrt{2E_{\rm gap}/\nu_0}\,]$, so $N_\nu$ grows as $(60\ {\rm Ry}/E_{\rm gap})^{1/4}$: half the gap needs
-19 % more points. `force_frequencies` sets $N_\nu$ by hand (bypassing automatic selection). The run warns when the error exceeds 1 %
-and refuses non-positive gaps or spans (`GATE forces_quadrature`).
+The integrand is a difference of two terms $\propto1/(x^2+\nu^2)$, so a sum over frequencies is right for every pair if
+$\sum_jw_j\,4x/(x^2+\nu_j^2)=1$ for every single $x$, from the gap to 60 Ry. That is $x$ times a rational function of $x^2$ that
+approximates the sign function, and the best one is known in closed form (Zolotarev): the $\nu_j$ are
+$E_{\rm gap}\,{\rm sn}/{\rm cn}$ at the odd multiples of $K/2N_\nu$, for elliptic functions of modulus
+$\sqrt{1-(E_{\rm gap}/60\ {\rm Ry})^2}$, and the $w_j$ follow from the points between them (`quadrature.frequency_rule`). Each
+point more divides the error by $\exp[\pi^2/\ln(240\ {\rm Ry}/E_{\rm gap})]$, about 3.5 at a gap of 1.2 eV. The error is spread
+evenly over all transitions, and the slope of $E_c$ in an energy has about ten times as much of it as the value. So the code takes the
+smallest even number $N_\nu$ from 8 to 64 with an error in (RF 5) below $10^{-4}$: 14 at a gap of 1.2 eV, 16 at 0.3 eV.
+Carriers start the frequencies lower than the gap ([excitons](exciton-forces.md#rule)). `force_frequencies` sets $N_\nu$ by hand. The run
+warns when the error exceeds 1 % and refuses non-positive gaps or spans (`GATE forces_quadrature`).
 
 **Times.** For $x$ from the gap to the width of the stored bands (`quadrature.ResponseRule`),
 
@@ -119,9 +116,12 @@ $$
 \tag{RF 6}
 $$
 
-$e^{-x\tau}$ is a function of $\varepsilon_a$ times one of $\varepsilon_i$, so the two sums separate. The $\tau_l$ are
-LorraX's minimax times. Their number grows until a least-squares fit of the weights is right to $10^{-3}$. The
-powers cost nothing, because the moments of the stored bands are needed anyway ([6](#closure)). Those moments
+$e^{-x\tau}$ is a function of $\varepsilon_a$ times one of $\varepsilon_i$, so the two sums separate. Backwards the orbitals see
+difference quotients in the energies ([5](#stored)), so the sum has to have the slope in $x$ as well. The $\tau_l$ are those
+with the smallest squared error of value and slope, both relative to the value at the same $x$, for all $\nu_j$ together; LorraX's
+minimax times for $1/x$ are where the search starts. Their number grows until the slope is right to 0.5 % everywhere. For a gap of 1.2 eV and
+stored bands up to 60 eV above it that takes 9 times. Ten minimax times with weights fitted to the values alone are right to 0.2 % in
+the value, and 15 % off in the slope. The powers cost nothing, because the moments of the stored bands are needed anyway ([6](#closure)). Those moments
 count the occupied states among the $a$. In odd powers the pairs of two occupied states cancel. The internal line of
 $\Sigma_c$ has [a rule of its own](exciton-forces.md#rule).
 
@@ -320,12 +320,16 @@ grid and one matrix per atom and power, the same for all orbitals. LorraX's func
 
 **The varied leg keeps the whole sphere.** The band tail writes the matrix of an atom in a small basis, made of
 occupied orbitals times projectors. A varied orbital, a moved projector or a changed potential is not in that
-basis, and large terms cancel between the three. So the varied leg keeps every grid point of the sphere, and
-only the other one stays in the basis (`gw.band_tail_fields.half_pull_program`, using the `y = s F` rows handed over by
-`pull_program(..., return_turned=True)`). `gw.band_tail_electrons.closure_orbital_pull` differentiates
-`orbital_functions_sharded` directly on distributed `ShardedProjectors` with pruned 11/15 FFTs and wide atom-sphere
-GEMM batches. With both legs in the basis of the band tail the
+basis, and large terms cancel between the three. So the varied leg keeps every grid point of the sphere
+(`gw.band_tail_fields.half_pull_program`). With both legs in the basis of the band tail the
 $E_c$ force is off by 51 % in GaAs, where the projectors hold the Ga 3d shell, and by 2.8 % in silicon.
+
+In the other leg an orbital is, on the sphere of an atom, a sum of a few hundred local functions. They come from two passes over the
+occupied orbitals, which are not stored: random sums of the orbitals span the space, and the overlaps with it pick the functions
+(`gw.band_tail_moments.LocalFunctions`). At most $10^{-5}$ of the orbitals' weight on a sphere is left out, and the run refuses
+$10^{-4}$ (`GATE w_band_tail_orbitals`). With these functions the part of an atom becomes fixed matrices, the same for all orbitals
+(`gw.band_tail_electrons.atom_matrices_program`). Only the part on the FFT grid is differentiated orbital by orbital
+(`closure_orbital_pull`).
 
 A moment is off by about the orbital weight that the basis drops, its derivative by the square root of that weight.
 So the forces let the basis drop $10^{-5}$ (`preparation._KERNEL_TOL`), where the band tail of $W$ allows $10^{-3}$.

@@ -396,13 +396,17 @@ class MeanField:
         self.volume_element = float(wfn.cell_volume) / n_r
         self._real_gamma = bool(getattr(self.occupied, "real_gamma", False) and spheres.partner is not None)
         self._partner = put(spheres.partner) if self._real_gamma else None
-        self.psi = (
-            _to_grid_real_gamma_program(prep.mesh, self.plan)(self.occupied.rows, self.index)
-            if self._real_gamma
-            else self.to_grid(self.occupied.rows, self.index)
-        )
+        self._psi = None
         self.inverse = _inverse_program(prep.mesh)(self.occupied.rows, self.kinetic, self.live)
         self._projectors = None
+
+    @property
+    def psi(self):
+        """The occupied orbitals on the grid, until :meth:`rest`: 11 GB per device in a cell of 368 atoms on four."""
+        if self._psi is None:
+            to_grid = _to_grid_real_gamma_program(self.mesh, self.plan) if self._real_gamma else self.to_grid
+            self._psi = to_grid(self.occupied.rows, self.index)
+        return self._psi
 
     # -- Rows of real functions ------------------------------------------------
 
@@ -488,12 +492,13 @@ class MeanField:
         return z_dev
 
     def rest(self) -> None:
-        """Delete transient device-only dense ``Z`` cache while keeping compact ``vnl_pack`` resident."""
+        """Delete what is made again when it is needed: the dense ``Z``, the occupied orbitals on the grid; ``vnl_pack`` stays."""
         from common.host_spill import safe_delete
         z_dev, self._z_dense_cache = getattr(self, "_z_dense_cache", None), None
         z_real, self._projectors = getattr(self, "_projectors", None), None
         self._vnl_stage_plan = None
-        safe_delete(z_dev, z_real)
+        psi, self._psi = getattr(self, "_psi", None), None
+        safe_delete(z_dev, z_real, psi)
 
     def release(self) -> None:
         """Release transient dense ``Z`` and ``vnl_pack`` device leaves cleanly."""

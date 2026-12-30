@@ -62,11 +62,10 @@ $r_s$ is $r$ at one $z$, or its real or imaginary part there. So it stands for o
 poles of $W$ are never needed.
 
 * **Samples.** The imaginary frequencies of [the RPA energy](rpa-forces.md#quadrature) serve all carriers down to
-  $0.75\,E_{\rm gap}$ inside their band, with $\eta=0$. Under automatic frequency selection
-  (`quadrature.frequency_tolerance`), wide-gap systems ($60\ {\rm Ry}/E_{\rm gap}\le500$) relax the frequency-integral
-  threshold to $9.5\times10^{-3}$ when carriers are shallow ($\le0.35\,E_{\rm gap}$) or deep ($>0.75\,E_{\rm gap}$), while
-  mid-gap carriers ($0.35\,E_{\rm gap}<\text{depth}\le0.75\,E_{\rm gap}$) tighten it to $6\times10^{-4}$ so boundary
-  cases stay cleanly within the 5 % rule bound. If one carrier lies deeper than $0.75\,E_{\rm gap}$, the code also takes
+  $0.75\,E_{\rm gap}$ inside their band, with $\eta=0$. For a carrier inside its band the smallest $X+\omega$ is not the gap but the gap
+  minus its depth, and $1/(X+\omega)$ is no sum over frequencies that all lie above it. So the frequencies then start at half of this
+  smallest distance (`quadrature.response_rule`). For a carrier 0.44 eV deep at a gap of 1.23 eV, 14 frequencies that start there have an error of
+  0.02 %, and 0.2 % if they start at the distance itself. If one carrier lies deeper than $0.75\,E_{\rm gap}$, the code also takes
   the real and the imaginary part of $S$ at a few points $z_j=a_j+1.5\,i\eta$ next to the real axis. Then $\eta$ is
   `sigma_regularization_ev`, for every pair of all carriers.
 * **Points.** Seen from $y$, at the height $\eta$ over the real axis, the best sum over these samples misses a pole by
@@ -87,8 +86,7 @@ poles of $W$ are never needed.
   in $X$, and next to a pole the slope is about $\ln(1/{\rm error})$ times less accurate than the value. So a rule that
   gives $\Sigma_c$ to 0.1 meV can still miss its slope by 10 %. The fit is damped, because large weights of opposite sign
   would amplify the errors of the samples. They are still several times larger than for shallow carriers. So with a deep
-  carrier the times of $\chi^0$ at the imaginary frequencies are taken for an error of $10^{-4}$ instead of $10^{-3}$, about
-  three more in silicon.
+  carrier the times of $\chi^0$ at the imaginary frequencies are taken for a smaller error (`quadrature._DEEP_TIME_ERROR`).
 * **Check.** The error of the rule is measured at the points of the fit and halfway between them, relative to $1/\vert X+\omega+i\eta\vert$, and
   the run stops above 5 %. In about 200 trial cases with gaps from 0.03 to 9 eV and carriers 5 eV deep or more it was 4 % at most, for
   carriers just short of $0.75\,E_{\rm gap}$, which use the imaginary frequencies only, and mostly below 1 %.

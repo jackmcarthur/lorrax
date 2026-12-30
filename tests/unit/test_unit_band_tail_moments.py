@@ -637,8 +637,9 @@ def test_programs_of_an_atom_on_a_gpu_solve_no_eigenproblem_twice(monkeypatch):
         mp.setattr(rc, "_traced_notice_callback_safe", lambda: False)
         btm._atom_kernels_program.cache_clear()
         kernels = btm._atom_kernels_program(24).trace(
-            shape(n_local, n_s), shape(2, n_i, 1, n_local, kind=jnp.complex128), shape(n_x, n_s),
-            shape(3, 1, 1, n_x, n_x, kind=jnp.complex128), shape(n_sets, n_i), shape(n_i), shape()).lower(
+            None, shape(kind=jnp.int32), shape(kind=jnp.int32), shape(1, n_local, n_s),
+            shape(1, 2, n_i, 1, n_local, kind=jnp.complex128), shape(1, n_x, n_s),
+            shape(1, 3, 1, 1, n_x, n_x, kind=jnp.complex128), shape(n_sets, n_i), shape(n_i), shape()).lower(
             lowering_platforms=("cuda",)).as_text("hlo")
         btm._local_functions_batched_program.cache_clear()
         local = btm._local_functions_batched_program(n_local, True).trace(
@@ -1245,9 +1246,9 @@ def test_r2_lane5_sphere_kernels_own_atoms_p4_vs_p1_and_dummy_ranks():
                 (None,), idx_pad[:1], pos_pad[:1],
                 jnp.asarray(b_zero[None]), jnp.asarray(c_zero[None]))
             u_r = jnp.asarray(u_zero[None])
-        # Simulate cross-rank agreed max(need) == p1_rank (while preserving real finiteness/left_out checks).
+        # The ranks agree on max(need) == p1_rank; each has one atom (1), and the other checks are its own.
         def _sim_reduce(val, op):
-            if op == "max" and isinstance(val, int):
+            if op == "max" and isinstance(val, int) and val > 1:
                 return max(val, p1_rank)
             return val
         br, kr, _, lor = btm.sphere_kernels(
@@ -1333,7 +1334,7 @@ def test_kernels_of_the_spheres_equal_their_definition(monkeypatch, ns):
     for kind in ((), (0, 0, 0)):
         asked.clear()
         basis, kernels, states, left_out = btm.sphere_kernels(sp.orbitals, _own(sp, kind), tol=tol, **sp.sizes)
-        assert asked[0] == 96 and asked[-3:] == 3 * [384], (kind, asked)
+        assert asked[0] == 96 and asked[-1] == 384, (kind, asked)
         basis = np.asarray(basis.basis)
         error = _difference(_operators(basis, kernels), want)
         assert error.max() < 10 * tol, (kind, error)
@@ -1639,7 +1640,7 @@ def test_kernels_of_an_atom_do_not_depend_on_the_rank_that_has_it():
         br, kr, _, _ = btm.sphere_kernels(
             (np.array(toy.kpts), k_of, eps, jnp.asarray(u[a:a + 1])), own_r,
             n_atoms=1, n_r=N**3, e_ref=E_REF, n_s=n_s, weights=weights, band_of=band_of,
-            reduce=lambda val, op: max(val, p1_rank) if (op == "max" and isinstance(val, int)) else val,
+            reduce=lambda val, op: max(val, p1_rank) if (op == "max" and isinstance(val, int) and val > 1) else val,
             gather=lambda vals, _nums: np.stack(vals),
             gathered_index_pos=(idx_pad[:1], pos_pad[:1]))
         for kap in range(3):

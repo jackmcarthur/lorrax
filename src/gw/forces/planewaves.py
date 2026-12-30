@@ -87,9 +87,7 @@ def _combine_program(mesh, conj: bool, mirrored: bool = False):
 
         def one(args):                                              # the work space of one k at a time
             a, x = args
-            return _apply_face_to_wave_rows(
-                jnp.conj(a) if conj else a, _padded(x, width), starts, width, p, already_mirrored=mirrored,
-            )[:, :n_g]
+            return _apply_face_to_wave_rows(jnp.conj(a) if conj else a, x, starts, width, p, already_mirrored=mirrored)
         return lax.map(one, (matrix, rows))
     return _compiled(mesh, local, (FACE, in_spec), ROWS)
 
@@ -1103,7 +1101,7 @@ def _convolution_program(
         # The functions on the grid of every k, one result, and the work space of the transforms.
         n_orb = (len(inner) if need_t else 0) + len(outer)
         each = 16.0 * (2 * (len(fields) + active_pairs * n_orb) + active_pairs) * n_k * n_r
-        few = many * tile_units(each, -(-n // many), balanced=True, cap_bytes=static_cap_bytes(0.1))
+        few = many * tile_units(each, -(-n // many), balanced=True, cap_bytes=static_cap_bytes(0.05))
 
         def on_lattice(c, tables, plan, is_gamma: bool):
             """Bloch functions ``(k, point, G)`` on the grid points of all cells of the supercell."""
@@ -1151,16 +1149,19 @@ def _convolution_program(
                 return (psi.reshape(len(psi), -1, 2, n_r) * a.real[:, :, None]).reshape(psi.shape)
             return (psi.reshape(len(psi), -1, pairs, n_r) * (jnp.conj(a) if conj else a)[:, :, None]).reshape(psi.shape)
 
-        def cut(x):                                                 # all functions of a few points
-            x = jnp.pad(x.reshape(len(x), n, -1), ((0, 0), (0, -n % few), (0, 0)))
-            return jnp.moveaxis(x.reshape(x.shape[0], -1, few, x.shape[2]), 1, 0)
+        def for_all(make, tree):
+            """``make`` of all functions of a few points at a time, in place: stacked or padded results are second copies."""
+            tree = jax.tree.map(lambda x: jnp.pad(x.reshape(len(x), n, -1), ((0, 0), (0, max(few - n, 0)), (0, 0))), tree)
+            total = max(n, few)
 
-        def _finish(tree):
-            return jax.tree.map(
-                lambda x: jnp.moveaxis(x, 0, 1).reshape(x.shape[1], -1, x.shape[3])[:, :n].reshape(
-                    x.shape[1], n * spins, -1),
-                tree,
-            )
+            def some(start):
+                return make(jax.tree.map(lambda x: lax.dynamic_slice_in_dim(x, start, few, axis=1), tree))
+
+            def step(out, start):
+                return jax.tree.map(lambda a, x: lax.dynamic_update_slice_in_dim(a, x, start, axis=1), out, some(start)), None
+            starts = lax.optimization_barrier(jnp.minimum(jnp.arange(0, total, few), total - few))      # the last starts early
+            out = jax.tree.map(lambda x: jnp.zeros((x.shape[0], total, x.shape[2]), x.dtype), jax.eval_shape(some, starts[0]))
+            return jax.tree.map(lambda x: x[:, :n].reshape(x.shape[0], n * spins, -1), lax.scan(step, out, starts, unroll=1)[0])
 
         if not need_t:
             def one_y(args):
@@ -1168,7 +1169,7 @@ def _convolution_program(
                 g = [on_lattice(x, spheres, orbital_plan, orb_gamma) for x in args[1]]
                 return [back(sum(w * times(g[j], a[c], True) for c, to, j, w in table if to == i))
                         for i in range(n_y_only)]
-            return _finish(lax.map(one_y, jax.tree.map(cut, (fields, outer))))
+            return for_all(one_y, (fields, outer))
 
         def one(args):
             a = [on_lattice(x, waves, field_plan, field_gamma) for x in args[0]]
@@ -1177,7 +1178,7 @@ def _convolution_program(
                      for j in range(len(g))],
                     [back(sum(w * times(g[j], a[c], True) for c, to, j, w in table if to == i))
                      for i in range(len(v))])
-        return _finish(lax.map(one, jax.tree.map(cut, (fields, inner, outer))))
+        return for_all(one, (fields, inner, outer))
 
     if not need_t:
         def local_y(fields, outer, waves, spheres, trs_tables):

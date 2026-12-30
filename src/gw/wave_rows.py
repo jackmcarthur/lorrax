@@ -157,14 +157,16 @@ def scan_ahead(fetch, use, total, starts):
     return use(total, chunk)
 
 
-def apply_face_to_wave_rows(mat, rows_padded, starts, width: int, p: int, *, already_mirrored: bool = False):
-    """Apply face matrix ``mat (p*m, p*n)`` across wave chunks of ``rows_padded`` (``n`` or pre-mirrored ``p*n``)."""
+def apply_face_to_wave_rows(mat, rows, starts, width: int, p: int, *, already_mirrored: bool = False):
+    """Apply face matrix ``mat (p*m, p*n)`` to ``rows`` (``n`` or pre-mirrored ``p*n``), a chunk of waves at a time."""
     from lxkit import ordered_psum_scatter
-    real_mat_cplx_rows = (not jnp.iscomplexobj(mat)) and jnp.iscomplexobj(rows_padded)
+    real_mat_cplx_rows = (not jnp.iscomplexobj(mat)) and jnp.iscomplexobj(rows)
+    n_g = int(rows.shape[-1])
 
     def fetch(start):
-        blk = lax.dynamic_slice_in_dim(rows_padded, start, width, axis=-1)
-        return blk if already_mirrored else mirrored(blk, p)
+        start = jnp.minimum(start, n_g - width)                     # the last one starts early: rows padded to whole chunks
+        blk = lax.dynamic_slice_in_dim(rows, start, width, axis=-1)     # would be a second copy, here and in the result
+        return (blk if already_mirrored else mirrored(blk, p)), start
 
     def times(c):
         if real_mat_cplx_rows:
@@ -172,19 +174,18 @@ def apply_face_to_wave_rows(mat, rows_padded, starts, width: int, p: int, *, alr
             return lax.complex(*jnp.split(both, 2, axis=1))
         return mat @ c
 
-    def write(out, prod, i):
+    def write(out, prod, start):
         return lax.dynamic_update_slice_in_dim(
-            out, ordered_psum_scatter(prod, "y", scatter_dimension=0, tiled=True), width * i, axis=1)
+            out, ordered_psum_scatter(prod, "y", scatter_dimension=0, tiled=True), start, axis=1)
 
     # Written in place: stacked chunks, turned afterwards, would hold the product twice.  While a chunk is multiplied, the
     # next one comes and the product before it leaves.
-    n_chunks = int(starts.shape[0])
-    out = jnp.zeros((int(mat.shape[0]) // p, n_chunks * width), dtype=jnp.result_type(mat, rows_padded))
-    if n_chunks == 1:
-        return write(out, times(fetch(starts[0])), 0)
+    out = jnp.zeros((int(mat.shape[0]) // p, n_g), dtype=jnp.result_type(mat, rows))
+    chunk, first = fetch(starts[0])
+    if int(starts.shape[0]) == 1:
+        return write(out, times(chunk), first)
 
-    def use(carry, c):
-        out, before, i = carry
-        return write(out, before, i), times(c), i + 1
-    out, last, i = scan_ahead(fetch, use, (out, times(fetch(starts[0])), 0), starts[1:])
-    return write(out, last, i)
+    def use(carry, fetched):
+        (out, before, at), (chunk, start) = carry, fetched
+        return write(out, before, at), times(chunk), start
+    return write(*scan_ahead(fetch, use, (out, times(chunk), first), starts[1:]))

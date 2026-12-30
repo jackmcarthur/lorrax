@@ -32,7 +32,7 @@ write_zeta           = true    # keeps tmp/zeta.h5, which a restart with the ban
 5. **Repeat the ground-state pass once with `p_tolerance = 2.0`.** The change is the error of the points. It costs minutes, because nothing before W is needed.
 6. **Compare total energies of different geometries only with the same number of points and of stored bands,** both given by hand. A tolerance picks another number of points for every geometry, and
    an edge counted from the valence band another number of bands. In a cell of 46 atoms with $E_c=-408.6$ eV, $E_c$ fell by 1 meV per point (1.25 eV between tolerances of 5 and 2 meV) and by 5 meV per
-   stored band, 0.17 eV from 874 to 907. `force_frequencies = 40` moved it by 0.014 eV at a gap of 2.4 eV, where the run takes 10 by itself, and by 0.001 eV at small gaps.
+   stored band, 0.17 eV from 874 to 907. Set `force_frequencies` by hand as well, because the run takes more of them at a smaller gap.
    What the points leave out follows [one law](../theory/rpa-forces.md#total) for all geometries, to about 0.1 eV here. The forces changed by 0.007 eV/Å and the exciton energies by 3 meV, so integrate the
    forces along a path as well.
 
@@ -203,7 +203,7 @@ Text files beside the deck, one line per atom in the order of the WFN, forces in
 | file | columns after atom number and Z |
 |---|---|
 | `rpa_forces.dat` | x, y, z of the sum to add to the DFT forces; of its part $E_x-E_{xc}$; of its part $E_c$ |
-| `gw_density_forces.dat` | x, y, z of the force of the carriers, or of the excitons. The header lists the parts of the energy and their sum, in eV: weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$, $\Sigma_c$ and the head of `head_correction = full`, and with a BSE file exchange and attraction instead of the head |
+| `gw_density_forces.dat` | x, y, z of the force of the carriers, or of the excitons. The header lists the parts of the energy and their sum, in eV: weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$, $\Sigma_c$ and the head of `head_correction = full`, and with a BSE file exchange and attraction instead of the head. `H - levels` is what $\langle H\rangle$ of the ground state, whose slope the force is, has more than the levels in the WFN: up to 0.3 eV for a state in an empty cage, because QE cuts the core charge at its density cutoff and the force pass does not |
 
 Neither file contains the DFT forces. Quantum ESPRESSO prints those in Ry/bohr, 1 Ry/bohr = 25.711 eV/Å.
 

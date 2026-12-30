@@ -24,9 +24,9 @@ N_POWERS = 4
 _HIGHEST_TRANSITION = 60.0
 #: Largest error of the frequency integral, and of the slope of chi0 in a transition energy at each frequency, relative to the
 #: value at that energy.  Forces see slopes, and those of a sum of exponentials are ten times less accurate than its values.
-_FREQUENCY_ERROR, _TIME_ERROR = 1.0e-4, 5.0e-3
+_FREQUENCY_ERROR, _TIME_ERROR = 1.0e-4, 1.0e-3
 #: The same next to the real axis, where the weights of the samples are several times larger.
-_DEEP_TIME_ERROR = 1.0e-3
+_DEEP_TIME_ERROR = 2.0e-4
 #: Weight of the slopes beside the values where the times of chi0 are chosen.
 _SLOPES = 0.3
 #: A carrier may lie inside the bands by this part of the gap before W next to the real axis is needed.

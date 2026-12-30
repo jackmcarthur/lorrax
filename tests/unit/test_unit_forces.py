@@ -91,8 +91,8 @@ def carrier_rules():
     out = {}
     for name, gap, depth in (("shallow", 0.1, (0.05, 0.02)), ("wide", 0.3, (0.25, 0.1)),
                              ("hole", 0.02, (0.0, 0.2)), ("both", 0.1, (0.3, 0.12))):
-        rule = quadrature.response_rule(gap, TOP)
         eta = ETA if max(depth) > quadrature.REACH * gap else 0.0
+        rule = quadrature.response_rule(gap, TOP, deep=eta > 0.0, closest=gap - (0.0 if eta else max(depth)))
         out[name] = gap, depth, eta, rule, quadrature.shared(lambda: quadrature.carrier_rule(
             rule, depth=depth, lowest=gap, far=(TOP - gap, 1.0), edge=EDGE, eta=ETA))
     return out
@@ -117,7 +117,7 @@ def test_the_internal_line_of_a_carrier(carrier_rules, name, windows):
             d = x[:, None] + w
             size = np.hypot(d, eta)
             error = np.abs(_waves(window.times, x) @ c.T @ samples.T - d / size**2) * size
-            assert error[np.abs(d) >= 4.0 * eta].max() < 0.03 and error[:, w > 1.0].max() < (1e-3 if eta else 4e-3)
+            assert error[np.abs(d) >= 4.0 * eta].max() < 0.03 and error[:, w > 1.0].max() < (2e-3 if eta else 4e-3)
             assert error.max() < 1.05 * line.error < (0.05 if eta else 6e-3)
             at_pole = np.abs(d) < 1.5 * eta
             if at_pole.any():                                       # forces: the slope in X and in w

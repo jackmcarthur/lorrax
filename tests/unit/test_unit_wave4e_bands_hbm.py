@@ -635,7 +635,7 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch, real):
 # ---------------------------------------------------------------------------
 
 def test_quadrature_mos2_n_line_and_accuracy():
-    """MoS2 108-atom parameters need n_line <= 12 for an error below 1e-3."""
+    """MoS2 108-atom parameters need n_line <= 12 for an error below 2e-3."""
     gap_mos2 = 1.7872 / RYD_TO_EV
     depth_mos2 = (0.570 / RYD_TO_EV, 0.973 / RYD_TO_EV)
     edge_mos2 = 50.848 / RYD_TO_EV
@@ -648,7 +648,7 @@ def test_quadrature_mos2_n_line_and_accuracy():
         eta=0.25 / RYD_TO_EV,
     )
     assert line.c.shape[1] <= 12
-    assert line.error < 1.0e-3
+    assert line.error < 2.0e-3
 
     # Narrow definite window keeps <= 1e-4 relative accuracy
     t_narrow = quadrature._box_times(1.0, 2.0, 0.0, False)

@@ -140,10 +140,11 @@ class Stack:
 
     On the devices where that leaves every stage its room, else on the host, and on disk where that is full too.
     LorraX judges the host by the memory that is available now, so it is told of what other stacks were promised
-    and have not written yet.
+    and have not written yet.  ``waits``: never on the devices, for what is read a few times in the whole pass: the largest
+    arrays come after it.
     """
 
-    def __init__(self, prep: "Preparation", n: int, *, readonly_ok: bool = False):
+    def __init__(self, prep: "Preparation", n: int, *, readonly_ok: bool = False, waits: bool = False):
         from common.q_sweep import allocate_q_spill_output
         self.prep, self.n, self.written = prep, int(n), set()
         self.real = bool(prep.real.all())
@@ -151,7 +152,7 @@ class Stack:
         size = float(np.prod(shape, dtype=float)) * np.dtype(kind).itemsize / prep.mesh.size
         self.store = allocate_q_spill_output(
             shape, kind, NamedSharding(prep.mesh, FACE), tag="forces", as_q_store=True,
-            live_host_bytes=sum(s.promised for s in prep.stacks), tier="device" if prep.roomy(size) else None)
+            live_host_bytes=sum(s.promised for s in prep.stacks), tier="device" if not waits and prep.roomy(size) else None)
         if readonly_ok and self.store.tier == "host" and hasattr(self.store, "readonly_ok"):
             self.store.readonly_ok = True
         self.host_bytes = size if self.store.tier == "host" else 0.0
@@ -457,7 +458,7 @@ class Preparation:
                     self._fields(V_q)
                     self.potentials.close()
                     #: Moments of the stored bands and (``closure``) of all: row ``4 set + kappa``.
-                    self.stored = Stack(self, 4 * self.n_sets, readonly_ok=True)
+                    self.stored = Stack(self, 4 * self.n_sets, readonly_ok=True, waits=True)
                     for rows in self.groups:
                         for row in range(self.stored.n):
                             self.stored.put(row, rows, stored.get_device(
@@ -668,7 +669,7 @@ class Preparation:
         self.frame = Stack(self, 1, readonly_ok=True)
         if getattr(self, "_keep_handoff", False) and not getattr(self, "_handoff_defer_frame", False):
             self._frame_h_inv = Stack(self, 1, readonly_ok=True)
-        self.closure = Stack(self, 4 * self.n_sets, readonly_ok=True)
+        self.closure = Stack(self, 4 * self.n_sets, readonly_ok=True, waits=True)
         for g_idx, rows in enumerate(groups):
             if g_idx == 0 and first_v is not None:
                 v, fixed = first_v, fixed_by_group[0]
