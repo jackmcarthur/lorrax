@@ -232,11 +232,20 @@ def whole_parent_execution(price, *, ledger, carry=0, site="tangential whole par
         return ledger.preview(resident_bytes_per_rank=resident + int(carry),
                               workspace_bytes_per_rank=workspace,
                               concurrent_with=ledger.live_stages)
-    row = aggregate('local')
-    local = ('local', dataclasses.replace(ledger.price(row), whole=int(whole)))
+
     face = ('face', lambda: ledger.price(aggregate('face')) + memory.Price(outside=memory.contexts()))
-    execution = memory.admit(site, (face, local) if mesh_first else (local, face),
-        int(row['available_device_bytes_per_rank']) + int(ledger.baseline_bytes_per_rank))
+    if mesh_first:
+        base_row = ledger.preview(resident_bytes_per_rank=0, workspace_bytes_per_rank=0,
+                                  concurrent_with=ledger.live_stages)
+        local = ('local', lambda: dataclasses.replace(ledger.price(aggregate('local')), whole=int(whole)))
+        room = int(base_row['available_device_bytes_per_rank']) + int(ledger.baseline_bytes_per_rank)
+        routes = (face, local)
+    else:
+        row = aggregate('local')
+        local = ('local', dataclasses.replace(ledger.price(row), whole=int(whole)))
+        room = int(row['available_device_bytes_per_rank']) + int(ledger.baseline_bytes_per_rank)
+        routes = (local, face)
+    execution = memory.admit(site, routes, room)
     if execution not in prices:
         aggregate(execution)
     return (execution, *prices[execution])

@@ -51,7 +51,7 @@ class _CudaLhsJit:
     without ``compiler_options`` or buffer donation.
     """
 
-    def __init__(self, fn, compiler_options: dict[str, bool], jit_kwargs: dict):
+    def __init__(self, fn, compiler_options: dict[str, bool | int], jit_kwargs: dict):
         self._fn = fn
         self.compiler_options = dict(compiler_options)
         top_kwargs = dict(jit_kwargs)
@@ -642,41 +642,51 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
             off = first(j)
             if a_spin > 0:
                 # Rank-4 psi_nmu A: (q, kl_x, a_spin, mu_y) on rank (x, y).
-                # Slice width bands, merge (mu_y, a_spin) centroid-major -> (q, mu_y*a_spin, width),
-                # then ppermute across diagonal so rank (x, y) holds (mu_x*a_spin, kl_y[off:off+width]).
+                # Slice width bands and form contraction-major (width, q, mu_y*a_spin) in one
+                # transpose (avoiding a double transpose before the axis-0 all-gather), then
+                # ppermute across diagonal so rank (x, y) holds (kl_y[off:off+width], q, mu_x*a_spin).
                 sl_a = lax.dynamic_slice_in_dim(a, off, width, axis=1)
-                left = (jnp.transpose(sl_a, (0, 3, 2, 1)).reshape(q, -1, width)
-                        if a_spin > 1 else jnp.swapaxes(sl_a[:, :, 0, :], 1, 2))
+                left = (jnp.transpose(sl_a, (1, 0, 3, 2)).reshape(width, q, -1)
+                        if a_spin > 1 else jnp.swapaxes(sl_a[:, :, 0, :], 0, 1))
                 if p > 1:
                     left = to_transpose_partner(left, p)
+                if kl % width:
+                    fresh = lax.broadcasted_iota(jnp.int32, left.shape, 0) >= j * width - off
+                    left = jnp.where(fresh, left, jnp.zeros((), left.dtype))
+                if weighted and not partner:
+                    start = lax.axis_index('y') * kl + off
+                    left = left * lax.dynamic_slice_in_dim(weights, start, width, axis=1).T[:, :, None]
+                left = with_layout_constraint(left, _lay3)
             else:
                 left = lax.dynamic_slice_in_dim(a, off, width, axis=2)
-            # K is padded to n_panel·w columns per block by inert zeros, with no padded copy of
-            # the tile: the last panel's window ends at kl, and its columns before j·w (panel
-            # j-1's) are zeroed in A, so they add exact zeros.  Every panel then has one
-            # shape, and the loop below is one scan whatever kl mod w is.
-            if kl % width:
-                fresh = lax.broadcasted_iota(jnp.int32, left.shape, 2) >= j * width - off
-                left = jnp.where(fresh, left, jnp.zeros((), left.dtype))
-            if weighted and not partner:
-                start = lax.axis_index('y') * kl + off
-                left = left * lax.dynamic_slice_in_dim(weights, start, width, axis=1)[:, None, :]
+                # K is padded to n_panel·w columns per block by inert zeros, with no padded copy of
+                # the tile: the last panel's window ends at kl, and its columns before j·w (panel
+                # j-1's) are zeroed in A, so they add exact zeros.  Every panel then has one
+                # shape, and the loop below is one scan whatever kl mod w is.
+                if kl % width:
+                    fresh = lax.broadcasted_iota(jnp.int32, left.shape, 2) >= j * width - off
+                    left = jnp.where(fresh, left, jnp.zeros((), left.dtype))
+                if weighted and not partner:
+                    start = lax.axis_index('y') * kl + off
+                    left = left * lax.dynamic_slice_in_dim(weights, start, width, axis=1)[:, None, :]
+                # Pin the width-wide panel slice row-major right before transposing for all_gather
+                # so XLA converts only the O(m*width) panel instead of hoisting a full-matrix
+                # {2,0,1} copy out of the scan.
+                left = with_layout_constraint(left, _lay3)
+                # Both panels travel and wait contraction-major, ``(K, q, .)``, as an all-gather writes
+                # them, and are turned where they are multiplied (``product``). Turned on arrival they
+                # hold their transfers before the GEMM that is meant to hide them.
+                left = with_layout_constraint(jnp.transpose(left, (2, 0, 1)), _lay3)
             right = lax.dynamic_slice_in_dim(b, off, width, axis=1)
             if b_spin > 0:
-                # Merge (ns, nu_loc) -> (nu_loc * ns) centroid-major on the small panel only.
-                right = (jnp.swapaxes(right, 2, 3).reshape(q, width, -1)
-                         if b_spin > 1 else right.reshape(q, width, -1))
-            # Pin the width-wide panel slices row-major right before all_gather
-            # so XLA converts only the O(m*width) panel instead of propagating
-            # all_gather's gather-axis-major layout backward through dynamic_slice
-            # and hoisting full-matrix {1,0,2}/{2,0,1} copies out of the scan.
-            left = with_layout_constraint(left, _lay3)
-            right = with_layout_constraint(right, _lay3)
-            # Both panels travel and wait contraction-major, ``(K, q, .)``, as an all-gather writes
-            # them, and are turned where they are multiplied (``product``). Turned on arrival they
-            # hold their transfers before the GEMM that is meant to hide them.
-            left = with_layout_constraint(jnp.transpose(left, (2, 0, 1)), _lay3)
-            right = with_layout_constraint(jnp.swapaxes(right, 0, 1), _lay3)
+                # Merge (ns, nu_loc) -> (nu_loc * ns) centroid-major and move contraction to axis 0
+                # in one small-panel transpose (keeping B pinned row-major at _lay4).
+                right = (jnp.transpose(right, (1, 0, 3, 2)).reshape(width, q, -1)
+                         if b_spin > 1 else jnp.swapaxes(right.reshape(q, width, -1), 0, 1))
+                right = with_layout_constraint(right, _lay3)
+            else:
+                right = with_layout_constraint(right, _lay3)
+                right = with_layout_constraint(jnp.swapaxes(right, 0, 1), _lay3)
             return tuple(with_layout_constraint(lax.all_gather(t, axis, axis=0, tiled=True), _lay3)
                          for t, axis in ((left, 'y'), (right, 'x')))
 

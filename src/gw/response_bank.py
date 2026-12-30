@@ -429,8 +429,13 @@ class _LocalOrFaceProgram(_RoutedProgramMixin):
         nb = max(int(a.shape[0]) for a in args if getattr(a, "ndim", 0) == 3)
         ws_local = _local_batch_dyson_ws(mesh, n, nb, x.dtype)
         room = _dyson_room(self.ledger, mesh, args)
-        dec = decide_route("matmul", nb=nb, n=n, dtype=x.dtype, mesh=mesh, room=room or 0, workspace_bytes=ws_local)
-        use_local, reason = bool(n % px == 0 and n % py == 0 and dec.local_batch), dec.reason
+        divisible = (n % px == 0 and n % py == 0)
+        dec = decide_route(
+            "matmul", nb=nb, n=n, dtype=x.dtype, mesh=mesh, room=room,
+            workspace_bytes=ws_local, whole_mesh_available=(px == py and divisible),
+        )
+        use_local = bool(divisible and dec.local_batch)
+        reason = "n not divisible by mesh" if (dec.local_batch and not divisible) else dec.reason
         Plan.record_routing_decision(
             stage=self.stage, op=self.name, shape=f"({nb}, {n}, {n}) {x.dtype}",
             workspace_bytes=ws_local, room_bytes=room,
@@ -1842,7 +1847,10 @@ class _MemberPair:
         if np.array_equal(rows_arr, self._q_rows):
             if conjugate:
                 return _conj_array(arr)
-            return jnp.copy(arr) if copy else arr
+            if copy:
+                from lxkit import device_copy
+                return device_copy(arr) if isinstance(arr, jax.Array) else np.array(arr, copy=True)
+            return arr
         sharding = getattr(arr, "sharding", None)
         if isinstance(sharding, NamedSharding):
             from common.collectives import device_put_process_local_cached
@@ -3615,7 +3623,10 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                         if can_consume:
                             box[0] = None
                             return arr
-                        return jnp.copy(arr) if donate_eff else arr
+                        if donate_eff:
+                            from lxkit import device_copy
+                            return device_copy(arr) if isinstance(arr, jax.Array) else np.array(arr, copy=True)
+                        return arr
                     sl = _q_span_slice(arr, a, b, mesh_xy)
                     if can_consume and b >= nb_span:
                         box[0] = None

@@ -279,10 +279,15 @@ def staged_fits(mesh, a_shape, b_shape, dtype, transa, transb, budget_bytes,
     m, k = _op_shape((int(a_shape[-2]), int(a_shape[-1])), ta)
     _, n = _op_shape((int(b_shape[-2]), int(b_shape[-1])), tb)
     px, py = _mesh_shape(mesh)
+    n_geom = max(1, int(round((m * k * n) ** (1.0 / 3.0))))
+    if m % px == 0 and k % px == 0 and k % py == 0 and n % py == 0:
+        import math
+        tile = math.lcm(px, py)
+        n_geom = max(tile, ((n_geom + tile // 2) // tile) * tile)
     return decide_route(
         "matmul",
         nb=nb,
-        n=int(round((m * k * n) ** (1.0 / 3.0))),
+        n=n_geom,
         dtype=dtype,
         mesh=mesh,
         room=budget_bytes,

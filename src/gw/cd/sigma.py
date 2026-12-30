@@ -2075,7 +2075,7 @@ def compute_sigma_c_cd_omega_grid(
         else:
             cd_layout, use_face_dyson = "local", False
     elif getattr(meta, "tangential_capacity", None) is not None:
-        cd_layout = rb.dense_layout(meta, config, mesh_xy, n)
+        cd_layout = rb.dense_layout(meta, config, mesh_xy, n, parents=max(1, int(nq_irr)))
         use_face_dyson = (cd_layout != "local")
         dyson_backend = "distributed" if use_face_dyson else "auto"
     else:

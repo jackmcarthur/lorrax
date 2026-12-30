@@ -201,8 +201,10 @@ def test_byte_driven_routing_local_batch_qp_fastpath_qc_tables_and_pruning(mesh2
             ed = pm.ROUTE_BACKEND_BATCHED
             assert pm.plan("eigh", mesh2x2, backend="auto", n=2048, budget_bytes=32 << 30, batched_route="auto").stack_route((8, 2048, 2048), np.complex128).route == pm.ROUTE_BATCH_RESHARD
             assert pm.plan("eigh", mesh2x2, backend="auto", n=6144, budget_bytes=32 << 30, batched_route="auto").stack_route((1, 6144, 6144), np.float64).route == pm.ROUTE_BATCH_RESHARD
-            assert pm.plan("eigh", mesh2x2, backend="auto", n=6144, budget_bytes=32 << 30, batched_route="auto").stack_route((1, 6144, 6144), np.complex128).route == ed
-            assert pm.plan("eigh", mesh2x2, backend="auto", n=12000, budget_bytes=10 << 30, batched_route="auto").stack_route((4, 12000, 12000), np.complex128).route == ed
+            assert pm.plan("eigh", mesh2x2, backend="auto", n=6144, budget_bytes=32 << 30, batched_route="auto").stack_route((1, 6144, 6144), np.complex128).route == (pm.ROUTE_BATCH_RESHARD if prov == "elpa" else ed)
+            assert pm.plan("eigh", mesh2x2, backend="auto", n=12288, budget_bytes=32 << 30, batched_route="auto").stack_route((1, 12288, 12288), np.complex128).route == ed
+            ed_stack = pm.ROUTE_SCAN if prov in ("cusolvermp", "elpa") else ed
+            assert pm.plan("eigh", mesh2x2, backend="auto", n=12000, budget_bytes=10 << 30, batched_route="auto").stack_route((4, 12000, 12000), np.complex128).route == ed_stack
 
     # 2. gflat_memory_model budget-invariant tiles above ceiling, decoupled Stage-0/1 & no orbit splitting
     m_gf = SimpleNamespace(nk_tot=64, nspinor=2, n_rmu=1104, n_rmu_padded=1104, fft_grid=(36, 36, 36))
