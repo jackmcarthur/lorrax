@@ -113,7 +113,9 @@ $1/N_k$ for one pair of Bloch states (`energies._carriers_in_trial`). For each o
 a term of second order in the difference to that set's own $t$. The occupied states alone are not enough. An electron in an empty cage lies
 where they have no weight, so their $t$ is arbitrary there. In a cell of 368 atoms the omitted bands raised such an electron by 0.43 eV
 with it. With its own $t$ they lower it by 0.28 eV, and that is what the GW run finds. The forces on the four Na atoms around it changed by up to
-0.18 eV/Å. Between two geometries on the way of such an electron their work is now 0.865 eV, where the BSE energies differ by 0.861 eV (0.820 eV before).
+0.18 eV/Å. The force is the slope of (RF 11) at fixed $t$, so it is off by a term of first order in what $t$ misses, the energy by one of second order.
+A path cannot tell the two choices apart: over six geometries on the way of such an electron the BSE energies fall by 3.51 eV, and the work of the
+forces is 3.57 eV with the new $t$ and 3.44 eV with the old one, with up to 5 % in single parts for either.
 
 Backwards, $dJ_c$ has two parts. In ${\rm Tr}[\bar K_s\,dK_s]$ the outer states are the occupied ones, as in the RPA
 energy. In ${\rm Tr}[S_s\,dL_s]$ they are the carriers, and $\Sigma_x$ joins them as one more term. When `rpa_forces` and

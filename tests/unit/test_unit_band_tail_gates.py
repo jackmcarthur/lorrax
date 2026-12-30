@@ -366,7 +366,7 @@ def test_w_band_tail_left_out_warning_is_aggregated_across_groups(tmp_path, monk
     class _FakeCrystal:
         released = False
         sets = [None]
-        atoms = None
+        atoms = atom_states = None
         grid = (2, 2, 2)
 
         def release(self):
@@ -1323,7 +1323,7 @@ def test_build_band_tail_prices_planned_v_store_host_bytes(tmp_path, monkeypatch
         edge_ry=2.0, first_ry=1.5, n_stored=10, sets=[None], window=None, n_internal=10,
     ))
     monkeypatch.setattr(band_tail, "build_crystal", lambda *_a, **kw: (
-        kw["receipt"].update(orbital_remainder_ry=0.1) or NS(sets=[None], atoms=None, grid=(2, 2, 2), release=lambda: None)
+        kw["receipt"].update(orbital_remainder_ry=0.1) or NS(sets=[None], atoms=None, atom_states=None, grid=(2, 2, 2), release=lambda: None)
     ))
     monkeypatch.setattr(band_tail, "_stored_moments", lambda *_a, **_k: NS(release=lambda: None))
     monkeypatch.setattr(band_tail, "Potentials", lambda *_a, **_k: NS(
