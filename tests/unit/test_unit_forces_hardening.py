@@ -1061,7 +1061,7 @@ def test_regime_gated_wide_gap_frequencies(monkeypatch):
     # 6. Workspace.of wires frequency_tolerance into response_rule cleanly
     monkeypatch.setattr(energies, "StoredBands", lambda prep: NS(spheres=None))
     monkeypatch.setattr(energies, "MeanField", lambda prep, stored: NS(setup=None))
-    monkeypatch.setattr(energies, "Closure", lambda prep, setup, spheres: None)
+    monkeypatch.setattr(energies, "Closure", lambda prep, setup, spheres, **_kw: None)
     monkeypatch.setattr(energies, "Joined", lambda a, b, n: (a, b, n))
     for g_ev, carriers, frac, want_n in (
         (1.7, None, 0.0, 12),

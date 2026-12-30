@@ -1004,3 +1004,123 @@ def test_band_tail_lever7_handoff_host_park_and_p2_7_finish_zeta_finally(cpu_mes
         if warm_fallback is not None:
             warm_fallback.release_all()
         fx.v_op.values.delete()
+
+
+# ---------------------------------------------------------------------------
+# 9. Wave 7 Critic fixes: StoredBands QStore fields (P0-1/P1-1), DeviceQStore fields_aside (P2-2),
+#    and uneven_in_time tail-multiplet boundary (P2-3)
+# ---------------------------------------------------------------------------
+
+def test_wave7_critic_stored_bands_qstore_fields_device_qstore_aside_and_tail_multiplet(cpu_mesh_2x2):
+    """P0-1/P1-1: StoredBands.__init__ & _potentials with HostQStore-backed prep.fields (n_q=2,
+    real=True and real=False) match resident jax.Array fields to < 1e-13; P2-2: DeviceQStore
+    round-trips through fields_aside(); P2-3: uneven_in_time catches n_w-1/n_w multiplet split."""
+    from common.q_store import DeviceQStore, allocate_q_store
+    from gw.forces.bands import StoredBands
+
+    mesh = cpu_mesh_2x2
+    rng = np.random.default_rng(799)
+    n_q, n_mu, n_b, n_occ = 2, 4, 8, 4
+    grid = (5, 5, 5)
+    # 7-point G-sphere closed under G -> -G (for real fields / opposite partner map).
+    g_1q = np.array(
+        [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]],
+        dtype=np.int32,
+    )
+    n_g = len(g_1q)
+    q_crys = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64)
+    # At q=[0.5, 0, 0], -G - 2q = -G - (1, 0, 0) requires shifting; keep G_q1 closed under G -> -G - (1, 0, 0).
+    g_q1 = np.array(
+        [[0, 0, 0], [-1, 0, 0], [0, 1, 0], [-1, -1, 0], [0, -1, 0], [-1, 1, 0], [0, 0, 0]],
+        dtype=np.int32,
+    )
+    g_q = np.stack([g_1q, g_q1], axis=0)
+    live_q = np.array([[True] * n_g, [True, True, True, True, True, True, False]], dtype=bool)
+    k_crys = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64)
+
+    c_orb = (rng.normal(size=(2, n_b, 1, n_g)) + 1j * rng.normal(size=(2, n_b, 1, n_g))).astype(np.complex128)
+    e_orb = np.linspace(-2.0, 2.0, n_b)[None, :].repeat(2, axis=0)
+    pts_idx = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=np.int32)
+    meta = NS(
+        nkx=2, nky=1, nkz=1, fft_grid=grid,
+        mu_basis=NS(lattice=grid, packed_indices=pts_idx, active_mask=np.ones(n_mu, dtype=np.float64)),
+    )
+    wfn = NS(
+        nspinor=1, trs_holds=True,
+        kvecs=lambda k="full_bz": k_crys,
+        gvecs=lambda k="full_bz": g_q,
+        ngk_valid=lambda k="full_bz": np.array([n_g, n_g - 1], dtype=np.int32),
+        load=lambda *, bands, k="full_bz", sharding=None, pad_to=None: c_orb[:, bands[0]:bands[1]],
+    )
+    frame_dev = _face(np.stack([np.eye(n_mu)] * n_q), mesh)
+    potentials = NS(q=q_crys, g=np.moveaxis(g_q, 1, 2), live=live_q)
+
+    # Real fields (float64) -> self.opposite is NOT None, so real=False exercises join(x, opp_q, mesh)!
+    f_real_np = rng.normal(size=(n_q, n_mu, n_g)).astype(np.float64)
+    f_real_dev = _rows(f_real_np, mesh)
+    f_real_store = allocate_q_store(
+        (n_q, n_mu, n_g), np.float64, f_real_dev.sharding, tier="host",
+    )
+    for iq in range(n_q):
+        f_real_store.put_device(iq, _rows(f_real_np[iq:iq + 1], mesh), delete=True)
+
+    def _make_prep(fields_obj):
+        p = object.__new__(Preparation)
+        p.mesh, p.wfn, p.meta = mesh, wfn, meta
+        p.energy, p.n_occ, p.n_mu, p.n_q = e_orb, n_occ, n_mu, n_q
+        p.g_s, p.q_weight = 2.0, np.full(n_q, 0.5)
+        p.levels = NS(n_stored=n_b)
+        p.even, p.device_budget = True, 1.0e9
+        p.fields = fields_obj
+        p.frame = NS(all_q=lambda row: frame_dev)
+        p.potentials = potentials
+        p.carriers = None
+        p.lap = lambda *_a, **_kw: None
+        return p
+
+    try:
+        sb_arr = StoredBands(_make_prep(f_real_dev))
+        sb_qst = StoredBands(_make_prep(f_real_store))
+        assert sb_qst.opposite is not None
+        assert sb_qst.acquire_mirrored_fields() is False
+        assert sb_qst.chunk == sb_arr.chunk and sb_qst.wide == sb_arr.wide
+
+        h1_real = _face(rng.normal(size=(n_q, n_mu, n_mu)), mesh)
+        h2_real = _face(rng.normal(size=(n_q, n_mu, n_mu)), mesh)
+        out_arr_r = sb_arr._potentials([h1_real, h2_real], real=True)
+        out_qst_r = sb_qst._potentials([h1_real, h2_real], real=True)
+        for a, b in zip(out_qst_r, out_arr_r, strict=True):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-13, atol=1e-13)
+
+        h1_c = _face(rng.normal(size=(n_q, n_mu, n_mu)) + 1j * rng.normal(size=(n_q, n_mu, n_mu)), mesh)
+        h2_c = _face(rng.normal(size=(n_q, n_mu, n_mu)) + 1j * rng.normal(size=(n_q, n_mu, n_mu)), mesh)
+        out_arr_c = sb_arr._potentials([h1_c, h2_c], real=False)
+        out_qst_c = sb_qst._potentials([h1_c, h2_c], real=False)
+        for a, b in zip(out_qst_c, out_arr_c, strict=True):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-13, atol=1e-13)
+    finally:
+        f_real_store.release()
+
+    # P2-2: DeviceQStore round-trip through Preparation.fields_aside() preserves DeviceQStore wrapper.
+    prep_dq = object.__new__(Preparation)
+    prep_dq.mesh, prep_dq.n_q, prep_dq.n_mu = mesh, 1, n_mu
+    prep_dq.stacks, prep_dq.receipt = set(), {}
+    prep_dq._fields_aside_host_bytes = 0.0
+    prep_dq.roomy = lambda size=0.0: False
+    dq_np = rng.normal(size=(1, n_mu, n_g)).astype(np.float64)
+    prep_dq.fields = DeviceQStore(_rows(dq_np, mesh), mesh_xy=mesh)
+    with prep_dq.fields_aside():
+        assert prep_dq.fields is None
+        assert prep_dq._live_host_bytes() == pytest.approx(float(dq_np.nbytes) / float(mesh.size))
+    assert isinstance(prep_dq.fields, DeviceQStore)
+    np.testing.assert_allclose(np.asarray(prep_dq.fields.get_device(0, 1)), dq_np, atol=1e-15)
+    assert prep_dq._live_host_bytes() == 0.0
+    prep_dq.release()
+
+    # P2-3: uneven_in_time catches a multiplet split at the truncation boundary n_w - 1 / n_w!
+    wfn_trim = NS(nspinor=1, kvecs=lambda k="full_bz": np.array([[0.0, 0.0, 0.0]]))
+    e_full = np.array([[-1.0, 0.5, 0.5]])  # bands 1 & 2 are degenerate!
+    w_split_tail = np.array([[0.0, 1.0]])  # n_w=2 -> active band 1 has omitted degenerate partner band 2!
+    w_clean_tail = np.array([[1.0, 0.0]])  # band 1 is 0 -> matches implicit 0 on band 2!
+    assert prep_mod.uneven_in_time(wfn_trim, w_split_tail, energy=e_full) == pytest.approx(1.0)
+    assert prep_mod.uneven_in_time(wfn_trim, w_clean_tail, energy=e_full) < 1e-12

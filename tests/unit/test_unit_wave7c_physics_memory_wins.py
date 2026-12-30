@@ -21,7 +21,6 @@ from gw import band_tail_algebra as algebra  # noqa: E402
 from gw.degen_average import TOL_DEGENERACY_RY  # noqa: E402
 from gw.forces import bands, energies, matrices, planewaves as pw, quadrature  # noqa: E402
 from gw.forces.kernel import Kernel  # noqa: E402
-from gw.forces.preparation import Stack  # noqa: E402
 from solvers import moment_tail as mt  # noqa: E402
 from tests.conftest import host_ffi_available as _host_ffi_available  # noqa: E402
 
@@ -919,7 +918,7 @@ def test_safe_lever3b_packed_functional_pull_pull_dual_parity_and_zero_comm_vcat
     for g, r in zip(pd2, p2_unp, strict=True):
         np.testing.assert_allclose(np.asarray(g), np.asarray(r), atol=1e-13, rtol=1e-13)
 
-    # 3. Budget gating in _can_pack_mm: False when room < 6 GiB, True when room >= max(6*M_eff, 6 GiB).
+    # 3. Budget gating in _can_pack_mm: 6*M_eff for single pull, 14*M_eff for pull_dual (Wave 7 Critic P1-2).
     gib = float(1 << 30)
     monkeypatch.setattr(lx_mem, "room_or_none", lambda **kw: 4 * gib)
     assert mt._can_pack_mm(fops, w1, need_vcat=True, need_hcat=True) is False
@@ -927,3 +926,29 @@ def test_safe_lever3b_packed_functional_pull_pull_dual_parity_and_zero_comm_vcat
     assert mt._can_pack_mm(fops, w1, need_vcat=True, need_hcat=True) is True
     monkeypatch.setattr(lx_mem, "room_or_none", lambda **kw: None)
     assert mt._can_pack_mm(fops, w1, need_vcat=True, need_hcat=True) is False
+
+    # Distinguish 6*M_eff (single) vs 14*M_eff (dual) directly via m_eff scaling:
+    m_eff = float(w1.nbytes) / float(mesh.size)
+    with monkeypatch.context() as mp:
+        mp.setattr(mt, "_PACK_MM_MIN_ROOM_BYTES", 0)
+        mp.setattr(lx_mem, "room_or_none", lambda **kw: int(10.0 * m_eff))
+        assert mt._can_pack_mm(fops, w1, need_vcat=True, need_hcat=True) is True
+        assert mt._can_pack_mm(
+            fops, w1, need_vcat=True, need_hcat=True, min_matrices=mt._PACK_MM_DUAL_MIN_MATRICES
+        ) is False
+        mm_count[0] = 0
+        pd1_fb, pd2_fb = mt.pull_dual(cnt_ops, w1, w2, t_pair, nu2, t_dag=t_dag, pack_mm=None)
+        assert mm_count[0] == 10, f"expected unpacked fallback (10 mm) at 10*M_eff, got {mm_count[0]}"
+        for g, r in zip(pd1_fb, p_unp, strict=True):
+            np.testing.assert_allclose(np.asarray(g), np.asarray(r), atol=1e-13, rtol=1e-13)
+        for g, r in zip(pd2_fb, p2_unp, strict=True):
+            np.testing.assert_allclose(np.asarray(g), np.asarray(r), atol=1e-13, rtol=1e-13)
+
+        mp.setattr(lx_mem, "room_or_none", lambda **kw: int(15.0 * m_eff))
+        mm_count[0] = 0
+        pd1_pk, pd2_pk = mt.pull_dual(cnt_ops, w1, w2, t_pair, nu2, t_dag=t_dag, pack_mm=None)
+        assert mm_count[0] == 3, f"expected packed pull_dual (3 mm) at 15*M_eff, got {mm_count[0]}"
+        for g, r in zip(pd1_pk, p_unp, strict=True):
+            np.testing.assert_allclose(np.asarray(g), np.asarray(r), atol=1e-13, rtol=1e-13)
+        for g, r in zip(pd2_pk, p2_unp, strict=True):
+            np.testing.assert_allclose(np.asarray(g), np.asarray(r), atol=1e-13, rtol=1e-13)

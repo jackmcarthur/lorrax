@@ -34,8 +34,8 @@ from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from solvers.moment_tail import (
-    DenseOps, _can_pack_mm, _free_device, _free_if_distinct, cho_solve_fwd, dynamic_value_and_vectors,
-    functional, pull, pull_dual, pull_low_rank, ritz_vectors)
+    DenseOps, _PACK_MM_DUAL_MIN_MATRICES, _can_pack_mm, _free_device, _free_if_distinct, cho_solve_fwd,
+    dynamic_value_and_vectors, functional, pull, pull_dual, pull_low_rank, ritz_vectors)
 
 from ..band_tail_algebra import _REGULAR, omitted_moments
 from .head import cell_slope
@@ -342,7 +342,10 @@ def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g
         out["k_bar_car"] = k_bar_car
         out["s"] = s
         w_car = ops.lin((factor, k_bar_car))
-        if _can_pack_mm(ops, w_car, pack_mm=pack_mm, need_vcat=True, need_hcat=True):
+        if _can_pack_mm(
+            ops, w_car, pack_mm=pack_mm, need_vcat=True, need_hcat=True,
+            min_matrices=_PACK_MM_DUAL_MIN_MATRICES,
+        ):
             w_own = ops.lin((-2.0 * weight / edge, s))
             p_car, p_own = pull_dual(
                 ops, w_car, w_own, t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=True)
@@ -374,6 +377,8 @@ def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g
     else:
         k_bar = k_bar_car if has_rest else k_bar_rpa
         out.update(value=car_value if has_rest else rpa_value, k_bar=k_bar)
+        if not has_mine:
+            _free_device(s)
         if "pull" not in out:
             w_kb = ops.lin((factor, k_bar))
             out["pull"] = pull(ops, w_kb, t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=pack_mm)

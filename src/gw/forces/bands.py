@@ -479,7 +479,7 @@ class StoredBands:
             if _fields_is_store
             else bool(jnp.iscomplexobj(prep.fields))
         )
-        _fields_ng = int(prep.fields.global_shape[2]) if _fields_is_store else int(prep.fields.shape[2])
+        _fields_ng = int(prep.fields.shape[2])
         self.opposite = None if _fields_complex else tuple(
             everywhere(x, self.mesh) for x in (spheres.partner, partners(q, g, live, self.convolution.grid)))
         # Points at a time for one term, which holds five functions per point: a tenth of the memory for these.  A
@@ -802,21 +802,50 @@ class StoredBands:
         mesh, fields = self.mesh, self.prep.fields                      # not kept: they may have been on the host
         if hasattr(fields, "get_device"):
             from common.host_spill import safe_delete
+            from common.q_store import concat_q_arrays, slice_q_span
             per_half = [[] for _ in halves]
-            for iq in range(int(self.prep.n_q)):
-                f_q = self.prep.fields_for(range(iq, iq + 1))
-                try:
-                    h_q = [h[iq:iq + 1] for h in halves]
-                    if real or self.opposite is None:
-                        out_q = combine_all(h_q, f_q, mesh, conj=not real)
-                    else:
-                        out_q = [join(x, self.opposite[1][iq:iq + 1], mesh) for x in combine_all(
-                            [parts(jnp.conj(h), 1, mesh) for h in h_q], f_q, mesh)]
-                    for idx, oq in enumerate(out_q):
-                        per_half[idx].append(oq)
-                finally:
-                    safe_delete(f_q)
-            return [chunks[0] if len(chunks) == 1 else jnp.concatenate(chunks, axis=0) for chunks in per_half]
+            try:
+                for iq in range(int(self.prep.n_q)):
+                    f_q = self.prep.fields_for(range(iq, iq + 1))
+                    h_q = hc_q = p_q = raw_q = opp_q = None
+                    try:
+                        h_q = [slice_q_span(h, iq, 1, mesh) for h in halves]
+                        if real or self.opposite is None:
+                            out_q = combine_all(h_q, f_q, mesh, conj=not real)
+                        else:
+                            opp_q = slice_q_span(self.opposite[1], iq, 1, mesh)
+                            hc_q = [jnp.conj(h) for h in h_q]
+                            p_q = [parts(hc, 1, mesh) for hc in hc_q]
+                            raw_q = combine_all(p_q, f_q, mesh)
+                            out_q = []
+                            try:
+                                for x in raw_q:
+                                    out_q.append(join(x, opp_q, mesh))
+                            except BaseException:
+                                safe_delete(*out_q)
+                                raise
+                        for idx, oq in enumerate(out_q):
+                            per_half[idx].append(oq)
+                    finally:
+                        safe_delete(f_q)
+                        if opp_q is not None:
+                            safe_delete(opp_q)
+                        if raw_q is not None:
+                            safe_delete(*raw_q)
+                        if p_q is not None:
+                            safe_delete(*p_q)
+                        if hc_q is not None:
+                            safe_delete(*hc_q)
+                        if h_q is not None:
+                            safe_delete(*h_q)
+                return [
+                    concat_q_arrays(chunks, mesh, release_parts=True)
+                    for chunks in per_half
+                ]
+            except BaseException:
+                for chunks in per_half:
+                    safe_delete(*chunks)
+                raise
         m_fields = getattr(self, "_mirrored_fields", None)
         if m_fields is not None and (
             getattr(self, "_mirrored_fields_src", None) is not fields or m_fields.is_deleted()

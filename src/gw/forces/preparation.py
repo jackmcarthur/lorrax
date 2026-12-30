@@ -70,6 +70,21 @@ def uneven_in_time(wfn, weights, energy=None) -> float:
         if e_np.ndim == 2 and e_np.shape[0] == w.shape[0] and e_np.shape[1] >= n_w:
             w_avg = average_within_degenerate_sets(w, e_np[:, :n_w], TOL_DEGENERACY_RY)
             diff = max(diff, float(np.abs(w - w_avg).max() / scale))
+            if e_np.shape[1] > n_w and n_w > 0:
+                # Detect a multiplet split at the truncation boundary: any active band in :n_w
+                # degenerate with an omitted band >= n_w (implicit weight 0) breaks constancy.
+                tail_e = e_np[:, n_w:]
+                for ik in range(w.shape[0]):
+                    nz = np.flatnonzero(np.abs(w[ik]) > 1.0e-12 * scale)
+                    if nz.size == 0:
+                        continue
+                    t_min = float(np.min(tail_e[ik]))
+                    cand = nz[e_np[ik, nz] >= t_min - TOL_DEGENERACY_RY]
+                    if cand.size == 0:
+                        continue
+                    hit = np.any(np.abs(e_np[ik, cand, None] - tail_e[ik, None, :]) <= TOL_DEGENERACY_RY, axis=1)
+                    if np.any(hit):
+                        diff = max(diff, float(np.max(np.abs(w[ik, cand[hit]])) / scale))
     elif int(getattr(wfn, "nspinor", 1)) == 2:
         # Without energies on nspinor=2, Kramers doublets at TRIM k = -k cannot be checked; fail closed
         # unless weights are constant across bands at every TRIM k-point.
@@ -821,16 +836,18 @@ class Preparation:
     def fields_aside(self):
         """The fields, the largest array on the devices, wait on the host if the matrices need the room."""
         from common.host_spill import restore_from_host, spill_to_host
-        from common.q_store import is_q_store
+        from common.q_store import DeviceQStore, is_q_store
         if self.fields is None or (is_q_store(self.fields) and not self.fields.is_resident) or self.roomy():
             yield
             return
         x, self.fields = self.fields, None
+        was_dev_store = is_q_store(x)
+        mesh_restore = getattr(x, "mesh_xy", None) or getattr(self, "mesh", None)
         p_sz = max(1, int(self.mesh.size)) if getattr(self, "mesh", None) is not None else 1
         parked_bytes = (
-            float(x.nbytes_total()) / float(p_sz) if is_q_store(x) else float(x.nbytes) / float(p_sz)
+            float(x.nbytes_total()) / float(p_sz) if was_dev_store else float(x.nbytes) / float(p_sz)
         )
-        held = spill_to_host(x.raw if is_q_store(x) else x, delete=True)
+        held = spill_to_host(x.raw if was_dev_store else x, delete=True)
         del x
         self._fields_aside_host_bytes = float(getattr(self, "_fields_aside_host_bytes", 0.0)) + parked_bytes
         self.receipt["host_gb_per_rank"] = round(max(
@@ -843,7 +860,8 @@ class Preparation:
             self._fields_aside_host_bytes = max(
                 0.0, float(getattr(self, "_fields_aside_host_bytes", 0.0)) - parked_bytes,
             )
-            self.fields = restore_from_host(held, consume=True)
+            restored = restore_from_host(held, consume=True)
+            self.fields = DeviceQStore(restored, mesh_xy=mesh_restore) if was_dev_store else restored
 
     def run(self, stage, operands, *tables, **static):
         return algebra.run_stage(stage, self.mesh, operands, *tables, **static,

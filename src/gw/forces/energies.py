@@ -145,7 +145,6 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
     head cotangents strictly to RPA.
     """
     from common.host_spill import safe_delete
-    from lxkit import memory
     prep, chi_rule = work.prep, work.rule
     n_nu, points = len(chi_rule.nu), () if rule is None else rule.points
     n_z, carriers = len(points), line is not None
@@ -227,22 +226,10 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         kept_all[rows.start:rows.stop] = kept
         mine = prep.run(matrices.carrier_stage, [*moments(1), *h_args, *t0], edge=edge, **h_kw) if carriers else ()
         if carriers and not np.all(kept > 0.0):
-            mine = [ops_face.lin((kept, a)) for a in mine]
+            mine_ids = [id(a) for a in mine]
+            mine = [ops_face.lin((kept, a), donate_first=(mine_ids.count(id(a)) == 1)) for a in mine]
         freq_cell = cell_rpa if both else cell
         has_freq_cell = freq_cell is not None and freq_cell.logarithm and freq_cell.row in rows
-        if not is_whole:
-            m_eff = (
-                float(prep.matrix(rows))
-                if hasattr(prep, "matrix")
-                else float(h.nbytes) / max(1, int(prep.mesh.size))
-            )
-            room_grp = memory.room_or_none(bucketed=True)
-            pack_mm_grp = (
-                room_grp is not None
-                and float(room_grp) >= max(6.0 * m_eff, float(6 << 30))
-            )
-        else:
-            pack_mm_grp = None
         stream_both = bool(both and not is_whole)
         skip_k_bar_rpa = bool(stream_both and not has_freq_cell)
 
@@ -266,8 +253,6 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
                 extra, tables, options = wings(freq_cell, i, rows, has_freq_cell)
                 stage = matrices.frequency_stage_both if both else matrices.frequency_stage
                 stage_kw = {}
-                if not is_whole:
-                    stage_kw["pack_mm"] = pack_mm_grp
                 if stream_both:
                     stage_kw["pull_sink"] = _pull_sink
                     stage_kw["value_sink"] = _value_sink
@@ -330,11 +315,10 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         extra, tables, options = wings(cell, 0, rows, cell is not None and not cell.logarithm)
         if pairs is not None or extra:
             static = np.pad(chi_rule.static, (0, c.shape[1] - len(chi_rule.static)))[None]
-            static_kw = {} if is_whole else {"pack_mm": pack_mm_grp}
             out = prep.run(matrices.frequency_stage, [
                 *chi.mixed(static, rows), *h_args, *trial, *occupied, *([] if pairs is None else [pairs.get(0, rows)]),
                 *extra], *tables, nu=0.0, weight=0.0, g_s=prep.g_s, symmetrize_pull=False,
-                hermitian_moments=True, **units, **options, **h_kw, **static_kw)
+                hermitian_moments=True, **units, **options, **h_kw)
             if pairs is not None:
                 energy[1] += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
             energy[2] += cell.take(0, rows, out) if extra else 0.0

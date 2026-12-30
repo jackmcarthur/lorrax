@@ -868,7 +868,9 @@ def forces_plan(
         else (4.0 * fields_1q)
     )
     atoms_whole = 8.0 * n_r * float(BAND_TAIL_BASES)
-    n_ch_closure = 65.0 if spatial_sym else float(BAND_TAIL_TABLES)
+    # Compressed G-space theta uses 42 channels when alias-free (2*max|G_zeta| < fft) and 65
+    # otherwise; Deck does not store G_zeta box extents separately, so budget the 65-ch upper bound.
+    n_ch_closure = 65.0
     closure_table_dense = 8.0 * n_ch_closure * n_r
     closure_table_stream = 8.0 * n_ch_closure * n_2zeta / float(p_ranks) + 8.0 * 8.0 * n_r
     if for_min_p:

@@ -677,14 +677,18 @@ def dynamic_value_and_vectors(ops: DenseOps, moments, static, nu: float, *, need
         assume_hermitian=assume_hermitian)
 
 
-#: Minimum free room floor (6 GiB) and per-matrix multiplier (6 * M_eff) for packed ``panel_matmul``.
+#: Minimum free room floor (6 GiB) and per-matrix multipliers for packed ``panel_matmul``:
+#: 6 * M_eff for single-output ``functional``/``pull``, 14 * M_eff for 2x2-packed ``pull_dual``
+#: (``[a; b] @ [w1 | w2]`` holds ~12 * M_eff live across inputs, 4x output, and splits).
 _PACK_MM_MIN_ROOM_BYTES = 6 << 30
 _PACK_MM_MIN_MATRICES = 6.0
+_PACK_MM_DUAL_MIN_MATRICES = 14.0
 
 
 def _can_pack_mm(
     ops: DenseOps, sample, *, pack_mm: bool | None = None,
     need_vcat: bool = True, need_hcat: bool = False,
+    min_matrices: float = _PACK_MM_MIN_MATRICES,
 ) -> bool:
     """Budget-gated permission for rank-local packed ``panel_matmul`` (zero cross-rank resharding)."""
     if need_vcat and (ops.vcat is None or ops.vsplit is None):
@@ -705,7 +709,7 @@ def _can_pack_mm(
     sh = getattr(sample, "sharding", None)
     ranks = int(sh.mesh.size) if isinstance(sh, NamedSharding) else 1
     m_eff = float(sample.nbytes) / max(1, ranks)
-    return float(room) >= max(_PACK_MM_MIN_MATRICES * m_eff, float(_PACK_MM_MIN_ROOM_BYTES))
+    return float(room) >= max(float(min_matrices) * m_eff, float(_PACK_MM_MIN_ROOM_BYTES))
 
 
 def functional(ops: DenseOps, m, t, nu2=0.0, static=None, *, t_dag=None, pack_mm: bool | None = None):
@@ -1014,13 +1018,16 @@ def pull_dual(ops: DenseOps, w1, w2, t, nu2=0.0, *, t_dag=None, symmetrize: bool
 
     Packs ``[a; b] @ [w1 | w2]``, ``[w1_a; w2_a] @ [a_dag | b_dag]``, and ``[w1_b; w2_b] @ b_dag``
     via rank-local ``vcat``/``hcat`` (3 ``panel_matmul`` calls instead of 10, cutting NCCL comm 45%)
-    only when ``room >= max(6 * M_eff, 6 GiB)``; otherwise falls back cleanly to two sequential
+    only when ``room >= max(14 * M_eff, 6 GiB)``; otherwise falls back cleanly to two sequential
     unpacked :func:`pull` calls.
     """
     a, b = t
     a_dag, b_dag = (None, None) if t_dag is None else t_dag
     if (
-        _can_pack_mm(ops, w1, pack_mm=pack_mm, need_vcat=True, need_hcat=True)
+        _can_pack_mm(
+            ops, w1, pack_mm=pack_mm, need_vcat=True, need_hcat=True,
+            min_matrices=_PACK_MM_DUAL_MIN_MATRICES,
+        )
         and a.shape == b.shape == w1.shape == w2.shape
         and a.dtype == b.dtype == w1.dtype == w2.dtype
     ):
