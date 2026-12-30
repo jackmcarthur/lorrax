@@ -428,6 +428,12 @@ def test_orbitals_of_a_small_sphere_count_as_eigenstates(ns):
     assert abs(float(spill[0]) - want) < 1e-3 * want
 
 
+def test_both_routes_to_the_atomic_kernels_reach_equally_far():
+    """A crystal must not be refused at the tolerance of the band tail because its k points form a wedge."""
+    assert (btm._SIZES[-1][0], btm._SIZES[-1][2]) == (btm._SUMS, btm._COLUMNS[-1])
+    assert all(a[0] < b[0] and a[1] <= b[1] and a[2] <= b[2] for a, b in zip(btm._SIZES, btm._SIZES[1:]))
+
+
 def test_overlapping_spheres_add_up_on_the_grid():
     """The gather table that replaces a scatter-add, spheres of different length included."""
     rng = np.random.default_rng(0)

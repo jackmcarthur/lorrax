@@ -332,7 +332,7 @@ $10^{-4}$ (`GATE w_band_tail_orbitals`). With these functions the part of an ato
 (`closure_orbital_pull`).
 
 A moment is off by about the orbital weight that the basis drops, its derivative by the square root of that weight.
-So the forces let the basis drop $10^{-5}$ (`preparation._KERNEL_TOL`), where the band tail of $W$ allows $10^{-3}$.
+So the basis may drop only $10^{-5}$, in the forces as in the band tail of $W$ (`band_tail_crystal._KERNEL_TOL`).
 The value that JAX differentiates and the one the energy is made of come from two programs. They agree to about
 $10^{-7}$, and the run refuses above 1 % (`GATE forces_closure`).
 

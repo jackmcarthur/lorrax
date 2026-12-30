@@ -48,10 +48,10 @@ _HAMILTONIAN_TOL = 0.01
 #: Mean ``|<H - eps>|`` per occupied state (Ry) from which on the user is told that the orbitals do not
 #: belong to the density behind their energies: GW takes its Hartree potential from the orbitals.
 _START_TOL_RY = 2.0e-3
-#: Relative weight the per-atom bases of the nonlocal kernels may drop.
-_KERNEL_TOL = 1.0e-3
-#: Weight of the orbitals on a sphere that the functions behind them may leave out.
-_ORBITAL_TOL = 1.0e-5
+#: What the atoms' own functions may drop: relative size in the nonlocal kernels, weight in the orbitals behind them.
+#: With 1e-3 the levels of GaAs are off by 0.7 meV (rms), 3 meV at most, and two choices of these functions
+#: agree above the semicore states only from 1e-5 on.
+_KERNEL_TOL = 1.0e-5
 #: External states within this distance of the gap shape the trial functions.
 TRIAL_WINDOW_EV = 10.0
 #: The projectors are switched off smoothly between this fraction of the density cutoff
@@ -1175,14 +1175,6 @@ def shard_atoms_and_sphere_kernels(
     return atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps
 
 
-def orbital_tolerance(kernel_tol: float, k_star: BandTailKStar | None) -> float:
-    """Weight that the local functions may leave out of the orbitals, where none is given.
-
-    Atoms done by orbits have functions of their own, as many as ``kernel_tol`` asks for.
-    """
-    return float(kernel_tol) if by_orbits(k_star) else min(float(kernel_tol), _ORBITAL_TOL)
-
-
 def by_orbits(k_star: BandTailKStar | None) -> bool:
     """Whether the kernels of symmetric atoms come from one of them."""
     return k_star is not None and k_star.orbits is not None
@@ -1343,7 +1335,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         if table_sym is not table:
             safe_delete(table)
         table = table_sym
-    orbital_tol = orbital_tolerance(kernel_tol, k_star) if orbital_tol is None else float(orbital_tol)
+    orbital_tol = float(kernel_tol if orbital_tol is None else orbital_tol)
     if share is None:
         blocks.release_device_cache()
     elif not by_orbits(k_star):

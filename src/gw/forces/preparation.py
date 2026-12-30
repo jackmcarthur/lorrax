@@ -24,7 +24,7 @@ from common.log import get_logger
 from common.units import RYD_TO_EV
 
 from .. import band_tail as bt, band_tail_algebra as algebra, band_tail_moments as btm
-from ..band_tail_crystal import build_crystal, everywhere, read_levels
+from ..band_tail_crystal import _KERNEL_TOL, build_crystal, everywhere, read_levels
 from ..stage_inventory import FORCES_FREE, FORCES_RESERVE
 from ..wave_rows import compiled as _compiled, real_rows_sharded_program
 from .planewaves import FACE, REP, ROWS, complex_rows
@@ -37,8 +37,6 @@ _LONG = 20.0
 _BLOCK, _WORK = 0.2, 30
 #: Tighter block share and workspace reserve during dual RPA + carrier screening (``both=True``).
 _BLOCK_BOTH, _WORK_BOTH = 0.12, 45
-#: What the atomic bases may drop of the kernels.
-_KERNEL_TOL = 1.0e-5
 
 
 @lru_cache(maxsize=2)

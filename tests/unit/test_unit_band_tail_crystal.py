@@ -1197,7 +1197,7 @@ def test_build_crystal_ibz_k_star_vs_full_bz_parity_on_sodium(sodium, cpu_mesh_1
                     op_i = bi[0] @ ki[0, kap] @ bi[0].T
                     rel_frob = float(np.linalg.norm(op_i - op_f) / max(1.0e-30, float(np.linalg.norm(op_f))))
                     assert rel_frob < 1e-2, f"set {s_idx} kap {kap} rel_frob={rel_frob:.3e}"
-        # Residual and nonlocal energy parity (within _KERNEL_TOL = 1e-3)
+        # Residual and nonlocal energy parity
         assert abs(r_ibz["hamiltonian_residual_ry"]) < 1e-3
         assert r_ibz["hamiltonian_residual_rms_ry"] == pytest.approx(r_full["hamiltonian_residual_rms_ry"], rel=1e-3)
         assert r_ibz["nonlocal_energy_ry"] == pytest.approx(r_full["nonlocal_energy_ry"], rel=1e-3)

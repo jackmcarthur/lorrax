@@ -1475,7 +1475,7 @@ def _build_set1_crystal_from_handoff(
         nk_norm = k_star.nk_full if k_star is not None else n_k
         alias_free = is_alias_free_wfn_grid(
             blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
-        weights_use, orbital_tol = blocks.per_slot(np.stack([window_use])) / nk_norm, btc.orbital_tolerance(kernel_tol, k_star)
+        weights_use, orbital_tol = blocks.per_slot(np.stack([window_use])) / nk_norm, float(kernel_tol)
         table, _, u = blocks.tables(
             [window_use], ham_use, n_at_padded=n_padded, return_diag=False,
             nk_norm=nk_norm, g_grid=g_grid_use, g_tables=g_tables_use, alias_free=alias_free,
@@ -1625,6 +1625,8 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 with timing.section("band_tail.orbitals", announce=True, label="band tail: orbital tables"):
                     crystal = build_crystal(
                         wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=receipt, sym=sym)
+                    if crystal.atom_states is not None:         # only the forces need the local functions themselves
+                        crystal.atom_states = dataclasses.replace(crystal.atom_states, local=None)
                     lap("orbital tables")
             else:
                 receipt.update(prebuilt.receipt)
