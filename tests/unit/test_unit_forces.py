@@ -1305,7 +1305,7 @@ def test_real_functions_take_the_short_way(cpu_mesh_2x2):
         stored.opposite = (places, places) if real else None
         inner, y = stored.act([_face(half if real else half + 0.0j, mesh)], bands.Outer(orbitals, mesh), [f], [h],
                               ((0, 0, 0, 1.0),))
-        return [*inner[0], y[0]]
+        return [*next(inner), y[0]]
     for x, y in zip(act(True), act(False)):
         assert np.abs(y).max() > 0.1
         np.testing.assert_allclose(x, y, atol=1e-11 * np.abs(y).max())

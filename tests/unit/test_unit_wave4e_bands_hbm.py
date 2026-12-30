@@ -519,7 +519,7 @@ def test_need_t_false_and_captured_bare_exchange_parity(cpu_mesh_2x2, real_gamma
 
     t_full, y_full = sb.act([half], outer, [term_ex.f], [term_ex.g], ((0, 0, 0, 1.0),), need_t=True)
     t_skip, y_skip = sb.act([half], outer, [term_ex.f], [term_ex.g], ((0, 0, 0, 1.0),), need_t=False)
-    assert len(t_full) == 1 and t_skip == []
+    assert (len(list(t_full)), len(list(t_skip))) == (1, 0)
     np.testing.assert_allclose(np.asarray(y_skip[0]), np.asarray(y_full[0]), atol=1e-14, rtol=1e-14)
 
     # Verify Backward.add capture_y gives bit-identical Sigma_x to standalone act!
