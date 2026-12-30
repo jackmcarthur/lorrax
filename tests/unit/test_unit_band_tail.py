@@ -2117,3 +2117,19 @@ def test_first_stage_prebuilt_reads_qstore_fields_without_slice_q_span(cpu_mesh_
     for st in (h_sub_store, h_inv_store, c_store, s_store, f_store, v_store):
         st.release()
     tail.release_all()
+
+
+def test_the_local_functions_leave_and_the_rest_of_the_states_stays():
+    """Nobody holds them afterwards; a crystal without states (tests, a prebuilt one) passes."""
+    import gc
+    import weakref
+    from types import SimpleNamespace
+    from gw import band_tail
+    from gw import band_tail_moments as btm
+    crystal = SimpleNamespace(atom_states=btm.AtomStates((0,), "g", "fold", "c", np.zeros(1), 1, local=np.ones((1, 2, 3))))
+    local = weakref.ref(crystal.atom_states.local)
+    band_tail._drop_local_functions(crystal)
+    gc.collect()
+    assert local() is None and crystal.atom_states.local is None and crystal.atom_states.g == "g"
+    band_tail._drop_local_functions(SimpleNamespace())
+    band_tail._drop_local_functions(SimpleNamespace(atom_states=None))

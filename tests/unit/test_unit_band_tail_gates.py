@@ -1372,6 +1372,46 @@ def test_build_band_tail_prices_planned_v_store_host_bytes(tmp_path, monkeypatch
         v_arr.delete()
 
 
+def test_zeta_leaves_before_the_atoms_move_to_host_memory(tmp_path, monkeypatch):
+    """Both together are the peak of the host memory: 24 and 19 GB per rank for 368 atoms on four ranks."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from symmetry_maps import QirrOperator
+    from gw import band_tail
+
+    mesh, order = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y")), []
+    v_arr = jax.device_put(jnp.eye(4, dtype=jnp.complex128)[None], NamedSharding(mesh, P(None, "x", "y")))
+    monkeypatch.setattr(band_tail, "read_levels", lambda *_a, **_k: NS(
+        edge_ry=2.0, first_ry=1.5, n_stored=10, sets=[None, None], window=None, n_internal=10))
+    monkeypatch.setattr(band_tail, "build_crystal", lambda *_a, **kw: (
+        kw["receipt"].update(orbital_remainder_ry=0.1) or NS(
+            sets=[None, None], atoms=None, grid=(2, 2, 2), release=lambda: None,
+            to_host=lambda: order.append("atoms") or 0)))
+    monkeypatch.setattr(band_tail, "_stored_moments", lambda *_a, **_k: NS(release=lambda: None))
+    monkeypatch.setattr(band_tail, "Potentials", lambda *_a, **_k: NS(
+        mesh=mesh, n_q=1, g=np.zeros((1, 3, 2), dtype=np.int32), close=lambda *_x: order.append("reader")))
+
+    def _fake_first(rows, tail, *_a, tables_done=None, **_k):
+        tail.receipt["weakest"] = 0.9
+        tail._v_screen_store.put_device(rows.start, v_arr[rows.start:rows.stop], delete=False)
+        tables_done([v_arr])
+        return band_tail._Group(rows)
+
+    monkeypatch.setattr(band_tail, "_first_stage", _fake_first)
+    tail = band_tail.build_band_tail(
+        NS(slices=NS(nb_sigma=2)), None,
+        NS(nspin=1, nspinor_wfnfile=1, kgrid=(1, 1, 1), tangential_capacity=None,
+           mu_basis=NS(n_packed=4, canonical_indices=np.zeros((4, 3), int))),
+        _config(tmp_path, W + "sigma_band_tail = true\n"),
+        sym=NS(trs_allowed=True, q_irr_full_idx=np.arange(1, dtype=np.int64)), V_q=QirrOperator.whole_zone(v_arr),
+        zeta_source="zeta.h5", mesh_xy=mesh, defer_frame=True, zeta_done=lambda: order.append("zeta"))
+    try:
+        assert order[:3] == ["reader", "zeta", "atoms"] and order.count("atoms") == order.count("zeta") == 1
+    finally:
+        tail.release_all()
+
+
 def test_td_agw_does_not_take_its_screening_from_a_run_with_the_tail(monkeypatch):
     from gw.ppm_pipeline import observe_window_sigma_source
     calls: list = []

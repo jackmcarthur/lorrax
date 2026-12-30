@@ -2703,6 +2703,7 @@ class SlabContigHandle(CollectiveIOGuard):
         suppress_error: bool = False,
         stage: str = "close",
     ) -> None:
+        context_error = self._closing_because_of(context_error)
         if not self._io_closed and self.mode != "r":
             if context_error is None and not suppress_error and self.current_io_error() is None:
                 try:
@@ -3716,6 +3717,7 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
         from common.collectives import barrier, process_count, process_rank
 
         ctx_err = context_error if context_error is not None else getattr(self, "_context_error", None)
+        ctx_err = self._closing_because_of(ctx_err)
         first_close = not self._io_closed
         if first_close:
             self._drain_pending_sticky()
@@ -3960,6 +3962,7 @@ class SlabRowStream(CollectiveIOGuard):
 
     def close(self, *, context_error: BaseException | None = None, agree: bool | None = None,
               suppress_error: bool = False, stage: str = "close") -> None:
+        context_error = self._closing_because_of(context_error)
         first = not self._io_closed
         self._stop = self._stop or context_error is not None
         super().close(context_error=context_error, agree=agree, suppress_error=suppress_error,

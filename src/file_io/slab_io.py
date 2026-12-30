@@ -24,7 +24,9 @@ from typing import Sequence
 import jax
 import numpy as np
 
-from common.collectives import agree_io_error as _agree_io_error, barrier as _barrier, mesh_is_emulated
+from common.collectives import (
+    agree_io_error as _agree_io_error, barrier as _barrier, exception_mark as _exception_mark,
+    exception_since as _exception_since, mesh_is_emulated)
 
 from . import h5_journal as _journal
 from .io_timing import DISABLED, SlabIOTiming, enabled as _timing_enabled, timed
@@ -282,6 +284,7 @@ class SlabIO:
         self._backend_open: bool = True
         self._closed: bool = False
         self._context_error: BaseException | None = None
+        self._exception_at_open = _exception_mark()
         self._created_specs: dict[str, tuple[tuple[int, ...], np.dtype]] = {}
         self._early_alloc_specs: dict[str, tuple[tuple[int, ...], np.dtype]] = {}
         self._contig_writer: _ContigMultiDatasetWriter | None = None
@@ -568,6 +571,8 @@ class SlabIO:
             if self._context_error is not None
             else getattr(getattr(self, "_backend", None), "_context_error", None)
         )
+        if exc is None:                   # a close in a ``finally`` that nobody told why
+            exc = self._context_error = _exception_since(self._exception_at_open)
         try:
             with self._timing.measure("close"):
                 for pf in list(self._contig_prefetchers):

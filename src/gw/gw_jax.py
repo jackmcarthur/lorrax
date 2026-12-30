@@ -1475,13 +1475,13 @@ def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, m
         tail = build_band_tail(
             wfns, wfn, meta, config, sym=sym, V_q=V_q,
             zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy,
-            **bt_kw)
+            zeta_done=partial(_close_hl_zeta_source, isdf), **bt_kw)        # its last reader
         handoff = None
     finally:
         if handoff is not None:
             handoff.release()
     try:
-        _close_hl_zeta_source(isdf)                                     # its last reader
+        _close_hl_zeta_source(isdf)                                     # if the tail had no use for it
         W_by_role = screen(V_q_scr=tail.v_screen)
         W_by_role.update(_band_tail=tail, _band_tail_finish=partial(
             finish_band_tail, tail, W_by_role["tangential"], wfns, meta, config, sym=sym,

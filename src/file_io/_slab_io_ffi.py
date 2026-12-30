@@ -11,6 +11,7 @@ import itertools
 import math
 import os
 import threading
+import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ import numpy as np
 from jax import shard_map
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-from common.collectives import (device_put_process_local,
+from common.collectives import (all_ranks_unwind, device_put_process_local,
                                 device_put_process_local_cached,
                                 device_put_process_tiles,
                                 rank0_transaction)
@@ -4097,6 +4098,15 @@ class _FfiBackend(_DatasetGeometry):
         # every rank is inside, then agree on it (``agree_io_error`` below)
         # so every rank raises the same message.
         _ctx_error: BaseException | None = getattr(self, "_context_error", None)
+        if (_ctx_error is not None and sys.exc_info()[1] is not None and jax.process_count() > 1
+                and not all_ranks_unwind(path=self.path, stage="SlabIO.unwind")):
+            # An exception is unwinding this rank and not all others: the queued transfers and
+            # H5Fclose are collective, so the handle is given up.  The file stays uncommitted,
+            # and the process ends (runtime's fail-fast hook).
+            log.warning(f"[SlabIO.close rank={jax.process_index()}] {self.path} is given up without "
+                        f"a collective close: {type(_ctx_error).__name__} is unwinding this rank.")
+            self.fh = 0
+            return None
         _worker_error: BaseException | None = _ctx_error
         _drained_bytes = 0
         _t0 = _time.perf_counter()

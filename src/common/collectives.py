@@ -104,6 +104,10 @@ __all__ = [
     # barriers
     "barrier",
     "agree_io_error",
+    "leave_io_agreement",
+    "exception_mark",
+    "exception_since",
+    "all_ranks_unwind",
     "xor_to_all",
     "rank0_transaction",
     "in_rank_local_io",
@@ -2305,8 +2309,46 @@ def _first_io_error(receipts):
     return receipts[0]
 
 
+def exception_mark():
+    """What :func:`exception_since` compares with: the exception being handled now, if any."""
+    exc = sys.exc_info()[1]
+    return None if exc is None else id(exc)
+
+
+def exception_since(mark):
+    """The exception this thread is unwinding, unless it was being handled at ``mark`` already.
+
+    A handle opened and closed inside the ``except`` block of a fallback closes normally.
+    """
+    exc = sys.exc_info()[1]
+    return None if exc is None or id(exc) == mark else exc
+
+
+def all_ranks_unwind(*, path, stage, seconds=3.0):
+    """Whether every rank comes here within ``seconds``, asked while an exception unwinds.
+
+    An error that all ranks raise (a refusal, a full disk) may be handled further up, so what
+    needs all of them, such as closing a parallel HDF5 file, is then done as usual.
+    """
+    from ffi.common.broadcast import all_arrive
+    return all_arrive(key=_io_control_key(path, stage), timeout_ms=int(seconds * 1000))
+
+
+def leave_io_agreement(error, *, path, stage):
+    """This rank's part of :func:`agree_io_error` without waiting: it raises its ``error`` anyway."""
+    from ffi.common.broadcast import leave_reduction
+    receipt = _io_error_receipt(error)
+    leave_reduction(receipt, key=_io_control_key(path, stage))
+    _raise_io_receipts([receipt], path=path, stage=stage)
+
+
 def agree_io_error(error, *, path, stage):
     """Raise the same bounded I/O failure on every rank after local teardown.
+
+    A rank whose ``error`` is the exception in flight does not wait: its peers may sit in a
+    device collective it will never join (a run idled until its time limit after one rank
+    ran out of GPU memory).  It leaves its word for those that do come, and raises.  Any other
+    call waits, also one inside an ``except`` block: a fallback there relies on the agreement.
 
     Parameters
     ----------
@@ -2322,6 +2364,8 @@ def agree_io_error(error, *, path, stage):
     # Only if at least one rank failed do all ranks fall through together to
     # exchange the error receipt payload over the host control store.
     world = int(process_count())
+    if world > 1 and error is not None and error is sys.exc_info()[1]:
+        leave_io_agreement(error, path=path, stage=stage)
     if world > 1:
         mpi_comm = _host_mpi_comm(world, process_rank())
         if mpi_comm is not None:

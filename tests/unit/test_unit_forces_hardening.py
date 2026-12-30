@@ -1361,12 +1361,11 @@ def test_real_gamma_gauge_3fold_multiplet_bse_and_closure_invariance(cpu_mesh_2x
 
     (op_rg, sl_rg), parts_rg = bte.closure_orbital_pull(
         mesh, sb_rg.occupied.rows, idx_dev, pw.everywhere(k_crys, mesh), e_dev, w_dev, ham,
-        table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref_dev, plan=plan, with_table=True,
-        real_gamma=True, partner=pw.everywhere(partner, mesh),
+        table_dev, plan=plan, real_gamma=True, partner=pw.everywhere(partner, mesh),
     )
     (op_cx, sl_cx), parts_cx = bte.closure_orbital_pull(
         mesh, sb_cx.occupied.rows, idx_dev, pw.everywhere(k_crys, mesh), e_dev, w_dev, ham,
-        table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref_dev, plan=plan, with_table=True,
+        table_dev, plan=plan,
     )
     # Parameter gradients (v_bar, beta_bar, b_bar, c_bar) and scalar value are strictly gauge-invariant!
     for p_rg, p_cx in zip(parts_rg, parts_cx, strict=True):

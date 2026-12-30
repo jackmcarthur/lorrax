@@ -1785,8 +1785,10 @@ def write_bgw_eigenvalues_noeh(directory, ec_eV, ev_eV, d_alpha, *, n_spin,
                                 ik, ic, iv, ec[ik, ic], ev[ik, nv - 1 - iv], value) + "\n").encode("ascii"))
 
             rank0_transaction(directory, stage="bse.noeh.block", write=write_block)
-    finally:
-        rank0_transaction(directory, stage="bse.noeh.close", write=stack.close)
+    except BaseException:
+        stack.close()                     # rank 0's own files; the other ranks may never come here
+        raise
+    rank0_transaction(directory, stage="bse.noeh.close", write=stack.close)
     return paths
 
 

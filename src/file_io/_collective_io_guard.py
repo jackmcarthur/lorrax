@@ -8,7 +8,9 @@ Invariants enforced by construction:
 1. Sticky ``_io_err`` latch under ``_io_lock`` (first failure is never dropped).
 2. Unconditional symmetric ``agree_io`` across all ranks (never gated on rank-local
    flags or ``_io_closed``; suppresses duplicate agreed ``RuntimeError`` only on
-   the rank propagating ``context_error``).
+   the rank propagating ``context_error``).  A rank that unwinds an exception takes
+   part without waiting (:func:`common.collectives.agree_io_error`): its peers may
+   sit in a device collective it will never join.
 3. Leak-free idempotent ``close``: drains workers -> releases fds/mmaps/buffers
    once via ``_io_closed`` inside ``try/finally``, then unconditionally executes
    collective agreement when ``do_agree=True``.
