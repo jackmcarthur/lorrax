@@ -131,3 +131,56 @@ def test_failed_in_place_eigh_solves_the_reloaded_operand_again(mesh, monkeypatc
     calls.clear()
     with pytest.raises(ValueError, match="distrib_la_result_check"):
         solve(jax.device_put(a, face))
+
+
+def test_p13_partial_vectors_with_dead_rows_and_negative_live_tail(mesh, monkeypatch):
+    """P1-3: donated eigh with last < n and dead rows keeps eigenvalues & tail eigenvectors aligned
+    even when live negative eigenvalues occupy the kept slice and dead-row zeros sort into it."""
+    from distrib_la import _cusolvermp as mp
+    pm = importlib.import_module("distrib_la.plan")
+    monkeypatch.setattr(pm.Plan, "_whole_mesh_eigh_route", lambda *_a, **_k: pm.ROUTE_BACKEND_BATCHED)
+
+    n, last = 16, 8
+    face = NamedSharding(mesh, FACE)
+    solve = partial(_in_place_plan(mesh, n).batched, _route=pm.ROUTE_BACKEND_BATCHED, donate=True, last=last)
+
+    def solver(operand, *, mesh, _columns, donate, last, block=None, **_kw):
+        assert donate and _columns and last == 8
+        w, v = np.linalg.eigh(np.asarray(operand))
+        operand.delete()
+        return jax.device_put(w, NamedSharding(mesh, P())), jax.device_put(v[..., n - last:], face)
+
+    monkeypatch.setattr(mp, "batched_distributed_eigh", solver)
+
+    rng = np.random.default_rng(1337)
+    # Batch of 3:
+    # 0: 2 dead rows (3, 11) + mostly negative live eigenvalues (only 2 positive -> zeros sort into tail!)
+    # 1: 3 dead rows (0, 7, 15) + all negative live eigenvalues (all 3 dead zeros land at end of tail!)
+    # 2: 0 dead rows + mostly negative live eigenvalues
+    mats = []
+    for case_idx, (dead_rows, shift_neg) in enumerate((((3, 11), -3.5), ((0, 7, 15), -6.0), ((), -3.0))):
+        base = _hermitian(rng, 1, n, np.complex128)[0]
+        # Shift live submatrix negative so the kept tail includes negative live eigenvalues.
+        base = base + shift_neg * np.eye(n)
+        if case_idx == 0:
+            # Make exactly 2 positive live modes on indices outside dead_rows
+            u = np.zeros(n, dtype=np.complex128)
+            u[1] = 1.0
+            v2 = np.zeros(n, dtype=np.complex128)
+            v2[2] = 1.0
+            base = base + 8.0 * np.outer(u, u.conj()) + 10.0 * np.outer(v2, v2.conj())
+        for r in dead_rows:
+            base[r, :] = 0.0
+            base[:, r] = 0.0
+        mats.append(base)
+    a = np.stack(mats, axis=0)
+
+    w, v = solve(jax.device_put(a, face))
+    assert v.shape == (3, n, last)
+    w_np, v_np = np.asarray(w), np.asarray(v)
+    w_ref = np.linalg.eigvalsh(a)
+    np.testing.assert_allclose(w_np, w_ref, atol=1e-12)
+    np.testing.assert_allclose(a @ v_np, v_np * w_np[:, None, n - last:], atol=1e-11)
+    gram = np.swapaxes(v_np.conj(), 1, 2) @ v_np
+    np.testing.assert_allclose(gram, np.broadcast_to(np.eye(last), (3, last, last)), atol=1e-12)
+

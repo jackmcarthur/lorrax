@@ -1909,7 +1909,34 @@ class _BoundRsvdKernel:
     def lower(self, *args):
         kc_spec = jax.ShapeDtypeStruct((), jnp.int32, sharding=self._rep)
         cf_spec = jax.ShapeDtypeStruct((), jnp.float64, sharding=self._rep)
-        return self._core.lower(*args, kc_spec, cf_spec)
+        raw_low = self._core.lower(*args, kc_spec, cf_spec)
+        kernel = self
+
+        class _BoundCompiled:
+            __slots__ = ("_compiled",)
+
+            def __init__(self, compiled):
+                self._compiled = compiled
+
+            def __call__(self, *call_args):
+                return self._compiled(*call_args, *kernel._bound_scalars())
+
+            def __getattr__(self, name: str):
+                return getattr(self._compiled, name)
+
+        class _BoundLowered:
+            __slots__ = ("_lowered",)
+
+            def __init__(self, lowered):
+                self._lowered = lowered
+
+            def compile(self, *c_args, **c_kwargs):
+                return _BoundCompiled(self._lowered.compile(*c_args, **c_kwargs))
+
+            def __getattr__(self, name: str):
+                return getattr(self._lowered, name)
+
+        return _BoundLowered(raw_low)
 
     def __getattr__(self, name: str):
         if name == "_get_fallback_kernel":
@@ -3193,6 +3220,7 @@ def _randomized_right_singular_vectors(
     face_mode = is_face_stack(W)
     n_batch = int(W.shape[0]) if W.ndim >= 1 else 0
     n_real = n_batch if real_rows is None else min(n_batch, int(real_rows))
+    hint_seq = None if rank_hint is None else tuple(int(r) for r in rank_hint)
 
     if face_mode and W.ndim in (3, 4) and 0 < n_real < n_batch:
         sub_mask = _normalize_symmetric_complex_mask(
@@ -3208,7 +3236,7 @@ def _randomized_right_singular_vectors(
             lambda w_sub: _randomized_right_singular_vectors(
                 w_sub, tau, eigh_plan=eigh_plan, column_extent=column_extent,
                 multiplet_tol=multiplet_tol, real_rows=None, max_rank=max_rank,
-                symmetric_complex=sub_sym, rank_hint=rank_hint),
+                symmetric_complex=sub_sym, rank_hint=hint_seq),
             mesh=mesh,
         )
 
@@ -3276,7 +3304,10 @@ def _randomized_right_singular_vectors(
                 row_spec = None
                 c_i = 0
                 try:
-                    first = 0 if rank_hint is None else _first_rung(ladder, rank_hint[parent_idx])
+                    first = (
+                        0 if hint_seq is None
+                        else _first_rung(ladder, hint_seq[parent_idx] if parent_idx < len(hint_seq) else 0)
+                    )
                     for rung_idx, ell in enumerate(ladder[first:], first):
                         is_final = rung_idx == len(ladder) - 1
                         k_cert = (
@@ -3461,7 +3492,7 @@ def _randomized_right_singular_vectors(
             q_flat, spectra_flat = _randomized_right_singular_vectors(
                 w_flat, tau, eigh_plan=eigh_plan, column_extent=column_extent,
                 multiplet_tol=multiplet_tol, real_rows=real_rows_flat, max_rank=max_rank,
-                rank_hint=rank_hint,
+                rank_hint=hint_seq,
             )
         finally:
             safe_delete_owned(w_flat, W, q_flat)
@@ -3481,7 +3512,7 @@ def _randomized_right_singular_vectors(
     v_dev = None
     counts = None
     # One rung serves every row, so it has to hold the largest.
-    first = 0 if rank_hint is None else _first_rung(ladder, max(rank_hint))
+    first = 0 if hint_seq is None else _first_rung(ladder, max(hint_seq, default=0))
     for rung_idx, ell in enumerate(ladder[first:], first):
         is_final = rung_idx == len(ladder) - 1
         k_cert = (
@@ -3914,7 +3945,7 @@ class LineSelection:
                 W, dW, family["recipe"], sid=sid, ordered=self.ordered,
                 real=eff_real, mesh_xy=self.mesh, eigh_plan=self.plans[family["name"]],
                 column_extent=self.extent, logical_n=family["logical_n"],
-                symmetric_complex=eff_sym, rank_hint=[self._ranks.get(p, 0) for p in parents])
+                symmetric_complex=eff_sym, rank_hint=[self._ranks.get(p, 0) for p in parents[:eff_real]])
             self._ranks.update(zip(parents[:eff_real], map(int, lines[family["name"]]["counts"])))
             del W, dW
         if rectangles is not None:

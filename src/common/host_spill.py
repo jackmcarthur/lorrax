@@ -623,6 +623,168 @@ def _parallel_lincomb_2d(
         _host_pool_map(_run_rows, ranges, workers=len(ranges))
 
 
+_COMBINE_SCRATCH_CAP_BYTES = 4 << 30
+
+
+def _parallel_multi_lincomb_2d(
+    dst_list, src_list: Sequence[Any], weight_mat, *,
+    min_bytes: int = 8 * 1024 * 1024, max_workers: int | None = None,
+) -> None:
+    """Multi-threaded L2/L3-blocked multi-output linear combine ``dst[r] = sum_k W[r, k] * src[k]``.
+
+    Pure NumPy/BLAS (zero JAX calls off the main thread); tiles flat element stripes so each
+    worker's active working set across inputs and outputs stays ``<= 4 MiB`` and scans each
+    input slot from CPU DRAM at most once for all outputs.  Accepts either a stacked
+    C-contiguous ``(n_out, *shape)`` destination ndarray (direct strided BLAS output with zero
+    unpack copy) or a sequence of ``n_out`` destination ndarrays of identical shape and dtype.
+
+    Notes
+    -----
+    When the destination dtype is real (``not np.issubdtype(dst.dtype, np.complexfloating)``),
+    imaginary parts of ``weight_mat`` and ``src_list`` are dropped before forming the real GEMM
+    (``Re(W) @ Re(src)``) rather than computing ``Re(W @ src)`` with full complex arithmetic;
+    real destinations therefore assume real weights (or real sources).  Complex destinations
+    accumulate exact complex products (using the 2x-faster real-view GEMM when ``weight_mat``
+    has zero imaginary part).
+    """
+    import numpy as np
+
+    w_raw = np.asarray(weight_mat)
+    if w_raw.ndim != 2:
+        raise ValueError(f"_parallel_multi_lincomb_2d requires 2D weight_mat, got shape {w_raw.shape}")
+    n_out, n_in = int(w_raw.shape[0]), int(w_raw.shape[1])
+    if isinstance(dst_list, np.ndarray):
+        if dst_list.ndim < 2 or int(dst_list.shape[0]) != n_out:
+            raise ValueError(f"_parallel_multi_lincomb_2d dst stack shape {dst_list.shape} mismatch for n_out={n_out}")
+        dst_stacked = dst_list if dst_list.flags.c_contiguous else None
+        dsts = [dst_list[r] for r in range(n_out)]
+    else:
+        dst_stacked = None
+        dsts = list(dst_list)
+    if len(dsts) != n_out:
+        raise ValueError(f"_parallel_multi_lincomb_2d dst count {len(dsts)} != weight rows {n_out}")
+    if len(src_list) != n_in:
+        raise ValueError(f"_parallel_multi_lincomb_2d src count {len(src_list)} != weight cols {n_in}")
+    if n_out == 0:
+        return
+    elem_shape, dst_dt = dsts[0].shape, dsts[0].dtype
+    for r, d in enumerate(dsts):
+        if d.shape != elem_shape or d.dtype != dst_dt:
+            raise ValueError(
+                f"_parallel_multi_lincomb_2d dst[{r}] ({d.shape}, {d.dtype}) != dst[0] ({elem_shape}, {dst_dt})"
+            )
+    for k, s in enumerate(src_list):
+        if s.shape != elem_shape:
+            raise ValueError(f"_parallel_multi_lincomb_2d src[{k}] shape {s.shape} != dst shape {elem_shape}")
+    if dsts[0].size == 0:
+        return
+
+    dst_cplx = bool(np.issubdtype(dst_dt, np.complexfloating))
+    w_norm = w_raw if dst_cplx else np.real(w_raw)
+    active_k = [k for k in range(n_in) if bool(np.any(w_norm[:, k] != 0))]
+    active_r = [r for r in range(n_out) if active_k and bool(np.any(w_norm[r, active_k] != 0))]
+    active_r_set = set(active_r)
+    for r in range(n_out):
+        if r not in active_r_set:
+            dsts[r].fill(0)
+    if not active_r or not active_k:
+        return
+    if len(active_r) == 1:
+        r0 = active_r[0]
+        _parallel_lincomb_2d(
+            dsts[r0], [src_list[k] for k in active_k], w_norm[r0, active_k],
+            add=False, min_bytes=min_bytes, max_workers=max_workers,
+        )
+        return
+    if not all(dsts[r].flags.c_contiguous for r in active_r):
+        a_srcs = [src_list[k] for k in active_k]
+        for r in active_r:
+            _parallel_lincomb_2d(
+                dsts[r], a_srcs, w_norm[r, active_k],
+                add=False, min_bytes=min_bytes, max_workers=max_workers,
+            )
+        return
+
+    a_srcs = [src_list[k] for k in active_k]
+    w_sub = w_norm[np.ix_(active_r, active_k)]
+    n_a_out, n_a_in = len(active_r), len(active_k)
+    direct_out = dst_stacked is not None and n_a_out == n_out
+    real_weights = (not np.iscomplexobj(w_sub)) or (not bool(np.any(w_sub.imag)))
+
+    if dst_cplx and real_weights and all(s.dtype == dst_dt and s.flags.c_contiguous for s in a_srcs):
+        # View contiguous complex arrays as real (2x elements) so BLAS runs real GEMM (2x fewer FLOPs).
+        comp_dt = np.empty((), dtype=dst_dt).real.dtype
+        s_flat = [s.reshape(-1).view(comp_dt) for s in a_srcs]
+        w_mat = np.ascontiguousarray(np.real(w_sub), dtype=comp_dt)
+        d_direct_2d = dst_stacked.reshape(n_out, -1).view(comp_dt) if direct_out else None
+        d_flat = None if direct_out else [dsts[r].reshape(-1).view(comp_dt) for r in active_r]
+    else:
+        comp_dt = dst_dt
+        w_mat = np.ascontiguousarray(w_sub if dst_cplx else np.real(w_sub), dtype=comp_dt)
+        s_flat = []
+        for s in a_srcs:
+            flat_s = np.ravel(s)
+            s_flat.append(flat_s.real if (not dst_cplx and np.iscomplexobj(flat_s)) else flat_s)
+        d_direct_2d = dst_stacked.reshape(n_out, -1) if direct_out else None
+        d_flat = None if direct_out else [dsts[r].reshape(-1) for r in active_r]
+
+    n_el = int(s_flat[0].size)
+    itemsize = max(1, int(np.dtype(comp_dt).itemsize))
+    block_el = max(64, (4 * 1024 * 1024) // max(1, (n_a_in + n_a_out) * itemsize))
+
+    if d_direct_2d is not None:
+        def _run_stripe(ab: tuple[int, int]) -> None:
+            e0, e1 = ab
+            step = min(block_el, e1 - e0)
+            x_buf = np.empty((n_a_in, step), dtype=comp_dt, order="C")
+            for ee in range(e0, e1, step):
+                ee1 = min(e1, ee + step)
+                m = ee1 - ee
+                xb = x_buf if m == step else np.empty((n_a_in, m), dtype=comp_dt, order="C")
+                for k in range(n_a_in):
+                    xb[k] = s_flat[k][ee:ee1]
+                np.matmul(w_mat, xb, out=d_direct_2d[:, ee:ee1])
+    else:
+        assert d_flat is not None
+
+        def _run_stripe(ab: tuple[int, int]) -> None:
+            e0, e1 = ab
+            step = min(block_el, e1 - e0)
+            x_buf = np.empty((n_a_in, step), dtype=comp_dt, order="C")
+            y_buf = np.empty((n_a_out, step), dtype=comp_dt, order="C")
+            for ee in range(e0, e1, step):
+                ee1 = min(e1, ee + step)
+                m = ee1 - ee
+                xb = x_buf if m == step else np.empty((n_a_in, m), dtype=comp_dt, order="C")
+                yb = y_buf if m == step else np.empty((n_a_out, m), dtype=comp_dt, order="C")
+                for k in range(n_a_in):
+                    xb[k] = s_flat[k][ee:ee1]
+                np.matmul(w_mat, xb, out=yb)
+                for r in range(n_a_out):
+                    d_flat[r][ee:ee1] = yb[r]
+
+    workers = _host_copy_workers(max_workers)
+    work_bytes = int(dsts[0].nbytes) * (n_a_in + n_a_out)
+    if workers <= 1 or work_bytes < int(min_bytes) or n_el < 256:
+        _run_stripe((0, n_el))
+        return
+    n_parts = min(workers, max(1, n_el // 64))
+    raw_ranges = _row_ranges(n_el, n_parts)
+    if len(raw_ranges) <= 1:
+        _run_stripe((0, n_el))
+        return
+    # Align interior split boundaries to 64-byte cache lines to avoid thread false sharing.
+    align = max(1, 64 // itemsize)
+    edges = [0] + [min(n_el, max(0, (b // align) * align)) for _, b in raw_ranges[:-1]] + [n_el]
+    ranges = [(edges[i], edges[i + 1]) for i in range(len(edges) - 1) if edges[i + 1] > edges[i]]
+    if len(ranges) <= 1:
+        _run_stripe((0, n_el))
+    else:
+        from runtime.blas_env import blas_thread_pool
+        with blas_thread_pool(1):
+            _host_pool_map(_run_stripe, ranges, workers=len(ranges))
+
+
 # ---------------------------------------------------------------------------
 # Unified Strip-D2H / Strip-H2D Planning & Bounded Cached Slice/Update Kernels
 # ---------------------------------------------------------------------------
@@ -943,7 +1105,8 @@ def _restore_spills_batched(spills: Sequence[tuple[Any, HostSpill]], *, consume:
         for key, sp in spills:
             for s_idx, (device, buf) in enumerate(sp.shards):
                 if isinstance(buf, jax.Array):
-                    dev_arr = buf if consume else buf.copy()
+                    from lxkit import device_copy
+                    dev_arr = buf if consume else device_copy(buf)
                     if not consume:
                         fresh_devs.append(dev_arr)
                     placed_by_key[key][s_idx] = (device, dev_arr)
@@ -1671,41 +1834,66 @@ def combine_q_host_slots_to_device(
 
     w_arr = np.asarray(weights_matrix)
     n_out, n_in = int(w_arr.shape[0]), int(w_arr.shape[1])
+    if n_out == 0:
+        return []
     shape_t, dt = tuple(int(s) for s in global_shape), np.dtype(out_dtype)
     nq_grp = int(shape_t[0])
     local_devices = _ordered_local_devices(sharding, list(getattr(sharding, "addressable_devices", ())))
     slot_shape = (1, *_local_shape_for_sharding(shape_t, sharding)[1:])
+    per_out_bytes = max(1, nq_grp * max(1, len(local_devices)) * int(math.prod(slot_shape)) * int(dt.itemsize))
+    r_batch = max(1, min(n_out, _COMBINE_SCRATCH_CAP_BYTES // per_out_bytes))
     results: list[Any] = []
     try:
-        for r in range(n_out):
-            q_slots: list[dict[Any, Any]] = []
-            for iq in range(nq_grp):
-                row_slots = slot_maps_by_q[iq]
-                active_s: list[dict[Any, Any]] = []
-                active_w: list[Any] = []
-                for l_idx in range(n_in):
-                    wl = w_arr[r, l_idx]
-                    sl = row_slots[l_idx]
-                    if wl != 0 and sl is not None:
-                        active_s.append(sl)
-                        active_w.append(wl)
-                out_slot: dict[Any, Any] = {}
-                for dev in local_devices:
-                    if not active_s:
-                        out_slot[dev] = _alloc_host_buf(slot_shape, dt, zero=True)
-                    else:
-                        buf = _alloc_host_buf(slot_shape, dt, zero=False)
-                        _parallel_lincomb_2d(
-                            buf, [s[dev] for s in active_s], active_w, add=False, max_workers=max_workers,
-                        )
-                        out_slot[dev] = buf
-                q_slots.append(out_slot)
-            tmp = QHostSpill(shape_t, dt, sharding, q_slots)
+        for r0 in range(0, n_out, r_batch):
+            r1 = min(n_out, r0 + r_batch)
+            batch_n = r1 - r0
+            w_batch = w_arr[r0:r1]
+            q_slots_by_r: list[list[dict[Any, Any]]] = [[{} for _ in range(nq_grp)] for _ in range(batch_n)]
             try:
-                results.append(restore_any_host_spill(tmp, consume=True))
-            except BaseException:
-                release_host_spill(tmp)
-                raise
+                for iq in range(nq_grp):
+                    row_slots = slot_maps_by_q[iq]
+                    active_in = [
+                        l_idx for l_idx in range(n_in)
+                        if row_slots[l_idx] is not None and bool(np.any(w_batch[:, l_idx] != 0))
+                    ]
+                    if not active_in:
+                        for br in range(batch_n):
+                            for dev in local_devices:
+                                q_slots_by_r[br][iq][dev] = _alloc_host_buf(slot_shape, dt, zero=True)
+                        continue
+                    w_iq = w_batch[:, active_in]
+                    active_br = [br for br in range(batch_n) if bool(np.any(w_iq[br] != 0))]
+                    active_br_set = set(active_br)
+                    for br in range(batch_n):
+                        if br not in active_br_set:
+                            for dev in local_devices:
+                                q_slots_by_r[br][iq][dev] = _alloc_host_buf(slot_shape, dt, zero=True)
+                    if not active_br:
+                        continue
+                    in_slots = [row_slots[l_idx] for l_idx in active_in]
+                    w_sub = w_iq[active_br]
+                    for dev in local_devices:
+                        src_dev = [s[dev] for s in in_slots]
+                        if len(active_br) == 1:
+                            buf = _alloc_host_buf(slot_shape, dt, zero=False)
+                            _parallel_lincomb_2d(buf, src_dev, w_sub[0], add=False, max_workers=max_workers)
+                            q_slots_by_r[active_br[0]][iq][dev] = buf
+                        else:
+                            slab = _alloc_host_buf((len(active_br), *slot_shape), dt, zero=False)
+                            _parallel_multi_lincomb_2d(slab, src_dev, w_sub, max_workers=max_workers)
+                            for idx_r, br in enumerate(active_br):
+                                q_slots_by_r[br][iq][dev] = slab[idx_r]
+                            del slab
+                for br in range(batch_n):
+                    tmp = QHostSpill(shape_t, dt, sharding, q_slots_by_r[br])
+                    q_slots_by_r[br] = []
+                    try:
+                        results.append(restore_any_host_spill(tmp, consume=True))
+                    except BaseException:
+                        release_host_spill(tmp)
+                        raise
+            finally:
+                q_slots_by_r.clear()
         return results
     except BaseException:
         _safe_delete(*results)
@@ -1986,6 +2174,22 @@ class AsyncQHostWriter:
     def _pending_per_dev_bytes(self) -> int:
         return sum(int(ps[0][1].nbytes) for _, _, _, ps, _ in self._pending if ps) + sum(int(sb) for _, _, sb, _, _ in self._pending_strips)
 
+    def submit_host_work(self, fn: Callable, *args, max_inflight: int = 2) -> None:
+        """Submit pure-host work onto the writer's serialized lane with bounded in-flight backpressure."""
+        if self._copy_exec is None:
+            from file_io._rank_local_scratch import SerialLane, _get_shared_io_pool
+            self._copy_exec = SerialLane(_get_shared_io_pool)
+        limit = max(1, int(max_inflight))
+        try:
+            while len(self._copy_futs) >= limit:
+                self._copy_futs.pop(0).result()
+            self._copy_futs.append(self._copy_exec.submit(fn, *args))
+        except BaseException:
+            if self._copy_futs:
+                concurrent.futures.wait(self._copy_futs)
+                self._copy_futs.clear()
+            raise
+
     def _enqueue_host_copy(self, copy_pairs: list[tuple[Any, Any]], *, async_copy: bool) -> None:
         if not copy_pairs:
             return
@@ -1993,18 +2197,7 @@ class AsyncQHostWriter:
             for d_v, s_v in copy_pairs:
                 _parallel_copy_2d(d_v, s_v)
             return
-        if self._copy_exec is None:
-            from file_io._rank_local_scratch import SerialLane, _get_shared_io_pool
-            self._copy_exec = SerialLane(_get_shared_io_pool)
-        try:
-            while len(self._copy_futs) >= 2:
-                self._copy_futs.pop(0).result()
-            self._copy_futs.append(self._copy_exec.submit(lambda ps: [_parallel_copy_2d(d, s) for d, s in ps], copy_pairs))
-        except BaseException:
-            if self._copy_futs:
-                concurrent.futures.wait(self._copy_futs)
-                self._copy_futs.clear()
-            raise
+        self.submit_host_work(lambda ps: [_parallel_copy_2d(d, s) for d, s in ps], copy_pairs, max_inflight=2)
 
     def _drain_copy_futs(self, *, suppress_err: bool = False) -> None:
         futs, self._copy_futs, first_err = self._copy_futs, [], None
@@ -2726,8 +2919,9 @@ def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int, *, agree
                     return _stream_q_slice_to_device(tmp, 0, q1_i - q0_i, local_devices=local_devices, consume=False)
         local_pairs, fresh_devs = [], []
         try:
+            from lxkit import device_copy
             for dev, buf in spill.shards:
-                piece = (buf.copy() if (q0_i == 0 and q1_i == int(buf.shape[0])) else buf[q0_i:q1_i]) if isinstance(buf, jax.Array) else buf[q0_i:q1_i]
+                piece = (device_copy(buf) if (q0_i == 0 and q1_i == int(buf.shape[0])) else buf[q0_i:q1_i]) if isinstance(buf, jax.Array) else buf[q0_i:q1_i]
                 if isinstance(buf, jax.Array):
                     fresh_devs.append(piece)
                 local_pairs.append((dev, piece))
@@ -2972,7 +3166,7 @@ _EXPORTED_NAMES = (
     "_REUSABLE_STAGE_BUF", "_REUSABLE_STAGE_CHECKED_OUT", "_is_cpu_array", "_is_cpu_devices", "_pinned_burst_cap",
     "_double_buf_strip_cap", "prefetch_small_shards_to_host_async", "_advise_hugepage", "_shutdown_host_copy_pool",
     "clear_collectives_staging_cache", "_checkout_reusable_stage_buf", "_host_copy_workers", "_get_host_copy_pool",
-    "_host_pool_map", "_contiguous_col_runs", "_parallel_copy_2d", "_parallel_add_2d", "_parallel_lincomb_2d", "_choose_strip_axis",
+    "_host_pool_map", "_contiguous_col_runs", "_parallel_copy_2d", "_parallel_add_2d", "_parallel_lincomb_2d", "_parallel_multi_lincomb_2d", "_choose_strip_axis",
     "_strip_schedule", "_plan_d2h_strips", "_plan_2d_subtile_strips", "_slice_d2h_strip", "_dynamic_slice_dim",
     "_dynamic_slice_1q", "_dynamic_slice_subtile_3d", "_dynamic_slice_nd_strip", "_get_single_dev_update_dim_fn",
     "_alloc_single_dev_zeros", "_spill_shard_strip_chunked", "_restore_shard_strip_chunked", "_spec_axis_factor",

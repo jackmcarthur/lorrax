@@ -2837,10 +2837,10 @@ def precompile_charge_factor_ahead(
 
     A single q may have a real C (:func:`_real_c_q`), known only once C exists: both programs.
     """
-    if int(nq) == 1 and dtype == jnp.complex128:
+    if int(nq) == 1 and dtype == jnp.complex128 and not return_q_host_spill:
         precompile_charge_factor_ahead(
             mesh_xy=mesh_xy, nq=nq, n_pad=n_pad, n_log=n_log, zeta_rcond=zeta_rcond,
-            room_bytes=room_bytes, stage_plan=stage_plan, dtype=jnp.float64)
+            return_q_host_spill=False, room_bytes=room_bytes, stage_plan=stage_plan, dtype=jnp.float64)
     from distrib_la import plan
     nq, n_pad, n_log, rcond = int(nq), int(n_pad), int(n_log), float(zeta_rcond)
     dtype = jnp.dtype(dtype)
@@ -3008,7 +3008,8 @@ def _transverse_inverse_kernels(mesh_xy: Mesh, n: int, n_log: int):
         C = C + ridge[:, None, None] * jnp.diag(live.astype(C.dtype))[None]
         return C, jnp.broadcast_to(jnp.eye(n, dtype=C.dtype), C.shape)
 
-    copy_face = jax.jit(jnp.copy, out_shardings=face)
+    from lxkit import device_copy
+    copy_face = device_copy
 
     @partial(jax.jit, out_shardings=(face, rep))
     def figures(C, X):

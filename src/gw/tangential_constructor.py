@@ -1009,7 +1009,7 @@ def _face_reduce_even_compact(
     in_place = not iterate and gram_plan.solves_in_place(gram.shape, gram.dtype)
     parked = {}
 
-    def make_room(iterate, in_place):
+    def make_room(gram, stage, iterate, in_place):
         """What waits on the host during the Gram step: G for the product after a solve in its tiles, and
         the wide panels where the step would not fit beside them (the infinity ones are the caller's)."""
         if in_place:
@@ -1022,7 +1022,7 @@ def _face_reduce_even_compact(
             parked["panels"] = spill_tree_to_host({k: stage.pop(k) for k in ("output_eq", "g_inf", "q_f") if k in stage})
     try:
         with timing.section("decoupled.park"):
-            make_room(iterate, in_place)
+            make_room(gram, stage, iterate, in_place)
         if iterate:
             small_plan = (lambda n: resolve_ritz_plan(n)[0]) if resolve_ritz_plan is not None else (
                 lambda n: _mesh_eigh(mesh, n, "auto"))
@@ -1038,7 +1038,7 @@ def _face_reduce_even_compact(
                          f"whole eigenproblem of side {side}")
                 del stage["gu"]
                 iterate, in_place = False, gram_plan.solves_in_place(gram.shape, gram.dtype)
-                make_room(iterate, in_place)
+                make_room(gram, stage, iterate, in_place)
         if not iterate:
             with timing.section("decoupled.eigh_gram"), priced(0, gram_plan, gram):
                 gamma, u = gram_plan.batched(

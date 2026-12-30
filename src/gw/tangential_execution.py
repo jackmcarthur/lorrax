@@ -241,11 +241,19 @@ def whole_parent_execution(price, *, ledger, carry=0, site="tangential whole par
         return ledger.preview(resident_bytes_per_rank=resident + int(carry),
                               workspace_bytes_per_rank=workspace,
                               concurrent_with=ledger.live_stages)
-    row = aggregate('local')
-    local = ('local', dataclasses.replace(ledger.price(row), whole=int(whole)))
     face = ('face', lambda: ledger.price(aggregate('face')) + memory.Price(outside=memory.contexts()))
-    execution = memory.admit(site, (face, local) if mesh_first else (local, face),
-        int(row['available_device_bytes_per_rank']) + int(ledger.baseline_bytes_per_rank))
+    if mesh_first:
+        base_row = ledger.preview(resident_bytes_per_rank=0, workspace_bytes_per_rank=0,
+                                  concurrent_with=ledger.live_stages)
+        local = ('local', lambda: dataclasses.replace(ledger.price(aggregate('local')), whole=int(whole)))
+        room = int(base_row['available_device_bytes_per_rank']) + int(ledger.baseline_bytes_per_rank)
+        routes = (face, local)
+    else:
+        row = aggregate('local')
+        local = ('local', dataclasses.replace(ledger.price(row), whole=int(whole)))
+        room = int(row['available_device_bytes_per_rank']) + int(ledger.baseline_bytes_per_rank)
+        routes = (local, face)
+    execution = memory.admit(site, routes, room)
     if execution not in prices:
         aggregate(execution)
     return (execution, *prices[execution])
@@ -1052,7 +1060,7 @@ def staged_eigh(mesh, stack, beside, *, ledger, live, label, backend="auto", dty
     ``gram_kept``: the stack is an even round's Gram matrix, of which so many
     columns can be kept (``gram_step_bytes``)."""
     import distrib_la
-    from lxkit import memory
+    from lxkit import LibraryNotBuilt, memory
     from gw.tangential_capacity import _local_eigenplan
     nb, n = int(stack[0]), int(stack[-1])
     local = _local_eigenplan(mesh, n)
@@ -1069,11 +1077,16 @@ def staged_eigh(mesh, stack, beside, *, ledger, live, label, backend="auto", dty
     req_str = str(backend).strip().lower()
     eigh_room = max(0, int(row['available_device_bytes_per_rank'])
                     - (int(row['aggregate_bytes_per_rank']) - eigh_c))
+    whole_avail = (
+        int(mesh.size) > 1
+        and req_str != "off"
+        and distrib_la.distributed_backend_available("eigh", mesh, n=n, backend=req_str)
+    )
     dec = distrib_la.decide_route(
         "eigh",
         nb=nb, n=n, dtype=dtype, mesh=mesh,
         room=eigh_room, workspace_bytes=eigh_c,
-        whole_mesh_available=(int(mesh.size) > 1 and req_str != "off"),
+        whole_mesh_available=whole_avail,
         requested=req_str,
         backend=req_str if req_str in distrib_la.VENDOR_DISTRIBUTED_BACKENDS else None,
         record=False,
@@ -1096,7 +1109,7 @@ def staged_eigh(mesh, stack, beside, *, ledger, live, label, backend="auto", dty
                          + (distrib_la.eigh_stack_bytes(mesh_plan, stack, dtype, phase="first") if gram_kept is None
                             else gram_step_bytes(mesh_plan, stack, dtype, gram_kept)))
             mesh_state['plan'] = mesh_plan
-        except RuntimeError as refusal:      # no whole-mesh library here: route (c) or that refusal
+        except (RuntimeError, LibraryNotBuilt) as refusal:  # no whole-mesh library here: route (c) or that refusal
             mesh_state['refusal'] = refusal
             mesh_need = 0
         mesh_row = dict(row, aggregate_bytes_per_rank=mesh_need, workspace_bytes_per_rank=0,
@@ -1708,6 +1721,9 @@ def kept_by_iteration(mesh, side, kept, plan, parents=1):
     :func:`face_kept_subspace`: a side large enough, a subspace of at most half of it, and not a stack
     whose ``plan`` keeps every device busy with a whole matrix of its own."""
     import distrib_la
+    px, py = int(mesh.shape['x']), int(mesh.shape['y'])
+    if px != py or getattr(plan, "backend", None) == "off":
+        return False
     own_device = plan.batched_route == distrib_la.ROUTE_BATCH_RESHARD and int(parents) >= int(mesh.size)
     return (int(side) >= SUBSPACE_MIN_SIDE and 2 * subspace_columns(mesh, kept) <= int(side)
             and int(mesh.size) > 1 and not own_device)
@@ -1846,17 +1862,25 @@ def face_kept_subspace(gram, width, *, mesh, eigh_plan, cut, kept=None, columns=
             residual2 = np.asarray(run.residual2(u, gu, theta).addressable_data(0))
             values = np.asarray(theta.addressable_data(0))
         top, residual2 = values[:, -kept:], residual2[:, -kept:]
-        live = top > cut * values[:, -1:]
-        below = np.where(live, residual2 / np.maximum(top - values[:, :1], np.finfo(float).tiny), 0)
-        dropped = np.maximum(trace - np.where(live, top, 0).sum(axis=-1), cut * values[:, -1])
+        live = top > np.maximum(cut * values[:, -1:], 0.0)
+        below = np.where(live, residual2 / np.maximum(top - values[:, :1], np.finfo(float).tiny), 0.0)
+        dropped = np.maximum(trace - np.where(live, top, 0.0).sum(axis=-1), cut * values[:, -1])
+        below_sum = below.sum(axis=-1)
+        safe_dropped = np.where(dropped > 0.0, dropped, 1.0)
+        missed_local = np.where(
+            dropped > 0.0,
+            below_sum / safe_dropped,
+            np.where(below_sum > 0.0, np.inf, 0.0),
+        )
         # One decision for every process: the largest error any of them read.
         error, missed = np.max(collectives.all_gather_processes(np.asarray(
-            [np.max(below / np.where(live, top, 1)), np.max(below.sum(axis=-1) / dropped)])), axis=0)
+            [np.max(below / np.where(live, top, 1.0)), np.max(missed_local)])), axis=0)
         receipt["value_error"].append(float(error))
         receipt["missed_weight"].append(float(missed))
         if error <= SUBSPACE_ERROR:            # NaN is no acceptance
             _spent((u, gu), gram, y, s)
-            receipt["dropped_weight"] = float(np.max(dropped / trace))
+            safe_trace = np.where(trace > 0.0, trace, 1.0)
+            receipt["dropped_weight"] = float(np.max(np.where(trace > 0.0, dropped / safe_trace, 0.0)))
             return run.spectrum(side)(theta), u, gu, receipt
         _spent((u, gu), s, u, gu)
     _spent((), y)

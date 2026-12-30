@@ -119,7 +119,44 @@ def choose_q_batch_width(
 
     if max_stage_bytes is not None:
         k = min(k, int(max_stage_bytes) // max(1, int(mat_bytes)))
-    return (1 << (k.bit_length() - 1)) * p if k >= 1 else 1
+    if k < 1:
+        return 1
+    if p > 1 and n_q_i < p:
+        from distrib_la import decide_route, distributed_backend_available
+        needed_ws = (
+            int(per_k)
+            if op is not None
+            else int(float(matrices_per_q) * mat_bytes + 2.0 * mat_bytes)
+        )
+        devs = None if isinstance(mesh_xy, (int, np.integer)) else getattr(mesh_xy, "devices", None)
+        has_real_mesh = (
+            not isinstance(mesh_xy, (int, np.integer))
+            and hasattr(mesh_xy, "shape")
+            and devs is not None
+            and hasattr(devs, "flat")
+            and getattr(devs, "size", 0) > 0
+            and devs.flat[0] is not None
+        )
+        op_name = str(op or "solve_lu")
+        dec = decide_route(
+            op_name,
+            nb=n_q_i,
+            n=n_i,
+            dtype=dt,
+            mesh=(mesh_xy if has_real_mesh else None),
+            ranks=(None if has_real_mesh else p),
+            room=int(budget),
+            workspace_bytes=needed_ws,
+            whole_mesh_available=(
+                distributed_backend_available(op_name, mesh_xy, n=n_i)
+                if has_real_mesh
+                else True
+            ),
+            stage=str(stage or op or "q_sweep"),
+        )
+        if not dec.local_batch:
+            return 1
+    return (1 << (k.bit_length() - 1)) * p
 
 
 @dataclass(frozen=True)

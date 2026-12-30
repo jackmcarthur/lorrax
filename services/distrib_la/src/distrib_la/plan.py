@@ -644,15 +644,49 @@ def _speed_prefers_distributed(
     return u_local < eta_mp, u_local, eta_mp
 
 
-def mesh_is_faster(op: str, nb: int, n: int, mesh: Mesh, dtype=np.complex128) -> bool:
+def mesh_is_faster(
+    op: str,
+    nb: int,
+    n: int,
+    mesh: Mesh,
+    dtype=np.complex128,
+    *,
+    backend: str = "auto",
+) -> bool:
     """Whether ``nb`` matrices of side ``n`` are done sooner one after another on the whole mesh
     than one per rank, where the ranks beyond ``nb`` stand idle: the speed half of
     :func:`decide_route` for a compound stage that prices its own memory. ``op`` takes its time."""
-    from distrib_la.resolve import _DISTRIBUTED_DEFAULT
+    nb_i, n_i = int(nb), int(n)
+    if nb_i <= 0 or n_i <= 0:
+        return False
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    ranks = px * py
+    if ranks <= 1:
+        return False
+    op_k = str(op or "").strip().lower()
+    be_req = "auto" if backend is None else str(backend).strip().lower()
+    if be_req in ("off", ONE_DEVICE, NATIVE):
+        return False
+    if n_i % px != 0 or n_i % py != 0:
+        return False
+    if op_k == "matmul" and px != py:
+        return False
+    from distrib_la.resolve import _DISTRIBUTED_DEFAULT, distributed_backend_available
     platform = mesh_platform(mesh)
+    op_def = "eigh" if op_k in ("eigh", "normal_eigh", "checked_eigh") else op_k
+    if op_def != "matmul":
+        be_eff = (
+            _DISTRIBUTED_DEFAULT.get((op_def, platform))
+            if be_req in ("auto", "distributed")
+            else be_req
+        )
+        if not distributed_backend_available(op_def, mesh, n=n_i, backend=be_eff):
+            return False
+    else:
+        be_eff = None
     return _speed_prefers_distributed(
-        nb, n, int(mesh.shape["x"]) * int(mesh.shape["y"]), dtype, op=op,
-        backend=_DISTRIBUTED_DEFAULT.get((op, platform)), per_node=_effective_per_node(platform))[0]
+        nb_i, n_i, ranks, dtype, op=op_k,
+        backend=be_eff, per_node=_effective_per_node(platform))[0]
 
 
 def decide_route(
@@ -691,11 +725,14 @@ def decide_route(
         px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
         ranks_eff = px * py
         plat = mesh_platform(mesh) if platform is None else str(platform)
-        tiles_mesh = (op == "matmul") or (n_i % px == 0 and n_i % py == 0)
+        tiles_mesh = (n_i > 0 and n_i % px == 0 and n_i % py == 0)
+        whole_mesh_ok = bool(whole_mesh_available) and tiles_mesh and (op != "matmul" or px == py)
     else:
+        px = py = 1
         ranks_eff = max(1, int(ranks) if ranks is not None else 1)
         plat = "" if platform is None else str(platform)
         tiles_mesh = True
+        whole_mesh_ok = bool(whole_mesh_available)
 
     single_ws = (int(workspace_bytes) if (op == "matmul" and workspace_bytes is not None)
                  else analytic_op_bytes(op, n_i, dt, width=width))
@@ -731,11 +768,11 @@ def decide_route(
                        workspace_bytes if workspace_bytes is not None else _eval_provider(),
                        "checked retry stays on whole mesh")
     from lxkit import memory as _lx_memory
-    if _lx_memory.force_distributed_la() and whole_mesh_available and ranks_eff > 1 and tiles_mesh:
+    if _lx_memory.force_distributed_la() and whole_mesh_ok and ranks_eff > 1:
         return _finish("distributed-face", False, 1, 0,
                        workspace_bytes if workspace_bytes is not None else _eval_provider(),
                        "LORRAX_FORCE_DISTRIBUTED_LA=1")
-    if whole_mesh_available and tiles_mesh and batch_reshard_underfilled(nb_i, ranks_eff):
+    if whole_mesh_ok and batch_reshard_underfilled(nb_i, ranks_eff):
         return _finish(
             "distributed-face", False, 1, 0,
             workspace_bytes if workspace_bytes is not None else _eval_provider(),
@@ -755,7 +792,7 @@ def decide_route(
     speed_dist, u_local, eta_mp = _speed_prefers_distributed(
         nb_i, n_i, ranks_eff, dt, op=op, backend=speed_backend, per_node=per_node_eff,
     )
-    prefer_mesh = bool(whole_mesh_available) and speed_dist
+    prefer_mesh = bool(whole_mesh_ok) and speed_dist
     speed_why = (f"speed crossover: u={u_local:.2f} < eta_mp={eta_mp:.2f} "
                  f"(nb={nb_i}, P={ranks_eff}, n={n_i})")
 
@@ -816,10 +853,15 @@ def decide_route(
         if tiles_mesh and allow_no_room and ws1 <= ANALYTIC_TILE_BYTES and not prefer_mesh:
             return _finish("local-batch", True, 1, tried1, ws1,
                            f"ws {ws1 / (1 << 20):.1f} MiB <= tile target")
-        if whole_mesh_available or workspace_bytes is not None:
+        if whole_mesh_ok:
             mp = ws1 if workspace_bytes is not None else _eval_provider()
             return _finish("distributed-face", False, 1, 0, mp,
                            speed_why if prefer_mesh else "no room budget on distributed plan")
+        if not tiles_mesh:
+            return _finish("local-batch", True, 1, tried1, ws1, f"n={n_i} does not tile mesh")
+        if op == "matmul" and mesh is not None and px != py:
+            return _finish("local-batch", True, 1, tried1, ws1,
+                           f"matmul requires square mesh ({px}x{py})")
         return _finish("local-batch", True, 1, tried1, ws1, "local-only (no whole-mesh provider)")
 
     eff_room = int(room)
@@ -828,10 +870,17 @@ def decide_route(
         if eff_room <= 0 or not room_test(lambda r, w=ws: w <= r, eff_room):
             return _finish("distributed-face", False, 1, 0, ws,
                            f"ws {ws / (1 << 20):.1f} MiB > room {eff_room / (1 << 20):.1f} MiB")
+        if not tiles_mesh:
+            fit_note = f"n={n_i} does not tile mesh"
+        elif op == "matmul" and mesh is not None and px != py:
+            fit_note = f"matmul requires square mesh ({px}x{py})"
+        elif not whole_mesh_available:
+            fit_note = "local-only"
+        else:
+            fit_note = f"u={u_local:.2f} >= eta_mp={eta_mp:.2f}"
         return _choose_when_fits(
             1, tried1, ws,
-            f"ws {ws / (1 << 20):.1f} MiB <= room {eff_room / (1 << 20):.1f} MiB "
-            f"(u={u_local:.2f} >= eta_mp={eta_mp:.2f})")
+            f"ws {ws / (1 << 20):.1f} MiB <= room {eff_room / (1 << 20):.1f} MiB ({fit_note})")
 
     if tiles_mesh and eff_room > 0 and room_test(lambda r, s=single_ws: s <= r, eff_room):
         per_rank = tried1
@@ -1328,12 +1377,20 @@ def _measured_rounds(p, A, args, single: bool = False):
                                f"  [distrib_la.plan] {line}", scope="rank0")
         return dec.rounds
 
+    from lxkit import memory as _lx_memory
+    tiles_mesh = (n > 0 and n % px == 0 and n % py == 0)
     prefer_speed, _, _ = _speed_prefers_distributed(
         nb, n, ranks, dtypes[0], op=p.op, backend=library,
         per_node=_effective_per_node(platform),
     )
-    if prefer_speed and room_test(
-            lambda rr, s=analytic_op_bytes(p.op, n, dtypes[0], width=width_eff): s <= rr, room):
+    policy_handoff = (
+        in_checked_retry()
+        or (tiles_mesh and ranks > 1 and _lx_memory.force_distributed_la())
+        or (tiles_mesh and batch_reshard_underfilled(nb, ranks))
+        or (tiles_mesh and prefer_speed and room_test(
+            lambda rr, s=analytic_op_bytes(p.op, n, dtypes[0], width=width_eff): s <= rr, room))
+    )
+    if policy_handoff:
         try:
             p._library_plan()
         except (RuntimeError, ValueError) as exc:
@@ -1845,10 +1902,13 @@ class Plan:
         the room this plan was resolved against, capped by the leg's round row).  ``route`` is the gates' override."""
         route = self.route_for(A.shape, A.dtype, traced) if route is None else route
         rounds = None
-        if route == ROUTE_BACKEND_BATCHED and self.backend == ONE_DEVICE:
+        if self.backend == ONE_DEVICE and (
+            route == ROUTE_BACKEND_BATCHED
+            or (route == ROUTE_SCAN and self._measured_applies())
+        ):
             if self._measured_applies():
                 rounds = _measured_rounds(self, A, args)
-            if rounds is None:
+            if rounds is None and route == ROUTE_BACKEND_BATCHED:
                 from distrib_la import _one_device as od, resolve as _resolve
                 n = int(A.shape[-1])
                 nb_m = int(A.shape[0])
@@ -1894,20 +1954,19 @@ class Plan:
             px, py = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
             if (
                 batch_reshard_underfilled(nb, ranks)
-                and not self.is_native
-                and self.backend != ONE_DEVICE
-                and self.capacity_refusal is None
+                and self._whole_mesh_usable()
                 and shape[-1] % px == 0
                 and shape[-1] % py == 0
             ):
+                lib_be = self._whole_mesh_backend()
                 whole_static = (
                     ROUTE_BACKEND_BATCHED
-                    if _IMPL[(self.op, self.backend)]["many"] is not None
+                    if _IMPL[(self.op, lib_be)]["many"] is not None
                     else ROUTE_SCAN
                 )
                 if self.op == "eigh":
                     whole_static = self._whole_mesh_eigh_route(
-                        nb, shape[-1], dtype, _static=whole_static,
+                        nb, shape[-1], dtype, _static=whole_static, _backend=lib_be,
                     )
                 return StackRoute(whole_static)
             return StackRoute(static, -(-nb // ranks))
@@ -1919,7 +1978,7 @@ class Plan:
             # A checked program's retry is the whole-mesh program its caller
             # sized; a plan with no whole mesh retries on its decided route.
             self.require_capacity(f"an eigh stack {shape} with no room")
-            return StackRoute(self._whole_mesh_eigh_route(nb, shape[-1], dtype), room=0)
+            return StackRoute(self._whole_mesh_route(nb, shape[-1], dtype), room=0)
         key = self._stack_key(op, nb, shape[-1], dtype, traced)
 
         def decide():
@@ -1971,7 +2030,8 @@ class Plan:
     def _stack_key(self, op, nb, n, dtype, traced):
         phase = "all" if op == "normal_eigh" else traced_phase() if traced else "first"
         return (mesh_key(self.mesh), op, int(nb), int(n), np.dtype(dtype).name,
-                self.budget_bytes, phase, self.backend, self.batched_route)
+                self.budget_bytes, phase, self.backend, self.batched_route,
+                self._whole_mesh_usable())
 
     def known_route(self, shape, dtype) -> str:
         """The route a stack takes when :meth:`stack_route` already decided it,
@@ -1984,20 +2044,19 @@ class Plan:
         if static == ROUTE_BATCH_RESHARD:
             if (
                 batch_reshard_underfilled(nb, px * py)
-                and not self.is_native
-                and self.backend != ONE_DEVICE
-                and self.capacity_refusal is None
+                and self._whole_mesh_usable()
                 and shape[-1] % px == 0
                 and shape[-1] % py == 0
             ):
+                lib_be = self._whole_mesh_backend()
                 whole_static = (
                     ROUTE_BACKEND_BATCHED
-                    if _IMPL[(self.op, self.backend)]["many"] is not None
+                    if _IMPL[(self.op, lib_be)]["many"] is not None
                     else ROUTE_SCAN
                 )
                 if self.op == "eigh":
                     whole_static = self._whole_mesh_eigh_route(
-                        nb, shape[-1], dtype, _static=whole_static,
+                        nb, shape[-1], dtype, _static=whole_static, _backend=lib_be,
                     )
                 return whole_static
             return static
@@ -2009,12 +2068,63 @@ class Plan:
                 return decided.route
         return static
 
+    def _whole_mesh_usable(self) -> bool:
+        """True when this plan can actually run a matrix across the whole mesh.
+
+        Covers direct distributed plans (``cusolvermp`` / ``elpa`` / ``scalapack`` /
+        ``native2d``) and size-routed ``distributed -> one_device`` plans whose room-driven
+        dispatch (:func:`_measured_rounds`) can hand off to :meth:`_library_plan` on a
+        square multi-rank mesh with a runnable distributed library backend (guards 2–5,
+        without opening a cuSOLVERMp/NCCL/MPI handle prematurely).
+        """
+        if self.capacity_refusal is not None:
+            return False
+        if self.backend not in (NATIVE, ONE_DEVICE):
+            return True
+        if not self._measured_applies() or self.budget_bytes is None:
+            return False
+        px, py = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
+        if px != py or px * py <= 1:
+            return False
+        from distrib_la.resolve import distributed_backend_available
+        return distributed_backend_available(self.op, self.mesh)
+
+    def _whole_mesh_backend(self) -> str:
+        """Concrete whole-mesh backend used when :meth:`_whole_mesh_usable` is True."""
+        if self.backend not in (NATIVE, ONE_DEVICE):
+            return self.backend
+        if self._measured_applies():
+            from distrib_la.resolve import _DISTRIBUTED_DEFAULT
+            lib_be = _DISTRIBUTED_DEFAULT.get((self.op, mesh_platform(self.mesh)))
+            if lib_be is not None:
+                return lib_be
+        return self.backend
+
+    def _whole_mesh_route(self, nb: int, n: int, dtype) -> str:
+        """Whole-mesh route for ``(nb, n, n)`` using :meth:`_whole_mesh_backend`."""
+        whole_usable = self._whole_mesh_usable()
+        lib_be = self._whole_mesh_backend() if whole_usable else self.backend
+        if lib_be in (NATIVE, ONE_DEVICE):
+            return self._whole_mesh_eigh_route(nb, n, dtype)
+        lib_static = (
+            ROUTE_BACKEND_BATCHED
+            if _IMPL[(self.op, lib_be)]["many"] is not None
+            else ROUTE_SCAN
+        )
+        if self.op == "eigh":
+            return self._whole_mesh_eigh_route(
+                nb, n, dtype, _static=lib_static, _backend=lib_be,
+            )
+        return lib_static
+
     def _decide_stack(self, op, nb, n, dtype, phase, traced=True) -> StackRoute:
-        whole_route = self._whole_mesh_eigh_route(nb, n, dtype)
+        whole_usable = self._whole_mesh_usable()
+        lib_be = self._whole_mesh_backend() if whole_usable else self.backend
+        whole_route = self._whole_mesh_route(nb, n, dtype)
         return place(op, self.mesh, nb, n, dtype, int(self.budget_bytes), whole_route,
                      lambda: self.mesh_bytes(op, nb, n, dtype, phase), phase,
-                     whole_mesh_available=self.capacity_refusal is None and self.backend != ONE_DEVICE,
-                     backend=self.backend)
+                     whole_mesh_available=whole_usable,
+                     backend=lib_be)
 
     @staticmethod
     def record_routing_decision(
@@ -2058,6 +2168,7 @@ class Plan:
         matrix extents).
         """
         eff_room = self.budget_bytes if room is None else int(room)
+        whole_usable = self._whole_mesh_usable()
         dec = decide_route(
             self.op,
             nb=nb,
@@ -2066,19 +2177,16 @@ class Plan:
             mesh=self.mesh,
             room=eff_room,
             workspace_bytes=int(workspace_bytes),
-            # ``one_device`` resolved from ``distributed`` still has the leg library behind it
-            # (:func:`_measured_rounds`): the utilization crossover applies to it as well.
-            whole_mesh_available=(
-                (self.backend not in (NATIVE, ONE_DEVICE) or self._measured_applies())
-                and self.capacity_refusal is None
-            ),
+            whole_mesh_available=whole_usable,
             requested=self.requested,
-            backend=self.backend,
+            backend=self._whole_mesh_backend() if whole_usable else self.backend,
             record=False,
         )
         return dec.local_batch, dec.reason
 
-    def _whole_mesh_eigh_route(self, nb: int, n: int, dtype, *, _static: str | None = None) -> str:
+    def _whole_mesh_eigh_route(
+        self, nb: int, n: int, dtype, *, _static: str | None = None, _backend: str | None = None,
+    ) -> str:
         """Whole-mesh route for an ``eigh`` stack ``(nb, n, n)``: ``ROUTE_BACKEND_BATCHED``
         for small stacks vs ``ROUTE_SCAN`` (O(1) single-matrix scratch) for large multi-matrix
         stacks where whole-stack wrapper copies would bloat HBM.
@@ -2087,31 +2195,31 @@ class Plan:
         budget_bytes)`` with zero live room reads and zero host exchanges.
         """
         static = self.batched_route if _static is None else _static
+        be = self.backend if _backend is None else _backend
         nb_i, n_i = int(nb), int(n)
         if (
             self.op != "eigh"
             or static != ROUTE_BACKEND_BATCHED
-            or self.is_native
-            or self.backend == ONE_DEVICE
+            or be in (NATIVE, ONE_DEVICE)
             or nb_i <= 1
-            or _IMPL[(self.op, self.backend)]["one"] is None
+            or _IMPL[(self.op, be)]["one"] is None
         ):
             return static
         px, py = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
         ranks = max(1, px * py)
         item = int(np.dtype(dtype).itemsize)
         tile = -(-(n_i * n_i * item) // ranks)
-        if self.backend == "elpa":
+        if be == "elpa":
             extra = 3 * (nb_i - 1) * tile
             if extra > (128 << 20):
                 return ROUTE_SCAN
-        elif self.backend == "cusolvermp":
+        elif be == "cusolvermp":
             extra = (nb_i - 1) * tile
             if extra > (512 << 20):
                 return ROUTE_SCAN
         if self.budget_bytes is not None:
             batched_bytes = self._mesh_bytes_for_route(
-                "eigh", nb_i, n_i, dtype, ROUTE_BACKEND_BATCHED,
+                "eigh", nb_i, n_i, dtype, ROUTE_BACKEND_BATCHED, _backend=be,
             )
             if batched_bytes is not None and room_test(
                 lambda r, b=batched_bytes: b > r, int(self.budget_bytes),
@@ -2119,8 +2227,11 @@ class Plan:
                 return ROUTE_SCAN
         return ROUTE_BACKEND_BATCHED
 
-    def _mesh_bytes_for_route(self, op, nb, n, dtype, route: str) -> int:
+    def _mesh_bytes_for_route(
+        self, op, nb, n, dtype, route: str, *, _backend: str | None = None,
+    ) -> int:
         """Analytic per-rank bytes of this plan's whole-mesh program for an explicit ``route``."""
+        be = self.backend if _backend is None else _backend
         px, py = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
         ranks = px * py
         nb, n = int(nb), int(n)
@@ -2128,11 +2239,11 @@ class Plan:
         face_out = -(-(nb * n * n * item) // ranks)
         tile = -(-(n * n * item) // ranks)
         evals_and_fixed = nb * n * 8 + (32 << 20)
-        if route == ROUTE_BACKEND_BATCHED and nb > 1 and self.backend == "elpa":
+        if route == ROUTE_BACKEND_BATCHED and nb > 1 and be == "elpa":
             # ELPA batched wrapper holds _last_row_coupled swaps, A_io transpose,
             # deflate_zero_rows, and Q_T over the full stack.
             compiled = int(4 * face_out + evals_and_fixed)
-        elif route == ROUTE_BACKEND_BATCHED and nb > 1 and self.backend == "cusolvermp":
+        elif route == ROUTE_BACKEND_BATCHED and nb > 1 and be == "cusolvermp":
             # cuSOLVERMp batched wrapper holds deflate_zero_rows + Q_out + 2-tile scratch.
             compiled = int(2 * face_out + 2 * tile + evals_and_fixed)
         else:
@@ -2140,17 +2251,17 @@ class Plan:
             compiled = int(face_out + 3 * tile + evals_and_fixed)
         import distrib_la
         vendor = 0
-        if self.backend == "cusolvermp" and n % px == 0 and n % py == 0:
+        if be == "cusolvermp" and n % px == 0 and n % py == 0:
             # Strip budget_bytes so workspace_bytes_per_rank never mistakes a prior
             # ROUTE_BATCH_RESHARD _STACK_ROUTES hit for local cusolverDn pricing.
             sized = (
                 self
-                if (self.n in (None, n) and self.budget_bytes is None)
-                else replace(self, n=n, budget_bytes=None)
+                if (self.backend == be and self.n in (None, n) and self.budget_bytes is None)
+                else replace(self, backend=be, n=n, budget_bytes=None)
             )
             vendor = int(distrib_la.workspace_bytes_per_rank(
                 sized, "eigh", ((nb, n, n),), dtype))
-        elif self.backend == "elpa" and px == py and n % px == 0:
+        elif be == "elpa" and px == py and n % px == 0:
             from distrib_la import _elpa
             dt = np.dtype(dtype)
             if dt in (np.dtype("float64"), np.dtype("complex128")):
@@ -2167,7 +2278,7 @@ class Plan:
                     _elpa.pool_bytes(side, px, dt)
                     + _elpa.rocblas_bytes(side, px, dt, threads=omp_threads)
                 )
-        elif self.backend == "scalapack" and ranks > 1 and n % px == 0 and n % py == 0:
+        elif be == "scalapack" and ranks > 1 and n % px == 0 and n % py == 0:
             # ScaLAPACK pzheevd_/pdsyevd_ host workspace (lwork+lrwork+liwork + eigenvector staging).
             vendor = int(3.5 * tile)
         return compiled + vendor
@@ -2198,6 +2309,20 @@ class Plan:
         if phase == "in_place":
             return self._in_place_bytes(nb, n, dtype)
         if self.backend == ONE_DEVICE:
+            if self._measured_applies() and self._whole_mesh_usable():
+                lib_be = self._whole_mesh_backend()
+                if lib_be not in (NATIVE, ONE_DEVICE):
+                    lib_static = (
+                        ROUTE_BACKEND_BATCHED
+                        if _IMPL[(self.op, lib_be)]["many"] is not None
+                        else ROUTE_SCAN
+                    )
+                    lib_route = self._whole_mesh_eigh_route(
+                        nb, n, dtype, _static=lib_static, _backend=lib_be,
+                    )
+                    return self._mesh_bytes_for_route(
+                        op, nb, n, dtype, lib_route, _backend=lib_be,
+                    )
             from distrib_la import _one_device as od, resolve as _resolve
             platform = _resolve.mesh_platform(self.mesh)
             bound = _resolve.one_device_max_n(op, platform, self.budget_bytes, ranks=ranks, nb=nb) or n
@@ -2279,11 +2404,27 @@ class Plan:
         """The leg library plan ``distributed`` names on this mesh (built once)."""
         from distrib_la import resolve as _resolve
         library = _resolve._DISTRIBUTED_DEFAULT[(self.op, _resolve.mesh_platform(self.mesh))]
-        key = (self.op, _resolve.mesh_key(self.mesh), self.n, self.requested_batched_route, library)
+        lib_route = (
+            "auto"
+            if self.requested_batched_route == ROUTE_BATCH_RESHARD
+            else self.requested_batched_route
+        )
+        eff_budget = self.room_exhausted if self.room_exhausted is not None else self.budget_bytes
+        key = (
+            self.op,
+            _resolve.mesh_key(self.mesh),
+            self.n,
+            lib_route,
+            library,
+            self.budget_bytes,
+            self.room_exhausted is not None,
+        )
         lib = _LIBRARY_PLANS.get(key)
         if lib is None:
-            lib = _LIBRARY_PLANS[key] = plan(self.op, self.mesh, backend=library, n=self.n,
-                                             batched_route=self.requested_batched_route)
+            lib = _LIBRARY_PLANS[key] = plan(
+                self.op, self.mesh, backend=library, n=self.n,
+                batched_route=lib_route, budget_bytes=eff_budget,
+            )
         return lib
 
     def _entry(self, key: str, rounds: int | None = None, nb: int | None = None):
@@ -2478,32 +2619,97 @@ class Plan:
 
         # Stage 2c: if deflated, restore zero eigenvalues and reorder negative live modes in place.
         if bound is not None:
+            k_kept = int(Q.shape[-1])
+            is_partial = k_kept < n_side
             res_key = scan_signature(self.op, self.backend, mesh, (W, Q), {},
-                                     extra=(tag, "eigh_restore_deflated", partial_vectors))
+                                     extra=(tag, "eigh_restore_deflated", is_partial, k_kept))
 
             def _build_restore():
                 axes = tuple(mesh.axis_names)
+                px = int(mesh.shape["x"])
+                py = int(mesh.shape["y"])
 
-                def _restore(values, vectors, bnd, s, dead_row_flag):
+                @jax.shard_map(mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False)
+                def _agree_order(w_loc):
+                    ord_loc = jnp.argsort(w_loc, axis=-1, stable=True).astype(jnp.int32)
+                    is_r0 = jnp.bool_(True)
+                    for ax in axes:
+                        is_r0 = is_r0 & (jax.lax.axis_index(ax) == 0)
+                    return jax.lax.psum(jnp.where(is_r0, ord_loc, jnp.int32(0)), axes)  # exact-reduce: rank-0 int32 broadcast
+
+                def _restore(values, vectors, bnd, s, dead_row_flag, dead_rows):
                     restored = jnp.where(values < -1.5 * bnd[..., None], 0, values - s[..., None])
-                    if partial_vectors:
-                        # Every positive eigenvalue keeps its place under the sort, and with it its
-                        # vector; the zeros and the negative ones have no vector to follow.
-                        return pin((jnp.sort(restored, axis=-1), vectors))
+                    if is_partial:
+                        start = n_side - k_kept
+                        tail_needs_reorder = _any_rank(
+                            jnp.any(
+                                ((values[..., start:] < -1.5 * bnd[..., None])
+                                 | (restored[..., start:] < 0))
+                                & dead_row_flag
+                            ),
+                            mesh,
+                        )
+
+                        def _sort_values_only(operands):
+                            w_in, v_in, _ = operands
+                            return pin((jnp.sort(w_in, axis=-1), v_in))
+
+                        def _reorder_partial(operands):
+                            w_in, v_in, d_rows = operands
+                            order = _agree_order(w_in)
+                            w_sorted = jnp.take_along_axis(w_in, order, axis=-1)
+                            d_spec = P(*((None,) * (v_in.ndim - 2)), "x")
+
+                            @jax.shard_map(mesh=mesh, in_specs=(_face(v_in.ndim), P(), d_spec),
+                                           out_specs=_face(v_in.ndim), check_vma=False)
+                            def _columns_partial(q_loc, source, d_loc):
+                                shape = q_loc.shape
+                                rx = jax.lax.axis_index("x")
+                                ry = jax.lax.axis_index("y")
+                                my_cnt = jnp.sum(d_loc.astype(jnp.int32), axis=-1)
+                                all_cnts = jax.lax.all_gather(my_cnt[None, ...], "x", axis=0, tiled=True)
+                                rx_mask = (jnp.arange(px, dtype=jnp.int32) > rx).reshape(
+                                    (px,) + (1,) * my_cnt.ndim
+                                )
+                                after_cnt = jnp.sum(jnp.where(rx_mask, all_cnts, 0), axis=0)
+                                local_rev = jnp.cumsum(
+                                    d_loc[..., ::-1].astype(jnp.int32), axis=-1
+                                )[..., ::-1] - 1
+                                dead_rank_loc = jnp.where(d_loc, after_cnt[..., None] + local_rev, -1)
+
+                                tail_src = source[..., start:]
+                                clamped_idx = jnp.where(tail_src >= start, tail_src - start, 0)
+                                rows_v = jnp.swapaxes(q_loc, -1, -2).reshape(-1, shape[-1], shape[-2])
+                                rows_v = permute_rows_local(
+                                    rows_v, clamped_idx.reshape(-1, k_kept), mesh_axis="y",
+                                    parts=py, is_local=py == 1,
+                                )
+                                q_perm = jnp.swapaxes(
+                                    rows_v.reshape(shape[:-2] + (shape[-1], shape[-2])), -1, -2
+                                )
+                                col_src = jax.lax.dynamic_slice_in_dim(
+                                    tail_src, ry * shape[-1], shape[-1], axis=-1
+                                )
+                                dead_basis = (
+                                    dead_rank_loc[..., :, None] == col_src[..., None, :]
+                                ).astype(q_loc.dtype)
+                                return jnp.where((col_src >= start)[..., None, :], q_perm, dead_basis)
+
+                            return pin((w_sorted, _columns_partial(v_in, order, d_rows)))
+
+                        return pin(
+                            jax.lax.cond(
+                                tail_needs_reorder,
+                                _reorder_partial,
+                                _sort_values_only,
+                                (restored, vectors, dead_rows),
+                            )
+                        )
                     neg_tol = 100.0 * float(n_side) * float(np.finfo(values.dtype).eps) * bnd[..., None]
                     live_negative = _any_rank(jnp.any((restored < -neg_tol) & dead_row_flag), mesh)
 
                     def _reorder(operands):
                         w_in, v_in = operands
-
-                        @jax.shard_map(mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False)
-                        def _agree_order(w_loc):
-                            ord_loc = jnp.argsort(w_loc, axis=-1, stable=True).astype(jnp.int32)
-                            is_r0 = jnp.bool_(True)
-                            for ax in axes:
-                                is_r0 = is_r0 & (jax.lax.axis_index(ax) == 0)
-                            return jax.lax.psum(jnp.where(is_r0, ord_loc, jnp.int32(0)), axes)  # exact-reduce: rank-0 int32 broadcast
-
                         order = _agree_order(w_in)
 
                         @jax.shard_map(mesh=mesh, in_specs=(_face(v_in.ndim), P()),
@@ -2513,7 +2719,7 @@ class Plan:
                             rows_v = jnp.swapaxes(q_loc, -1, -2).reshape(-1, shape[-1], shape[-2])
                             rows_v = permute_rows_local(
                                 rows_v, source.reshape(-1, source.shape[-1]), mesh_axis="y",
-                                parts=int(mesh.shape["y"]), is_local=int(mesh.shape["y"]) == 1,
+                                parts=py, is_local=py == 1,
                             )
                             return jnp.swapaxes(rows_v.reshape(
                                 shape[:-2] + (shape[-1], shape[-2])), -1, -2)
@@ -2524,7 +2730,7 @@ class Plan:
 
                 return jax.jit(_restore, donate_argnums=(0, 1))
 
-            W, Q = cached_scan(res_key, _build_restore)(W, Q, bound, moved, has_dead_row)
+            W, Q = cached_scan(res_key, _build_restore)(W, Q, bound, moved, has_dead_row, dead_mask)
 
         # Stage 3: post-solve backward-error check against the original pre-deflation sketch.
         post_key = scan_signature(
@@ -3216,6 +3422,7 @@ def _cpu_absent_fallback_allowed(
 
 def plan(op: str, mesh_xy: Mesh, *, backend: str = "auto",
          n: int | None = None,
+         nb: int | None = None,
          batched_route: str | None = None,
          budget_bytes: int | RoomExhausted | None = None,
          price_only: bool = False,
@@ -3302,13 +3509,13 @@ def plan(op: str, mesh_xy: Mesh, *, backend: str = "auto",
         # whole matrix per rank must fit it, or the leg's library runs.
         from distrib_la import loader as _dla_loader
         try:
-            resolved = resolve_backend(op, backend, mesh_xy, n=n, room=budget_bytes)
+            resolved = resolve_backend(op, backend, mesh_xy, n=n, room=budget_bytes, nb=nb)
         except (RuntimeError, ValueError, _dla_loader.LibraryNotBuilt) as exc:
             if not (cpu_absent_fallback and _cpu_absent_fallback_allowed(op, mesh_xy, exc, backend=backend)):
                 raise
             from lxkit import announce_once
             px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-            resolved = resolve_backend(op, NATIVE2D, mesh_xy, n=n, room=budget_bytes)
+            resolved = resolve_backend(op, NATIVE2D, mesh_xy, n=n, room=budget_bytes, nb=nb)
             announce_once(
                 ("distrib_la.plan", "cpu_absent_fallback", op, px, py),
                 f"  [distrib_la.plan] {op} backend {backend!r} on CPU {px}x{py} mesh: "
@@ -3318,7 +3525,7 @@ def plan(op: str, mesh_xy: Mesh, *, backend: str = "auto",
     from lxkit import memory as _lx_memory
     if (route_defaulted and batched_route == ROUTE_BATCH_RESHARD
             and ((op == "solve_lu" and resolved == NATIVE2D)
-                 or _size_routed_library(op, backend, mesh_xy, n, resolved)
+                 or _size_routed_library(op, backend, mesh_xy, n, resolved, nb=nb)
                  or (_lx_memory.force_distributed_la()
                      and resolved not in (NATIVE, ONE_DEVICE)
                      and int(mesh_xy.size) > 1))):
@@ -3347,7 +3554,7 @@ def plan(op: str, mesh_xy: Mesh, *, backend: str = "auto",
                 in_sharding=tile, batch_in_sharding=stack,
                 requested_batched_route=batched_route,
                 budget_bytes=budget_bytes, capacity_refusal=capacity_refusal,
-                size_route=size_route_note(op, backend, mesh_xy, n, resolved, budget_bytes),
+                size_route=size_route_note(op, backend, mesh_xy, n, resolved, budget_bytes, nb=nb),
                 room_exhausted=exhausted, price_only=bool(price_only))
 
 

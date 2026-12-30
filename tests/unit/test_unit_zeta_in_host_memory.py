@@ -462,3 +462,39 @@ def test_a_reused_file_goes_to_host_memory_where_it_fits(tmp_path, monkeypatch):
     # Host and device memory are one on a CPU: the collective reader is used as before.
     mesh.local_devices = [SimpleNamespace(platform="cpu")]
     assert gw_init_vcoul._zeta_file_in_host_memory("z.h5", meta, mesh) is None and not asked
+
+
+def test_p12_solved_store_uses_1q_host_v_on_return_host_spill_or_tight_room(tmp_path):
+    """P1-2: holds_zeta=True must not disable 1-q host-staged V when return_host_spill=True
+    or when tight live room cannot hold monolithic (Q, mu, mu) V on device."""
+    from common import collectives
+    from isdf.zeta_mubatch import _should_use_1q_host_v
+
+    # 1. Policy unit checks for solved=True (no GPU B factor, but monolithic V + tile can overflow).
+    assert _should_use_1q_host_v(
+        False, 8 << 30, 2 << 30, 512 << 20, 4 << 30,
+        Q=4, with_v=True, is_accel=True, solved=True,
+    ) is True
+    assert _should_use_1q_host_v(
+        False, 2 << 30, 512 << 20, 256 << 20, 8 << 30,
+        Q=4, with_v=True, is_accel=True, solved=True,
+    ) is False
+    assert _should_use_1q_host_v(
+        False, 2 << 30, 512 << 20, 256 << 20, 8 << 30,
+        Q=4, with_v=True, is_accel=False, force_1q_host_v=True, solved=True,
+    ) is True
+
+    # 2. Live execution on a solved host store (holds_zeta=True, L_q=None, Q=3) with return_host_spill=True.
+    case = _Case(_mesh(2), Q=3, packed=True)
+    zeta = case.live(tmp_path)
+    zeta.keep_zeta = True
+    case.check_v(zeta, zeta.contract_v(case.v, keep=case.keep, consume_fit_factor=True))
+    assert zeta.holds_zeta and zeta.L_q is None
+
+    v_spill = zeta.contract_v(case.v, keep=case.keep, return_host_spill=True)
+    assert collectives.is_host_spill(v_spill)
+    assert "1-q host-staged" in zeta.receipt
+    v_dev = collectives.restore_any_host_spill(v_spill, consume=True)
+    case.check_v(zeta, v_dev)
+    zeta.close()
+
