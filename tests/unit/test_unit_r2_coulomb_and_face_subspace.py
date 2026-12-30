@@ -108,6 +108,13 @@ def test_fewer_parents_than_ranks_take_the_whole_mesh():
         assert mesh_is_faster(op, 1, 12800, mesh)
         assert not mesh_is_faster(op, 4, 12800, mesh)
         assert not mesh_is_faster(op, 1, 2048, mesh)
+    # One float64 eigenproblem on 16 A100 (4 nodes): seconds over the mesh and on one of them, measured.
+    from distrib_la.plan import _speed_prefers_distributed
+    for n, spread, alone in ((7168, 3.16, 0.81), (10240, 2.41, 1.96), (12800, 3.15, 3.47), (15360, 3.95, 5.61),
+                             (17920, 4.97, 8.55)):
+        faster, _, efficiency = _speed_prefers_distributed(1, n, 16, np.float64, backend="cusolvermp", per_node=4)
+        assert faster == (spread < alone), n
+        assert n < 10000 or 16 * efficiency == pytest.approx(alone / spread, rel=0.1)
     # Many ranks and few small matrices: spreading them is slower, however many ranks stand idle.
     wide = NS(shape={"x": 8, "y": 8}, devices=mesh.devices)
     assert mesh_is_faster("solve_lu", 1, 60000, wide)
