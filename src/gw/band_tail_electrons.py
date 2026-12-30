@@ -480,7 +480,8 @@ def _own_part(x, first, count: int):
 def atom_matrices_program(mesh, n_r: int, count: int):
     """The closure on ``count`` of each rank's atoms with one leg in the local functions: matrices for all orbitals alike.
 
-    ``(first, half, constant, index, basis, b, c, local, rho) -> (x, b_bar, c_bar, value)``, atoms ``first ..``, for
+    ``(first, at, half, constant, index, basis, b, c, local, rho) -> (x, b_bar, c_bar, value)``, atoms ``first ..`` of the
+    rank, at ``at ..`` in ``half``, for
 
         value = sum_n w_n sum_(kappa m) D_(kappa m)(e_n) <phi_n b_x| half_kappa basis^T |b_y phi_n> C^m_xy / n_r^2 .
 
@@ -531,14 +532,14 @@ def atom_matrices_program(mesh, n_r: int, count: int):
         c_bar = scale * jnp.sum(c_bar, axis=0)
         return 2.0 * scale * x, 2.0 * scale * b_bar.reshape(-1, n_x)[:n_s].T, c_bar, jnp.sum(c * c_bar)
 
-    def local(first, half, constant, index, basis, b, c, local_f, rho):
+    def local(first, at, half, constant, index, basis, b, c, local_f, rho):
         c0 = constant[0] if constant.ndim == 3 else constant
         own = tuple(_own_part(a, first, count) for a in (index, basis, b, c, local_f))
-        return lax.map(lambda a: one_atom(a[0], c0, *a[1:]), (half, *own, rho))
+        return lax.map(lambda a: one_atom(a[0], c0, *a[1:]), (_own_part(half, at, count), *own, rho))
 
     def per_atom(ndim):
         return P(("x", "y"), *(None,) * (ndim - 1))
-    return compiled(mesh, local, (P(), per_atom(4), P(), *(per_atom(n) for n in (2, 3, 3, 6, 3, 6))),
+    return compiled(mesh, local, (P(), P(), per_atom(4), P(), *(per_atom(n) for n in (2, 3, 3, 6, 3, 6))),
                     tuple(per_atom(n) for n in (6, 3, 6, 1)))
 
 

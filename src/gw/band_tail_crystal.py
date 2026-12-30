@@ -1272,10 +1272,14 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
                 if k_star is not None else levels.sets)
     nk_norm = k_star.nk_full if k_star is not None else n_k
 
+    weights_use = blocks.per_slot(np.stack(sets_use)) / nk_norm
+    # Two passes over the orbitals find functions that span them on the spheres; symmetric atoms are done by orbits.
+    local = (None if share is None or k_star is not None else
+             btm.LocalFunctions(own, blocks.k_crys, blocks.k_of, weights_use, blocks.band_of, unit=levels.edge_ry))
     table, spill, u, diag_abs, diag_sq, local_res_arr = blocks.tables(
         sets_use, ham, n_at_padded=n_padded, return_diag=True, return_local_res=True,
         u_on_device=True, nk_norm=nk_norm, g_grid=g_grid, g_tables=g_tables,
-        alias_free=alias_free, k_chunk=k_chunk)
+        alias_free=alias_free, k_chunk=k_chunk, take=None if local is None else local.sketch)
     if need_spatial_sym:
         from symmetry_maps import symmetrize_band_tail_theta_g
         table_sym = symmetrize_band_tail_theta_g(
@@ -1284,7 +1288,11 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         if table_sym is not table:
             safe_delete(table)
         table = table_sym
-    # Release resident psi_G right after tables() finishes so HBM is freed for sphere_kernels & W!
+    if local is not None:
+        blocks.on_spheres(ham, local.project, n_at_padded=n_padded, k_chunk=k_chunk)
+        u = local.finish(orbital_tol, lambda x: type(x)(btm._process_reduce_device(jnp.asarray([float(x)]), mesh_xy, "max")[0]))
+        del local
+    # Release resident psi_G right after the passes over the orbitals so HBM is freed for sphere_kernels & W!
     blocks.release_device_cache()
     timing.stage_wait(table)
     laps.append(time.monotonic())
@@ -1294,7 +1302,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         orbitals = (blocks.k_crys, blocks.k_of, blocks.per_slot(energy_use), u)
         atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps = shard_atoms_and_sphere_kernels(
             orbitals=orbitals, own=own, share=share, n_r=n_r, e_ref=levels.top_ry,
-            weights=blocks.per_slot(np.stack(sets_use)) / nk_norm,
+            weights=weights_use,
             unit=levels.edge_ry, tol=kernel_tol, orbital_tol=orbital_tol, band_of=blocks.band_of,
             index_host=index_host, pos_host=pos_host, counts_all=counts_all,
             grid=grid,
@@ -1306,8 +1314,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
             raise ValueError(
                 f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
                 f"projector sphere left out; want: below {10.0 * orbital_tol:g}; why: the local "
-                "functions are too few for these orbitals; fix: add a larger number to "
-                "band_tail_moments._LOCAL_FUNCTIONS.")
+                "functions are too few for these orbitals; fix: raise band_tail_moments._SUMS.")
     laps.append(time.monotonic())
 
     # <psi | H - eps | psi> = 0 state by state; its sum and per-band RMS must vanish.
