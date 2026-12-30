@@ -80,6 +80,34 @@ N_SYM_SPATIAL_ATTR = "n_sym_spatial"
 KPOINTS_STORED_DATASET = "kpoints_stored_crys"
 KPOINTS_FULL_DATASET = "kpoints_full_crys"
 
+#: What the matrix holds of the xc between the valence electrons and the core
+#: charge of the pseudopotentials (deck key ``nlcc``).  A file written before
+#: that key has neither the attr nor the term.
+CORE_XC_ATTR = "core_xc"
+CORE_XC_INCLUDED = "included"
+CORE_XC_NO_CHARGE = "no core charge"
+CORE_XC_NOT_AVAILABLE = "not available"      # wanted, but the run is not nonmagnetic PBE
+CORE_XC_OFF = "off"
+
+
+def core_xc_mismatch(stored, nlcc: bool, elements) -> str | None:
+	"""Why a matrix does not fit the deck's ``nlcc``, or ``None`` if it does.
+
+	``stored`` is its :data:`CORE_XC_ATTR` (``None``: older than the key).
+	``elements()`` names the elements of the run whose pseudopotentials have a
+	core charge; it is called only for such an old file.
+	"""
+	state = stored.decode() if isinstance(stored, bytes) else stored
+	if state == CORE_XC_INCLUDED:
+		return None if nlcc else "it holds the xc of the core charge, and the deck has nlcc = false"
+	if not nlcc or state in (CORE_XC_NO_CHARGE, CORE_XC_NOT_AVAILABLE):
+		return None
+	if state == CORE_XC_OFF:
+		return "it was made with nlcc = false"
+	found = elements()
+	return (f"it is older than nlcc and leaves out the xc of the core charge of {', '.join(found)}"
+	        if found else None)
+
 
 def star_wedge_kpoints(sym):
 	"""``(stored, full)`` crystal k lists of a star-wedge slab of this run.

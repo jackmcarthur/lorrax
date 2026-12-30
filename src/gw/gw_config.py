@@ -1355,8 +1355,8 @@ _DEFAULTS = {
     "hubbard_input": "",
     "hubbard_occupations": "",
     # DFT's xc between the valence electrons and the core charge of the pseudopotentials stays in the
-    # one-body matrix, as in BerkeleyGW (psp.scf_potential.ionic_potential).
-    "nlcc": False,
+    # one-body matrix (psp.scf_potential.ionic_potential); without a core charge it changes nothing.
+    "nlcc": True,
     # Self-consistency loop knobs (read only when qp_solver=self_consistent).
     # Input keys only (the LORRAX_SC_* env twins are gone).  sc_max_iter counts GW map calls; one-evaluation Anderson
     # spends one per iterate (13 on CrI3 8x8 and Fe 4x4x4, claims 2686-2687).

@@ -1977,6 +1977,18 @@ def _sigma_result_text(mode, band_slices, sym):
 	        f"[{int(band_slices.b0) + 1}:{int(band_slices.b3)}] x {int(sym.nk_red)} {k_tag}")
 
 
+def _core_charge_of_run(config, wfn, mesh_xy, print0) -> list[str]:
+    """Elements whose pseudopotentials have a core charge, for a one-body file that does not say."""
+    from psp.pseudos import load_pseudopotentials_agreed
+    from psp.scf_potential import core_charge_elements
+    base = getattr(config, "input_dir", None) or "."
+    pseudos, _ = load_pseudopotentials_agreed(getattr(config, "_pseudo_dir", None) or base, base, mesh=mesh_xy)
+    if not pseudos:
+        print0("  WARNING: kin_ion is older than the key nlcc, and there are no pseudopotentials to look at: if one "
+               "of them has a core charge, the energies leave out its xc")
+    return core_charge_elements(wfn, pseudos)
+
+
 def _load_kinetic_ionic_hamiltonian(band_slices, config, mesh_xy, meta, print0, wfn, *,
                                    sigma_result=None, static_head=None):
     """Produce the authenticated kinetic and ionic band matrix."""
@@ -1991,7 +2003,8 @@ def _load_kinetic_ionic_hamiltonian(band_slices, config, mesh_xy, meta, print0, 
         band_stop=band_slices.b3,
         nspinor=int(wfn.nspinor),
         kpoints_full_crys=wfn.kvecs(),
-        expected_nlcc=config.nlcc,
+        nlcc=config.nlcc,
+        core_charge=lambda: _core_charge_of_run(config, wfn, mesh_xy, print0),
         print_fn=print0,
     )
     kin_ion = load_kin_ion_submatrix(

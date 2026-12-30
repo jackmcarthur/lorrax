@@ -63,7 +63,7 @@ load (`wfn_loader.WfnLoader`); use a noncollinear calculation for magnetism.
 | `invalid_gpp_mode` | `ppm_invalid_mode` | `static_limit` = mode 3, `zero` = mode 0, `2ry` = mode 2 |
 | `finite_difference_form`, `finite_difference_spacing` | none | $Z$ from the exact derivative (§4.6) |
 | `vxc.dat`, `kih.dat`, `dont_use_vxcdat` | none | §4.5 |
-| `vxc_zero_rho_core` (pw2bgw, default `.true.`) | `nlcc = true` | pseudopotentials with a core charge (§4.5) |
+| `use_kihdat` with a core charge in the pseudopotentials | `nlcc = false` | with `vxc.dat`: `nlcc = true`, the default (§4.5) |
 | `no_symmetries_q_grid` | none | LORRAX uses every symmetry QE reports |
 | k-point list (sigma) | none | every k of the WFN wedge |
 | `degeneracy_check_override` | `degeneracy_check_override` (BSE) = `band_degeneracy = off` | GW: a band count that cuts a degenerate multiplet refuses |
@@ -443,15 +443,25 @@ DFT states can therefore be used with slab-truncated GW screening without
 changing their mean-field Hamiltonian. An old `kin_ion.h5` made with the wrong
 boundary must be regenerated.
 
-Pseudopotentials with a core charge (nonlinear core correction) need
-`nlcc = true` to match BerkeleyGW. `pw2bgw` computes `vxc.dat` without the core
-charge (`vxc_zero_rho_core = .true.`, its default), so the difference
-$V_{xc}[\rho_\mathrm{val}+\rho_\mathrm{core}] - V_{xc}[\rho_\mathrm{val}]$
-stays in BerkeleyGW's QP energies at the DFT level. LORRAX adds it to
-`kin_ion.h5` only with that key; the default leaves it out. On NaCl
-(2×2×2 grid, core charge on Cl) $E_\mathrm{DFT} - \langle T + V_\mathrm{ion} + V_H\rangle$
-from that file equals `vxc.dat` to 0.1 meV. Without the key it differs by up
-to 0.73 eV, and the gap at Γ is 0.29 eV smaller.
+**Core charge.** For pseudopotentials with a core charge (nonlinear core
+correction) BerkeleyGW's two routes give different energies. `pw2bgw` computes
+`vxc.dat` without the core charge (`vxc_zero_rho_core = .true.`, its default),
+so $V_{xc}[\rho_\mathrm{val}+\rho_\mathrm{core}] - V_{xc}[\rho_\mathrm{val}]$
+stays in the QP energies at the DFT level. `kih.dat` holds
+$T + V_\mathrm{ion} + V_H$ only, and that difference is lost. Such a
+pseudopotential does not contain the interaction of the valence electrons with
+the core charge, and $\Sigma$ sums valence bands only, so the energies need the
+term. LORRAX keeps it (`nlcc = true`, the default). Set `nlcc = false` to
+compare with a BerkeleyGW run that used `use_kihdat`.
+
+Test on NaCl (2×2×2 grid, core charge on Cl). With `nlcc = true`,
+$E_\mathrm{DFT} - \langle T + V_\mathrm{ion} + V_H\rangle$ from `kin_ion.h5`
+equals `vxc.dat` to 0.1 meV; with `nlcc = false`,
+$\langle T + V_\mathrm{ion} + V_H\rangle$ equals `kih.dat` to 0.1 meV. The two
+differ by up to 0.73 eV. The reference is the same Cl pseudopotential with the
+term in its local potential instead of a core charge (linear unscreening): its
+$G_0W_0$ gaps at the three k points are reproduced to 3 meV with `nlcc = true`,
+and are 0.29 to 0.40 eV larger than those with `nlcc = false`.
 
 The
 implied $V_{xc} = E_\mathrm{DFT} - \langle T + V_\mathrm{ion} + V_H\rangle$

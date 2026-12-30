@@ -337,14 +337,53 @@ def build_rho_val_from_wfn(wfn, sym, meta, n_occ: int, *, verbose: bool = True) 
     return rho_r
 
 
+def _of_the_cell(wfn, pseudos: dict) -> dict:
+    """The pseudopotentials of elements that the cell contains; the folder can hold more."""
+    from psp.pseudos import symbol_to_Z
+    present = {int(z) for z in np.asarray(wfn.atom_types).ravel()}
+    return {element: p for element, p in pseudos.items() if symbol_to_Z(element) in present}
+
+
+def core_charge_elements(wfn, pseudos: dict) -> list[str]:
+    """Elements of the cell whose pseudopotential has a core charge."""
+    from psp.species import extract_species
+    return sorted(sp.element for sp in extract_species(_of_the_cell(wfn, pseudos)) if sp.has_nlcc)
+
+
+def core_xc_state(wfn, pseudos: dict, *, nlcc: bool, named: bool, mesh=None) -> str:
+    """What ``kin_ion`` holds of the xc of the core charge: one of ``file_io.kin_ion.CORE_XC_*``.
+
+    The term is rebuilt for nonmagnetic PBE only.  Another run goes on without it and says so, but
+    refuses if its deck names the key (``named``).
+    """
+    from file_io.kin_ion import CORE_XC_INCLUDED, CORE_XC_NO_CHARGE, CORE_XC_NOT_AVAILABLE, CORE_XC_OFF
+    from psp.operator_checks import validate_pbe_hamiltonian_inputs
+    elements = core_charge_elements(wfn, pseudos)
+    if not elements:
+        return CORE_XC_NO_CHARGE
+    if not nlcc:
+        return CORE_XC_OFF
+    try:
+        validate_pbe_hamiltonian_inputs(wfn, _of_the_cell(wfn, pseudos), require_nonmagnetic=True, mesh=mesh,
+                                        gate="nlcc", fix="set nlcc = false")
+    except ValueError as reason:
+        if named:
+            raise
+        log.warning(f"nlcc: the energies leave out the xc between the valence electrons and the core charge of "
+                    f"{', '.join(elements)}, which is rebuilt for nonmagnetic PBE only ({reason})")
+        return CORE_XC_NOT_AVAILABLE
+    return CORE_XC_INCLUDED
+
+
 def ionic_potential(mf, pseudos: dict, fft_grid, *, truncation_2d: bool, species_list=None,
                     rho_val: jax.Array | None = None) -> jax.Array:
     """``V_loc(r)`` (Ry) of the one-body Hamiltonian that GW builds on.
 
     With ``rho_val`` (deck key ``nlcc``) it also holds ``V_xc[rho_val + rho_core] - V_xc[rho_val]``, the
-    xc between the valence electrons and the core charge of the pseudopotentials.  Sigma sums valence
-    bands only, so it replaces ``V_xc[rho_val]`` and this rest stays as DFT has it.  BerkeleyGW does the
-    same: ``pw2bgw`` writes its ``V_xc`` without the core charge (``vxc_zero_rho_core``).
+    xc between the valence electrons and the core charge of the pseudopotentials.  A pseudopotential
+    with a core charge does not contain that interaction, and Sigma sums valence bands only, so without
+    this term it is nowhere.  BerkeleyGW has it with ``vxc.dat`` (``pw2bgw`` leaves the core charge out
+    of the ``V_xc`` that Sigma replaces), but not with ``kih.dat``.
     """
     from psp.ionic_gspace import build_ionic_and_core
     v_loc, core, core_g = build_ionic_and_core(
@@ -359,4 +398,5 @@ def ionic_potential(mf, pseudos: dict, fft_grid, *, truncation_2d: bool, species
     return v_loc + with_core - without
 
 
-__all__ = ["build_dft_potentials", "build_rho_val_from_wfn", "ionic_potential"]
+__all__ = ["build_dft_potentials", "build_rho_val_from_wfn", "core_charge_elements", "core_xc_state",
+           "ionic_potential"]

@@ -1,5 +1,6 @@
 """The xc of the core charge in the one-body matrix (deck key ``nlcc``)."""
 from pathlib import Path
+from types import SimpleNamespace
 
 import h5py
 import numpy as np
@@ -45,7 +46,7 @@ def _one_body(folder: Path, pseudos: Path, extra: str, program: str) -> Path:
 def _matrix(path: Path):
     with h5py.File(path) as f:
         data = f["kin_ion"] if isinstance(f["kin_ion"], h5py.Dataset) else f["kin_ion/kin_ion"]
-        return np.asarray(data[()]), bool(data.attrs["nlcc"])
+        return np.asarray(data[()]), data.attrs["core_xc"]
 
 
 def _expected(pseudos: Path) -> np.ndarray:
@@ -89,30 +90,81 @@ def _expected(pseudos: Path) -> np.ndarray:
 
 @pytest.mark.parametrize("program", ("kin_ion", "onebody"))
 def test_the_core_charge_in_the_one_body_matrix(tmp_path, program):
-    mesh = _runtime_mesh()
-    assert mesh is not None
     core = _sodium_with_a_core(tmp_path / "psp")
-    plain, stamp = _matrix(_one_body(tmp_path / "off", core, "", program))
-    assert not stamp
-    with_core, stamp = _matrix(_one_body(tmp_path / "on", core, "nlcc = true\n", program))
-    assert stamp
+    plain, state = _matrix(_one_body(tmp_path / "off", core, "nlcc = false\n", program))
+    assert state == "off"
+    with_core, state = _matrix(_one_body(tmp_path / "default", core, "", program))
+    assert state == "included"
     want = _expected(core)
     assert np.abs(want).max() > 1e-3
     np.testing.assert_allclose((with_core - plain)[:len(want)], want, atol=1e-8)
 
 
 def test_without_a_core_charge_nothing_changes(tmp_path):
-    _runtime_mesh()
-    plain, _ = _matrix(_one_body(tmp_path / "off", _FIXTURE_NA, "", "kin_ion"))
-    same, _ = _matrix(_one_body(tmp_path / "on", _FIXTURE_NA, "nlcc = true\n", "kin_ion"))
-    np.testing.assert_allclose(same, plain, atol=1e-12)
+    plain, _ = _matrix(_one_body(tmp_path / "off", _FIXTURE_NA, "nlcc = false\n", "kin_ion"))
+    same, state = _matrix(_one_body(tmp_path / "default", _FIXTURE_NA, "", "kin_ion"))
+    assert state == "no core charge"
+    np.testing.assert_array_equal(same, plain)
 
 
-def test_a_file_of_the_other_setting_refuses(tmp_path):
+@pytest.mark.parametrize("line, wanted", (("", True), ("nlcc = false\n", False), ("nlcc = true\n", True)))
+def test_the_key_in_both_deck_formats(tmp_path, line, wanted):
+    from gw.gw_config import LorraxConfig
+    (tmp_path / "WFN.h5").write_bytes(b"stub")
+    ini, toml = tmp_path / "gw.in", tmp_path / "lorrax.toml"
+    ini.write_text(f"[cohsex]\nsys_dim = 3\nwfn_file = WFN.h5\nnumber_bands = 30\nnval = 4\nncond = 4\n{line}")
+    toml.write_text('[system]\ncoulomb_truncation = "none"\nkgrid = [2, 2, 2]\n\n[gw]\n'
+                    f'number_bands = 30\nnval = 4\nncond = 4\n{line}')
+    for deck in (ini, toml):
+        config = LorraxConfig.from_input_file(
+            str(deck), resolve_hardware=False, runtime_platform="cpu", print_fn=lambda *_: None)
+        assert config.nlcc is wanted and ("nlcc" in config.raw_input_keys) == bool(line)
+
+
+def test_a_magnetic_run_goes_on_without_the_term(tmp_path, caplog):
+    from psp.pseudos import load_pseudopotentials
+    from psp.scf_potential import core_xc_state
+    wfn = SimpleNamespace(atom_types=np.array([11]), nspin=1, nspinor=2, domag=True)
+    core, none = (load_pseudopotentials(str(p)) for p in (_sodium_with_a_core(tmp_path / "psp"), _FIXTURE_NA))
+    assert core_xc_state(wfn, none, nlcc=True, named=True) == "no core charge"
+    other = SimpleNamespace(atom_types=np.array([17]), nspin=1, nspinor=2, domag=True)
+    assert core_xc_state(other, core, nlcc=True, named=True) == "no core charge"    # no sodium in that cell
+    assert core_xc_state(wfn, core, nlcc=False, named=True) == "off"
+    assert core_xc_state(wfn, core, nlcc=True, named=False) == "not available"
+    assert any("core charge of Na" in r.getMessage() for r in caplog.records if r.levelname == "WARNING")
+    with pytest.raises(ValueError, match="GATE nlcc"):
+        core_xc_state(wfn, core, nlcc=True, named=True)
+
+
+@pytest.mark.parametrize("stored, nlcc, elements, fits", (
+    ("included", True, None, True), ("included", False, None, False),
+    ("off", True, None, False), ("off", False, None, True),
+    (b"no core charge", True, None, True), ("no core charge", False, None, True),
+    ("not available", True, None, True), ("not available", False, None, True),
+    # A file from before the key: only the pseudopotentials tell, and only if the term is wanted.
+    (None, True, ["Cl", "S"], False), (None, True, [], True), (None, False, None, True)))
+def test_when_a_file_fits_the_deck(stored, nlcc, elements, fits):
+    from file_io.kin_ion import core_xc_mismatch
+
+    def asked():
+        assert elements is not None, "the pseudopotentials are read only for an old file"
+        return elements
+    assert (core_xc_mismatch(stored, nlcc, asked) is None) == fits
+
+
+def test_an_old_file_is_rebuilt_or_refused(tmp_path):
     from file_io import validate_kin_ion_against_run
-    _runtime_mesh()
-    for name, extra, made in (("off", "", False), ("on", "nlcc = true\n", True)):
-        path = _one_body(tmp_path / name, _FIXTURE_NA, extra, "kin_ion")
-        validate_kin_ion_against_run(str(path), expected_bispinor=False, expected_nlcc=made)
-        with pytest.raises(ValueError, match="GATE kin_ion_nlcc"):
-            validate_kin_ion_against_run(str(path), expected_bispinor=False, expected_nlcc=not made)
+    from gw.restart_state import DiskStatus, _probe_onebody_component_on_rank0
+    path = _one_body(tmp_path / "off", _FIXTURE_NA, "", "kin_ion")
+    with h5py.File(path, "r+") as f:
+        del f["kin_ion"].attrs["core_xc"]
+
+    def judged(elements):
+        return _probe_onebody_component_on_rank0(
+            str(path.parent), str(path), component="kin_ion", legacy_name="kin_ion.h5", wfn_fp=None,
+            min_bands=None, core_xc=(True, lambda: elements))[1]
+    assert judged([]) is DiskStatus.DONE and judged(["Cl"]) is DiskStatus.STALE
+    validate_kin_ion_against_run(str(path), expected_bispinor=False, nlcc=True, core_charge=lambda: [])
+    validate_kin_ion_against_run(str(path), expected_bispinor=False, nlcc=False, core_charge=lambda: ["Cl"])
+    with pytest.raises(ValueError, match="GATE kin_ion_nlcc.*core charge of Cl"):
+        validate_kin_ion_against_run(str(path), expected_bispinor=False, nlcc=True, core_charge=lambda: ["Cl"])
