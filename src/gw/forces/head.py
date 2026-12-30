@@ -699,6 +699,9 @@ class Cell:
             slope.pairs.append((replace(occupied, rows=self.far[a]),
                                 self.far[a] * half_per_norm_dev))
             of_occupied = of_occupied - combine(overlaps(occupied.rows, moved[a], mesh), far, mesh, conj=True)
+            # |r_i> stays orthogonal to the stored bands when they move, and the wings see what this takes from it.
+            opened = opened - combine(overlaps(bands.rows, far_w, mesh), self.far[a], mesh, conj=True) * empty
+            of_occupied = of_occupied - combine(overlaps(occupied.rows, far_w, mesh), self.far[a], mesh, conj=True)
             if real_follow:
                 opened = opened + 1.0j * combine(v_use[a], far, mesh) * empty
                 g = far + 1.0j * combine(collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
