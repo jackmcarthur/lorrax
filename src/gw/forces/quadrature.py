@@ -302,8 +302,36 @@ def carrier_rule(rule: ResponseRule, *, depth: tuple, lowest: float, far: tuple,
     and holes lie from their band edge; ``edge``: distance of the omitted bands from the carriers.
     ``eta`` broadens every pair, but only if some carrier can come near a pole.
     """
-    deep = tuple(bool(d > REACH * lowest) for d in depth)
-    eta = float(eta) if any(deep) else 0.0
+    lowest_f = float(lowest)
+    if not (np.isfinite(lowest_f) and lowest_f > 0.0):
+        raise ValueError(
+            f"GATE forces_quadrature: got: lowest transition {lowest!r} Ry; want: strictly positive gap > 0; "
+            "why: carrier response quadrature requires a positive band gap; fix: use an insulating system.")
+    edge_f = float(edge)
+    if not (np.isfinite(edge_f) and edge_f > lowest_f):
+        raise ValueError(
+            f"GATE forces_quadrature: got: carrier closure edge {edge!r} Ry <= lowest transition {lowest_f!r} Ry; "
+            "want: finite edge > lowest (carrier depth must stay below the stored-band closure edge); "
+            "why: a non-positive or sub-gap edge makes the screening frequency span invalid and produces NaN; "
+            "fix: raise number_bands or remove carriers near the top of the stored band window.")
+    depth_t = tuple(float(d) for d in depth)
+    if len(depth_t) != 2 or not all(np.isfinite(d) and d >= 0.0 for d in depth_t):
+        raise ValueError(
+            f"GATE forces_quadrature: got: carrier depths {depth!r}; want: two finite non-negative depths (e, h); "
+            "why: carrier quadrature windows require finite non-negative distances from the band edges; "
+            "fix: check carrier weights and band energies.")
+    deep = tuple(bool(d > REACH * lowest_f) for d in depth_t)
+    eta_f = float(eta)
+    if not np.isfinite(eta_f) or eta_f < 0.0 or (any(deep) and eta_f <= 0.0):
+        raise ValueError(
+            f"GATE forces_quadrature: got: broadening eta = {eta!r} Ry with deep={deep} "
+            f"(depths={depth_t}, threshold={REACH * lowest_f:.4f} Ry); "
+            "want: finite strictly positive eta > 0 whenever any carrier is deeper than 0.75 * gap "
+            "(and eta >= 0 otherwise); "
+            "why: deep carriers cross poles of W near the real axis where eta <= 0 divides by zero or produces NaN; "
+            "fix: set sigma_regularization_ev > 0 or leave out deep carriers.")
+    lowest, edge, depth = lowest_f, edge_f, depth_t
+    eta = eta_f if any(deep) else 0.0
     points = _axis_points(max(depth), lowest, eta) if eta else np.zeros(0, complex)
     cut = tuple(min(d + _MARGIN, f) if near else 0.0 for near, d, f in zip(deep, depth, far))
     # (range of electrons, range of holes, smallest and largest X, whether a pole is inside)

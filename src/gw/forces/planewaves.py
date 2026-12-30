@@ -33,7 +33,9 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from common.fft_helpers import SphereBoxPlan
 
 from ..band_tail_crystal import everywhere, here
+from ..degen_average import TOL_DEGENERACY_RY
 from ..wave_rows import (
+    _panels,
     apply_face_to_wave_rows as _apply_face_to_wave_rows,
     compiled as _compiled,
     from_real_rows as _from_real_rows,
@@ -45,6 +47,7 @@ from ..wave_rows import (
     unpack_real_pairs as _unpack_real_pairs,
     unpair_rows as _unpair,
     wave_chunks as _wave_chunks,
+    wave_rows_product as _wave_rows_product,
 )
 
 ROWS = P(None, ("x", "y"), None)
@@ -67,12 +70,12 @@ def _combine_program(mesh, conj: bool, mirrored: bool = False):
     p = int(mesh.shape["x"])
     in_spec = MIRRORED_ROWS if mirrored else ROWS
 
-    def local(matrix, rows):
+    def _pw_combine(matrix, rows):
         def one(args):                                              # the work space of one k at a time
             a, x = args
             return _apply_face_to_wave_rows(jnp.conj(a) if conj else a, x, p, already_mirrored=mirrored)
         return lax.map(one, (matrix, rows))
-    return _compiled(mesh, local, (FACE, in_spec), ROWS)
+    return _compiled(mesh, _pw_combine, (FACE, in_spec), ROWS)
 
 
 def combine(matrix, rows, mesh, *, conj: bool = False, mirrored: bool = False):
@@ -85,7 +88,7 @@ def _mirror_rows_program(mesh):
     """Pre-gather and mirror ``ROWS`` ``(k, n, n_G)`` to ``P(None, 'y', None)`` in bounded wave chunks."""
     p = int(mesh.shape["x"])
 
-    def local(rows):
+    def _pw_mirror_rows(rows):
         _, n, n_g = rows.shape
         width, starts = _wave_chunks(n_g, float(rows.dtype.itemsize) * float(2 * p * n))
 
@@ -98,7 +101,7 @@ def _mirror_rows_program(mesh):
 
         return lax.map(one_k, _padded(rows, width))
 
-    return _compiled(mesh, local, (ROWS,), MIRRORED_ROWS)
+    return _compiled(mesh, _pw_mirror_rows, (ROWS,), MIRRORED_ROWS)
 
 
 def mirror_rows(rows, mesh):
@@ -113,10 +116,10 @@ def _interleave_program(mesh, count: int):
 
 @lru_cache(maxsize=8)
 def _separate_program(mesh, count: int):
-    def local(rows):
+    def _pw_separate(rows):
         rows = rows.reshape(len(rows), -1, count, rows.shape[2])
         return tuple(rows[:, :, i] for i in range(count))
-    return _compiled(mesh, local, (ROWS,), (ROWS,) * count)
+    return _compiled(mesh, _pw_separate, (ROWS,), (ROWS,) * count)
 
 
 def combine_all(matrices, rows, mesh, *, conj: bool = False, mirrored_rows=None) -> list:
@@ -153,9 +156,9 @@ def join(rows, partner, mesh):
 
 @lru_cache(maxsize=2)
 def _complex_program(mesh):
-    def local(x, partner):
+    def _pw_complex_rows(x, partner):
         return jax.vmap(_from_real_rows)(x, partner) if partner.ndim == 2 else _from_real_rows(x, partner)
-    return _compiled(mesh, local, (ROWS, REP), ROWS)
+    return _compiled(mesh, _pw_complex_rows, (ROWS, REP), ROWS)
 
 
 def complex_rows(rows, partner, mesh):
@@ -165,10 +168,10 @@ def complex_rows(rows, partner, mesh):
 
 @lru_cache(maxsize=4)
 def _parts_program(mesh, axis: int):
-    def local(a):
+    def _pw_parts(a):
         both = jnp.stack([a.real, a.imag], axis=axis + 1)
         return both.reshape(*a.shape[:axis], -1, *a.shape[axis + 1:])
-    return _compiled(mesh, local, (FACE,), FACE)
+    return _compiled(mesh, _pw_parts, (FACE,), FACE)
 
 
 def parts(matrix, axis: int, mesh):
@@ -181,23 +184,42 @@ def _overlap_program(mesh, mirrored_right: bool = False):
     p = int(mesh.shape["x"])
     right_spec = MIRRORED_ROWS if mirrored_right else ROWS
 
-    def local(left, right):
+    def _pw_overlap(left, right):
+        if not mirrored_right:
+            return lax.map(lambda args: _wave_rows_product(jnp.conj(args[0]), args[1], p), (left, right))
         _, n_l, n_g = left.shape
-        n_r_cols = int(right.shape[1]) if mirrored_right else p * int(right.shape[1])
-        r_mem = n_r_cols if mirrored_right else 2 * n_r_cols
-        width, starts = _wave_chunks(n_g, float(left.dtype.itemsize) * 3.0 * (p * n_l + r_mem))
+        n_r_cols = int(right.shape[1])
         out_dtype = jnp.result_type(left.dtype, right.dtype)
+        width, n_panel = _panels(n_g, float(out_dtype.itemsize) * float(p * n_l + n_r_cols))
 
         def one_k(args):
             a, b = args
-            def add(total, start):
-                x, y = (lax.dynamic_slice_in_dim(t, start, width, axis=1) for t in (a, b))
-                x = lax.all_gather(x, "y", axis=0, tiled=True)
-                y_m = y if mirrored_right else _mirrored(y, p)
-                return total + jnp.conj(x) @ y_m.T, None
-            return lax.scan(add, jnp.zeros((p * n_l, n_r_cols), out_dtype), starts, unroll=1)[0]
-        return lax.map(one_k, (_padded(left, width), _padded(right, width)))
-    return _compiled(mesh, local, (ROWS, right_spec), FACE)
+            a_c, b_c = jnp.conj(a).astype(out_dtype), b.astype(out_dtype)
+
+            def fetch(j):
+                at = jnp.minimum(j * width, n_g - width)
+                x = lax.dynamic_slice_in_dim(a_c, at, width, axis=1)
+                if n_panel * width > n_g:
+                    x = jnp.where(jnp.arange(width) + at >= j * width, x, 0)
+                return lax.all_gather(x, "y", axis=0, tiled=True)
+
+            def mul(total, j, x_g):
+                at = jnp.minimum(j * width, n_g - width)
+                return total + x_g @ lax.dynamic_slice_in_dim(b_c, at, width, axis=1).T
+
+            out = jnp.zeros((p * n_l, n_r_cols), out_dtype)
+            now = fetch(0)
+            if n_panel > 1:
+                def step(carry, j):
+                    acc, cur = carry
+                    nxt = fetch(j + 1)
+                    return (mul(acc, j, cur), nxt), None
+
+                steps = lax.optimization_barrier(jnp.arange(n_panel - 1, dtype=jnp.int32))
+                (out, now), _ = lax.scan(step, (out, now), steps, unroll=1)
+            return mul(out, n_panel - 1, now)
+        return lax.map(one_k, (left, right))
+    return _compiled(mesh, _pw_overlap, (ROWS, right_spec), FACE)
 
 
 def overlaps(left, right, mesh, *, mirrored_right: bool = False):
@@ -226,44 +248,55 @@ def _divide_energy_diff(num, e_left, e_right, *, tol: float, strict: bool, mask=
 def _energy_diff_program(mesh, mode: str):
     """Unified energy-difference quotient on ``FACE`` (``'mixing'``, ``'denominator'``, ``'diagonal'``, ``'weighted'``)."""
     if mode == "mixing":
-        def local(r, r_adjoint, s, energy, weight):
+        def _pw_energy_diff_mixing(r, r_adjoint, s, energy, weight):
             w_tol = 1.0e-6 * jnp.max(jnp.abs(weight))
+            # Use the Taylor slope s whenever weights agree, or when |d| < TOL_DEGENERACY_RY.
+            # When weights differ on weakly split bands (1e-6 <= |d| < 1e-4 Ry), divide cleanly
+            # so O((w_n - w_m) / (e_n - e_m)) first-order orbital mixing is preserved.
             return _divide_energy_diff(
-                r - r_adjoint, energy, energy, tol=1.0e-4, strict=False,
+                r - r_adjoint, energy, energy, tol=TOL_DEGENERACY_RY, strict=False,
                 mask=lambda rows, cols: jnp.abs(weight[:, rows][:, :, None] - weight[:, cols][:, None, :]) > w_tol,
                 fallback=s,
             )
-        return _compiled(mesh, local, (FACE, FACE, FACE, REP, REP), FACE)
+        return _compiled(mesh, _pw_energy_diff_mixing, (FACE, FACE, FACE, REP, REP), FACE)
     if mode == "denominator":
-        def local(a, e_left, e_right, outside):
+        def _pw_energy_diff_denominator(a, e_left, e_right, outside):
             return _divide_energy_diff(
-                a, e_left, e_right, tol=1.0e-6, strict=True,
+                a, e_left, e_right, tol=TOL_DEGENERACY_RY, strict=True,
                 mask=lambda rows, _: outside[rows][None, :, None],
                 fallback=0.0,
             )
-        return _compiled(mesh, local, (FACE, REP, REP, REP), FACE)
+        return _compiled(mesh, _pw_energy_diff_denominator, (FACE, REP, REP, REP), FACE)
     if mode == "diagonal":
-        def local(r, r_adjoint, energy, slope):
+        def _pw_energy_diff_diagonal(r, r_adjoint, energy, slope):
             rows, cols = (lax.axis_index(a) * n + jnp.arange(n) for a, n in zip(("x", "y"), r.shape[1:]))
-            out = _divide_energy_diff(r - r_adjoint, energy, energy, tol=1.0e-6, strict=False, fallback=0.0)
+            out = _divide_energy_diff(r - r_adjoint, energy, energy, tol=TOL_DEGENERACY_RY, strict=False, fallback=0.0)
             return jnp.where(rows[:, None] == cols, slope[:, rows][:, :, None], out)
-        return _compiled(mesh, local, (FACE, FACE, REP, REP), FACE)
+        return _compiled(mesh, _pw_energy_diff_diagonal, (FACE, FACE, REP, REP), FACE)
     if mode == "weighted":
-        def local(total, operator, energy, weight, slope):
+        def _pw_energy_diff_weighted(total, operator, energy, weight, slope):
             rows, cols = (lax.axis_index(s) * n + jnp.arange(n) for s, n in zip(("x", "y"), operator.shape[1:]))
+            d = energy[:, cols][:, None, :] - energy[:, rows][:, :, None]
             dw = weight[:, cols][:, None, :] - weight[:, rows][:, :, None]
+            w_scale = jnp.maximum(jnp.max(jnp.abs(weight)), 1.0e-30)
+            same_w = jnp.abs(dw) <= 1.0e-10 * w_scale
+            # Use the 1e-4 Ry Taylor fallback ONLY when weights agree (|w_m - w_n| <= 1e-10 * scale);
+            # whenever weights differ, divide cleanly down to TOL_DEGENERACY_RY (1e-6 Ry) so weakly
+            # split bands keep their O((w_m - w_n) / (e_m - e_n)) first-order orbital mixing.
+            use_fallback = (jnp.abs(d) < TOL_DEGENERACY_RY) | ((jnp.abs(d) < 1.0e-4) & same_w)
             mean = 0.5 * (slope[:, rows][:, :, None] + slope[:, cols][:, None, :])
-            return total + operator * _divide_energy_diff(dw, energy, energy, tol=1.0e-4, strict=False, fallback=mean)
-        return _compiled(mesh, local, (FACE, FACE, REP, REP, REP), FACE, donate_argnums=(0,))
+            coeff = jnp.where(use_fallback, mean, dw / jnp.where(use_fallback, 1.0, d))
+            return total + operator * coeff
+        return _compiled(mesh, _pw_energy_diff_weighted, (FACE, FACE, REP, REP, REP), FACE, donate_argnums=(0,))
     raise ValueError(f"_energy_diff_program: unknown mode {mode!r}")
 
 
 @lru_cache(maxsize=2)
 def _row_product_program(mesh):
-    def local(a, b):
+    def _pw_row_product(a, b):
         own = jnp.sum(a.real * b.real + a.imag * b.imag, axis=2).T
         return lax.all_gather(own, ("x", "y"), axis=0, tiled=True).T
-    return _compiled(mesh, local, (ROWS, ROWS), REP)
+    return _compiled(mesh, _pw_row_product, (ROWS, ROWS), REP)
 
 
 def row_products(left, right, mesh) -> np.ndarray:
@@ -274,9 +307,9 @@ def row_products(left, right, mesh) -> np.ndarray:
 @lru_cache(maxsize=16)
 def _part_program(mesh, axis: int, count: int, spin_up: bool = False):
     """Tiles of ``count`` rows (``axis = 1``) or columns (2) of every rank, optionally taking spin-up only."""
-    p = int(mesh.shape["x"])
+    p = int(mesh.shape["x" if axis == 1 else "y"])
 
-    def local(a, start):
+    def _pw_part(a, start):
         n = a.shape[axis] // p
         if spin_up:
             x = a.reshape(*a.shape[:axis], p, n // 2, 2, *a.shape[axis + 1:])
@@ -286,7 +319,7 @@ def _part_program(mesh, axis: int, count: int, spin_up: bool = False):
             x = a.reshape(*a.shape[:axis], p, n, *a.shape[axis + 1:])
             x = lax.dynamic_slice_in_dim(x, start, count, axis=axis + 1)
         return x.reshape(*a.shape[:axis], p * count, *a.shape[axis + 1:])
-    return _compiled(mesh, local, (FACE, REP), FACE)
+    return _compiled(mesh, _pw_part, (FACE, REP), FACE)
 
 
 def part(matrix, axis: int, start: int, count: int, mesh):
@@ -301,16 +334,11 @@ def part_spin_up(matrix, axis: int, start: int, count: int, mesh):
     return _part_program(mesh, axis, count, spin_up=True)(matrix, everywhere(np.int32(start), mesh))
 
 
-@lru_cache(maxsize=8)
-def _piece_program(mesh, count: int):
-    return _compiled(mesh, lambda x, start: lax.dynamic_slice_in_dim(x, start, count, axis=1), (ROWS, REP), ROWS)
-
-
 def piece(rows, start: int, count: int, mesh):
     """Rows ``start .. start + count - 1`` of every rank."""
     if count * int(mesh.size) == rows.shape[1]:
         return rows
-    return _piece_program(mesh, count)(rows, everywhere(np.int32(start), mesh))
+    return _slice_rows_local_program(mesh, count)(rows, everywhere(np.int32(start), mesh))
 
 
 @lru_cache(maxsize=2)
@@ -330,55 +358,39 @@ def _slice_mirrored_local_program(mesh, count: int):
     """Zero-comm rank-local slice ``[j_lo, j_lo + count)`` of ``MIRRORED_ROWS`` ``(n_k, p * L_s, n_G)``."""
     p = int(mesh.shape["x"])
 
-    def local(mir, j_lo):
+    def _pw_slice_mirrored_local(mir, j_lo):
         n_k, pl, n_g = mir.shape
         x = mir.reshape(n_k, p, pl // p, n_g)
         return lax.dynamic_slice_in_dim(x, j_lo, count, axis=2).reshape(n_k, p * count, n_g)
 
-    return _compiled(mesh, local, (MIRRORED_ROWS, REP), MIRRORED_ROWS)
+    return _compiled(mesh, _pw_slice_mirrored_local, (MIRRORED_ROWS, REP), MIRRORED_ROWS)
 
 
-@lru_cache(maxsize=16)
 def _slice_face_cols_local_program(mesh, count: int):
-    """Zero-comm rank-local column slice ``[j_lo, j_lo + count)`` of ``FACE`` ``(n_k, m_loc, p * L)``."""
-    p = int(mesh.shape["y"])
-
-    def local(mat, j_lo):
-        n_k, m_loc, pl = mat.shape
-        x = mat.reshape(n_k, m_loc, p, pl // p)
-        return lax.dynamic_slice_in_dim(x, j_lo, count, axis=3).reshape(n_k, m_loc, p * count)
-
-    return _compiled(mesh, local, (FACE, REP), FACE)
+    """Zero-comm rank-local column slice ``[j_lo, j_lo + count)`` of ``FACE`` (delegates to :func:`_part_program`)."""
+    return _part_program(mesh, 2, count, spin_up=False)
 
 
-@lru_cache(maxsize=16)
 def _slice_face_rows_local_program(mesh, count: int):
-    """Zero-comm rank-local row slice ``[j_lo, j_lo + count)`` of ``FACE`` ``(n_k, p * L, m_loc)``."""
-    p = int(mesh.shape["x"])
-
-    def local(mat, j_lo):
-        n_k, pl, m_loc = mat.shape
-        x = mat.reshape(n_k, p, pl // p, m_loc)
-        return lax.dynamic_slice_in_dim(x, j_lo, count, axis=2).reshape(n_k, p * count, m_loc)
-
-    return _compiled(mesh, local, (FACE, REP), FACE)
+    """Zero-comm rank-local row slice ``[j_lo, j_lo + count)`` of ``FACE`` (delegates to :func:`_part_program`)."""
+    return _part_program(mesh, 1, count, spin_up=False)
 
 
 @lru_cache(maxsize=4)
 def _add_leading_rows_local_program(mesh):
     """Zero-comm ``dst[:, :n_src, :] += src`` on rank-local ``ROWS`` shards."""
-    def local(dst, src):
+    def _pw_add_leading_rows_local(dst, src):
         return dst.at[:, :src.shape[1], :].add(src)
-    return _compiled(mesh, local, (ROWS, ROWS), ROWS)
+    return _compiled(mesh, _pw_add_leading_rows_local, (ROWS, ROWS), ROWS)
 
 
 @lru_cache(maxsize=16)
 def _embed_rows_local_program(mesh, count: int):
     """Zero-comm embed local ``(n_k, k_act, n_G)`` at ``j_lo`` into zero ``(n_k, count, n_G)`` on ``ROWS``."""
-    def local(x_act, j_lo):
+    def _pw_embed_rows_local(x_act, j_lo):
         out = jnp.zeros((x_act.shape[0], int(count), x_act.shape[2]), dtype=x_act.dtype)
         return lax.dynamic_update_slice_in_dim(out, x_act, j_lo, axis=1)
-    return _compiled(mesh, local, (ROWS, REP), ROWS)
+    return _compiled(mesh, _pw_embed_rows_local, (ROWS, REP), ROWS)
 
 
 @lru_cache(maxsize=4)
@@ -387,7 +399,7 @@ def _contiguous_to_cyclic_rows_program(mesh):
     from lxkit import all_to_all
     ranks = int(mesh.size)
 
-    def local(rows):
+    def _pw_contiguous_to_cyclic_rows(rows):
         _, l_loc, n_g = rows.shape
         c_max = (l_loc + ranks - 1) // ranks
         width, starts = _wave_chunks(n_g, float(rows.dtype.itemsize) * float(2 * ranks * c_max + l_loc))
@@ -409,7 +421,7 @@ def _contiguous_to_cyclic_rows_program(mesh):
 
         return lax.map(one_k, _padded(rows, width))
 
-    return _compiled(mesh, local, (ROWS,), ROWS)
+    return _compiled(mesh, _pw_contiguous_to_cyclic_rows, (ROWS,), ROWS)
 
 
 def _contiguous_to_cyclic_rows(rows, mesh):
@@ -515,7 +527,7 @@ def is_hybrid_occ_prefix(bands: Orbitals, occupied: Orbitals, mesh) -> bool:
 # ---------------------------------------------------------------------------
 
 #: Degeneracy grouping tolerance (Ry) and maximum allowed |psi(-G) - conj(psi(G))| for real Gamma gauge.
-_REAL_GAMMA_DEGEN_TOL = 1.0e-6
+_REAL_GAMMA_DEGEN_TOL = TOL_DEGENERACY_RY
 _REAL_GAMMA_TOL = 1.0e-11
 
 
@@ -532,7 +544,7 @@ def _multiplet_groups(
     lo = 0
     for i in range(1, count):
         cross_occ = n_occ is not None and i == int(n_occ)
-        if cross_occ or abs(float(e[i]) - float(e[i - 1])) > tol:
+        if cross_occ or abs(float(e[i]) - float(e[i - 1])) >= tol:
             groups.append((lo, i))
             lo = i
     if count > 0:
@@ -643,7 +655,7 @@ def _real_gamma_overlap_program(mesh, cross_rank: bool):
     """Block-diagonal time-reversal overlaps ``S[i, j] = <psi_i | T psi_{slot[i, j]}>`` on ``ROWS``."""
     ranks = int(mesh.size)
 
-    def local(rows, partner, slot_idx, slot_valid):
+    def _pw_real_gamma_overlap(rows, partner, slot_idx, slot_valid):
         c = rows[0]                                                 # (b_loc, n_g)
         b_loc, n_g = int(c.shape[0]), int(c.shape[1])
         nb_padded = b_loc * ranks
@@ -683,7 +695,7 @@ def _real_gamma_overlap_program(mesh, cross_rank: bool):
             )
         return lax.all_gather(s_own, ("x", "y"), axis=0, tiled=True)
 
-    return _compiled(mesh, local, (ROWS, REP, REP, REP), REP)
+    return _compiled(mesh, _pw_real_gamma_overlap, (ROWS, REP, REP, REP), REP)
 
 
 @lru_cache(maxsize=8)
@@ -691,7 +703,7 @@ def _apply_real_gamma_gauge_program(mesh, cross_rank: bool, symmetrize: bool):
     """Apply block-diagonal unitary row rotation ``M`` on ``ROWS`` (``(1, nb_pad, n_g)``)."""
     ranks = int(mesh.size)
 
-    def local(rows, partner, slot_idx, m_slots):
+    def _pw_apply_real_gamma_gauge(rows, partner, slot_idx, m_slots):
         c = rows[0]                                                 # (b_loc, n_g)
         b_loc, n_g = int(c.shape[0]), int(c.shape[1])
         nb_padded = b_loc * ranks
@@ -729,13 +741,13 @@ def _apply_real_gamma_gauge_program(mesh, cross_rank: bool, symmetrize: bool):
             out_c = 0.5 * (out_c + jnp.conj(jnp.take(out_c, partner[0], axis=-1)))
         return out_c[None]
 
-    return _compiled(mesh, local, (ROWS, REP, REP, REP), ROWS)
+    return _compiled(mesh, _pw_apply_real_gamma_gauge, (ROWS, REP, REP, REP), ROWS)
 
 
 @lru_cache(maxsize=2)
 def _real_gamma_error_program(mesh):
     """Max ``|c(G) - conj(c(-G))|`` across all live bands and live plane waves."""
-    def local(rows, partner, live_g, count_dev):
+    def _pw_real_gamma_error(rows, partner, live_g, count_dev):
         c = rows[0]
         b_loc = int(c.shape[0])
         own_idx = lax.axis_index(("x", "y")) * b_loc + jnp.arange(b_loc, dtype=jnp.int32)
@@ -743,7 +755,7 @@ def _real_gamma_error_program(mesh):
         diff = jnp.abs(c - jnp.conj(jnp.take(c, partner[0], axis=-1)))
         return lax.pmax(jnp.max(jnp.where(mask, diff, 0.0)), ("x", "y"))
 
-    return _compiled(mesh, local, (ROWS, REP, REP, REP), REP)
+    return _compiled(mesh, _pw_real_gamma_error, (ROWS, REP, REP, REP), REP)
 
 
 @lru_cache(maxsize=2)
@@ -895,7 +907,7 @@ def _points_program(mesh, plan, lattice, spins: int, real_gamma: bool = False):
     from lxkit import all_to_all
     from runtime.tiles import tile_units
 
-    def local(rows, index, k_crys, points, mask):
+    def _pw_to_points(rows, index, k_crys, points, mask):
         n_k, n_b, n_g = len(rows), int(rows.shape[1]), int(index.shape[1])
         n = (n_b + 1) // 2 if real_gamma else n_b * spins
         few = tile_units(16.0 * 3 * plan.full_size, n, balanced=True)
@@ -915,7 +927,7 @@ def _points_program(mesh, plan, lattice, spins: int, real_gamma: bool = False):
         if not real_gamma:
             out = jnp.swapaxes(out.reshape(n_k, -1, spins, len(points)), 2, 3).reshape(n_k, -1, len(points) * spins)
         return all_to_all(out, "y", split_axis=2, concat_axis=1, tiled=True)
-    return _compiled(mesh, local, (ROWS, REP, REP, REP, REP), FACE)
+    return _compiled(mesh, _pw_to_points, (ROWS, REP, REP, REP, REP), FACE)
 
 
 def at_points(rows, spheres: Spheres, meta, mesh, *, real_gamma: bool = False):
@@ -932,12 +944,36 @@ def at_points(rows, spheres: Spheres, meta, mesh, *, real_gamma: bool = False):
         index, spheres.k_crys, np.asarray(basis.packed_indices, np.int32), np.asarray(basis.active_mask, float))))
 
 
-@lru_cache(maxsize=4)
-def _from_points_program(mesh, plan, lattice, spins: int, scale: float, unique_points: bool = False):
+@lru_cache(maxsize=8)
+def _from_points_program(
+    mesh, plan, lattice, spins: int, scale: float, unique_points: bool = False, real_gamma: bool = False,
+):
     """Adjoint of :func:`_points_program`: ``(n_k, n_b, n_mu * spins)`` -> ``(n_k, n_b, spins * n_G)``."""
     from runtime.tiles import tile_units
 
-    def local(values, index, k_crys, points):
+    if real_gamma:
+        def _pw_from_points_real_gamma(values, index, partner, points):
+            v_real, ix, part = values[0], index[0], partner[0]
+            n_b, n_mu, n_g = int(v_real.shape[0]), int(points.shape[0]), int(index.shape[1])
+            pairs, n_even = _pack_real_pairs(v_real)
+            n_pairs = n_even // 2
+            few = tile_units(16.0 * 3 * plan.full_size, n_pairs, balanced=True)
+            batched = jnp.pad(pairs, ((0, -n_pairs % few), (0, 0))).reshape(-1, few, n_mu)
+            z_g = lax.map(
+                lambda x: plan.from_points(
+                    x, ix, r_mu=points, lattice=lattice, kvecs_frac=None,
+                    norm="forward", mesh=mesh, compact_index=True, unique_points=unique_points,
+                ),
+                batched,
+            ).reshape(-1, n_g)[:n_pairs] * scale
+            z_neg = jnp.conj(jnp.take(z_g, part, axis=-1))
+            even = 0.5 * (z_g + z_neg)
+            odd = -0.5j * (z_g - z_neg)
+            return jnp.stack([even, odd], axis=1).reshape(n_even, n_g)[:n_b][None]
+
+        return _compiled(mesh, _pw_from_points_real_gamma, (ROWS, REP, REP, REP), ROWS)
+
+    def _pw_from_points(values, index, k_crys, points):
         n_k, n_b = values.shape[0], values.shape[1]
         n, n_mu, n_g = n_b * spins, len(points), index.shape[1]
         few = tile_units(16.0 * 3 * plan.full_size, n, balanced=True)
@@ -956,11 +992,15 @@ def _from_points_program(mesh, plan, lattice, spins: int, scale: float, unique_p
 
         return lax.map(at_k, (vals, index, k_crys)).reshape(n_k, n_b, spins * n_g)
 
-    return _compiled(mesh, local, (ROWS, REP, REP, REP), ROWS)
+    return _compiled(mesh, _pw_from_points, (ROWS, REP, REP, REP), ROWS)
 
 
-def from_points(values, spheres: Spheres, points_idx, lattice, mesh):
-    """Rows ``open_n(G) = N_r^(-1/2) sum_mu exp(-2 pi i (k + G) . r_mu) values_n(mu)``."""
+def from_points(values, spheres: Spheres, points_idx, lattice, mesh, *, real_gamma: bool = False):
+    """Rows ``open_n(G) = N_r^(-1/2) sum_mu exp(-2 pi i (k + G) . r_mu) values_n(mu)``.
+
+    When ``real_gamma`` is True and ``values`` are real scalar Gamma rows with inversion partners,
+    uses paired 2-for-1 transforms.
+    """
     pts = np.asarray(points_idx, np.int32)
     lat_t = tuple(int(n) for n in lattice)
     spins = int(values.shape[2]) // len(pts)
@@ -975,8 +1015,20 @@ def from_points(values, spheres: Spheres, points_idx, lattice, mesh):
         bx, by, bz = box
         flat_pts = ((pts[:, 0] % bx) * by + (pts[:, 1] % by)) * bz + (pts[:, 2] % bz)
         is_unique = (np.unique(flat_pts).size == flat_pts.size)
-    program = _from_points_program(mesh, plan, lat_t, spins, scale, unique_points=is_unique)
-    return program(values, *(everywhere(a, mesh) for a in (index, spheres.k_crys, pts)))
+    use_rg = bool(
+        real_gamma
+        and spins == 1
+        and not jnp.iscomplexobj(values)
+        and spheres.partner is not None
+        and len(spheres.k_crys) == 1
+        and np.allclose(spheres.k_crys, 0.0, atol=1.0e-12)
+    )
+    if use_rg:
+        program = _from_points_program(mesh, plan, lat_t, 1, scale, unique_points=is_unique, real_gamma=True)
+        return program(values, *(everywhere(a, mesh) for a in (index, spheres.partner, pts)))
+    vals_in = values if jnp.iscomplexobj(values) else values.astype(jnp.complex128)
+    program = _from_points_program(mesh, plan, lat_t, spins, scale, unique_points=is_unique, real_gamma=False)
+    return program(vals_in, *(everywhere(a, mesh) for a in (index, spheres.k_crys, pts)))
 
 
 @lru_cache(maxsize=2)
@@ -992,47 +1044,34 @@ def _flatten_spinor_rows_program(mesh):
 
 def load_orbital_rows(wfn, spheres: Spheres, bands: tuple, mesh):
     """Raw distributed orbital rows ``(n_k, nb_padded, spins * n_G)`` on ``ROWS``."""
-    from common.collectives import device_put_process_local, gather_to_host, put_local_device_shards
+    from common.collectives import device_put_process_local, gather_to_host
     first, count = int(bands[0]), int(bands[1]) - int(bands[0])
     ranks = int(mesh.size)
     size = -(-count // ranks)
     nb_padded = size * ranks
     n_k, n_g_tot = len(spheres.k_crys), spheres.spins * spheres.g.shape[1]
     want_4d = P(None, ("x", "y"), None, None)
-    if hasattr(wfn, "load"):
-        psi = wfn.load(bands=(first, first + count), k="full_bz", sharding=want_4d, pad_to=nb_padded)
-        sh = getattr(psi, "sharding", None)
-        want_sh = NamedSharding(mesh, want_4d)
-        if (
-            isinstance(psi, jax.Array)
-            and int(psi.ndim) == 4
-            and int(psi.shape[1]) == nb_padded
-            and (
-                sh == want_sh
-                or (hasattr(sh, "is_equivalent_to") and sh.is_equivalent_to(want_sh, 4))
-            )
-        ):
-            return _flatten_spinor_rows_program(mesh)(psi)
-        if isinstance(psi, jax.Array) and not psi.is_fully_addressable:
-            psi = gather_to_host(psi)
-        arr = np.asarray(psi, dtype=np.complex128).reshape(n_k, int(psi.shape[1]), n_g_tot)
-        if arr.shape[1] < nb_padded:
-            arr = np.pad(arr, ((0, 0), (0, nb_padded - arr.shape[1]), (0, 0)))
-        else:
-            arr = arr[:, :nb_padded]
-        return device_put_process_local(arr, NamedSharding(mesh, ROWS))
-    global_devs = list(mesh.devices.flat)
-    dev_rank = {d: i for i, d in enumerate(global_devs)}
-    local_shards = []
-    for dev in mesh.local_devices:
-        r = dev_rank[dev]
-        lo, hi = min(r * size, count), min((r + 1) * size, count)
-        own = np.zeros((n_k, size, n_g_tot), np.complex128)
-        if hi > lo:
-            own[:, :hi - lo] = np.asarray(wfn.load_process_local(
-                bands=(first + lo, first + hi), k="full_bz", as_numpy=True)).reshape(n_k, hi - lo, -1)
-        local_shards.append((dev, own))
-    return put_local_device_shards((n_k, nb_padded, n_g_tot), NamedSharding(mesh, ROWS), local_shards)
+    psi = wfn.load(bands=(first, first + count), k="full_bz", sharding=want_4d, pad_to=nb_padded)
+    sh = getattr(psi, "sharding", None)
+    want_sh = NamedSharding(mesh, want_4d)
+    if (
+        isinstance(psi, jax.Array)
+        and int(psi.ndim) == 4
+        and int(psi.shape[1]) == nb_padded
+        and (
+            sh == want_sh
+            or (hasattr(sh, "is_equivalent_to") and sh.is_equivalent_to(want_sh, 4))
+        )
+    ):
+        return _flatten_spinor_rows_program(mesh)(psi)
+    if isinstance(psi, jax.Array) and not psi.is_fully_addressable:
+        psi = gather_to_host(psi)
+    arr = np.asarray(psi, dtype=np.complex128).reshape(n_k, int(psi.shape[1]), n_g_tot)
+    if arr.shape[1] < nb_padded:
+        arr = np.pad(arr, ((0, 0), (0, nb_padded - arr.shape[1]), (0, 0)))
+    else:
+        arr = arr[:, :nb_padded]
+    return device_put_process_local(arr, NamedSharding(mesh, ROWS))
 
 
 def load_orbitals(
@@ -1129,6 +1168,10 @@ def _convolution_program(
             if real:
                 return lax.complex(psi.real * a.real, psi.imag * a.imag)
             if trs_spinor:
+                # Safety contract (zero host sync inside the FFT loop): callers (StoredBands.act)
+                # gate trs_spinor=True on measured trs_holds, time-even q/-q weights, and real-in-r
+                # supercell potentials a(R, r) (Im(a) == 0), which validates a.real here and guarantees
+                # T_dd(k, G) = conj(T_uu(-k, -G)) in back().
                 return (psi.reshape(len(psi), -1, 2, n_r) * a.real[:, :, None]).reshape(psi.shape)
             return (psi.reshape(len(psi), -1, pairs, n_r) * (jnp.conj(a) if conj else a)[:, :, None]).reshape(psi.shape)
 
@@ -1161,13 +1204,13 @@ def _convolution_program(
         return _finish(lax.map(one, jax.tree.map(cut, (fields, inner, outer))))
 
     if not need_t:
-        def local_y(fields, outer, waves, spheres, trs_tables):
+        def _pw_conv_y_only(fields, outer, waves, spheres, trs_tables):
             return _run_common(fields, (), outer, waves, spheres, trs_tables)
-        return _compiled(mesh, local_y, (ROWS, ROWS, REP, REP, REP), ROWS)
+        return _compiled(mesh, _pw_conv_y_only, (ROWS, ROWS, REP, REP, REP), ROWS)
 
-    def local(fields, inner, outer, waves, spheres, trs_tables):
+    def _pw_conv_ty(fields, inner, outer, waves, spheres, trs_tables):
         return _run_common(fields, inner, outer, waves, spheres, trs_tables)
-    return _compiled(mesh, local, (ROWS, ROWS, ROWS, REP, REP, REP), (ROWS, ROWS))
+    return _compiled(mesh, _pw_conv_ty, (ROWS, ROWS, ROWS, REP, REP, REP), (ROWS, ROWS))
 
 
 class Convolution:
