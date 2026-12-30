@@ -556,15 +556,15 @@ def matrix_store(
     n_rows: int, n: int, mesh_xy, *, waits: bool, live_host_bytes: float = 0.0,
     available_device_bytes: float | None = None, device_fraction: float = BAND_TAIL_V_DEV_FRAC,
 ):
-    """Allocate a ``(n_rows, n, n)`` complex face stack on device, host, or disk."""
-    from common.q_store import allocate_q_store
+    """A store of ``(n_rows, n, n)`` complex faces on device, host, or disk; on the device it holds nothing yet."""
+    from common.q_store import DeviceQStore
     from common.q_sweep import allocate_q_spill_output
     shape, face = (n_rows, n, n), NamedSharding(mesh_xy, _FACE)
     avail = float(device_budget_bytes()) if available_device_bytes is None else max(0.0, float(available_device_bytes))
     store_bytes = 16.0 * float(n_rows * n * n) / max(1, int(mesh_xy.size))
     if (not waits and collectives.disk_q_spill_policy() != "on"
             and avail > 0.0 and store_bytes < float(device_fraction) * avail):
-        return allocate_q_store(shape, np.complex128, face, tier="device", tag="band_tail")
+        return DeviceQStore.later(shape, np.complex128, face, mesh_xy=mesh_xy)
     return allocate_q_spill_output(
         shape, np.complex128, face, live_host_bytes=float(live_host_bytes), tag="band_tail", as_q_store=True,
     )
@@ -1075,14 +1075,15 @@ def _finish_first_stage_group(
     defer_set1 = (not whole) and (n_sets == 2)
     first = levels.first_ry / tail.edge_ry
     g_s = float(tail._g_s) if tail._g_s is not None else (2.0 / max(1, int(meta.nspinor_wfnfile)))
-    out = algebra.run_stage(
-        algebra.static_stage, mesh, [*closure_stage, *stored_ops, h_sub, v_op],
-        whole=(False if defer_set1 else whole), n_sets=(1 if defer_set1 else n_sets),
-        g_s=g_s, edge=tail.edge_ry, first=first, return_trials=False)
+    # The stage takes the matrices out of this list and frees each after its last use: nobody else may hold them.
+    operands = [*closure_stage, *stored_ops, h_sub, v_op() if (whole and not defer_set1) else v_op]
     closure_stage.clear()
     stored_ops.clear()
-    safe_delete_owned(v_op, coulomb.raw)
-    del v_op
+    out = algebra.run_stage(
+        algebra.static_stage, mesh, operands,
+        whole=(False if defer_set1 else whole), n_sets=(1 if defer_set1 else n_sets),
+        g_s=g_s, edge=tail.edge_ry, first=first, return_trials=False)
+    operands.clear()
     if defer_set1:
         closure1_ops, stored1_ops = load_set1_fn()
         tr = algebra.trial_stage(
@@ -1126,8 +1127,8 @@ def _finish_first_stage_group(
     lap("static response", v_scr, out["weak"], out["change"])
     tail._v_screen_store.put_device(rows.start, v_scr, delete=True)
     if tail._defer_frame:
-        safe_delete(h_sub, h_inv)
-        h_sub = h_inv = None
+        safe_delete(h_sub)
+        h_sub = None
     _park_held(
         tail, group, [out["weak"], *out["change"], *out["window"]],
         h_sub, h_inv, len(out["window"]), mesh, n_q,
@@ -1137,8 +1138,11 @@ def _finish_first_stage_group(
 
 
 def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, levels, meta, sym, lap,
-                 *, whole: bool, left_out_all: list[int]) -> _Group:
-    """Frame, closure moments and static response of one group; ``V~`` goes to the store."""
+                 *, whole: bool, left_out_all: list[int], tables_done=None) -> _Group:
+    """Frame, closure moments and static response of one group; ``V~`` goes to the store.
+
+    ``tables_done()`` is called when the last group needs the orbital tables and zeta no more.
+    """
     from common.q_store import slice_q_span
     mesh, line = fields.mesh, tail.n_external > 0
     group, parts = _Group(rows), []
@@ -1148,8 +1152,8 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
     real_init = real = all(fixed)
     v_fit = algebra.in_field(v, mesh, real=real)
     out = algebra.run_stage(algebra.frame_stage, mesh, [v_fit], whole=whole)
-    # Keep small group V_q alive across closure so static_stage avoids a 2nd H2D/disk fetch.
-    keep_v = bool(coulomb.is_resident or _array_device_bytes(v, mesh) <= 0.04 * float(device_budget_bytes()))
+    # A small V_q that would have to come from the host or the disk again stays for the static stage.
+    keep_v = not coulomb.is_resident and _array_device_bytes(v, mesh) <= 0.04 * float(device_budget_bytes())
     if not keep_v:
         safe_delete_owned(v_fit, v, coulomb.raw)
         safe_delete_owned(v, coulomb.raw)
@@ -1173,6 +1177,9 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
         h_inv_1q = slice_q_span(h_inv, i, 1, mesh)
         f, waves, paired, odd = fields.make(iq, h_inv_1q, real=fixed[i], sync_odd=False)
         safe_delete_owned(h_inv_1q, h_inv)
+        if i + 1 == len(rows) and tail._defer_frame:                # made anew for the second stage
+            safe_delete(h_inv)
+            h_inv = None
         if isinstance(odd, jax.Array):
             odd_dev_list.append(odd)
         else:
@@ -1187,10 +1194,16 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
             safe_delete(f)
     group.real, group.real_frame = real, real_init
     h_sub = _cast_field(h_sub, mesh, real=real)
-    h_inv = _cast_field(h_inv, mesh, real=real)
+    h_inv = None if h_inv is None else _cast_field(h_inv, mesh, real=real)
     closure_ops = algebra.by_moment(parts, mesh, real=real)
     safe_delete(*parts)
     del parts
+    n_sets = len(levels.sets)
+    defer_set1 = (not whole) and (n_sets == 2)
+    if tables_done is not None:
+        tables_done()
+    # The matrices of the external states wait in host memory while those of W are inverted.
+    closure1_ops = spill_tree_to_host(closure_ops[4:]) if defer_set1 else None
 
     def _load_stored(row_indices):
         return [
@@ -1199,27 +1212,19 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
         ]
 
     row = list(range(rows.start, stored.n_q, fields.n_q))           # of each stored moment
-    n_sets = len(levels.sets)
-    defer_set1 = (not whole) and (n_sets == 2)
     stored_ops = _load_stored(row[:4] if defer_set1 else row)
-    if keep_v:
-        if real == real_init:
-            v_op = v_fit
-            safe_delete_owned(v, v_op, coulomb.raw)
-        else:
-            safe_delete_owned(v_fit, v, coulomb.raw)
-            v_op = _cast_field(v, mesh, real=real, keep=coulomb.raw)
-        v = v_fit = None
-    else:
-        v_op = _cast_field(coulomb.get_device(*group.span, mesh_xy=mesh), mesh, real=real, keep=coulomb.raw)
+
+    def v_op():
+        if keep_v:
+            return v_fit if real == real_init else _cast_field(v, mesh, real=real, keep=coulomb.raw)
+        return _cast_field(coulomb.get_device(*group.span, mesh_xy=mesh), mesh, real=real, keep=coulomb.raw)
     closure_stage = closure_ops[:4] if defer_set1 else closure_ops
-    closure1_ops = closure_ops[4:] if defer_set1 else None
     del closure_ops
     return _finish_first_stage_group(
         rows, group, tail, coulomb, levels, meta, sym, lap,
         mesh=mesh, n_q=fields.n_q, real=real, whole=whole, h_sub=h_sub, h_inv=h_inv, v_op=v_op,
         closure_stage=closure_stage, stored_ops=stored_ops,
-        load_set1_fn=(lambda: (closure1_ops, _load_stored(row[4:]))),
+        load_set1_fn=(lambda: (list(restore_tree_from_host(closure1_ops, consume=True)), _load_stored(row[4:]))),
         left_out_all=left_out_all, odd_dev_list=odd_dev_list, odd_host=odd_host,
     )
 
@@ -1227,7 +1232,7 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
 def _first_stage_prebuilt(
     rows, tail: BandTail, prebuilt: BandTailHandoff, fields: Potentials | None,
     coulomb, stored_set1, levels, meta, sym, lap, *,
-    mesh, n_q: int, whole: bool, left_out_all: list[int], use_prebuilt_set1: bool,
+    mesh, n_q: int, whole: bool, left_out_all: list[int], use_prebuilt_set1: bool, tables_done=None,
 ) -> _Group:
     """Stage-1 group reusing handed-off frame, fields, set-0 (and optional set-1) moments."""
     from common.q_store import slice_q_span
@@ -1309,7 +1314,11 @@ def _first_stage_prebuilt(
         closure_stage = closure0
         stored_ops = stored0
 
-    v_op = _cast_field(coulomb.get_device(q0, q1, mesh_xy=mesh), mesh, real=real, keep=coulomb.raw)
+    if tables_done is not None:
+        tables_done()
+
+    def v_op():
+        return _cast_field(coulomb.get_device(q0, q1, mesh_xy=mesh), mesh, real=real, keep=coulomb.raw)
 
     def _load_set1():
         c1 = _load_4(prebuilt.closure, 4) if use_prebuilt_set1 else closure1_eager
@@ -1726,17 +1735,26 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     platform=mesh_platform(mesh_xy),
                 )
                 left_out_all: list[int] = []
+                tables: list[int] = []                              # host bytes of the orbital tables, once they are there
+
+                def away():
+                    """Before the last group's matrices are inverted: zeta's reader goes, the tables make room."""
+                    if fields is not None:
+                        fields.close()
+                    if line:
+                        tables.append(int(crystal.to_host()))
                 for q0 in range(0, n_q, width):
                     rows_g = range(q0, min(q0 + width, n_q))
+                    last_g = dict(tables_done=away if rows_g.stop == n_q else None)
                     if prebuilt is None:
                         tail.groups.append(_first_stage(
                             rows_g, tail, fields, coulomb, stored, levels,
-                            meta, sym, lap, whole=width > 1, left_out_all=left_out_all))
+                            meta, sym, lap, whole=width > 1, left_out_all=left_out_all, **last_g))
                     else:
                         tail.groups.append(_first_stage_prebuilt(
                             rows_g, tail, prebuilt, fields, coulomb, stored, levels,
                             meta, sym, lap, mesh=mesh_xy, n_q=n_q, whole=width > 1,
-                            left_out_all=left_out_all, use_prebuilt_set1=use_prebuilt_set1))
+                            left_out_all=left_out_all, use_prebuilt_set1=use_prebuilt_set1, **last_g))
                 if fields is not None:
                     fields.close()
                 if stored is not None:
@@ -1758,7 +1776,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                         st.flush(agree=True)
                 tail.v_screen = op.with_values(v_store.raw)
                 if line:
-                    crystal_bytes = int(crystal.to_host())
+                    crystal_bytes = tables[0] if tables else int(crystal.to_host())
                     tail.crystal, tail.potentials = crystal, fields
                 else:
                     rel_c = getattr(crystal, "release", None)
@@ -1887,15 +1905,15 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                         b = b_r
                     lap("read the W model", held, b)
                     h_inv_for_fields = held["h_inv"] if need_zeta_stream else None
+                    # As in the first stage: the list alone holds them, each goes after its last use.
                     operands = [held["h_sub"], held["h_inv"], held["weak"], *held["change"], b,
                                 *held.get("window", ())]
-                    to_release = [x for x in operands if h_inv_for_fields is None or x is not h_inv_for_fields]
+                    del held, b
                     try:
                         out = algebra.run_stage(
                             algebra.pole_stage, mesh_xy, operands, poles2,
                             whole=tail.receipt["q_per_group"] > 1, edge=tail.edge_ry)
-                        release_spill_tree(to_release)
-                        del operands, to_release, held, b
+                        operands.clear()
                         _refuse_unsound(mesh_xy, out)
                         lap("common poles", out)
                         if not tail.residues:                       # now: they would lie beside the peak of the algebra
@@ -1921,6 +1939,8 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                                 collectives.device_put_process_local_cached(np.int32(i), rep),
                                 collectives.device_put_process_local_cached(np.float64(weights[iq]), rep),
                             )
+                            if i + 1 == len(group.rows):
+                                release_spill_tree(pull_parts)
                             f_dev, waves_iq = _restore_field(tail, iq, i, f_ref, paired, h_inv_for_fields, mesh_xy)
                             acc = tail.potentials.pull(acc, iq, f_dev, s, paired, waves=waves_iq)
                             safe_delete(f_dev, s, *(jax.tree.leaves(waves_iq) if waves_iq is not None else ()))

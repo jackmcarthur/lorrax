@@ -1624,7 +1624,7 @@ def test_r4_lane_f_build_band_tail_static_group_width_dtype_and_routing_decision
 
     seen_proposed: list[float] = []
 
-    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all):
+    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all, tables_done=None):
         tail.receipt["weakest"] = 0.9
         tail._v_screen_store.put_device(rows.start, v_arr[rows.start:rows.stop], delete=False)
         return band_tail._Group(rows)

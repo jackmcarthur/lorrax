@@ -97,6 +97,11 @@ def _dagger(a):
     return jnp.conj(jnp.swapaxes(a, -1, -2))
 
 
+def take(a):
+    """The matrix itself, or the one a caller hands over in a list: then nobody else holds it, and ``del`` frees it."""
+    return a.pop() if isinstance(a, list) else a
+
+
 def _local_mm(a, b, *, ta="N", tb="N", c=None, alpha=1.0):
     out = jnp.matmul(_dagger(a) if ta == "C" else a, _dagger(b) if tb == "C" else b)
     out = out if isinstance(alpha, float) and alpha == 1.0 else alpha * out
@@ -303,14 +308,17 @@ def _polar_sign(ops: DenseOps, a):
     ``alpha_4 = (Tr(A^4))^(1/4) = s2 * sqrt(||(A/s2)^2||_F) >= ||A||_2`` (reusing ``(A/s2)^2``
     directly as step 0's ``X^2``), then runs 4 ``cho_solve(I + c_k X^2, X)`` steps and pure
     Newton-Schulz ``0.5 X (3 I - X^2)`` once ``c_k <= 3.015`` with a provably safe quadratic-NS
-    early-exit check before the final NS polish.
+    early-exit check before the final NS polish.  A one-element list hands ``a`` over: it is freed
+    as soon as its scaled copy is made.
     """
+    a = take(a)
     tiny = float(np.finfo(np.float64).tiny)
     s2 = norm_bound(ops, a)
     fin = jnp.isfinite(s2)
     live = (s2 > tiny) & fin
     inv_s2 = jnp.where(fin, jnp.where(live, 1.0 / jnp.where(live, s2, 1.0), 0.0), jnp.nan)
     u = ops.herm(ops.lin((inv_s2, a)))
+    del a
     if not isinstance(u, jax.core.Tracer) and bool(np.all(np.asarray(fin))) and not bool(np.any(np.asarray(live))):
         return u
     u2 = ops.herm(ops.mm(u, u))
@@ -419,9 +427,7 @@ def _qdwh_clip_interval(ops: DenseOps, x, *, lo_ok: bool, hi_ok: bool, lo_bound:
         return x
     a = float(lo_bound)
     if lo_ok:
-        shifted = ops.lin((1.0, x), one=-1.0)
-        sm = _polar_sign(ops, shifted)
-        del shifted
+        sm = _polar_sign(ops, [ops.lin((1.0, x), one=-1.0)])
         qmid = ops.lin((-0.5, sm), one=0.5)
         qdiff = ops.lin((0.5, sm), one=0.5)
         del sm
@@ -429,9 +435,7 @@ def _qdwh_clip_interval(ops: DenseOps, x, *, lo_ok: bool, hi_ok: bool, lo_bound:
         if a == 0.0:
             sp = _polar_sign(ops, x)
         else:
-            shifted = ops.lin((1.0, x), one=-a)
-            sp = _polar_sign(ops, shifted)
-            del shifted
+            sp = _polar_sign(ops, [ops.lin((1.0, x), one=-a)])
         qmid = ops.lin((0.5, sp), one=0.5)
         qdiff = None if a == 0.0 else ops.lin((-0.5 * a, sp), one=0.5 * a)
         del sp
@@ -439,12 +443,8 @@ def _qdwh_clip_interval(ops: DenseOps, x, *, lo_ok: bool, hi_ok: bool, lo_bound:
         if a == 0.0:
             sp = _polar_sign(ops, x)
         else:
-            shifted_lo = ops.lin((1.0, x), one=-a)
-            sp = _polar_sign(ops, shifted_lo)
-            del shifted_lo
-        shifted_hi = ops.lin((1.0, x), one=-1.0)
-        sm = _polar_sign(ops, shifted_hi)
-        del shifted_hi
+            sp = _polar_sign(ops, [ops.lin((1.0, x), one=-a)])
+        sm = _polar_sign(ops, [ops.lin((1.0, x), one=-1.0)])
         qmid = ops.lin((0.5, sp), (-0.5, sm))
         qdiff = (ops.lin((0.5, sm), one=0.5) if a == 0.0
                  else ops.lin((-0.5 * a, sp), (0.5, sm), one=0.5 * (1.0 + a)))
@@ -579,13 +579,17 @@ def _reduced(ops: DenseOps, k11, k12, k22, g0, g1):
     return y, phi, r, ops.mm(_definite(ops, (1.0, ops.herm(schur))), r)
 
 
-def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, need_vectors: bool):
+def _schur_cholesky(ops: DenseOps, blocks: list, g0, g1, *, need_value: bool, need_vectors: bool):
     """Cholesky-Schur elimination for Hermitian ``K = [[k11, k12], [k12, k22]]`` (zero inverses).
+
+    ``blocks`` = ``[k11, k12, k22]`` are used up.
 
     Factors ``L_22 L_22^H = lift(k22)`` and ``L_s L_s^H = lift(k11 - U_12^H U_12)`` with
     ``U_12 = L_22^-1 k12``, ``U_g1 = L_22^-1 g1``, ``v_r = L_s^-1 (g0 - U_12^H U_g1)``.
     Value-only skips both backward triangular solves; vector-only skips the value Grams.
     """
+    k11, k12, k22 = blocks
+    blocks.clear()
     if ops.tri_solve is None or (ops.cho_solve_fwd is None and ops.cho_factor is None):
         y, phi, r, t0 = _reduced(ops, k11, k12, k22, g0, g1)
         val = ops.herm(ops.mm(r, t0, ta="C", c=ops.mm(g1, phi))) if need_value else None
@@ -603,7 +607,7 @@ def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, n
         u12, ug1 = cho_solve_fwd(ops, k22_lifted, (k12, g1), return_factor=False)
     del k22_lifted, k12
     r = ops.mm(u12, ug1, ta="C", c=ops.lin((1.0, g0)), alpha=-1.0)
-    schur = ops.mm(u12, u12, ta="C", c=ops.lin((1.0, k11)), alpha=-1.0)
+    schur = ops.mm(u12, u12, ta="C", c=k11, alpha=-1.0)
     del k11
     schur_l = ops.lift(ops.herm(schur), FLOOR)
     del schur
@@ -640,14 +644,14 @@ def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, n
     return val, (t0, t1)
 
 
-def _ritz_value(ops: DenseOps, k11, k12, k22, g0, g1):
+def _ritz_value(ops: DenseOps, blocks: list, g0, g1):
     """``(g0; g1)^dagger K^-1 (g0; g1)``."""
-    return _schur_cholesky(ops, k11, k12, k22, g0, g1, need_value=True, need_vectors=False)[0]
+    return _schur_cholesky(ops, blocks, g0, g1, need_value=True, need_vectors=False)[0]
 
 
-def _ritz_value_and_vectors(ops: DenseOps, k11, k12, k22, g0, g1):
+def _ritz_value_and_vectors(ops: DenseOps, blocks: list, g0, g1):
     """``(value, (T_0, T_1))`` from a single Cholesky-Schur reduction (zero explicit inverses)."""
-    return _schur_cholesky(ops, k11, k12, k22, g0, g1, need_value=True, need_vectors=True)
+    return _schur_cholesky(ops, blocks, g0, g1, need_value=True, need_vectors=True)
 
 
 def ritz_vectors(ops: DenseOps, moments, shift: float):
@@ -659,8 +663,8 @@ def ritz_vectors(ops: DenseOps, moments, shift: float):
     m0, m1, m2, m3 = moments
     x = float(shift)
     return _schur_cholesky(
-        ops, ops.lin((1.0, m1), (x, m0)), ops.lin((1.0, m2), (x, m1)),
-        ops.lin((1.0, m3), (x, m2)), m0, m1, need_value=False, need_vectors=True,
+        ops, [ops.lin((1.0, m1), (x, m0)), ops.lin((1.0, m2), (x, m1)),
+              ops.lin((1.0, m3), (x, m2))], m0, m1, need_value=False, need_vectors=True,
     )[1]
 
 
@@ -668,27 +672,32 @@ def ritz_value_and_vectors(ops: DenseOps, moments, shift: float = 0.0):
     """``(A(shift), (T_0, T_1))`` for ``int dmu(x) / (x + shift)`` with zero extra factorizations."""
     m0, m1, m2, m3 = moments
     x = float(shift)
-    return _ritz_value_and_vectors(ops, ops.lin((1.0, m1), (x, m0)), ops.lin((1.0, m2), (x, m1)),
-                                   ops.lin((1.0, m3), (x, m2)), m0, m1)
+    return _ritz_value_and_vectors(ops, [ops.lin((1.0, m1), (x, m0)), ops.lin((1.0, m2), (x, m1)),
+                                         ops.lin((1.0, m3), (x, m2))], m0, m1)
 
 
 def shifted_sum(ops: DenseOps, moments, shift: float = 0.0):
     """Rayleigh-Ritz value of ``int dmu(x) / (x + shift)`` from ``M_0..M_3``, ``shift >= 0``."""
     m0, m1, m2, m3 = moments
     x = float(shift)
-    return _ritz_value(ops, ops.lin((1.0, m1), (x, m0)), ops.lin((1.0, m2), (x, m1)),
-                       ops.lin((1.0, m3), (x, m2)), m0, m1)
+    return _ritz_value(ops, [ops.lin((1.0, m1), (x, m0)), ops.lin((1.0, m2), (x, m1)),
+                             ops.lin((1.0, m3), (x, m2))], m0, m1)
 
 
-def dynamic_value_and_vectors(ops: DenseOps, moments, static, nu: float, *, need_value: bool = True):
+def dynamic_value_and_vectors(ops: DenseOps, moments, static, nu: float, *, need_value: bool = True,
+                              consume: bool = False):
     """``(Re A(i nu), (T_0, T_1))`` for ``int dmu(x) x / (x^2 + nu^2)`` with zero extra factorizations.
 
-    Without ``need_value`` the value is None and its two matrix products are saved.
+    Without ``need_value`` the value is None and its two matrix products are saved.  With ``consume`` the
+    list ``moments`` is emptied, and ``static`` may be handed over in a list (:func:`take`).
     """
-    m0, m1, m2, m3 = moments
+    (m0, m1, m2, m3), static = moments, take(static)
+    if consume:
+        moments.clear()
     x = nu * nu
-    return _schur_cholesky(ops, ops.lin((1.0, m1), (x, static)), ops.lin((1.0, m2), (x, m0)),
-                           ops.lin((1.0, m3), (x, m1)), m0, m1, need_value=need_value, need_vectors=True)
+    blocks = [ops.lin((1.0, m1), (x, static)), ops.lin((1.0, m2), (x, m0)), ops.lin((1.0, m3), (x, m1))]
+    del m2, m3, static
+    return _schur_cholesky(ops, blocks, m0, m1, need_value=need_value, need_vectors=True)
 
 
 def functional(ops: DenseOps, m, t, nu2=0.0, static=None, *, t_dag=None):
@@ -892,8 +901,8 @@ def dynamic_sum(ops: DenseOps, moments, static, nu: float):
     """
     m0, m1, m2, m3 = moments
     x = float(nu) ** 2
-    return _ritz_value(ops, ops.lin((1.0, m1), (x, static)), ops.lin((1.0, m2), (x, m0)),
-                       ops.lin((1.0, m3), (x, m1)), m0, m1)
+    return _ritz_value(ops, [ops.lin((1.0, m1), (x, static)), ops.lin((1.0, m2), (x, m0)),
+                             ops.lin((1.0, m3), (x, m1))], m0, m1)
 
 
 #: :func:`consistent_third`: ``(c, a)``, tried in turn: how negative ``t`` may be and the size of
@@ -968,21 +977,29 @@ def confine_zeroth(ops: DenseOps, moments):
     1-sided QDWH fallback on distributed 2D faces).
     """
     m0, m1, m2, m3 = moments
-    if ops.cho_solve_fwd is not None or (ops.cho_factor is not None and ops.tri_solve is not None):
-        x2 = cho_solve_fwd(ops, ops.lift(m2, FLOOR), m1, return_factor=False)
-        low = ops.herm(ops.mm(x2, x2, ta="C"))
-        del x2
-    else:
-        low = ops.herm(ops.mm(m1, ops.mm(_definite(ops, (1.0, m2)), m1)))
+
+    def lower():
+        if ops.cho_solve_fwd is not None or (ops.cho_factor is not None and ops.tri_solve is not None):
+            x2 = cho_solve_fwd(ops, ops.lift(m2, FLOOR), m1, return_factor=False)
+            return ops.herm(ops.mm(x2, x2, ta="C"))
+        return ops.herm(ops.mm(m1, ops.mm(_definite(ops, (1.0, m2)), m1)))
+    lows = [lower()]
     m0_scale = norm_bound(ops, m0)
     eps_m = jnp.maximum(5.0e-13 * m0_scale, 1.0e-30)
     last_top: list[tuple[float, object]] = []
 
-    def _whiten_and_clip(m0_in, low_in, up_in):
+    def _whiten_and_clip(m0_in, bounds):
+        low_in, up_in = bounds
+        mid = ops.lin((0.5, low_in), (0.5, up_in))
         width = ops.lift(ops.lin((1.0, up_in), (-1.0, low_in)), FLOOR)
         if ((ops.cho_solve_fwd is not None or ops.cho_factor is not None)
                 and ops.tri_solve is not None and ops.adj is not None):
             e = ops.lin((2.0, m0_in), (-1.0, low_in), (-1.0, up_in))
+            del low_in, up_in
+            bounds.clear()
+            if not isinstance(mid, jax.core.Tracer):            # the sign functions need the room; a next try makes them anew
+                lows.clear()
+                last_top.clear()
             r_chol, y_e = cho_solve_fwd(ops, width, e, return_factor=True)
             del width, e
             if ops.all_finite is not None and not isinstance(r_chol, jax.core.Tracer):
@@ -1018,7 +1035,6 @@ def confine_zeroth(ops: DenseOps, moments):
         del e_tilde
         rc = ops.mm(r_chol, clipped)
         del clipped
-        mid = ops.lin((0.5, low_in), (0.5, up_in))
         out = ops.herm(ops.mm(rc, r_chol, tb="C", alpha=0.5, c=mid))
         del rc, r_chol, mid
         return out
@@ -1048,13 +1064,16 @@ def confine_zeroth(ops: DenseOps, moments):
                 del d
             if cache_key is not None and not isinstance(top, jax.core.Tracer):
                 last_top.append((cache_key, top))
-        up = ops.lin((1.0, top), (room, m1))
+        if not lows:
+            lows.append(lower())
+        bounds = [lows[0], ops.lin((1.0, top), (room, m1))]
+        del top
         return _bypass_if_hpd(
             ops, m0,
-            (lambda: ops.lin((1.0, m0), (-1.0, low), one=eps_m),
-             lambda: ops.lin((1.0, up), (-1.0, m0), one=eps_m)),
-            lambda: _whiten_and_clip(m0, low, up),
-            eager=not (isinstance(up, jax.core.Tracer) or isinstance(m0, jax.core.Tracer)),
+            (lambda: ops.lin((1.0, m0), (-1.0, bounds[0]), one=eps_m),
+             lambda: ops.lin((1.0, bounds[1]), (-1.0, m0), one=eps_m)),
+            lambda: _whiten_and_clip(m0, bounds),
+            eager=not isinstance(bounds[1], jax.core.Tracer) and not isinstance(m0, jax.core.Tracer),
         )
 
     try:
