@@ -129,7 +129,10 @@ of a run that has this filling, not from random ones. Then write the WFN with th
 level_shift = "542-543: -3.2"   # eV, bands from 1
 ```
 
-Density and orbitals stay those of PBE. How far the level moves matters little: 2 eV changed the GW gap by 0.001 eV and the lowest exciton by 0.11 eV (46 atoms, below).
+Density and orbitals stay those of PBE. How far the level moves matters little: 2 eV changed the lowest exciton by 0.11 eV in 46 atoms (below) and by 0.14 eV in 184 atoms.
+
+**For forces move only the level in question.** The orbitals respond with the moved levels. For one level of 543 that is a small error; the force along a path agreed with the slope of the exciton energies to 1 % at the
+coloured form of hackmanite (184 atoms). With all filled levels 3.2 eV lower the whole crystal screens too little: the forces on O came out 0.7 times and those on Cl with the wrong sign, while the energies stay meaningful.
 
 **Iterate to self-consistency with this filling.** LORRAX takes the Hartree potential from the orbitals of the WFN, the levels come from the density that QE had. Orbitals of a single `bands` run in the
 potential of another density bring both apart. The run warns when they are (`w_band_tail_start`: mean $\vert\langle n\vert H-\varepsilon_n\vert n\rangle\vert$ of the filled levels above 2 mRy). With several k points,

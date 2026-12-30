@@ -281,7 +281,8 @@ $$
 with $\langle a\vert\kappa_i\rangle$ the slope of exchange and attraction, turned from the quasiparticle states to the bands. It takes the place of the mixing across the gap in the list above.
 
 Hackmanite, 184 atoms, electron moved: the levels of S₂ and of the empty site are 0.09 eV apart in GW and couple by 0.03 eV. The whole matrix mixed them by 5 %; it put the second exciton 0.6 eV
-too high and gave every atom 2.3 times the force of ΔSCF. At a gap of 3.7 eV the lowest excitons differ by 9 meV.
+too high and gave every atom 2.3 times the force of ΔSCF. At a gap of 3.7 eV the lowest excitons differ by 9 meV. With the spaces apart the force along the path of the sodium ion is 3.07 eV/Å, the slope of the exciton
+energies 3.10. ΔSCF gives 2.10: near that end PBE has the filled level 0.02 eV below its conduction band, and one-shot GW inherits the orbitals. At 60 % of the path the two methods differ by 11 %, with a correlation of 0.998 over all atoms.
 
 **The DFT start.** One-shot GW keeps the density and the orbitals of the DFT run, and with them the slopes. The same cell from a start without any potential, $\mathrm{S}_2^{2-}$
 [filled by hand](../how-to/forces.md#no-gap) and self-consistent: the exciton forces change by 20 % rms, their part along the path by 10 % at the beginning and 5 % at the end, the stretch of S–S at the end by 24 %. The
