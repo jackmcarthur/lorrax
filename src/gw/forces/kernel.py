@@ -65,6 +65,8 @@ class Kernel:
     rotation: np.ndarray | None = None  # (n_k, m, m), both from rotation_first on
     rotation_energy: np.ndarray | None = None
     rotation_first: int = 0
+    #: ``H_QP`` (Ry) ``(n_k, m, m)`` between filled and empty bands, if the states are those of either kind alone.
+    rotation_between: np.ndarray | None = None
 
     @property
     def stop(self) -> int:
@@ -280,4 +282,5 @@ def read_kernel(path: str, k_crys, mesh) -> Kernel | None:
         kgrid=eg.kgrid, density_matrix=eg.density_matrix, virial=eg.virial, slope=slope,
         k_order=eg.k_order, slope_shape=eg.psi_slope_shape, _mesh=mesh,
         rotation=eg.rotation, rotation_energy=eg.rotation_energy, rotation_first=eg.rotation_first,
+        rotation_between=eg.rotation_between,
     )

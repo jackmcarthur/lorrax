@@ -352,6 +352,7 @@ The BSE contract is [BSE](architecture/bse.md); this table only says where each 
 | `exchange_path.py` | Exchange tiles V_Q along an exciton momentum path. |
 | `exciton_bands.py` | Finite-momentum exciton bands E_S(Q), Tamm–Dancoff or, with `full_bse = true`, the full BSE; `python -m bse.exciton_bands`. |
 | `head_resolvent.py` | The ladder's q = 0 micro-reducible tensor Ξ_ij(z), with matched physical velocity source/readout. |
+| `qp_apart.py` | `python -m bse.qp_apart`: quasiparticle states of the filled and of the empty bands, each kind for itself, for `qp_rotations_file`. |
 | `report_lines.py` | Pure text blocks of the BSE and exciton-band main logs: facts in, lines out. |
 | `vq_interp.py` | Arbitrary-Q bare-exchange tile V_Q. |
 | `w_ladder.py` | Ladder-corrected W_BSE(z) for `screening_diagrams = w_bse`. |

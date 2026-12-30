@@ -1466,6 +1466,38 @@ def test_the_states_of_an_exciton_between_quasiparticle_states():
                                np.einsum("kii,ki->k", rho, energy[:, 1:6]).real)          # Tr[rho H]
 
 
+def test_an_exciton_between_filled_and_empty_bands_apart():
+    """The energy of an exciton whose states are made of filled, or of empty, DFT orbitals alone, when these turn into each other."""
+    from gw.forces.active import across_the_gap
+    rng, n, n_occ = np.random.default_rng(8), 5, 2
+    h, x, qp, *q = (0.5 * (a + _dagger(a)) for a in _random(rng, 3 + n, n, n))
+    h = h + np.diag(np.where(np.arange(n) < n_occ, -4.0, 4.0))                          # a gap
+    filled, p = np.arange(n) < n_occ, np.zeros((n, n), complex)
+    for s, sign in ((filled, -1.0), (~filled, 1.0)):
+        a = _random(rng, s.sum())
+        p[np.ix_(s, s)] = sign * np.outer(a, a.conj()) / np.linalg.norm(a) ** 2
+    e, c = np.linalg.eigh(h)
+    u = np.zeros((n, n), complex)
+    for s in (filled, ~filled):
+        u[np.ix_(s, s)] = np.linalg.eigh((_dagger(c) @ qp @ c)[np.ix_(s, s)])[1]
+
+    def omega(t):
+        """``Tr[rho H_QP] + sum_n <n|q_n|n>``: the spaces of ``h + t x``, and in them what changes least."""
+        now = np.linalg.eigh(h + t * x)[1]
+        psi = np.zeros((n, n), complex)
+        for s in (filled, ~filled):
+            v, _, w = np.linalg.svd(now[:, s] @ _dagger(now[:, s]) @ c[:, s], full_matrices=False)
+            psi[:, s] = (v @ w) @ u[np.ix_(s, s)]
+        return np.trace(p @ _dagger(psi) @ qp @ psi).real + sum((psi[:, i].conj() @ q[i] @ psi[:, i]).real for i in range(n))
+    psi, m = c @ u, _dagger(c) @ qp @ c
+    r = np.stack([_dagger(psi) @ q[i] @ psi[:, i] for i in range(n)], axis=1)              # <m|Q_n>
+    between = np.where(filled[:, None] != filled[None], m, 0.0)
+    mixing = across_the_gap(between[None], (u @ p @ _dagger(u))[None], (r - _dagger(r))[None], u[None], e[None], filled)[0]
+    found = np.einsum("mn,nm->", mixing, _dagger(c) @ x @ c)
+    np.testing.assert_allclose(_dagger(mixing), mixing, atol=1e-13)
+    np.testing.assert_allclose(found, (omega(1e-5) - omega(-1e-5)) / 2e-5, rtol=1e-7)
+
+
 def test_weights_above_the_fitted_bands():
     from gw.forces import driver
     p = np.zeros((2, 9))

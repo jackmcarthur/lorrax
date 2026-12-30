@@ -117,6 +117,20 @@ def _on_rows(values, rows):
     return rows * jnp.asarray(values)[..., None]
 
 
+def across_the_gap(between, rho, slope, u, energy, filled) -> np.ndarray:
+    """``mixing[m, n]`` of filled with empty bands, as :meth:`gw.forces.bands.Backward.rotation` takes it, for an exciton
+    whose holes are made of filled bands alone and whose electrons of empty ones.
+
+    ``|dn> = sum_m |m><m|dH|n> / (e_n - e_m)`` of the DFT orbitals turns the two spaces into each other.  ``Omega`` gains
+    ``[H_QP, rho]`` from it, where ``between`` is the part of ``H_QP`` between the spaces, and ``slope`` from exchange and
+    attraction, ``<m'|Q_n'> - <n'|Q_m'>^*`` between quasiparticle states; ``u``: ``<band|state>``; energies in Ry.
+    """
+    gap = filled[:, None] != filled[None, :]
+    d = energy[:, None, :] - energy[:, :, None]
+    gain = between @ rho - rho @ between + u @ np.where(gap, slope, 0.0) @ np.conj(np.swapaxes(u, 1, 2))
+    return np.where(gap, gain / np.where(gap, d, 1.0), 0.0)
+
+
 def follow(work, kernel: Kernel, states: States, outer: Outer, terms, z, pulls, row: int, first_power: int,
            back: Backward, own_orbitals: float, captured: dict) -> tuple:
     """``(Slope of the omitted bands, chi of the states, (window, its chi))``: ``Omega`` at fixed ``rho``.
@@ -153,10 +167,16 @@ def follow(work, kernel: Kernel, states: States, outer: Outer, terms, z, pulls, 
     inside = (state >= kernel.first) & (state < kernel.stop)
     kind = np.where(inside, np.where(state < prep.n_occ, 1, 2), 0)                  # hole, electron, none of the exciton's
     d = e[:, None, :] - e[:, :, None]
-    other = (kind[:, None] != kind[None, :]) & (np.abs(d) > _SAME_ENERGY)
-    mixing = np.where(other, (r - np.conj(np.swapaxes(r, 1, 2))) / np.where(other, d, 1.0), 0.0)
-    u = kernel.rotation
-    mixing = u @ mixing @ np.conj(np.swapaxes(u, 1, 2))
+    other, across = (kind[:, None] != kind[None, :]) & (np.abs(d) > _SAME_ENERGY), 0.0
+    slope, u = r - np.conj(np.swapaxes(r, 1, 2)), kernel.rotation
+    if kernel.rotation_between is not None:
+        filled = state < prep.n_occ
+        rho = (states.mix * states.weight[:, None, :]) @ np.conj(np.swapaxes(states.mix, 1, 2))
+        across, other = across_the_gap(kernel.rotation_between, rho, slope, u, prep.energy[:, state], filled), other & (
+            filled[:, None] == filled[None, :])
+        prep.receipt["mixing_across"] = float(np.abs(across).max())
+    mixing = np.where(other, slope / np.where(other, d, 1.0), 0.0)
+    mixing = u @ mixing @ np.conj(np.swapaxes(u, 1, 2)) + across
     chi = chi + back.rotation(window, _face(_padded(mixing, size, size), mesh))
     prep.receipt["mixing_outside"] = float(np.abs(mixing).max())
     # What leaves the window: every state is a sum of its bands.

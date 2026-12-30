@@ -263,3 +263,28 @@ def test_multi_exciton_streaming_dm_and_virial_parity(cpu_mesh_2x2, monkeypatch)
         dm_cc_0, dm_vv_0 = acc_fn(dm_cc_0, dm_vv_0, p[s], x_dirty_dev[s, 0], np.int32(N_C), np.int32(N_V))
     np.testing.assert_allclose(np.asarray(dm_cc_0)[:, :N_C, :N_C], dm_ref[:, N_V:, N_V:], rtol=1e-14, atol=1e-14)
     np.testing.assert_allclose(np.asarray(dm_vv_0)[:, :N_V, :N_V], dm_ref[:, :N_V, :N_V], rtol=1e-14, atol=1e-14)
+
+
+def test_filled_and_empty_quasiparticle_states_apart(tmp_path, monkeypatch):
+    """The two blocks of ``H_QP`` get their own eigenstates; with the part between them they are the same matrix."""
+    from bse import qp_apart
+    from file_io import restart_bundle
+    rng, n_k, n, filled = np.random.default_rng(6), 2, 6, 4
+    h = _random(rng, n_k, n, n)
+    h = h + np.conj(np.swapaxes(h, 1, 2))
+    energy, u = np.linalg.eigh(h)
+    source, target = str(tmp_path / "sigma_mnk.h5"), str(tmp_path / "apart.h5")
+    made = {"U_mnk": u, "E_qp_nk_rydberg": energy, "E_qp_nk_hartree": energy / 2, "band_range": np.array([3, 3 + n])}
+    with h5py.File(source, "w") as f:
+        for name, value in made.items():
+            f[f"qp_rotations/{name}"] = value
+    monkeypatch.setattr(restart_bundle, "read_qp_rotations_artifact", lambda path: made)      # needs the WFN's provenance
+    gap, mixed = qp_apart.write(source, target, 3 + filled)
+    with h5py.File(target) as f:
+        states, levels, between = (f[f"qp_rotations/{x}"][()] for x in ("U_mnk", "E_qp_nk_rydberg", "between"))
+        np.testing.assert_allclose(f["qp_rotations/E_qp_nk_hartree"][()], levels / 2)
+    assert not states[:, :filled, filled:].any() and not states[:, filled:, :filled].any()
+    np.testing.assert_allclose((states * levels[:, None]) @ np.conj(np.swapaxes(states, 1, 2)) + between, h, atol=1e-13)
+    assert gap == pytest.approx(levels[:, filled:].min() - levels[:, :filled].max()) and 0.0 < mixed <= 1.0
+    with pytest.raises(ValueError, match="GATE qp_apart"):
+        qp_apart.write(source, target, 3)

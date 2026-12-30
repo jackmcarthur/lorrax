@@ -268,6 +268,21 @@ gap open with a potential in the empty site (`energy_pseudo_dir`). The reference
 
 Single excitons that cross within the step have no such reference; compare sums over them.
 
+**Filled and empty states apart.** The BSE excites the determinant of the filled DFT bands, and the RPA gives the energy of the same determinant. $H^{QP}$ also has elements
+$V_{ai}=\langle a\vert H^{QP}\vert i\rangle$ between empty and filled bands. Diagonalizing the whole matrix turns filled bands into empty ones by $V_{ai}/(E_a-E_i)$, which is nothing at a gap of
+several eV and too much next to a crossing of two localized levels, where an electron is transferred. `python -m bse.qp_apart` diagonalizes the filled and the empty block alone and keeps $V$ for the
+forces. The two spaces then follow the DFT orbitals. With $\vert di\rangle=\sum_a\vert a\rangle\langle a\vert dH\vert i\rangle/(\varepsilon_i-\varepsilon_a)$,
+
+$$
+d\Omega\big\vert_{\rm spaces}=2\,{\rm Re}\sum_{ai}\frac{\langle i\vert dH\vert a\rangle}{\varepsilon_i-\varepsilon_a}\Big[(V\rho-\rho V)_{ai}+\langle a\vert\kappa_i\rangle-\langle i\vert\kappa_a\rangle^*\Big],
+\tag{EF 11}
+$$
+
+with $\langle a\vert\kappa_i\rangle$ the slope of exchange and attraction, turned from the quasiparticle states to the bands. It takes the place of the mixing across the gap in the list above.
+
+Hackmanite, 184 atoms, electron moved: the levels of S₂ and of the empty site are 0.09 eV apart in GW and couple by 0.03 eV. The whole matrix mixed them by 5 %; it put the second exciton 0.6 eV
+too high and gave every atom 2.3 times the force of ΔSCF. At a gap of 3.7 eV the lowest excitons differ by 9 meV.
+
 **The DFT start.** One-shot GW keeps the density and the orbitals of the DFT run, and with them the slopes. The same cell from a start without any potential, $\mathrm{S}_2^{2-}$
 [filled by hand](../how-to/forces.md#no-gap) and self-consistent: the exciton forces change by 20 % rms, their part along the path by 10 % at the beginning and 5 % at the end, the stretch of S–S at the end by 24 %. The
 lowest exciton is 0.2 to 0.3 eV lower at both ends. This is larger than the error of the derivative, so quote it with the forces.

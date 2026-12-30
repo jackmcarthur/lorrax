@@ -109,6 +109,14 @@ exciton_weights = [1.0]
 Step 3 stays as it is: `exciton_gradient.h5` brings the mixing along. The states mix only inside the window, so let it reach some 10 eV beyond the bands of the exciton. The WFN needs
 every k point (`nosym`, `noinv`), as for all excited states.
 
+**When a filled and an empty level come close**, as at the end of a charge transfer, diagonalize the two kinds apart ([why](../theory/exciton-forces.md#active)):
+
+```bash
+python -m bse.qp_apart sigma_mnk.h5 sigma_apart.h5 --occupied 543
+```
+
+and give the new file as `eqp_corrections` (INI: `qp_rotations_file`). `exciton_gradient.h5` carries what the forces need. At a GW gap of several eV both files give the same excitons to about 10 meV.
+
 ### A DFT run without a gap {#no-gap}
 
 At the atoms of an excited state PBE can put the filled level next to an empty one or above it, and the closed shell that GW starts from does not converge.

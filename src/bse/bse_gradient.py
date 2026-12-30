@@ -263,6 +263,19 @@ def _virial_program(mesh, axis: str):
     return _compiled(mesh, local, (spec, spec), P())
 
 
+def read_between(path: str, n_k: int) -> np.ndarray | None:
+    """``H_QP`` (Ry) ``(n_k, n, n)`` between filled and empty bands, if ``path`` has diagonalized the two apart."""
+    from file_io.commit_state import open_h5_settled
+    with open_h5_settled(path, "r") as f:
+        if "qp_rotations/between" not in f:
+            return None
+        found = np.asarray(f["qp_rotations/between"][()], np.complex128)
+    if len(found) != n_k:
+        raise ValueError(f"GATE qp_rotations_between: got: {len(found)} k points in {path}; want: {n_k}, the whole grid; why: "
+                         "the part between filled and empty bands is not unfolded; fix: a GW run without symmetry.")
+    return found
+
+
 def write_exciton_gradient(path: str, found: dict, data: dict, mesh, *, n_occ: int) -> str:
     """``exciton_gradient.h5``; ``pair_distribution`` and ``psi_slope`` are written collectively via ``SlabIO``."""
     from common.collectives import collective_atomic_file_transaction
@@ -284,6 +297,9 @@ def write_exciton_gradient(path: str, found: dict, data: dict, mesh, *, n_occ: i
         made = read_qp_rotations_artifact(data["qp_rotation"]["path"])
         lo, u = int(data["qp_rotation"]["band_range"][0]), made["U_mnk"]
         turned = dict(rotation=u, rotation_energy=np.asarray(made["E_qp_nk_rydberg"], float))
+        between = read_between(data["qp_rotation"]["path"], len(u))
+        if between is not None:
+            turned["rotation_between"] = between
         own, density = u[:, :, first - lo:first - lo + dm.shape[1]], np.zeros((shape[0], lo + u.shape[1]))
         density[:, lo:] = np.einsum("kim,kmn,kin->ki", own, dm, own.conj()).real
     small = dict(density=density, density_matrix=dm, virial=found["virial"], exciton_weights=found["weights"], **turned,
@@ -331,6 +347,8 @@ class ExcitonGradient:
     rotation: np.ndarray | None = None
     rotation_energy: np.ndarray | None = None
     rotation_first: int = 0
+    #: ``H_QP`` between filled and empty bands, where the states come from either kind alone.
+    rotation_between: np.ndarray | None = None
 
     @property
     def stop(self) -> int:
@@ -399,7 +417,8 @@ def read_exciton_gradient(
             else:
                 raise KeyError(f"exciton_gradient.h5 at {path!r} is missing 'psi_slope'")
             turned = (np.asarray(f["rotation"][()]), np.asarray(f["rotation_energy"][()]),
-                      int(of["rotation_first"])) if "rotation" in f else None
+                      int(of["rotation_first"]), np.asarray(f["rotation_between"][()]) if "rotation_between" in f else None
+                      ) if "rotation" in f else None
             return numbers, first_b, kgrid_t, kpts_h, dm_h, vir_h, slope_h, slope_shape, slope_is_dataset, turned
 
     found = (_read() if mesh is None
@@ -419,7 +438,7 @@ def read_exciton_gradient(
         k_order = at
         k, p, virial = k[at], p[at], virial[at]
         if turned is not None:
-            turned = turned[0][at], turned[1][at], turned[2]
+            turned = turned[0][at], turned[1][at], turned[2], None if turned[3] is None else turned[3][at]
         if slope is not None:
             slope = slope[at]
     if load_slope and slope is None and slope_is_dataset:
@@ -440,7 +459,7 @@ def read_exciton_gradient(
         path=path, first=first, **numbers, kgrid=kgrid,
         kpts=k, density_matrix=p, psi_slope=slope, virial=virial,
         k_order=k_order, psi_slope_shape=slope_shape, psi_slope_is_dataset=slope_is_dataset,
-        **({} if turned is None else dict(zip(("rotation", "rotation_energy", "rotation_first"), turned))),
+        **({} if turned is None else dict(zip(("rotation", "rotation_energy", "rotation_first", "rotation_between"), turned))),
     )
 
 
