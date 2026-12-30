@@ -1032,29 +1032,28 @@ def test_automatic_frequencies_are_as_few_as_the_tolerance_allows(monkeypatch):
 
 
 def test_times_of_chi0_give_values_and_slopes():
-    """The sums of :func:`response_rule` against ``x/(x^2 + nu^2)`` and its derivative between the points of the fit, and fewer or
-    better times than LorraX's rule for ``1/x`` with a fit to the values alone."""
+    """The sums of :func:`response_rule` against ``x/(x^2 + nu^2)`` and its slope, relative to the value at every ``x`` between the
+    points of the fit; a fit to the values with as many of LorraX's times for ``1/x`` misses the slope ten times more."""
     rng = np.random.default_rng(11)
-    for g_ev, top_ev in ((0.7, 55.0), (1.23, 84.0), (6.0, 80.0)):
+    for g_ev, top_ev in ((0.32, 55.0), (1.23, 84.0), (6.0, 80.0)):
         gap, top = g_ev / _RY, top_ev / _RY
         rule = quadrature.response_rule(gap, top)
         x, n = gap * (top / gap) ** rng.uniform(0.0, 1.0, 500), len(rule.tau)
         points, c = np.append(rule.nu, 0.0), np.vstack([rule.c, rule.static])
         value, step = x[:, None] / (x[:, None] ** 2 + points**2), 1.0e-6
-        size = np.where(points > gap, 0.5 / np.maximum(points, gap), gap / (gap**2 + points**2))
+        exact = (points**2 - x[:, None] ** 2) / (x[:, None] ** 2 + points**2)
 
         def made(x):
             return np.concatenate([np.exp(-x[:, None] * rule.tau), x[:, None] ** np.arange(4)], axis=1) @ c.T
-        slope = x[:, None] * (made(x + step) - made(x - step)) / (2.0 * step)
-        exact = value * (points**2 - x[:, None] ** 2) / (x[:, None] ** 2 + points**2)
-        assert (np.abs(made(x) - value) / size).max() < rule.error < quadrature._TIME_ERROR
-        assert (np.abs(slope - exact) / size).max() < 1.05 * rule.error
-        before = next(t for t in (quadrature._decays(top / gap, 10.0**-k) / gap for k in range(4, 11)) if len(t) >= n)
-        fine = gap * (top / gap) ** np.linspace(0.0, 1.0, 400)
-        waves = np.concatenate([np.exp(-fine[:, None] * before), fine[:, None], fine[:, None] ** 3], axis=1)
-        fit = np.linalg.lstsq(waves, fine[:, None] / (fine[:, None] ** 2 + points**2), rcond=1e-13)[0]
-        moved = np.concatenate([-x[:, None] * before * np.exp(-x[:, None] * before), x[:, None], 3.0 * x[:, None] ** 3], axis=1)
-        assert (np.abs(moved @ fit - exact) / size).max() > 3.0 * rule.error
+        slope = x[:, None] * (made(x + step) - made(x - step)) / (2.0 * step) / value
+        assert np.abs(made(x) / value - 1.0).max() < rule.error < quadrature._TIME_ERROR
+        assert np.abs(slope - exact).max() < 1.05 * rule.error
+        tau = next(t for t in (quadrature._decays(top / gap, 10.0**-k) / gap for k in np.arange(3.0, 11.0, 0.5)) if len(t) >= n)
+        grid = gap * (top / gap) ** np.linspace(0.0, 1.0, 400)
+        waves = np.concatenate([np.exp(-grid[:, None] * tau), grid[:, None], grid[:, None] ** 3], axis=1)
+        fit = np.linalg.lstsq(waves, grid[:, None] / (grid[:, None] ** 2 + points**2), rcond=1e-13)[0]
+        moved = np.concatenate([-x[:, None] * tau * np.exp(-x[:, None] * tau), x[:, None], 3.0 * x[:, None] ** 3], axis=1)
+        assert np.abs(moved @ fit / value - exact).max() > 10.0 * rule.error
 
 
 def test_carriers_are_read_well_from_the_automatic_frequencies():

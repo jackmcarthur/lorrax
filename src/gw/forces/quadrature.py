@@ -22,9 +22,9 @@ import numpy as np
 N_POWERS = 4
 #: Transitions (Ry) the frequencies are made for, from the gap up to here.
 _HIGHEST_TRANSITION = 60.0
-#: Largest error of the frequency integral, and of the slope of chi0 in a transition energy at each frequency: forces see
-#: slopes, and those of a sum of exponentials are ten times less accurate than its values.
-_FREQUENCY_ERROR, _TIME_ERROR = 1.0e-4, 3.0e-3
+#: Largest error of the frequency integral, and of the slope of chi0 in a transition energy at each frequency, relative to the
+#: value at that energy.  Forces see slopes, and those of a sum of exponentials are ten times less accurate than its values.
+_FREQUENCY_ERROR, _TIME_ERROR = 1.0e-4, 5.0e-3
 #: The same next to the real axis, where the weights of the samples are several times larger.
 _DEEP_TIME_ERROR = 1.0e-3
 #: Weight of the slopes beside the values where the times of chi0 are chosen.
@@ -62,7 +62,7 @@ class ResponseRule:
     tau: np.ndarray                     # (n_tau,)
     c: np.ndarray                       # (n_nu, n_tau + 4)
     static: np.ndarray                  # (n_tau + 4,): the same for 1/x, nu = 0
-    error: float                        # largest error of the slope x d/dx, relative to the maximum of the value over x
+    error: float                        # largest error of the slope x d/dx, relative to the value
     frequency_error: float              # of the frequency integral for two transitions
 
 
@@ -113,34 +113,32 @@ def response_rule(lowest: float, highest: float, n_nu: int = 0, *, deep: bool = 
         n_nu = next((n for n in range(8, 65, 2) if frequency_rule(n, start)[2] < _FREQUENCY_ERROR), 64)
     nu, weight, frequency_error = frequency_rule(n_nu, start)
     from scipy.optimize import least_squares
-    ratio, best, points = max(float(highest) / float(lowest), 1.5), None, np.append(nu, 0.0)
+    ratio, best, points = max(float(highest) / float(lowest), 1.5), None, np.append(nu, 0.0)[:, None]
 
-    def exact(x):
-        """``x / (x^2 + nu^2)`` and its slope, the last one for ``nu = 0``."""
-        x = x[:, None]
-        return x / (x**2 + points**2), x * (points**2 - x**2) / (x**2 + points**2) ** 2
-
-    def basis(x, tau):
-        x, r = x[:, None], x[:, None] / highest
-        decay = np.exp(-x * tau)
-        return np.concatenate([decay, r, r**3], axis=1), np.concatenate([-x * tau * decay, r, 3.0 * r**3], axis=1)
+    def relative(x, tau=None):
+        """``x / (x^2 + nu^2)`` and its slope over that value, or what the times ``tau`` have for them: ``(nu, x[, l])``."""
+        value = x / (x**2 + points**2)
+        if tau is None:
+            return np.ones_like(value), (points**2 - x**2) / (x**2 + points**2)
+        r = x[:, None] / highest
+        decay = np.exp(-x[:, None] * tau)
+        waves = np.concatenate([decay, r, r**3], axis=1), np.concatenate([-x[:, None] * tau * decay, r, 3.0 * r**3], axis=1)
+        return tuple(a / value[..., None] for a in waves)
 
     def both(parts):
-        return np.concatenate([parts[0], _SLOPES * parts[1]])
-    x = lowest * ratio ** (0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, 240)))
-    fine = lowest * ratio ** np.linspace(0.0, 1.0, 2000)
-    top = exact(fine)[0].max(axis=0)
-    target = both(exact(x)) / top
+        return np.concatenate([parts[0], _SLOPES * parts[1]], axis=1)
+    x = lowest * ratio ** (0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, 160)))
+    fine, target = lowest * ratio ** np.linspace(0.0, 1.0, 2000), both(relative(x))
 
     def missed(log_tau):
-        q, _ = np.linalg.qr(both(basis(x, np.exp(log_tau))))
-        return (target - q @ (q.T @ target)).ravel()
-    for eps in (1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10):          # the best times for 1/x to start from
+        q, _ = np.linalg.qr(both(relative(x, np.exp(log_tau))))
+        return (target - np.einsum("vxl,vl->vx", q, np.einsum("vxl,vx->vl", q, target))).ravel()
+    for eps in 10.0 ** -np.arange(3.0, 10.5, 0.5):                  # the best times for 1/x, to start from
         tau = np.exp(np.sort(least_squares(missed, np.log(_decays(ratio, eps) / lowest)).x))
-        found = (np.linalg.lstsq(both(basis(x, tau)), target, rcond=1e-13)[0] * top).T
-        error = float((np.abs(basis(fine, tau)[1] @ found.T - exact(fine)[1]) / top).max())
+        found = np.stack([np.linalg.lstsq(a, b, rcond=1e-13)[0] for a, b in zip(both(relative(x, tau)), target)])
+        error = float(np.abs(np.einsum("vxl,vl->vx", relative(fine, tau)[1], found) - relative(fine)[1]).max())
         if best is None or error < best.error:
-            c = np.zeros((len(nu) + 1, len(tau) + N_POWERS))
+            c = np.zeros((len(points), len(tau) + N_POWERS))
             c[:, :len(tau)] = found[:, :-2]
             c[:, len(tau) + 1], c[:, len(tau) + 3] = found[:, -2] / highest, found[:, -1] / highest**3
             best = ResponseRule(nu, weight, tau, c[:-1], c[-1], error, frequency_error)
