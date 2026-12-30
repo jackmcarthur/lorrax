@@ -503,17 +503,20 @@ def test_streamed_sphere_kernels_parity_mp_weights_p_invariance_and_nan_refusal(
                    lambda a: (jnp.full(a.shape[:-1], jnp.nan), jnp.full_like(a, jnp.nan)))
         btm._local_orth_program.cache_clear()
         btm._atom_kernel_program.cache_clear()
+        btm._atom_kernels_program.cache_clear()
         btm._sphere_tier_batched_program.cache_clear()
         with pytest.raises(ValueError, match="GATE w_band_tail_orbitals: got: non-finite"):
             btm.sphere_kernels(orbitals, own, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
                                weights=weights, band_of=band_of)
     btm._local_orth_program.cache_clear()
     btm._atom_kernel_program.cache_clear()
+    btm._atom_kernels_program.cache_clear()
     btm._sphere_tier_batched_program.cache_clear()
 
     # Final-tier saturation must refuse with GATE w_band_tail_orbitals (never silently truncate).
     with monkeypatch.context() as mp:
         mp.setattr(btm, "_SIZES", ((4, 4, 4),))
+        mp.setattr(btm, "_COLUMNS", (4,))
         with pytest.raises(ValueError, match="GATE w_band_tail_orbitals: got: nonlocal sphere"):
             btm.sphere_kernels(orbitals, own, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
                                weights=weights, band_of=band_of)
@@ -1451,23 +1454,23 @@ def test_r3_lane3_ill_conditioned_atom_kernel_qr_overlap_cap_and_nan_metrics(mon
     k_of = np.repeat(np.arange(len(toy.kpts)), n)
     band_of = np.tile(np.arange(n), len(toy.kpts))
     eps = np.concatenate([st[4] for st in toy.states])
-    seen_with_metrics = []
-    real_tier_prog = btm._sphere_tier_batched_program
+    seen_n_cols = []
+    real_atom_prog = btm._atom_kernels_program
 
-    def _spy_tier_prog(nl, np_, rk, rg, wm):
-        seen_with_metrics.append(wm)
-        return real_tier_prog(nl, np_, rk, rg, wm)
+    def _spy_atom_prog(n_columns):
+        seen_n_cols.append(int(n_columns))
+        return real_atom_prog(n_columns)
 
     with monkeypatch.context() as mp:
-        # Shrink TILE_BYTES tiny while keeping static_cap_bytes large: device u must use dev_cap -> fused!
+        # Shrink TILE_BYTES tiny while keeping static_cap_bytes large: device u routes cleanly through _atom_kernels_program.
         mp.setattr(tiles, "TILE_BYTES", 1024)
         mp.setattr(tiles, "static_cap_bytes", lambda _frac, default=0: 512 << 20)
-        mp.setattr(btm, "_sphere_tier_batched_program", _spy_tier_prog)
-        btm.sphere_kernels(
+        mp.setattr(btm, "_atom_kernels_program", _spy_atom_prog)
+        b_sp, k_sp, _, lo_sp = btm.sphere_kernels(
             (np.array(toy.kpts), k_of, eps, jnp.asarray(u)), own_dev,
             n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s, weights=weights, band_of=band_of,
             gathered_index_pos=(idx_pad, pos_pad))
-    assert seen_with_metrics and all(seen_with_metrics), f"expected fused with_metrics=True, got {seen_with_metrics}"
+    assert seen_n_cols and np.isfinite(b_sp.basis).all() and np.isfinite(k_sp).all() and np.isfinite(lo_sp)
 
     # 6. atom_state_values parity for real g (real_gamma) and complex g (ns=1, 2) with None padding.
     for g_cplx, ns_v in ((False, 1), (True, 1), (True, 2)):
