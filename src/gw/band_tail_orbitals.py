@@ -339,33 +339,6 @@ def _sharded_vnl_fn(proj_t, hoisted_proj, beta_own, k_crys, *, n_r: int, real_ga
     return None
 
 
-def orbital_phi_sharded(
-    coeff,
-    index,
-    k_crys,
-    eps,
-    g_cart,
-    cart,
-    v_scf,
-    proj_t,
-    *,
-    plan=None,
-    real_gamma: bool = False,
-    a_chunk: int = 1,
-    hoisted_proj=None,
-    beta_own=None,
-):
-    """Compute ``[psi, (H - eps) psi]`` (shape ``(2, nb, ns, n_r)``) with only 2 pruned IFFTs."""
-    apply_vnl = _sharded_vnl_fn(
-        proj_t, hoisted_proj, beta_own, k_crys,
-        n_r=int(np.prod(v_scf.shape)), real_gamma=real_gamma, a_chunk=a_chunk,
-    )
-    return btm._orbital_functions_core(
-        coeff, index, k_crys, eps, g_cart, cart, v_scf, apply_vnl,
-        plan=plan, real_gamma=real_gamma, phi_only=True,
-    )
-
-
 def orbital_functions_sharded(
     coeff,
     index,
@@ -381,15 +354,29 @@ def orbital_functions_sharded(
     a_chunk: int = 1,
     hoisted_proj=None,
     beta_own=None,
+    phi_only: bool = False,
+    scan_ffts: bool = False,
 ):
-    """:func:`btm.orbital_functions` backed by :class:`ShardedProjectors` (0 replicated ``beta``)."""
+    """:func:`btm.orbital_functions` (or ``[psi, (H - eps) psi]`` when ``phi_only=True``) backed by :class:`ShardedProjectors`."""
     apply_vnl = _sharded_vnl_fn(
         proj_t, hoisted_proj, beta_own, k_crys,
         n_r=int(np.prod(v_scf.shape)), real_gamma=real_gamma, a_chunk=a_chunk,
     )
     return btm._orbital_functions_core(
         coeff, index, k_crys, eps, g_cart, cart, v_scf, apply_vnl,
-        plan=plan, real_gamma=real_gamma,
+        plan=plan, real_gamma=real_gamma, phi_only=phi_only, scan_ffts=scan_ffts,
+    )
+
+
+def orbital_phi_sharded(
+    coeff, index, k_crys, eps, g_cart, cart, v_scf, proj_t, *,
+    plan=None, real_gamma: bool = False, a_chunk: int = 1, hoisted_proj=None, beta_own=None,
+):
+    """Compute ``[psi, (H - eps) psi]`` (shape ``(2, nb, ns, n_r)``) with only 2 pruned IFFTs."""
+    return orbital_functions_sharded(
+        coeff, index, k_crys, eps, g_cart, cart, v_scf, proj_t,
+        plan=plan, real_gamma=real_gamma, a_chunk=a_chunk,
+        hoisted_proj=hoisted_proj, beta_own=beta_own, phi_only=True,
     )
 
 
@@ -824,13 +811,54 @@ def _finalize_tables_g_stream_program(mesh: Mesh, n_ch: int):
     ))
 
 
+def _compressed_value_slope_chunks(alias_free: bool, ch_chunk: int):
+    """Build padded ``(n_chunks, c_blk)`` channel tables for compressed ``(value, slope)`` streaming."""
+    from . import band_tail_fields as btf
+
+    val_mode = "ch42" if alias_free else "ch65"
+    n_slp = btf.PULL_SLOPE_12 if alias_free else btf.PULL_SLOPE_15
+    vi, vj, vjs, vhs = btm.theta_channel_spec(val_mode)
+    n_val = int(vi.size)
+    i_all = np.concatenate([vi, vi[:n_slp]])
+    j_all = np.concatenate([vj, vj[:n_slp]])
+    js_all = np.concatenate([vjs, vjs[:n_slp]])
+    hs_all = np.concatenate([vhs, vhs[:n_slp]])
+    e_all = np.concatenate([np.zeros(n_val, dtype=np.int32), np.ones(n_slp, dtype=np.int32)])
+    c_blk = max(2, (int(ch_chunk) // 2) * 2)
+    n_tot = int(i_all.size)
+    n_chunks = -(-n_tot // c_blk)
+    pad = n_chunks * c_blk - n_tot
+    if pad:
+        i_all = np.pad(i_all, (0, pad), constant_values=0)
+        j_all = np.pad(j_all, (0, pad), constant_values=0)
+        js_all = np.pad(js_all, (0, pad), constant_values=0.0)
+        hs_all = np.pad(hs_all, (0, pad), constant_values=0.0)
+        e_all = np.pad(e_all, (0, pad), constant_values=0)
+    return (
+        np.ascontiguousarray(i_all.reshape(n_chunks, c_blk)),
+        np.ascontiguousarray(j_all.reshape(n_chunks, c_blk)),
+        np.ascontiguousarray(js_all.reshape(n_chunks, c_blk)),
+        np.ascontiguousarray(hs_all.reshape(n_chunks, c_blk)),
+        np.ascontiguousarray(e_all.reshape(n_chunks, c_blk)),
+        n_chunks,
+        c_blk,
+        n_tot,
+    )
+
+
 @lru_cache(maxsize=16)
 def _values_rbox_scan_program(
     mesh: Mesh, plan, n_bchunks: int, bw: int, nb_loc: int, n_req: int,
-    proj_mode: str, a_chunk: int, pair_real: bool,
+    proj_mode: str, a_chunk: int, pair_real: bool, table_mode: str = "full80",
 ):
-    """Evaluate :func:`btm.table_values` directly on ``band_sphere_spec()`` (1 band gather per k-chunk)."""
+    """Evaluate full ``(e, 5, 16, n_r)`` or compressed ``(54|80, n_r)`` pull tables on ``band_sphere_spec()``."""
     from common.wfn_layout import band_sphere_spec
+
+    if table_mode not in ("full80", "ch65", "ch42"):
+        raise ValueError(f"_values_rbox_scan_program: unknown table_mode {table_mode!r}.")
+    is_comp = table_mode != "full80"
+    slp_mode = "slope12" if table_mode == "ch42" else "slope15"
+    n_val = 42 if table_mode == "ch42" else 65
 
     def local(pull, psi_chunk, idx_chunk, k_chunk, eps_chunk, ham_t):
         hoisted_proj, psi_tiles, eps_tiles, k_of_step = _hoist_proj_and_tile_bands(
@@ -845,7 +873,11 @@ def _values_rbox_scan_program(
                 plan=plan, proj_mode=proj_mode, a_chunk=a_chunk,
                 pair_real=pair_real, hoisted_proj=hoisted_proj,
             )
-            return None, btm.table_values(pull, g)
+            if not is_comp:
+                return None, btm.table_values(pull, g)
+            v0 = btm.table_values_compressed(pull[:n_val][None], g, mode=table_mode)[0]
+            v1 = btm.table_values_compressed(pull[n_val:][None], g, mode=slp_mode)[0]
+            return None, jnp.stack([v0, v1], axis=0)
 
         _, out_steps = lax.scan(_step, None, (psi_tiles, eps_tiles, k_of_step))
         return _gather_band_values(out_steps, int(psi_chunk.shape[0]), n_bchunks, bw, nb_loc, n_req)
@@ -860,34 +892,32 @@ def _values_rbox_scan_program(
 @lru_cache(maxsize=16)
 def _values_from_g_scan_program(
     mesh: Mesh, plan, g_grid, n_bchunks: int, bw: int, nb_loc: int, n_req: int,
-    proj_mode: str, a_chunk: int, pair_real: bool, pairs_per_chunk: int,
+    proj_mode: str, a_chunk: int, pair_real: bool, alias_free: bool, ch_chunk: int,
 ):
-    """Stream sharded ``table_eval_G (n_2z_pad, 2, 5, 16)`` in ``<= 8``-channel chunks directly against ``g``."""
+    """Stream compressed ``table_comp_G (n_2z_pad, 54 or 80)`` in ``<= ch_chunk`` channels (2.0x-2.96x fewer IFFTs)."""
     from common.wfn_layout import band_sphere_spec
-    from .band_tail_fields import _G_TABLES_SPEC, _real_rows_to_paired_complex
+    from . import band_tail_fields as btf
 
     plan_2z, n_r = g_grid.sphere_plan_2z, g_grid.n_r
-    n_pairs_tot = btm.N_LEFT * btm.N_ORB
-    p_blk = max(1, min(n_pairs_tot, int(pairs_per_chunk)))
-    n_p_chunks = -(-n_pairs_tot // p_blk)
-    pad_p = n_p_chunks * p_blk - n_pairs_tot
-    i_flat = np.pad(np.repeat(np.arange(btm.N_LEFT, dtype=np.int32), btm.N_ORB), (0, pad_p))
-    j_flat = np.pad(np.tile(np.arange(btm.N_ORB, dtype=np.int32), btm.N_LEFT), (0, pad_p))
-    i_chunks_np, j_chunks_np = i_flat.reshape(n_p_chunks, p_blk), j_flat.reshape(n_p_chunks, p_blk)
-    live_p_np = (np.arange(n_p_chunks * p_blk) < n_pairs_tot).reshape(n_p_chunks, p_blk).astype(np.float64)
+    i_c_np, j_c_np, js_c_np, hs_c_np, e_c_np, n_chunks, c_blk, n_tot = (
+        _compressed_value_slope_chunks(alias_free, ch_chunk)
+    )
+    pad_c = n_chunks * c_blk - n_tot
 
-    def local(table_g, g_tables, psi_chunk, idx_chunk, k_chunk, eps_chunk, ham_t):
-        k_c, ns, n_loc = int(psi_chunk.shape[0]), int(psi_chunk.shape[2]), int(table_g.shape[0])
+    def local(table_comp_g, g_tables, psi_chunk, idx_chunk, k_chunk, eps_chunk, ham_t):
+        k_c, ns, n_loc = int(psi_chunk.shape[0]), int(psi_chunk.shape[2]), int(table_comp_g.shape[0])
         hoisted_proj, psi_tiles, eps_tiles, k_of_step = _hoist_proj_and_tile_bands(
             ham_t, psi_chunk, eps_chunk, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc,
             proj_mode=proj_mode, pair_real=pair_real,
         )
-        tg_p = jnp.transpose(table_g, (0, 2, 3, 1)).reshape(n_loc, n_pairs_tot, 2)
-        if pad_p > 0:
-            tg_p = jnp.pad(tg_p, ((0, 0), (0, pad_p), (0, 0)))
-        tg_chunks = jnp.transpose(tg_p.reshape(n_loc, n_p_chunks, p_blk * 2), (1, 0, 2))
+        tg = jnp.pad(table_comp_g, ((0, 0), (0, pad_c))) if pad_c > 0 else table_comp_g
+        tg_chunks = jnp.transpose(tg.reshape(n_loc, n_chunks, c_blk), (1, 0, 2))
         cell_all = lax.all_gather(g_tables.compact_cell, ("x", "y"), axis=0, tiled=True)
-        ch_sched = (tg_chunks, jnp.asarray(i_chunks_np), jnp.asarray(j_chunks_np), jnp.asarray(live_p_np))
+        sched_meta = lax.optimization_barrier((
+            jnp.asarray(i_c_np), jnp.asarray(j_c_np),
+            jnp.asarray(js_c_np), jnp.asarray(hs_c_np), jnp.asarray(e_c_np),
+        ))
+        ch_sched = (tg_chunks, *sched_meta)
 
         def _step(_, args):
             c_step, e_step, k_i = args
@@ -897,21 +927,23 @@ def _values_from_g_scan_program(
                 pair_real=pair_real, hoisted_proj=hoisted_proj,
             )
             is_c = jnp.iscomplexobj(g)
+            g15 = g[15]
 
             def _ch_step(val_acc, ch_args):
-                blk_g, ic_p, jc_p, lm_p = ch_args
-                z_all = lax.all_gather(_real_rows_to_paired_complex(blk_g, g_tables.partner_loc),
-                                       ("x", "y"), axis=0, tiled=True)
-                box = plan_2z.scatter_to_compact(jnp.swapaxes(z_all, 0, 1), cell_all, compact_index=True)
-                rc = plan_2z.compact_to_rbox(box, norm="forward").reshape(p_blk, n_r)
-                p_r = jnp.stack([rc.real, rc.imag], axis=1) * lm_p[:, None, None]
-                gi, gj = g[ic_p], g[jc_p]
+                blk_g, ic, jc, jsc, hsc, ec = ch_args
+                p_r = btf._g_real_rows_to_rbox(blk_g, g_tables.partner_loc, cell_all, plan_2z, n_r)
+                gi, gj = g[ic], g[jc]
+                js, hs = jsc[:, None, None], hsc[:, None, None]
                 prod = sum(
-                    (gi[:, :, sp, :].real * gj[:, :, sp, :].real + gi[:, :, sp, :].imag * gj[:, :, sp, :].imag)
-                    if is_c else (gi[:, :, sp, :] * gj[:, :, sp, :])
+                    (gi[:, :, sp, :].real * (js * gj[:, :, sp, :].real + hs * g15[None, :, sp, :].real)
+                     + gi[:, :, sp, :].imag * (js * gj[:, :, sp, :].imag + hs * g15[None, :, sp, :].imag))
+                    if is_c else
+                    (gi[:, :, sp, :] * (js * gj[:, :, sp, :] + hs * g15[None, :, sp, :]))
                     for sp in range(ns)
                 )
-                return val_acc + jnp.einsum("per,pbr->eb", p_r, prod), None
+                cb = jnp.einsum("cr,cbr->cb", p_r, prod)
+                e_mask = jnp.stack([ec == 0, ec == 1], axis=0).astype(jnp.float64)
+                return val_acc + jnp.matmul(e_mask, cb), None
 
             return None, lax.scan(_ch_step, jnp.zeros((2, bw), dtype=jnp.float64), ch_sched)[0]
 
@@ -920,7 +952,7 @@ def _values_from_g_scan_program(
 
     return jax.jit(shard_map(
         local, mesh=mesh,
-        in_specs=(P(("x", "y"), None, None, None), _G_TABLES_SPEC,
+        in_specs=(btf._G_SHARD, btf._G_TABLES_SPEC,
                   band_sphere_spec(), P(), P(), P(None, ("x", "y")), _ham_specs_for_mode(proj_mode)),
         out_specs=P(), check_vma=False,
     ))
@@ -1430,8 +1462,11 @@ class OrbitalBlocks:
             return theta_out, scalars[0], u_out, scalars[3]
         return theta_out, scalars[0], u_out
 
-    def values(self, pull, ham: btm.Hamiltonian, *, n_bands: int | None = None, k_chunk: int | None = None) -> np.ndarray:
-        """:func:`band_tail_moments.table_values` of every orbital: ``(e, n_k, n_req)``."""
+    def values(
+        self, pull, ham: btm.Hamiltonian, *,
+        n_bands: int | None = None, k_chunk: int | None = None, table_mode: str = "full80",
+    ) -> np.ndarray:
+        """:func:`band_tail_moments.table_values` (or compressed ``ch65``/``ch42``) of every orbital: ``(e, n_k, n_req)``."""
         from common.collectives import device_put_process_local, put_local_device_shards
         from common.host_spill import safe_delete
 
@@ -1448,7 +1483,7 @@ class OrbitalBlocks:
             return self._run_values_scan(
                 n_req, ham, k_chunk,
                 lambda n_bc, bw, nb_l, pm, ac, pr: _values_rbox_scan_program(
-                    mesh, self.plan, n_bc, bw, nb_l, n_req, pm, ac, pr),
+                    mesh, self.plan, n_bc, bw, nb_l, n_req, pm, ac, pr, table_mode),
                 (pull_rep,),
             )
         finally:
@@ -1457,17 +1492,28 @@ class OrbitalBlocks:
 
     def values_from_g(
         self, table_eval_g: jax.Array, g_grid, g_tables, ham: btm.Hamiltonian, *,
-        n_bands: int | None = None, ch_chunk: int = 8, k_chunk: int | None = None,
+        n_bands: int | None = None, ch_chunk: int = 8, alias_free: bool = False,
+        k_chunk: int | None = None,
     ) -> np.ndarray:
-        """Stream sharded ``table_eval_G (n_2z_pad, 2, 5, 16)`` in ``<= ch_chunk`` channels -> ``(2, n_k, n_req)``."""
+        """Compress sharded ``table_eval_G (n_2z_pad, 2, 5, 16)`` -> ``54`` (alias-free) or ``80`` (general)
+        channels and stream ``<= ch_chunk`` channels per step directly against orbital functions."""
+        from common.host_spill import safe_delete
+        from . import band_tail_fields as btf
+
         n_req = self.n_bands if n_bands is None else min(int(n_bands), self.n_bands)
-        pairs_per_chunk = max(1, int(ch_chunk) // 2)
-        return self._run_values_scan(
-            n_req, ham, k_chunk,
-            lambda n_bc, bw, nb_l, pm, ac, pr: _values_from_g_scan_program(
-                self.mesh, self.plan, g_grid, n_bc, bw, nb_l, n_req, pm, ac, pr, pairs_per_chunk),
-            (table_eval_g, g_tables),
-        )
+        table_comp_g = btf.compress_pull_table_g_program(
+            self.mesh, g_grid, bool(alias_free), with_slope=True,
+        )(table_eval_g, g_tables)
+        try:
+            return self._run_values_scan(
+                n_req, ham, k_chunk,
+                lambda n_bc, bw, nb_l, pm, ac, pr: _values_from_g_scan_program(
+                    self.mesh, self.plan, g_grid, n_bc, bw, nb_l, n_req, pm, ac, pr,
+                    bool(alias_free), int(ch_chunk)),
+                (table_comp_g, g_tables),
+            )
+        finally:
+            safe_delete(table_comp_g)
 
 
 def _extract_own_u_np(u_sharded: jax.Array, mesh: Mesh, n_at_padded_proc: int) -> np.ndarray:

@@ -642,22 +642,19 @@ def _toy_fields_fixture(mesh, *, paired: bool, n_sets: int, with_atoms: bool, se
             at_idx, at_bas, at_cnt, mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1)
         if with_atoms else None
     )
-    g_cart = jnp.asarray(btm.box_momenta(grid, CART))
     long_waves = 1.4
-    sets_1 = []
+    thetas_1, kers_1 = [], []
     for _ in range(n_sets):
         th = rng.standard_normal((btm.N_LEFT, btm.N_ORB, n_r))
         th[:btm.N_LEFT, :btm.N_LEFT] = 0.5 * (
             th[:btm.N_LEFT, :btm.N_LEFT] + np.swapaxes(th[:btm.N_LEFT, :btm.N_LEFT], 0, 1))
-        ker = None
+        thetas_1.append(th)
         if with_atoms:
             k_r = rng.standard_normal((3, n_at, rank, rank))
-            ker = jnp.asarray(0.5 * (k_r + np.swapaxes(k_r, -1, -2)))
-        co = btf.constant_field_rows(jnp.asarray(th), ker, atoms_1, g_cart, grid=grid, long_waves=long_waves)
-        sets_1.append(btf.OrbitalSet(jnp.asarray(th), co, ker))
+            kers_1.append(0.5 * (k_r + np.swapaxes(k_r, -1, -2)))
     sets_g = tuple(btf.build_orbital_sets_g(
-        np.stack([np.asarray(s.theta) for s in sets_1], axis=0),
-        (np.stack([np.asarray(s.kernel) for s in sets_1], axis=0) if with_atoms else None),
+        np.stack(thetas_1, axis=0),
+        (np.stack(kers_1, axis=0) if with_atoms else None),
         atoms_sh, g_grid, g_tables, mesh=mesh, long_waves=long_waves, alias_free=False,
     ))
     waves, paired_out = btf.make_waves(q, g, live, cart=CART, plan=plan, position=(at_pos if with_atoms else None))
@@ -666,7 +663,7 @@ def _toy_fields_fixture(mesh, *, paired: bool, n_sets: int, with_atoms: bool, se
     f = (rng.standard_normal((n_mu, n_g + pad)) + 1j * rng.standard_normal((n_mu, n_g + pad))) * live
     if paired:
         f = 0.5 * (f + np.conj(f[:, waves.partner]))
-    return grid, plan, g_grid, g_tables, atoms_1, atoms_sh, sets_1, sets_g, waves, f, rng
+    return grid, plan, g_grid, g_tables, atoms_1, atoms_sh, None, sets_g, waves, f, rng
 
 
 @pytest.mark.parametrize("paired", [True, False])
@@ -747,11 +744,11 @@ def test_half_pull_a0_batch_axis_parity_nblk1_and_nblk2(cpu_mesh_2x2, monkeypatc
         h_sum = np.asarray(h_out).sum(axis=0)[:n_at]
         np.testing.assert_allclose(h_sum, half_ref, rtol=1e-11, atol=1e-11 * max(1.0, float(np.abs(half_ref).max())))
 
-    # 2. Fused pull_program(..., with_half=True) for n_blk == 1 (m_sup=1,2) and n_blk >= 2
-    for slab_cap_v, hm_v in ((1 << 30, 1), (1 << 30, 2), (8 * btf.ACC_G_ROWS * grid[1] * grid[2] * 3, 1)):
+    # 2. Fused pull_program(..., with_half=True) for n_blk == 1 (m_sup=1,2); n_blk >= 2 refuses cleanly.
+    for hm_v in (1, 2):
         btf.pull_program.cache_clear()
         with monkeypatch.context() as mp:
-            mp.setattr(btf, "_PLANE_SLAB_BYTES", slab_cap_v)
+            mp.setattr(btf, "_PLANE_SLAB_BYTES", 1 << 30)
             acc0 = btf.PulledG(
                 _put(mesh, np.zeros((g_grid.n_2z_pad, btf.ACC_G_ROWS), dtype=np.float64), P(("x", "y"), None)),
                 None, g_tables, g_grid, n_atoms=0, rank=0,
@@ -761,3 +758,14 @@ def test_half_pull_a0_batch_axis_parity_nblk1_and_nblk2(cpu_mesh_2x2, monkeypatc
                 acc0, f_dev, s_dev, w_on, atoms_arg, h0)
             h_sum = np.asarray(h_fused).sum(axis=0)[:n_at]
         np.testing.assert_allclose(h_sum, half_ref, rtol=1e-11, atol=1e-11 * max(1.0, float(np.abs(half_ref).max())))
+    btf.pull_program.cache_clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(btf, "_PLANE_SLAB_BYTES", 8 * btf.ACC_G_ROWS * grid[1] * grid[2] * 3)
+        acc0 = btf.PulledG(
+            _put(mesh, np.zeros((g_grid.n_2z_pad, btf.ACC_G_ROWS), dtype=np.float64), P(("x", "y"), None)),
+            None, g_tables, g_grid, n_atoms=0, rank=0,
+        )
+        h0 = _put(mesh, np.zeros((p_sz, n_at_pad, n_s, 3, rank), dtype=np.float64), P(("x", "y")))
+        with pytest.raises(ValueError, match="requires n_blk == 1"):
+            btf.pull_program(mesh, plan, 1, paired, False, with_half=True, half_many=1)(
+                acc0, f_dev, s_dev, w_on, atoms_arg, h0)

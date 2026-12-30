@@ -17,7 +17,9 @@ from jax.sharding import NamedSharding, PartitionSpec as P         # noqa: E402
 from gw import band_tail_algebra as algebra, band_tail_fields as btf, band_tail_moments as btm  # noqa: E402
 from gw.band_tail_algebra import common_pole_samples, omitted_moments, tail_kernels  # noqa: E402
 from solvers.moment_tail import (                                   # noqa: E402
-    COMMON_NODES, COMMON_POLES, common_pole_residues, local_ops, shifted_sum)
+    COMMON_NODES, COMMON_POLES, common_pole_residues, local_ops, ritz_value_and_vectors)
+from tests.unit._band_tail_ref import (                              # noqa: E402
+    RefOrbitalSet, reference_constant_field_rows, reference_pull_and_fold, reference_right_factors)
 
 G_S = 2.0
 EDGE = 4.7                                                          # Ry
@@ -47,7 +49,7 @@ def _scheme(low, high):
     (b_l, d_l), (b_h, d_h) = low, high
     moments = [jnp.asarray((b_h * (d_h / EDGE) ** k) @ b_h.conj().T)[None] for k in range(4)]
     weak, change = tail_kernels(ops, moments, 0.0 * moments[0],
-                                FACTOR * shifted_sum(ops, moments), FACTOR)
+                                FACTOR * ritz_value_and_vectors(ops, moments)[0], FACTOR)
     c = np.asarray(weak)[0]
     ev, u = np.linalg.eigh(c)
     root = (u * np.sqrt(ev)) @ u.conj().T
@@ -154,7 +156,7 @@ def test_the_regular_part_removes_noise_and_leaves_no_bias():
     weak = np.linalg.inv(np.eye(n) + 2 * G_S / EDGE * (b / x) @ b.conj().T)
 
     def static(moments):
-        a = shifted_sum(ops, [jnp.asarray(m)[None] for m in moments])
+        a = ritz_value_and_vectors(ops, [jnp.asarray(m)[None] for m in moments])[0]
         return np.linalg.inv(np.eye(n) + FACTOR * np.asarray(a)[0])
 
     def with_regular(moments):
@@ -301,9 +303,9 @@ def _toy(rng, n_mu, grid, q):
             th[:btm.N_LEFT, :btm.N_LEFT] + np.swapaxes(th[:btm.N_LEFT, :btm.N_LEFT], 0, 1))
         k = rng.standard_normal((3, n_at, r, r))
         km = k + np.swapaxes(k, -1, -2)
-        co = btf.constant_field_rows(jnp.asarray(th), jnp.asarray(km), atoms, g_cart,
-                                     grid=grid, long_waves=long_waves)
-        return btf.OrbitalSet(jnp.asarray(th), co, jnp.asarray(km))
+        co = reference_constant_field_rows(jnp.asarray(th), jnp.asarray(km), atoms, g_cart,
+                                           grid=grid, long_waves=long_waves)
+        return RefOrbitalSet(jnp.asarray(th), co, jnp.asarray(km))
     waves, paired = btf.make_waves(q, g, live, cart=cart, plan=plan, position=position)
     f = (rng.standard_normal((n_mu, n_g + pad)) + 1j * rng.standard_normal((n_mu, n_g + pad))) * live
     if paired:
@@ -339,9 +341,11 @@ def test_mesh_programs_equal_one_device(cpu_mesh_2x2, monkeypatch, q, n_mu, bloc
     if paired:                                                      # an odd error is taken out
         noise = 1e-3 * (rng.standard_normal(f.shape) + 1j * rng.standard_normal(f.shape))
         noise = noise - np.conj(noise[:, waves.partner])
-        even, odd = btf.even_program(mesh)(field + put(noise[None], by_row), put(waves.partner))
+        zeta_noisy = np.linalg.solve(np.conj(h_inv), (f + noise) / v)
+        even_rr, odd = btf.field_even_real_program(mesh)(
+            put(zeta_noisy[None], by_row), put(h_inv[None], face), put(v), put(waves.partner))
         assert 1e-5 < float(odd) < 1e-1
-        np.testing.assert_allclose(np.asarray(even)[0], f, atol=1e-9)
+        np.testing.assert_allclose(np.asarray(even_rr)[0], btf.real_rows(f), atol=1e-9)
 
     on = put(waves)
     g_grid = btf.S2ZetaGrid.from_cutoff(grid, cart, 1.0, int(mesh.size), force_full_box=True)
@@ -357,8 +361,8 @@ def test_mesh_programs_equal_one_device(cpu_mesh_2x2, monkeypatch, q, n_mu, bloc
         atoms_sh, g_grid, g_tables, mesh=mesh, long_waves=long_waves, alias_free=False,
     ))
 
-    right = np.asarray(btf.right_factors(jnp.asarray(f), jax.tree.map(jnp.asarray, waves), sets,
-                                         atoms, plan))
+    right = np.asarray(reference_right_factors(jnp.asarray(f), jax.tree.map(jnp.asarray, waves), sets,
+                                               atoms, plan))
     want = np.einsum("mx,sknx->skmn", np.conj(f), right).reshape(8, n_mu, n_mu)
     got = btf.moment_program(mesh, plan, block, paired, 2, True)(field, on, sets_g, atoms_sh)
     assert got.dtype == (jnp.float64 if paired else jnp.complex128)
@@ -1039,23 +1043,10 @@ def test_r2_lane4_electrons_closure_fused_finish_and_seams(
 
     # Independent single-device reference
     y_ref = np.einsum("kmn,ng->kmg", np.conj(s_raw), f_raw)
-    tab_u, con_u, ker_u = btf.pulled_tables(btf.pull_block(
-        btf.empty_pull(n_r, atoms_loc), jnp.asarray(y_ref), jnp.asarray(f_raw), waves_j, atoms_loc, plan))
-    first_box = np.asarray(btf._first_on_box(grid, g_cart))
-    c_lp = np.asarray(btf._low_pass(con_u, grid, g_cart, long_waves))
-    tab_r_np = np.asarray(tab_u, dtype=np.float64).copy()
-    for e_i in range(2):
-        tab_r_np[e_i, 0, 1] += c_lp[e_i, 0]
-        for col, ci in ((1, 1), (5, 2)):
-            cg = np.fft.fftn(c_lp[e_i, ci].reshape(*grid), axes=(-3, -2, -1))
-            tab_r_np[e_i, :, col] += np.fft.ifftn(first_box * cg[None], axes=(-3, -2, -1)).real.reshape(
-                btm.N_LEFT, n_r)
-    if with_atoms:
-        a_c = n_r * np.einsum("asr,epas->epar", bas, c_lp[:, :, idx])
-        one_c = np.einsum("epar,aq->eparq", a_c, np.sum(bas, axis=1))
-        ker_r_np = np.asarray(ker_u, dtype=np.float64) + 0.5 * (one_c + np.swapaxes(one_c, -1, -2))
-    else:
-        ker_r_np = None
+    tab_r_j, ker_r_j = reference_pull_and_fold(
+        jnp.asarray(y_ref), jnp.asarray(f_raw), waves_j, atoms_loc, plan, g_cart, grid=grid, long_waves=long_waves)
+    tab_r_np = np.asarray(tab_r_j)
+    ker_r_np = None if ker_r_j is None else np.asarray(ker_r_j)
 
     captured = {}
 

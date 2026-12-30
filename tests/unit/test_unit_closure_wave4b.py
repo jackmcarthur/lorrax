@@ -311,10 +311,20 @@ def test_part1_fused_pull_with_half_parity(request, monkeypatch, mesh_name, q_cr
 
     with monkeypatch.context() as mp:
         if force_slab:
-            # Force n_blk > 1 on the (6, 6, 8) grid (slab size 6*6=36, 132*8*36=38016 B/plane -> cap=80 KiB -> n_pg=2, n_blk=4).
+            # Force n_blk > 1 on the (6, 6, 8) grid: with_half=True must refuse cleanly (Closure uses unfused fallback).
             mp.setattr(btf, "_PLANE_SLAB_BYTES", 80_000)
-            _, _, n_blk_chk = btf.choose_plane_blocks(grid, 2, axis=g_grid.axis)
+            _, _, n_blk_chk = btf.choose_plane_blocks(grid, 2, axis=g_grid.axis, n_channels=btf.ACC_G_ROWS)
             assert n_blk_chk > 1, f"expected n_blk > 1, got {n_blk_chk}"
+            btf.pull_program.cache_clear()
+            btf._pull_program_pg_jit.cache_clear()
+            acc_f = btf.empty_pull_for_crystal(mesh, crys_no)
+            half_f = jnp.zeros((p_sz, n_at, n_s, 3, rank), device=NamedSharding(mesh, P(("x", "y"))))
+            prog = btf.pull_program(mesh, plan, block, paired, False, with_half=True)
+            with pytest.raises(ValueError, match="requires n_blk == 1"):
+                prog(acc_f, q_pairs[0][0], q_pairs[0][1], w_on, atoms_rep, half_f)
+            btf.pull_program.cache_clear()
+            btf._pull_program_pg_jit.cache_clear()
+            return
         btf.pull_program.cache_clear()
         btf._pull_program_pg_jit.cache_clear()
 
@@ -674,9 +684,8 @@ def test_part3_aliased_grid_ch65_exact_parity(cpu_mesh_2x2):
 
 @pytest.mark.parametrize("mesh_name", ["cpu_mesh_1x1", "cpu_mesh_2x2"])
 def test_part3_values_from_g_compressed_80_and_54_ch_parity(request, mesh_name):
-    """Compressed ``values_from_g_compressed`` (``80 ch`` general / ``54 ch`` alias-free) AND compressed
-    R-box ``_values_rbox_compressed_scan_program`` match 160-ch ``blocks.values_from_g`` / ``blocks.values``
-    to < 1e-13 on both ``value`` and ``slope``."""
+    """Unified compressed ``blocks.values_from_g`` (``80 ch`` general / ``54 ch`` alias-free) AND compressed
+    R-box ``blocks.values(..., table_mode=...)`` match 160-ch ``blocks.values`` to < 1e-13 on ``value`` & ``slope``."""
     mesh = request.getfixturevalue(mesh_name)
     fx = _make_closure_orbital_fixture(
         mesh, grid=(7, 7, 7), n_k=2, n_b=8, nspinor=1, n_at=5, n_s=7, n_beta=2,
@@ -695,27 +704,21 @@ def test_part3_values_from_g_compressed_80_and_54_ch_parity(request, mesh_name):
 
     blocks = load_orbital_blocks(_WfnStub(), fx.energy, mesh=mesh, grid=fx.grid, per_orbital_bytes=1.0)
     ref_rbox = blocks.values(fx.table_r_full, fx.ham_sh, n_bands=6)
-    ref_160g = blocks.values_from_g(fx.table_g, fx.g_grid, fx.g_tables, fx.ham_sh, n_bands=6, ch_chunk=8)
-    got_80g = bte.values_from_g_compressed(
-        blocks, fx.table_g, fx.g_grid, fx.g_tables, fx.ham_sh, n_bands=6, ch_chunk=8, alias_free=False)
-    got_54g = bte.values_from_g_compressed(
-        blocks, fx.table_g, fx.g_grid, fx.g_tables, fx.ham_sh, n_bands=6, ch_chunk=8, alias_free=True)
+    got_80g = blocks.values_from_g(
+        fx.table_g, fx.g_grid, fx.g_tables, fx.ham_sh, n_bands=6, ch_chunk=8, alias_free=False)
+    got_54g = blocks.values_from_g(
+        fx.table_g, fx.g_grid, fx.g_tables, fx.ham_sh, n_bands=6, ch_chunk=8, alias_free=True)
 
-    # Also test compressed R-box expansion (54 ch & 80 ch)
-    for af, want_ch in ((False, 80), (True, 54)):
+    # Also test compressed R-box expansion (54 ch & 80 ch) through unified blocks.values(..., table_mode=...)
+    for af, want_ch, mode_str in ((False, 80, "ch65"), (True, 54, "ch42")):
         pull_c = btf.expand_table_g_compressed_to_rbox_program(mesh, fx.g_grid, af)(fx.table_g, fx.g_tables)
         assert pull_c.shape == (want_ch, fx.n_r)
-        got_cr = blocks._run_values_scan(
-            6, fx.ham_sh, None,
-            lambda n_bc, bw, nb_l, pm, ac, pr, _af=af: bte._values_rbox_compressed_scan_program(
-                mesh, blocks.plan, n_bc, bw, nb_l, 6, pm, ac, pr, _af),
-            (pull_c,),
-        )
+        got_cr = blocks.values(pull_c, fx.ham_sh, n_bands=6, table_mode=mode_str)
         scale = max(1.0, float(np.max(np.abs(ref_rbox))))
         np.testing.assert_allclose(got_cr, ref_rbox, rtol=1e-13, atol=1e-13 * scale)
 
     scale = max(1.0, float(np.max(np.abs(ref_rbox))))
-    for label, arr in (("ref_160g", ref_160g), ("got_80g", got_80g), ("got_54g", got_54g)):
+    for label, arr in (("got_80g", got_80g), ("got_54g", got_54g)):
         assert arr.shape == (2, fx.n_k, 6)
         np.testing.assert_allclose(arr, ref_rbox, rtol=1e-13, atol=1e-13 * scale, err_msg=label)
 

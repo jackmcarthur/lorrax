@@ -207,35 +207,8 @@ def _own_atoms(atoms_list, n_s: int) -> btm.OwnAtoms:
 
 
 def _fold_constant_ref(table, constant, kernel, atoms, g_cart, grid, long_waves: float):
-    """Pure-math reference folding ``constant`` rows into ``(table, kernel)``."""
-    grid_t = tuple(int(n) for n in grid)
-    n_r = int(np.prod(grid_t))
-    gc = np.asarray(g_cart, dtype=np.float64).reshape(3, *grid_t)
-    q2 = np.sum(gc * gc, axis=0)
-    first = np.stack([q2 + 0j, np.ones(grid_t, dtype=np.complex128), *(-2j * gc[a] for a in range(3))])
-    lw = max(float(long_waves), np.finfo(np.float64).tiny)
-    w = np.cos(0.5 * np.pi * np.clip((np.sqrt(q2) / lw - 0.7) / 0.3, 0.0, 1.0)) ** 2
-    c_np = np.asarray(constant, dtype=np.float64)
-    n_e = int(c_np.shape[0])
-    c_g = w * np.fft.fftn(c_np.reshape(n_e, 3, *grid_t), axes=(-3, -2, -1), norm="forward")
-    c0_lp = np.fft.ifftn(c_g[:, 0], axes=(-3, -2, -1), norm="forward").real.reshape(n_e, n_r)
-    grad1 = np.fft.ifftn(first[None] * c_g[:, 1:2], axes=(-3, -2, -1), norm="forward").real.reshape(
-        n_e, btm.N_LEFT, n_r)
-    grad2 = np.fft.ifftn(first[None] * c_g[:, 2:3], axes=(-3, -2, -1), norm="forward").real.reshape(
-        n_e, btm.N_LEFT, n_r)
-    tab_out = np.asarray(table, dtype=np.float64).copy()
-    tab_out[:, 0, 1] += c0_lp
-    tab_out[:, :, 1] += grad1
-    tab_out[:, :, 5] += grad2
-    if atoms is None:
-        return jnp.asarray(tab_out), None
-    c_lp = np.stack([c0_lp, grad1[:, 1], grad2[:, 1]], axis=1)
-    bas = np.asarray(atoms.basis, dtype=np.float64)
-    idx = np.asarray(atoms.index, dtype=np.int32)
-    a = n_r * np.einsum("asr,epas->epar", bas, c_lp[:, :, idx])
-    one = np.einsum("epar,aq->eparq", a, np.sum(bas, axis=1))
-    ker_out = np.asarray(kernel, dtype=np.float64) + 0.5 * (one + np.swapaxes(one, -1, -2))
-    return jnp.asarray(tab_out), jnp.asarray(ker_out)
+    from tests.unit._band_tail_ref import reference_fold_constant
+    return reference_fold_constant(table, constant, kernel, atoms, g_cart, grid=grid, long_waves=long_waves)
 
 
 def _averages(toy, sets, radius=3.3, nonlocal_part=True):
@@ -286,10 +259,12 @@ def _closure(toy, g, coef, q, *, f=None, nonlocal_part=True, radius=3.3, sum_rul
     theta, _, atoms, kernels, _, _ = _averages(toy, np.stack([f, np.ones_like(f)]), radius,
                                                nonlocal_part)
     coef, waves, _, plan = _padded(g, coef, q, atoms)
-    sets = [btf.OrbitalSet(t, btf.constant_field_rows(
+    from tests.unit._band_tail_ref import (
+        RefOrbitalSet, reference_constant_field_rows, reference_right_factors)
+    sets = [RefOrbitalSet(t, reference_constant_field_rows(
         t, k, atoms, G_CART, grid=GRID, long_waves=LONG_WAVES) * (1.0 if sum_rule else 0.0), k)
         for t, k in zip(theta, kernels)]
-    right = btf.right_factors(coef, waves, sets, atoms, plan)
+    right = reference_right_factors(coef, waves, sets, atoms, plan)
     return np.asarray(jnp.einsum("mx,knx->kmn", jnp.conj(coef), right[0]))
 
 
@@ -350,16 +325,17 @@ def test_two_real_fields_share_one_transform(q):
     g, coef = _real_fields(rng, q)
     coef, waves, paired, plan = _padded(g, coef, q, atoms)
     assert paired
-    sets = [btf.OrbitalSet(theta[0], jnp.zeros((3, N**3)), kernels[0])]
-    want = jnp.einsum("mx,knx->kmn", jnp.conj(coef), btf.right_factors(coef, waves, sets, atoms, plan)[0])
-    pairs = btf.right_factors(btf._pair(coef), waves, sets, atoms, plan)[0]
+    from tests.unit._band_tail_ref import RefOrbitalSet, reference_pull_block, reference_right_factors
+    sets = [RefOrbitalSet(theta[0], jnp.zeros((3, N**3)), kernels[0])]
+    want = jnp.einsum("mx,knx->kmn", jnp.conj(coef), reference_right_factors(coef, waves, sets, atoms, plan)[0])
+    pairs = reference_right_factors(btf._pair(coef), waves, sets, atoms, plan)[0]
     got = jnp.einsum("mx,knx->kmn", btf.real_rows(coef), btf._unpair(pairs, waves.partner))
     assert got.dtype == jnp.float64
     np.testing.assert_allclose(np.asarray(got), np.asarray(want), atol=1e-10 * np.abs(want).max())
     s = rng.standard_normal((4, len(coef), len(coef)))
     s = jnp.asarray(s + np.swapaxes(s, -1, -2))
-    full = btf.pull_block(btf.empty_pull(N**3, atoms), s @ coef, coef, waves, atoms, plan)
-    half = btf.pull_block(btf.empty_pull(N**3, atoms), btf._pair_real(
+    full = reference_pull_block(s @ coef, coef, waves, atoms, plan)
+    half = reference_pull_block(btf._pair_real(
         s @ btf.real_rows(coef), waves.partner), btf._pair(coef), waves, atoms, plan)
     for a, b in zip(jax.tree.leaves(full), jax.tree.leaves(half)):
         np.testing.assert_allclose(np.asarray(b), np.asarray(a), atol=1e-10 * np.abs(a).max())
@@ -386,9 +362,9 @@ def test_single_states_from_the_transposed_closure(ns):
     coef, waves, _, plan = _padded(g, coef, q, atoms)
 
     def pull(matrices):
+        from tests.unit._band_tail_ref import reference_pull_block, reference_pulled_tables
         y = jnp.einsum("kvm,mx->kvx", jnp.conj(jnp.asarray(matrices)), coef)
-        return btf.pulled_tables(btf.pull_block(btf.empty_pull(N**3, atoms), y, coef, waves,
-                                                atoms, plan))
+        return reference_pulled_tables(reference_pull_block(y, coef, waves, atoms, plan))
     pulled = pull(both[0])
     # The slope comes out of the same accumulators; made by itself it is the same.
     for a, b in zip(pulled, pull(both[1])):
@@ -571,10 +547,12 @@ def test_moment_program_multi_row_tile_and_make_waves_edge_cases(cpu_mesh_2x2, m
         theta_np[:btm.N_LEFT, :btm.N_LEFT] + np.swapaxes(theta_np[:btm.N_LEFT, :btm.N_LEFT], 0, 1))
     kmat = rng.standard_normal((3, n_at, r, r))
     kmat_sym = kmat + np.swapaxes(kmat, -1, -2)
-    oset = btf.OrbitalSet(
+    from tests.unit._band_tail_ref import (
+        RefOrbitalSet, reference_constant_field_rows, reference_right_factors)
+    oset = RefOrbitalSet(
         jnp.asarray(theta_np),
-        btf.constant_field_rows(jnp.asarray(theta_np), jnp.asarray(kmat_sym), atoms, g_cart,
-                                grid=grid, long_waves=long_waves),
+        reference_constant_field_rows(jnp.asarray(theta_np), jnp.asarray(kmat_sym), atoms, g_cart,
+                                      grid=grid, long_waves=long_waves),
         jnp.asarray(kmat_sym))
     waves, paired = btf.make_waves(q, g, live, cart=cart, plan=plan, position=position)
     f = (rng.standard_normal((n_mu, n_g + pad)) + 1j * rng.standard_normal((n_mu, n_g + pad))) * live
@@ -596,8 +574,8 @@ def test_moment_program_multi_row_tile_and_make_waves_edge_cases(cpu_mesh_2x2, m
         theta_np[None], kmat_sym[None], atoms_sh, g_grid, g_tables,
         mesh=cpu_mesh_2x2, long_waves=long_waves, alias_free=False,
     ))
-    right = np.asarray(btf.right_factors(jnp.asarray(f), jax.tree.map(jnp.asarray, waves), [oset],
-                                         atoms, plan))
+    right = np.asarray(reference_right_factors(jnp.asarray(f), jax.tree.map(jnp.asarray, waves), [oset],
+                                               atoms, plan))
     want = np.conj(np.swapaxes(np.einsum("mx,sknx->skmn", np.conj(f), right).reshape(4, n_mu, n_mu),
                                1, 2))
 
@@ -610,12 +588,16 @@ def test_moment_program_multi_row_tile_and_make_waves_edge_cases(cpu_mesh_2x2, m
     btf.moment_program.cache_clear()
     np.testing.assert_allclose(np.asarray(got), want, rtol=1e-9, atol=1e-9 * np.abs(want).max())
 
-    # Traced long_waves: calling with two distinct cutoffs reuses 1 cache entry (no recompile).
-    btf._constant_field_rows_program.cache_clear()
-    c1 = btf.constant_field_rows(oset.theta, oset.kernel, atoms, g_cart, grid=grid, long_waves=2.0)
-    c2 = btf.constant_field_rows(oset.theta, oset.kernel, atoms, g_cart, grid=grid, long_waves=3.5)
-    assert btf._constant_field_rows_program.cache_info().currsize == 1
-    assert not np.allclose(np.asarray(c1), np.asarray(c2))
+    # Traced long_waves: calling build_orbital_sets_g with two distinct cutoffs reuses 1 cache entry.
+    btf._compress_theta_to_sets_g_program.cache_clear()
+    s1 = btf.build_orbital_sets_g(
+        theta_np[None], kmat_sym[None], atoms_sh, g_grid, g_tables,
+        mesh=cpu_mesh_2x2, long_waves=2.0, alias_free=False)
+    s2 = btf.build_orbital_sets_g(
+        theta_np[None], kmat_sym[None], atoms_sh, g_grid, g_tables,
+        mesh=cpu_mesh_2x2, long_waves=3.5, alias_free=False)
+    assert btf._compress_theta_to_sets_g_program.cache_info().currsize == 1
+    assert not np.allclose(np.asarray(s1[0].constant), np.asarray(s2[0].constant))
 
     # make_waves edge cases: large |2q| and empty live mask (all padded).
     w_bigq, _ = btf.make_waves(np.array([1.5, -1.0, 0.5]), g, live, cart=cart, plan=plan)
@@ -961,10 +943,12 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
         thetas_np[:, :btm.N_LEFT, :btm.N_LEFT] + np.swapaxes(thetas_np[:, :btm.N_LEFT, :btm.N_LEFT], 1, 2))
     km_raw = rng.standard_normal((2, 3, n_at, r, r))
     kers_np = km_raw + np.swapaxes(km_raw, -1, -2)
+    from tests.unit._band_tail_ref import (
+        RefOrbitalSet, reference_constant_field_rows, reference_pull_and_fold, reference_right_factors)
     osets = [
-        btf.OrbitalSet(
+        RefOrbitalSet(
             jnp.asarray(thetas_np[i]),
-            btf.constant_field_rows(
+            reference_constant_field_rows(
                 jnp.asarray(thetas_np[i]), jnp.asarray(kers_np[i]), atoms, g_cart,
                 grid=grid, long_waves=cut),
             jnp.asarray(kers_np[i]),
@@ -978,34 +962,8 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
             x,
         )
 
-    # 1. Fused constant_field_rows parity against un-fused NumPy reference + exact adjoint.
-    got_const = np.asarray(btf.constant_field_rows(
-        osets[0].theta, osets[0].kernel, atoms, g_cart, grid=grid, long_waves=cut))
-    gc_box = np.asarray(g_cart, dtype=np.float64).reshape(3, *grid)
-    q2_box = np.sum(gc_box * gc_box, axis=0)
-    first_box = np.stack([q2_box + 0j, np.ones(grid, dtype=np.complex128), *(-2j * gc_box[a] for a in range(3))])
-    lp_w = np.cos(0.5 * np.pi * np.clip((np.sqrt(q2_box) / cut - 0.7) / 0.3, 0.0, 1.0)) ** 2
-    def _div_ref(v_arr):
-        vg = np.fft.fftn(np.asarray(v_arr).reshape(btm.N_LEFT, *grid), axes=(-3, -2, -1))
-        return np.fft.ifftn(np.sum(np.conj(first_box) * vg, axis=0), axes=(-3, -2, -1)).real.reshape(n_r)
-    def _low_pass_ref(arr):
-        arr_np = np.asarray(arr, dtype=np.float64)
-        g_arr = np.fft.fftn(arr_np.reshape(*arr_np.shape[:-1], *grid), axes=(-3, -2, -1))
-        return np.fft.ifftn(lp_w * g_arr, axes=(-3, -2, -1)).real.reshape(arr_np.shape)
-    one_at = np.sum(at_basis, axis=1)
-    atom_c = n_r * np.asarray(btm.spread(
-        jnp.asarray(np.einsum("asr,parq,aq->pas", at_basis, np.asarray(osets[0].kernel), one_at)),
-        atoms.cover,
-    ))
-    c_raw_ref = np.stack([
-        np.asarray(osets[0].theta[0, 1]) + atom_c[0],
-        _div_ref(osets[0].theta[:, 1]) + atom_c[1],
-        _div_ref(osets[0].theta[:, 5]) + atom_c[2],
-    ], axis=0)
-    c_ref = _low_pass_ref(c_raw_ref)
-    np.testing.assert_allclose(got_const, c_ref, rtol=1e-12, atol=1e-12 * np.abs(c_ref).max())
-
-    # Exact linear adjoint <const(th, K), c> == <(th, K), fold(c)>.
+    # 1. Exact linear adjoint <const(th, K), c> == <(th, K), fold(c)>.
+    got_const = np.asarray(osets[0].constant)
     c_in = rng.standard_normal((2, 3, n_r))
     got_t, got_k = _fold_constant_ref(
         np.zeros((2, btm.N_LEFT, btm.N_ORB, n_r)), c_in, np.zeros((2, 3, n_at, r, r)),
@@ -1028,7 +986,8 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
     ))
     crys_stub = SimpleNamespace(g_grid=g_grid, g_tables=g_tables, atoms=atoms_sh, grid=grid)
 
-    # 2. L2-tiled right_factors & pull_block on non-multiple n_r = 490 (r_chunk = 256 vs untiled).
+    # 2. 4-device Arch P-G moment_program & pull_program + finish_and_fold_pull_g_program
+    #    (real_rows f64 + complex128, hoisted vs unhoisted _mirrored(left), Gamma phase=None).
     n_mu = 8
     block = 2
     for q_crys, skip_zero in [(np.array([0.0, 0.0, 0.0]), True),
@@ -1046,28 +1005,8 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
         s_mat = rng.standard_normal((4, n_mu, n_mu)) + (0.0 if paired else 1j * rng.standard_normal((4, n_mu, n_mu)))
         y_ref = np.einsum("kmn,ng->kmg", np.conj(s_mat), f)
 
-        # Untiled vs multi-chunk tiled right_factors & pull_block (with atoms and without atoms)
-        for cur_atoms in (atoms, None):
-            with monkeypatch.context() as mp:
-                mp.setattr(btf, "_R_L2_TARGET_BYTES", 1 << 30)
-                rf_untiled = np.asarray(btf.right_factors(jnp.asarray(f), waves_j, osets, cur_atoms, plan))
-                pb_untiled = btf.pull_block(
-                    btf.empty_pull(n_r, cur_atoms), jnp.asarray(y_ref), jnp.asarray(f), waves_j, cur_atoms, plan)
-                mp.setattr(btf, "_R_L2_TARGET_BYTES", 1)
-                rf_tiled = np.asarray(btf.right_factors(jnp.asarray(f), waves_j, osets, cur_atoms, plan))
-                pb_tiled = btf.pull_block(
-                    btf.empty_pull(n_r, cur_atoms), jnp.asarray(y_ref), jnp.asarray(f), waves_j, cur_atoms, plan)
-            np.testing.assert_allclose(rf_tiled, rf_untiled, rtol=1e-13, atol=1e-13 * np.abs(rf_untiled).max())
-            np.testing.assert_allclose(np.asarray(pb_tiled.table), np.asarray(pb_untiled.table),
-                                       rtol=1e-13, atol=1e-13 * np.abs(np.asarray(pb_untiled.table)).max())
-            if cur_atoms is not None:
-                np.testing.assert_allclose(np.asarray(pb_tiled.kernel), np.asarray(pb_untiled.kernel),
-                                           rtol=1e-13, atol=1e-13 * np.abs(np.asarray(pb_untiled.kernel)).max())
-
-        # 3. 4-device Arch P-G moment_program & pull_program + finish_and_fold_pull_g_program
-        #    (real_rows f64 + complex128, hoisted vs unhoisted _mirrored(left)).
         w_on = put(waves_np)
-        rf_exact = np.asarray(btf.right_factors(jnp.asarray(f), waves_j, osets, atoms, plan))
+        rf_exact = np.asarray(reference_right_factors(jnp.asarray(f), waves_j, osets, atoms, plan))
         want_m = np.conj(np.swapaxes(np.einsum("mx,sknx->skmn", np.conj(f), rf_exact), 2, 3)).reshape(
             -1, n_mu, n_mu)
         if paired:
@@ -1082,13 +1021,17 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
             z_d = put(z_raw[None], P(None, ("x", "y"), None))
             v_d = put(v_sc[None], P())
             h_d = put(h_m[None], P(None, "x", "y"))
-            f_c = btf.field_program(cpu_mesh_2x2)(z_d, h_d, v_d)
-            f_ev, odd_ref = btf.even_program(cpu_mesh_2x2)(f_c, w_on.partner)
+            f_c = np.asarray(btf.field_program(cpu_mesh_2x2)(z_d, h_d, v_d))[0]
+            mirror = np.conj(f_c[:, waves_np.partner])
+            f_ev = 0.5 * (f_c + mirror)
+            odd_n = np.sum(np.abs(f_c - mirror) ** 2, axis=-1)
+            size_n = np.sum(np.abs(f_c) ** 2, axis=-1)
+            odd_ref = float(np.sqrt(np.max(odd_n / np.where(size_n > 0, size_n, 1.0))))
             f_rr, odd_got = btf.field_even_real_program(cpu_mesh_2x2)(z_d, h_d, v_d, w_on.partner)
             assert f_rr.dtype == jnp.float64
-            np.testing.assert_allclose(np.asarray(odd_got), np.asarray(odd_ref), rtol=1e-12, atol=1e-13)
+            np.testing.assert_allclose(np.asarray(odd_got), odd_ref, rtol=1e-12, atol=1e-13)
             np.testing.assert_allclose(
-                np.asarray(f_rr), np.asarray(btf.real_rows(np.asarray(f_ev))), rtol=1e-12, atol=1e-12)
+                np.asarray(f_rr)[0], np.asarray(btf.real_rows(f_ev)), rtol=1e-12, atol=1e-12)
             f_r64 = put(btf.real_rows(f)[None], P(None, ("x", "y"), None))
             f_inputs.append(f_r64)
 
@@ -1105,12 +1048,8 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
                     np.asarray(got_m), want_m, rtol=1e-11, atol=1e-11 * np.abs(want_m).max())
 
         # Arch P-G pull_program + finish_and_fold_pull_g_program on 4 devices
-        acc_ref = btf.pull_block(
-            btf.empty_pull(n_r, atoms), jnp.asarray(y_ref), jnp.asarray(f), waves_j, atoms, plan)
-        assert len(jax.tree.leaves(acc_ref)) == 2
-        assert acc_ref.t0.shape == (n_r,) and acc_ref.t1.shape == (5, n_r)
-        assert len(acc_ref.t2) == 5 and len(acc_ref.t3) == 5
-        ref_t, ref_k = _fold_constant_ref(*btf.pulled_tables(acc_ref), atoms, g_cart, grid, cut)
+        ref_t, ref_k = reference_pull_and_fold(
+            jnp.asarray(y_ref), jnp.asarray(f), waves_j, atoms, plan, g_cart, grid=grid, long_waves=cut)
         s_dev = put(s_mat, P(None, "x", "y"))
         for f_dev in f_inputs:
             btf.pull_program.cache_clear()
@@ -2054,9 +1993,6 @@ def test_lane_a3_fused_wyckoff_compile_count_multirank_shard_map_and_tiling(cpu_
 
     btm._wyckoff_tier_local_program.cache_clear()
     btm._wyckoff_tier_shard_program.cache_clear()
-    btm._check_nonreal_b_program.cache_clear()
-    btm._c_real_bounds_program.cache_clear()
-    btm._c_real_part_program.cache_clear()
     jax.monitoring.register_event_listener(_on_event)
     try:
         # Use a single-tier cap matching convergence (80, 128, 384) to verify exact 1 tier compile.
@@ -2072,9 +2008,8 @@ def test_lane_a3_fused_wyckoff_compile_count_multirank_shard_map_and_tiling(cpu_
 
     # Exactly 1 fused program compiled for the tier (zero separate b-check, c-check, or apply_* compiles!).
     assert btm._wyckoff_tier_local_program.cache_info().misses == 1
-    assert btm._check_nonreal_b_program.cache_info().misses == 0
-    assert btm._c_real_bounds_program.cache_info().misses == 0
-    assert btm._c_real_part_program.cache_info().misses == 0
+    for dead_prog in ("_check_nonreal_b_program", "_c_real_bounds_program", "_c_real_part_program"):
+        assert not hasattr(btm, dead_prog)
     # Total XLA compiles <= 2 (1 fused tier program + at most 1 final fold slice when r < rank).
     assert len(compile_events) <= 2, f"expected <= 2 compiles (1 fused tier + slice), got {len(compile_events)}"
     assert st_w.c.dtype == jnp.float64
