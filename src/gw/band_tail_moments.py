@@ -2086,7 +2086,7 @@ def _orthonormal_range(y):
 
 @lru_cache(maxsize=8)
 def _atom_kernels_program(n_columns: int):
-    """``K_kappa`` of own atoms, one after the other, in a basis of their own: a dict of what :func:`sphere_kernels` returns.
+    """``K_kappa`` of one atom in a basis of its own: a dict of what :func:`sphere_kernels` returns.
 
     ``K = f^T core f`` with the products ``f`` of local functions and projector powers.  All kernels applied to random
     functions span their range, ``n_columns`` functions in all; the eigenvectors of the sum of their squares, each kernel
@@ -2094,8 +2094,7 @@ def _atom_kernels_program(n_columns: int):
     """
     from distrib_la import eigh_local
 
-    def one(args, w, shift, n_r):
-        tilde, g, b, c = args
+    def one(tilde, g, b, c, w, shift, n_r):
         n_l, n_s, n_x, n_sets = int(tilde.shape[0]), int(tilde.shape[1]), int(b.shape[0]), int(w.shape[0])
         density_km, f = _density_and_factors(tilde[None], g[None], w, shift, b[None], w_env=_envelope_weights(b)[None])
         f, n_ops = f[0], 3 * n_sets
@@ -2124,7 +2123,7 @@ def _atom_kernels_program(n_columns: int):
             basis=basis, weight=ev, fold=(fold @ u).reshape(n_l, n_x, -1),
             kernel=jnp.einsum("ra,krq,qb->kab", u, small, u).reshape(n_sets, 3, u.shape[0], u.shape[0]) / n_r ** 2,
             error=jnp.sqrt(jnp.max(jnp.where(norm > 0.0, jnp.sum(lost ** 2, axis=(1, 2)) / jnp.where(norm > 0.0, norm, 1.0), 0.0))))
-    return jax.jit(lambda own, w, shift, n_r: jax.lax.map(lambda args: one(args, w, shift, n_r), own))
+    return jax.jit(one)
 
 
 def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
@@ -2146,33 +2145,30 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
         return type(x)(reduce_fn(x, "max"))
 
     def local_functions(atoms, n_local: int):
-        """``(local functions, g, weight left out, the largest one of all ranks)`` of these own atoms."""
-        if not ctx.single_chunk:
-            made = _stream_local_own_atoms(
-                [ctx.u[i] for i in atoms], pos_all_dev[atoms], k_crys_dev, ctx.k_of_np, ctx.w_basis, ctx.orb_ids,
-                ctx.b_all_dev[atoms], float(ctx.unit), local_key, n_local=n_local, block=ctx.block, n_s=ctx.n_s, n_own=len(atoms))
-            tilde, g, lost = (jnp.stack(x) for x in made)
-        else:
-            acc = [[], [], []]
-            for i in atoms:
+        """``([(local functions, g)] of these own atoms, the largest weight left out on any rank)``."""
+        made = []
+        for i in atoms:
+            if not ctx.single_chunk:
+                (tilde,), (g,), (lost,) = _stream_local_own_atoms(
+                    [ctx.u[i]], pos_all_dev[i:i + 1], k_crys_dev, ctx.k_of_np, ctx.w_basis, ctx.orb_ids,
+                    ctx.b_all_dev[i:i + 1], float(ctx.unit), local_key, n_local=n_local, block=ctx.block, n_s=ctx.n_s, n_own=1)
+            else:
                 u_b, drop_u = _stage_u_slice(ctx.u, i, i + 1, ctx.pad_s, ctx.u_is_dev)
-                parts = _local_functions_batched_program(n_local, ctx.real_gamma)(
+                tilde, g, lost = (x[0] for x in _local_functions_batched_program(n_local, ctx.real_gamma)(
                     u_b, pos_all_dev[i:i + 1], k_crys_dev, k_of_dev, w_basis_dev, orb_ids_dev, ctx.b_all_dev[i:i + 1],
-                    unit_dev, local_key)
+                    unit_dev, local_key))
                 if drop_u and isinstance(u_b, jax.Array) and not u_b.is_deleted():
                     u_b.delete()
-                for found, part in zip(acc, parts):
-                    found.append(part)
-            tilde, g, lost = (jnp.concatenate(x, axis=0) for x in acc)
-        lost_np = np.asarray(lost)[live[atoms]]
-        if agree(float(not np.isfinite(lost_np).all())) > 0.5:
+            made.append((tilde, g, lost))
+        lost = np.array([float(x[2]) for x in made])[live[atoms]]
+        if agree(float(not np.isfinite(lost).all())) > 0.5:
             _raise_nonfinite_kernel()
-        return tilde, g, agree(float(lost_np.max(initial=0.0)))
+        return [x[:2] for x in made], agree(float(lost.max(initial=0.0)))
 
-    def kernels(atoms, tilde, g, n_columns: int):
+    def kernels(atoms, n_columns: int):
         """``(the kernels of these own atoms, columns that count, largest error)``, the last two of all ranks."""
-        made = _atom_kernels_program(n_columns)((tilde, g, ctx.b_all_dev[atoms], ctx.c_all_dev[atoms]), *kernel_args)
-        weight, error = np.asarray(made["weight"])[live[atoms]], np.asarray(made["error"])[live[atoms]]
+        made = [_atom_kernels_program(n_columns)(*on_atoms[i], ctx.b_all_dev[i], ctx.c_all_dev[i], *kernel_args) for i in atoms]
+        weight, error = (np.stack([np.asarray(x[k]) for x in made])[live[atoms]] for k in ("weight", "error"))
         if agree(float(not (np.isfinite(weight).all() and np.isfinite(error).all()))) > 0.5:
             _raise_nonfinite_kernel()
         return made, agree(int((weight > ctx.tol ** 2 * weight[:, :1]).sum(axis=1).max(initial=1))), agree(float(error.max(initial=0.0)))
@@ -2190,16 +2186,16 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
             found = attempt(every, sizes[i])
         return found, sizes[i]
 
-    (tilde, g, left_out), n_local = settle(_LOCAL_FUNCTIONS, local_functions, lambda made, _: made[2] <= ctx.orbital_tol)
-    place = {int(i): i for i in range(ctx.n_own)}
+    (on_atoms, left_out), _ = settle(_LOCAL_FUNCTIONS, local_functions, lambda made, _: made[1] <= ctx.orbital_tol)
     (made, need, error), n_columns = settle(
-        _COLUMNS, lambda atoms, n: kernels(atoms, tilde[np.array([place[int(i)] for i in atoms])], g[atoms], n),
-        lambda made, n: made[1] < n - n // 8 and made[2] <= 10.0 * ctx.tol)
+        _COLUMNS, kernels, lambda made, n: made[1] < n - n // 8 and made[2] <= 10.0 * ctx.tol)
     _check_tier_saturation(need < n_columns and error <= 10.0 * ctx.tol, need, n_columns, error, left_out, ctx.tol)
-    r, alive = min(-(-max(need, 1) // 8) * 8, int(made["basis"].shape[2])), jnp.asarray(live.reshape(-1, 1, 1) * 1.0)
-    basis_dev, fold_dev = made["basis"][:, :, :r] * alive, made["fold"][:, :, :, :r]
-    kernel_dev = made["kernel"][:, :, :, :r, :r] * alive[..., None, None]
-    del made
+    r = min(-(-max(need, 1) // 8) * 8, int(made[0]["basis"].shape[1]))
+    basis_dev = jnp.stack([x.pop("basis")[:, :r] * float(on) for x, on in zip(made, live)])
+    kernel_dev = jnp.stack([x.pop("kernel")[:, :, :r, :r] * float(on) for x, on in zip(made, live)])
+    fold_dev = jnp.stack([x.pop("fold")[:, :, :r] for x in made])
+    tilde, g = (jnp.stack([x[i] for x in on_atoms]) for i in range(2))
+    del made, on_atoms
     if ctx.gathered_index_pos is not None:
         idx_g, pos_g = ctx.gathered_index_pos
     else:

@@ -29,7 +29,7 @@ import numpy as np
 from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-from .band_tail_moments import N_LEFT, N_ORB, SECOND_POWER, cover_table, spread
+from .band_tail_moments import N_LEFT, N_ORB, SECOND_POWER, spread
 from .wave_rows import (
     apply_face_to_wave_rows as _apply_face_to_wave_rows,
     compiled as _compiled,
@@ -91,8 +91,6 @@ _FIELD_BOXES_MIN_BYTES = 1 << 30
 #: Plane-block slab budget cap (monkeypatchable in tests to force ``n_blk > 1`` on small grids).
 _PLANE_SLAB_BYTES = 256 << 20
 _PLANE_SLAB_MAX_BYTES = 2 << 30
-#: Atom plane-slab tile width (sphere points per same-atom tile).
-_ATOM_SLAB_TILE_M = 64
 
 
 class Atoms(NamedTuple):
@@ -1061,45 +1059,18 @@ class OrbitalSetG:
 
 
 @partial(jax.tree_util.register_dataclass,
-         data_fields=("basis", "atom_id", "grid_off", "s_id", "cover"),
-         meta_fields=("n_blk", "n_pg", "axis", "tile_m", "n_tiles_own", "slab_grid_size", "m_cov"))
-@dataclass(frozen=True)
-class AtomSlabs:
-    """Load-balanced plane-slab atom shards (all leading-axis ``P(('x', 'y'), ...)``)."""
-
-    basis: jax.Array                    # (P * K_own, n_blk, M, r) float64
-    atom_id: jax.Array                  # (P * K_own, n_blk) int32 (n_atoms on pad)
-    grid_off: jax.Array                 # (P * K_own, n_blk, M) int32 (n_pg * ps on pad)
-    s_id: jax.Array                     # (P * K_own, n_blk, M) int32 (0 on pad)
-    cover: jax.Array                    # (P * slab_grid_loc, n_blk, m_cov) int32
-    n_blk: int
-    n_pg: int
-    axis: int
-    tile_m: int
-    n_tiles_own: int
-    slab_grid_size: int
-    m_cov: int
-
-
-@partial(jax.tree_util.register_dataclass,
-         data_fields=("index", "basis", "counts", "cover_sharded", "slabs"),
-         meta_fields=("n_atoms", "n_s", "rank", "grid", "axis", "n_r_pad", "m_cov_full"))
+         data_fields=("index", "basis", "counts"), meta_fields=("n_atoms", "n_s", "rank", "grid"))
 @dataclass(frozen=True)
 class ShardedAtoms:
-    """Sharded ``O(N_at / P)`` atoms across ``('x', 'y')`` (zero replicated ``basis`` or ``cover``)."""
+    """Sharded ``O(N_at / P)`` atoms across ``('x', 'y')`` (zero replicated ``basis``)."""
 
     index: jax.Array                    # (n_at_pad, n_s) int32, P(("x", "y"), None)
     basis: jax.Array                    # (n_at_pad, n_s, r) float64, P(("x", "y"), None, None)
     counts: jax.Array                   # (n_at_pad,) int32, P(("x", "y"),)
-    cover_sharded: jax.Array | None     # (n_r_pad, m_cov) int32, P(("x", "y"), None) for n_blk == 1
-    slabs: AtomSlabs | None             # pre-packed plane-slab shards for n_blk > 1
     n_atoms: int
     n_s: int
     rank: int
     grid: tuple[int, int, int]
-    axis: int = 0
-    n_r_pad: int = 0
-    m_cov_full: int = 0
 
 
 @partial(jax.tree_util.register_dataclass,
@@ -1127,229 +1098,22 @@ def _pad_leading_to_mesh(arr: np.ndarray, p_sz: int, pad_val=0) -> np.ndarray:
     return out
 
 
-def _load_host_idx_cnt(atoms: ShardedAtoms, index_host, counts_host) -> tuple[np.ndarray, np.ndarray]:
-    from common.collectives import gather_to_host
-    n_at = int(atoms.n_atoms)
-    idx_h = (np.asarray(gather_to_host(atoms.index), dtype=np.int32)[:n_at]
-             if index_host is None else np.asarray(index_host, dtype=np.int32)[:n_at])
-    cnt_h = (np.asarray(gather_to_host(atoms.counts), dtype=np.int32)[:n_at]
-             if counts_host is None else np.asarray(counts_host, dtype=np.int32)[:n_at])
-    return idx_h, cnt_h
-
-
-def _build_cover_sharded(idx_h, cnt_h, n_at: int, n_at_pad: int, n_s: int, n_r: int, mesh,
-                         cover_host=None) -> tuple[jax.Array, int, int]:
-    from common.collectives import device_put_process_local
-    cov_np = (cover_table(idx_h, cnt_h, n_r) if cover_host is None
-              else np.asarray(cover_host, dtype=np.int32))
-    cov_pad = _pad_leading_to_mesh(cov_np, int(mesh.size), pad_val=n_at_pad * n_s)
-    if n_at_pad != n_at:
-        cov_pad = np.where(cov_pad >= n_at * n_s, n_at_pad * n_s, cov_pad)
-    return device_put_process_local(cov_pad, NamedSharding(mesh, _G_SHARD)), int(cov_pad.shape[0]), int(cov_np.shape[1])
-
-
-def build_sharded_atoms(
-    index_all, basis_own_or_all, counts_all, mesh, *,
-    grid: tuple[int, int, int], n_atoms: int, axis: int | None = None,
-    n_blk: int = 1, n_pg: int | None = None, basis_is_sharded: bool = False,
-    cover_host: np.ndarray | None = None,
-) -> ShardedAtoms:
+def build_sharded_atoms(index_all, basis_own_or_all, counts_all, mesh, *, grid: tuple[int, int, int], n_atoms: int,
+                        basis_is_sharded: bool = False) -> ShardedAtoms:
     """Construct :class:`ShardedAtoms` sharded ``O(N_at / P)`` across ``mesh``."""
     from common.collectives import device_put_process_local
-    grid_t = tuple(int(v) for v in grid)
-    ax = int(np.argmax(grid_t)) if axis is None else int(axis)
-    p_sz, n_r, n_at = int(mesh.size), int(np.prod(grid_t)), int(n_atoms)
+    p_sz, n_at = int(mesh.size), int(n_atoms)
     idx_np = np.asarray(index_all, dtype=np.int32)[:n_at]
     cnt_np = np.asarray(counts_all, dtype=np.int32)[:n_at]
-    n_s = int(idx_np.shape[1])
-    idx_pad = _pad_leading_to_mesh(idx_np, p_sz, pad_val=0)
-    idx_dev = device_put_process_local(idx_pad, NamedSharding(mesh, _AT_SHARD_2D))
-    cnt_dev = device_put_process_local(_pad_leading_to_mesh(cnt_np, p_sz, pad_val=0),
-                                       NamedSharding(mesh, _G_SHARD_1D))
-    if basis_is_sharded:
-        basis_dev, rank = basis_own_or_all, int(basis_own_or_all.shape[2])
-    else:
-        b_np = np.asarray(basis_own_or_all, dtype=np.float64)[:n_at]
-        rank = int(b_np.shape[2])
-        basis_dev = device_put_process_local(_pad_leading_to_mesh(b_np, p_sz, pad_val=0.0),
-                                             NamedSharding(mesh, _AT_SHARD_3D))
-    if int(n_blk) <= 1:
-        cov_dev, n_r_pad, m_cov = _build_cover_sharded(
-            idx_np, cnt_np, n_at, int(idx_pad.shape[0]), n_s, n_r, mesh, cover_host=cover_host)
-        return ShardedAtoms(idx_dev, basis_dev, cnt_dev, cov_dev, None,
-                            n_at, n_s, rank, grid_t, ax, n_r_pad, m_cov)
-    atoms_base = ShardedAtoms(idx_dev, basis_dev, cnt_dev, None, None, n_at, n_s, rank, grid_t, ax)
-    n_pg_use = (-(-grid_t[ax] // int(n_blk))) if n_pg is None else int(n_pg)
-    return ensure_atom_slabs(atoms_base, mesh, n_pg=n_pg_use, n_blk=int(n_blk), axis=ax,
-                             index_host=idx_np, counts_host=cnt_np)
-
-
-@lru_cache(maxsize=8)
-def _pack_atom_slabs_local_program(mesh):
-    def local(basis_own, src_a_loc, src_s_loc, live_loc):
-        return jnp.where(live_loc[..., None], basis_own[src_a_loc, src_s_loc], 0.0)
-    return jax.jit(shard_map(
-        local, mesh=mesh, in_specs=(_AT_SHARD_3D, _AT_SHARD_3D, _AT_SHARD_3D, _AT_SHARD_3D),
-        out_specs=_AT_SHARD_4D, check_vma=False))
-
-
-@lru_cache(maxsize=8)
-def _pack_atom_slabs_a2a_program(mesh, k_own: int, n_blk: int, tile_m: int):
-    from lxkit import all_to_all
-
-    def local(basis_own, send_a, send_s, send_live, recv_idx, recv_live):
-        pts = jnp.where(send_live[0][..., None], basis_own[send_a[0], send_s[0]], 0.0)
-        exchanged = all_to_all(pts, ("x", "y"), split_axis=0, concat_axis=0, tiled=True)
-        out = jnp.take(exchanged.reshape(-1, int(basis_own.shape[-1])), recv_idx[0],
-                       axis=0, mode="fill", fill_value=0.0)
-        return jnp.where(recv_live[0][..., None], out, 0.0).reshape(k_own, n_blk, tile_m, -1)
-
-    return jax.jit(shard_map(
-        local, mesh=mesh,
-        in_specs=(_AT_SHARD_3D, _AT_SHARD_3D, _AT_SHARD_3D, _AT_SHARD_3D, _AT_SHARD_2D, _AT_SHARD_2D),
-        out_specs=_AT_SHARD_4D, check_vma=False))
-
-
-def ensure_atom_slabs(
-    atoms: ShardedAtoms, mesh, *, n_pg: int, n_blk: int, axis: int,
-    index_host: np.ndarray | None = None, counts_host: np.ndarray | None = None,
-) -> ShardedAtoms:
-    """Ensure ``atoms.slabs`` is packed for ``(n_blk, n_pg, axis)`` (no-op if already matching)."""
-    n_blk_i, n_pg_i, ax = int(n_blk), int(n_pg), int(axis)
-    if (atoms.slabs is not None and atoms.slabs.n_blk == n_blk_i
-            and atoms.slabs.n_pg == n_pg_i and atoms.slabs.axis == ax):
-        return atoms
-
-    from common.collectives import device_put_process_local
-    from common.wfn_transforms import _plane_geometry, plane_split
-
-    p_sz, grid_t = int(mesh.size), atoms.grid
-    _, (n_b, n_c), _ = _plane_geometry(grid_t, ax)
-    ps = n_b * n_c
-    slab_grid_size = n_pg_i * ps
-    n_at, n_s = int(atoms.n_atoms), int(atoms.n_s)
-    n_own = int(atoms.basis.shape[0]) // p_sz
-    tile_m = min(_ATOM_SLAB_TILE_M, max(1, n_s))
-    idx_h, cnt_h = _load_host_idx_cnt(atoms, index_host, counts_host)
-
-    tiles_per_slab: list[list[tuple[int, int, np.ndarray, np.ndarray]]] = [[] for _ in range(n_blk_i)]
-    owner_counts = np.zeros((p_sz, n_blk_i), dtype=np.int32)
-    for a in range(n_at):
-        c_a = int(cnt_h[a])
-        if c_a <= 0:
-            continue
-        coord_a, inp_a = plane_split(idx_h[a, :c_a], grid_t, ax)
-        p_arr = coord_a // n_pg_i
-        off_arr = (coord_a - p_arr * n_pg_i) * ps + inp_a
-        own_r = a // n_own
-        for p_int in (int(v) for v in np.unique(p_arr)):
-            mask = p_arr == p_int
-            s_sub, o_sub = np.flatnonzero(mask).astype(np.int32), off_arr[mask].astype(np.int32)
-            for t0 in range(0, s_sub.size, tile_m):
-                tiles_per_slab[p_int].append((own_r, a, s_sub[t0:t0 + tile_m], o_sub[t0:t0 + tile_m]))
-                owner_counts[own_r, p_int] += 1
-
-    k_balanced = max(1, -(-max((len(t) for t in tiles_per_slab), default=0) // p_sz))
-    k_local_max = max(1, int(owner_counts.max(initial=0)))
-    use_local = (p_sz == 1) or (k_local_max <= max(2, 2 * k_balanced))
-    k_own = k_local_max if use_local else k_balanced
-
-    atom_id_np = np.full((p_sz, k_own, n_blk_i), n_at, dtype=np.int32)
-    grid_off_np = np.full((p_sz, k_own, n_blk_i, tile_m), slab_grid_size, dtype=np.int32)
-    s_id_np = np.zeros((p_sz, k_own, n_blk_i, tile_m), dtype=np.int32)
-    live_np = np.zeros((p_sz, k_own, n_blk_i, tile_m), dtype=bool)
-    sh_2d, sh_3d = NamedSharding(mesh, _AT_SHARD_2D), NamedSharding(mesh, _AT_SHARD_3D)
-
-    if use_local:
-        src_a_np = np.zeros((p_sz, k_own, n_blk_i, tile_m), dtype=np.int32)
-        for p_i, tiles_p in enumerate(tiles_per_slab):
-            curs = [0] * p_sz
-            for own_r, a, s_sub, o_sub in tiles_p:
-                k, m = curs[own_r], int(s_sub.size)
-                curs[own_r] = k + 1
-                atom_id_np[own_r, k, p_i] = a
-                grid_off_np[own_r, k, p_i, :m], s_id_np[own_r, k, p_i, :m] = o_sub, s_sub
-                live_np[own_r, k, p_i, :m] = True
-                src_a_np[own_r, k, p_i, :m] = a - own_r * n_own
-        slab_basis_dev = _pack_atom_slabs_local_program(mesh)(
-            atoms.basis,
-            device_put_process_local(src_a_np.reshape(p_sz * k_own, n_blk_i, tile_m), sh_3d),
-            device_put_process_local(s_id_np.reshape(p_sz * k_own, n_blk_i, tile_m), sh_3d),
-            device_put_process_local(live_np.reshape(p_sz * k_own, n_blk_i, tile_m), sh_3d),
-        )
-    else:
-        send_lists: list[list[list[tuple[int, int]]]] = [[[] for _ in range(p_sz)] for _ in range(p_sz)]
-        recv_src: list[list[tuple[int, int, int, int, int]]] = [[] for _ in range(p_sz)]
-        for p_i, tiles_p in enumerate(tiles_per_slab):
-            for t_idx, (own_r, a, s_sub, o_sub) in enumerate(tiles_p):
-                dest_r, k, m = t_idx % p_sz, t_idx // p_sz, int(s_sub.size)
-                atom_id_np[dest_r, k, p_i] = a
-                grid_off_np[dest_r, k, p_i, :m], s_id_np[dest_r, k, p_i, :m] = o_sub, s_sub
-                live_np[dest_r, k, p_i, :m] = True
-                a_loc = a - own_r * n_own
-                for j in range(m):
-                    recv_src[dest_r].append((own_r, len(send_lists[own_r][dest_r]), k, p_i, j))
-                    send_lists[own_r][dest_r].append((a_loc, int(s_sub[j])))
-        n_msg = max(1, max(len(sl) for row in send_lists for sl in row))
-        send_a = np.zeros((p_sz, p_sz, n_msg), dtype=np.int32)
-        send_s = np.zeros((p_sz, p_sz, n_msg), dtype=np.int32)
-        send_live = np.zeros((p_sz, p_sz, n_msg), dtype=bool)
-        for r1 in range(p_sz):
-            for r2 in range(p_sz):
-                for idx_m, (a_l, s_l) in enumerate(send_lists[r1][r2]):
-                    send_a[r1, r2, idx_m], send_s[r1, r2, idx_m], send_live[r1, r2, idx_m] = a_l, s_l, True
-        recv_idx = np.full((p_sz, k_own * n_blk_i * tile_m), p_sz * n_msg, dtype=np.int32)
-        recv_live = np.zeros((p_sz, k_own * n_blk_i * tile_m), dtype=bool)
-        for dest_r, items in enumerate(recv_src):
-            for own_r, pos, k, p_i, j in items:
-                flat_dst = (k * n_blk_i + p_i) * tile_m + j
-                recv_idx[dest_r, flat_dst], recv_live[dest_r, flat_dst] = own_r * n_msg + pos, True
-        slab_basis_dev = _pack_atom_slabs_a2a_program(mesh, k_own, n_blk_i, tile_m)(
-            atoms.basis, device_put_process_local(send_a, sh_3d),
-            device_put_process_local(send_s, sh_3d), device_put_process_local(send_live, sh_3d),
-            device_put_process_local(recv_idx, sh_2d), device_put_process_local(recv_live, sh_2d),
-        )
-
-    k_tot = p_sz * k_own
-    cov_list = [cover_table(grid_off_np[:, :, p_i, :].reshape(k_tot, tile_m),
-                            live_np[:, :, p_i, :].reshape(k_tot, tile_m).sum(axis=1).astype(np.int32),
-                            slab_grid_size)
-                for p_i in range(n_blk_i)]
-    max_mc = max((int(c.shape[1]) for c in cov_list), default=1)
-    slab_grid_pad = max(p_sz, -(-slab_grid_size // p_sz) * p_sz)
-    cov_all = np.full((slab_grid_pad, n_blk_i, max_mc), k_tot * tile_m, dtype=np.int32)
-    for p_i, cov_p in enumerate(cov_list):
-        cov_all[:slab_grid_size, p_i, :cov_p.shape[1]] = cov_p
-
-    slabs = AtomSlabs(
-        basis=slab_basis_dev,
-        atom_id=device_put_process_local(atom_id_np.reshape(k_tot, n_blk_i), sh_2d),
-        grid_off=device_put_process_local(grid_off_np.reshape(k_tot, n_blk_i, tile_m), sh_3d),
-        s_id=device_put_process_local(s_id_np.reshape(k_tot, n_blk_i, tile_m), sh_3d),
-        cover=device_put_process_local(cov_all, sh_3d),
-        n_blk=n_blk_i, n_pg=n_pg_i, axis=ax, tile_m=tile_m,
-        n_tiles_own=k_own, slab_grid_size=slab_grid_size, m_cov=max_mc,
-    )
-    return ShardedAtoms(
-        atoms.index, atoms.basis, atoms.counts, atoms.cover_sharded, slabs,
-        atoms.n_atoms, atoms.n_s, atoms.rank, atoms.grid, ax, atoms.n_r_pad, atoms.m_cov_full,
-    )
-
-
-def ensure_atom_cover(
-    atoms: ShardedAtoms, mesh, *, index_host: np.ndarray | None = None, counts_host: np.ndarray | None = None,
-) -> ShardedAtoms:
-    """Ensure ``atoms.cover_sharded`` is populated for the ``n_blk == 1`` small-cell path."""
-    if atoms.cover_sharded is not None:
-        return atoms
-    idx_h, cnt_h = _load_host_idx_cnt(atoms, index_host, counts_host)
-    cov_dev, n_r_pad, m_cov = _build_cover_sharded(
-        idx_h, cnt_h, int(atoms.n_atoms), int(atoms.basis.shape[0]),
-        int(atoms.n_s), int(np.prod(atoms.grid)), mesh)
-    return ShardedAtoms(
-        atoms.index, atoms.basis, atoms.counts, cov_dev, atoms.slabs,
-        atoms.n_atoms, atoms.n_s, atoms.rank, atoms.grid, atoms.axis, n_r_pad, m_cov,
-    )
+    idx_dev = device_put_process_local(_pad_leading_to_mesh(idx_np, p_sz, pad_val=0), NamedSharding(mesh, _AT_SHARD_2D))
+    cnt_dev = device_put_process_local(_pad_leading_to_mesh(cnt_np, p_sz, pad_val=0), NamedSharding(mesh, _G_SHARD_1D))
+    basis_dev = basis_own_or_all
+    if not basis_is_sharded:
+        basis_dev = device_put_process_local(
+            _pad_leading_to_mesh(np.asarray(basis_own_or_all, dtype=np.float64)[:n_at], p_sz, pad_val=0.0),
+            NamedSharding(mesh, _AT_SHARD_3D))
+    return ShardedAtoms(idx_dev, basis_dev, cnt_dev, n_at, int(idx_np.shape[1]), int(basis_dev.shape[2]),
+                        tuple(int(v) for v in grid))
 
 
 @lru_cache(maxsize=8)
@@ -1689,82 +1453,6 @@ def _choose_b_slab(n: int, many: int, block: int, n_blk: int, n_pts_slab: int, s
         block * n_blk,
         _tiles.tile_units(16.0 * 26.0 * float(n_pts_slab), n_fields_max, cap_bytes=slab_cap_eff, balanced=True),
     )))
-
-
-def _prepare_pg_atoms(atoms, mesh, *, with_atoms: bool, n_pg: int, n_blk: int, ax: int, need_cover: bool):
-    if with_atoms and isinstance(atoms, ShardedAtoms):
-        if n_blk > 1:
-            return ensure_atom_slabs(atoms, mesh, n_pg=n_pg, n_blk=n_blk, axis=ax)
-        if need_cover:
-            return ensure_atom_cover(atoms, mesh)
-    return atoms
-
-
-def _release_temp_atoms(atoms_use, atoms):
-    if atoms_use is not atoms and isinstance(atoms_use, ShardedAtoms):
-        from common.host_spill import safe_delete
-        if atoms_use.slabs is not None and atoms_use.slabs is not atoms.slabs:
-            safe_delete(*jax.tree.leaves(atoms_use.slabs))
-        if atoms_use.cover_sharded is not None and atoms_use.cover_sharded is not atoms.cover_sharded:
-            safe_delete(atoms_use.cover_sharded)
-
-
-def _pack_pg_atoms(atoms, *, with_atoms: bool, n_blk: int, with_cover: bool):
-    if not with_atoms:
-        return None
-    if n_blk == 1:
-        return (atoms.index, atoms.basis, atoms.cover_sharded) if with_cover else (atoms.index, atoms.basis)
-    sl = atoms.slabs
-    return ((sl.basis, sl.atom_id, sl.grid_off, sl.s_id, sl.cover) if with_cover
-            else (sl.basis, sl.atom_id, sl.grid_off, sl.s_id))
-
-
-def _pg_atoms_spec(*, with_atoms: bool, n_blk: int, with_cover: bool):
-    if not with_atoms:
-        return P()
-    if n_blk == 1:
-        return (_AT_SHARD_2D, _AT_SHARD_3D, _G_SHARD) if with_cover else (_AT_SHARD_2D, _AT_SHARD_3D)
-    base = (_AT_SHARD_4D, _AT_SHARD_2D, _AT_SHARD_3D, _AT_SHARD_3D)
-    return (*base, _AT_SHARD_3D) if with_cover else base
-
-
-def _gather_full_atoms_and_waves(atoms_t, waves: Waves, n_r: int, *, with_cover: bool):
-    idx_all = lax.all_gather(atoms_t[0], ("x", "y"), axis=0, tiled=True)
-    bas_all = lax.all_gather(atoms_t[1], ("x", "y"), axis=0, tiled=True)
-    cov_all = None
-    if with_cover:
-        cov_pad = lax.all_gather(atoms_t[2], ("x", "y"), axis=0, tiled=True)
-        cov_all = cov_pad[:n_r]
-    n_at_pad = int(bas_all.shape[0])
-    waves_eff = waves
-    if waves.phase is not None and int(waves.phase.shape[0]) < n_at_pad:
-        ph_pad = jnp.pad(waves.phase, ((0, n_at_pad - int(waves.phase.shape[0])), (0, 0)))
-        waves_eff = Waves(waves.index, waves.second, ph_pad, waves.partner)
-    return Atoms(idx_all, None, bas_all, cov_all), waves_eff, n_at_pad
-
-
-def _gather_slab_atoms(slabs_t, p_i, waves: Waves, n_atoms_i: int, n_pts_slab: int, *,
-                       need_goff: bool = True, need_cover: bool = False):
-    tb = lax.all_gather(slabs_t[0][:, p_i], ("x", "y"), axis=0, tiled=True)
-    ta = lax.all_gather(slabs_t[1][:, p_i], ("x", "y"), axis=0, tiled=True)
-    to = lax.all_gather(slabs_t[2][:, p_i], ("x", "y"), axis=0, tiled=True) if need_goff else None
-    ts = lax.all_gather(slabs_t[3][:, p_i], ("x", "y"), axis=0, tiled=True)
-    tc = None
-    if need_cover:
-        tc_pad = lax.all_gather(slabs_t[4][:, p_i], ("x", "y"), axis=0, tiled=True)
-        tc = tc_pad[:n_pts_slab]
-    ph_p = (None if waves.phase is None
-            else waves.phase[jnp.minimum(ta, jnp.int32(max(0, n_atoms_i - 1)))[:, None], ts])
-    return tb, ta, to, ts, tc, ph_p
-
-
-def _project_slab_atoms(vals, tb, ta, ph_p, n_atoms_i: int):
-    """Project slab values ``(*lead, K, M)`` onto ``tb (K, M, r)`` and ``segment_sum`` to ``n_atoms_i``."""
-    s = vals.reshape(-1, int(tb.shape[0]), int(tb.shape[1]))
-    if ph_p is not None:
-        s = s * ph_p[None, :, :]
-    c_tiles = lax.dot_general(jnp.concatenate([s.real, s.imag], axis=0), tb, (((2,), (1,)), ((1,), (0,))))
-    return jax.ops.segment_sum(c_tiles, ta, num_segments=n_atoms_i, indices_are_sorted=False)
 
 
 def _eval_sec14_plane_slab(x_ib, ei_p, p_sec, sec14_box_full, *, has_nyq_a: bool, field_first: bool):
@@ -2298,11 +1986,6 @@ def pull_program(mesh, plan, block: int, paired: bool, n_rows: int):
         return replace(acc, table=fn(acc.table, field, s, waves, acc.g_tables, start))
 
     return _dispatch
-
-
-def half_pull_bytes(n_atoms: int, n_s: int, rank: int) -> int:
-    """Bytes of the pull between all points and the basis of ``n_atoms`` atoms, :func:`half_pull_program`."""
-    return 8 * 3 * int(n_atoms) * int(n_s) * int(rank)
 
 
 @lru_cache(maxsize=16)

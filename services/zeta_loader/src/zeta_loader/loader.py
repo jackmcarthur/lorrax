@@ -567,6 +567,18 @@ class ZetaLoader:
             partition_spec=P(None, ('x', 'y'), None),
         )
 
+    def prefetch_zeta_G_slab(self, *, q_offset: int, q_count: int, mu_offset: int, mu_count: int):
+        """:meth:`read_zeta_G_slab` in the background: a token whose ``get()`` returns the same array, or ``close()``."""
+        self._refuse_unless_g_flat("prefetch_zeta_G_slab")
+        n_disk = max(0, min(int(mu_count), int(self.n_rmu_disk) - int(mu_offset)))
+        return self.slab_io.prefetch_slab(
+            self._zeta_dataset_name,
+            offset=(int(q_offset), int(mu_offset), 0),
+            shape=(int(q_count), int(mu_count), int(self.n_G_sph_disk)),
+            valid_shape=(int(q_count), n_disk, int(self.n_G_sph_disk)),
+            dtype=np.complex128, partition_spec=P(None, ('x', 'y'), None), io_threads=8,
+        )
+
     # ------------------------------------------------------------------
     # Local plan — NON-COLLECTIVE, and that is the contract
     # ------------------------------------------------------------------

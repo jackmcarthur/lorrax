@@ -562,8 +562,11 @@ def matrix_store(
 # The potentials of the interpolation vectors
 # ---------------------------------------------------------------------------
 
-def _zeta_reader(zeta_source, meta, mesh_xy, *, room_bytes: int | None = None):
-    """``read(iq) -> zeta (1, mu_packed, n_G)`` at ``P(None, ('x','y'), None)``, and its G lists."""
+def _zeta_reader(zeta_source, meta, mesh_xy, *, room_bytes: int | None = None, ahead: bool = False):
+    """``read(iq) -> zeta (1, mu_packed, n_G)`` at ``P(None, ('x','y'), None)``, and its G lists.
+
+    ``ahead``: the first q is read from its file while the caller does something else.
+    """
     from .hl_ppm import _live_zeta_room_kw, _open_hl_zeta_reader
 
     ctx, is_live = _open_hl_zeta_reader(zeta_source, meta=meta, mesh_xy=mesh_xy)
@@ -590,13 +593,22 @@ def _zeta_reader(zeta_source, meta, mesh_xy, *, room_bytes: int | None = None):
         )
         return read, g_all, ngk, close
 
+    n_mu = int(meta.mu_basis.n_canonical)
+    waiting = {0: loader.prefetch_zeta_G_slab(q_offset=0, q_count=1, mu_offset=0, mu_count=n_mu)} if ahead else {}
+
+    def close_all(exc_type=None, exc_val=None, exc_tb=None):
+        while waiting:
+            waiting.popitem()[1].close()
+        close(exc_type, exc_val, exc_tb)
+
     def read(iq):
-        z = loader.read_zeta_G_slab(q_offset=int(iq), q_count=1, mu_offset=0,
-                                    mu_count=int(meta.mu_basis.n_canonical))
+        early = waiting.pop(int(iq), None)
+        z = (loader.read_zeta_G_slab(q_offset=int(iq), q_count=1, mu_offset=0, mu_count=n_mu)
+             if early is None else early.get())
         # A collective read must not wait for a collective of the device queue.
         return jax.block_until_ready(meta.mu_basis.pack_axis(z, 1, spec=_BY_MU, consume=True))
 
-    return read, g_all, ngk, close
+    return read, g_all, ngk, close_all
 
 
 def _wedge_q(op, meta) -> np.ndarray:
@@ -620,7 +632,7 @@ class Potentials:
     ranks, ``(1, nu, n_G)``.
     """
 
-    def __init__(self, crystal: Crystal, op, wfn, meta, config, *, zeta_source, mesh_xy):
+    def __init__(self, crystal: Crystal, op, wfn, meta, config, *, zeta_source, mesh_xy, reader=None):
         from common.fft_helpers import SphereBoxPlan
         from symmetry_maps import self_negative_q_mask
         from .compute_vcoul import compute_v_q_per_G
@@ -628,7 +640,7 @@ class Potentials:
         from .v_q_g_flat import v_head_fn_in_V
         self.crystal, self.mesh, self.n_q = crystal, mesh_xy, int(op.values.shape[0])
         self._n_sets = len(crystal.sets)
-        self._read, g_all, ngk, self._close_fn = _zeta_reader(zeta_source, meta, mesh_xy)
+        self._read, g_all, ngk, self._close_fn = reader or _zeta_reader(zeta_source, meta, mesh_xy)
         try:
             if int(g_all.shape[0]) != self.n_q:
                 raise ValueError(
@@ -1434,7 +1446,7 @@ def _build_set1_crystal_from_handoff(
                 weights=blocks.per_slot(np.stack([window_use])) / nk_norm,
                 unit=levels.edge_ry, tol=float(kernel_tol),
                 band_of=blocks.band_of, index_host=index_host, pos_host=pos_host,
-                counts_all=counts_all, grid=grid, n_sets=1, g_axis=g_grid_use.axis,
+                counts_all=counts_all, grid=grid,
                 mesh_xy=mesh_xy, k_star=k_star,
             )
             del u
@@ -1793,11 +1805,6 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                 return
             tail.crystal.to_device(mesh_xy)
             acc = tail.potentials.empty_pull()
-            if isinstance(acc, btf.PulledG) and isinstance(tail.crystal.atoms, btf.ShardedAtoms):
-                ax_s, n_pg_s, n_blk_s = btf.choose_plane_blocks(acc.g_grid.grid, 2, axis=acc.g_grid.axis)
-                if n_blk_s > 1:
-                    tail.crystal.atoms = btf.ensure_atom_slabs(
-                        tail.crystal.atoms, mesh_xy, n_pg=n_pg_s, n_blk=n_blk_s, axis=ax_s)
             crystal_on_device = True
 
         acc_bytes = (
@@ -1880,10 +1887,6 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                         safe_delete(h_inv_for_fields)
         _ensure_pull_crystal()
         _finish_zeta()
-        atoms_live = getattr(tail.crystal, "atoms", None) if line else None
-        if isinstance(atoms_live, btf.ShardedAtoms) and atoms_live.slabs is not None:
-            safe_delete(*jax.tree.leaves(atoms_live.slabs))
-            tail.crystal.atoms = dataclasses.replace(atoms_live, slabs=None)
         for st in (*tail.residues, *low):
             if not st.is_resident:
                 st.flush(agree=True)

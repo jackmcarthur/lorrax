@@ -428,8 +428,9 @@ class Preparation:
                 f"GATE forces_insulator: got: partly filled bands or a gap of {self.gap * RYD_TO_EV:.3f} "
                 "eV; want: every band full or empty; why: the times resolve transitions from the gap up, "
                 "and a Fermi surface moves with the atoms; fix: a system with a gap.")
-        stored = None
+        stored = reader = None
         try:
+            reader = bt._zeta_reader(zeta_source, meta, mesh_xy, ahead=True)
             with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
                 self.crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
                                              kernel_tol=_KERNEL_TOL, orbital_tol=_ORBITAL_TOL)
@@ -439,7 +440,8 @@ class Preparation:
                     stored = bt._stored_moments(wfns, meta, config, levels, self.qids, mesh_xy)
                     self.lap("stored moments", *([stored.raw] if getattr(stored, "is_resident", False) else []))
                     self.potentials = bt.Potentials(self.crystal, op, wfn, meta, config,
-                                                    zeta_source=zeta_source, mesh_xy=mesh_xy)
+                                                    zeta_source=zeta_source, mesh_xy=mesh_xy, reader=reader)
+                    reader = None
                     self.real = np.zeros(self.n_q, bool)                    # q = -q, and so are its matrices (under TRS)
                     self._fields(V_q)
                     self.potentials.close()
@@ -474,9 +476,11 @@ class Preparation:
             all_trim = all(int(row) == int(self.q_neg[int(row)]) for row in self.qids)
             self.even = bool(self.trs_holds) and ((bool(self.real.all()) and all_trim) or self.n_q == int(sym.nk_tot)) and (
                 carriers is None or uneven_in_time(wfn, carriers) < 1.0e-6)
-        except BaseException:
+        except BaseException as exc:
             if stored is not None:
                 stored.release()
+            if reader is not None:
+                reader[-1](type(exc), exc, exc.__traceback__)
             self.release()
             raise
 

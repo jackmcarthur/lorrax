@@ -23,7 +23,7 @@ from common.units import RYD_TO_EV
 from . import band_tail_fields as btf, band_tail_moments as btm
 from .band_tail_fields import (
     S2ZetaDeviceTables, S2ZetaGrid, ShardedAtoms,
-    build_orbital_sets_g, build_sharded_atoms, choose_plane_blocks,
+    build_orbital_sets_g, build_sharded_atoms,
     is_alias_free_wfn_grid,
 )
 from .band_tail_orbitals import (
@@ -414,15 +414,12 @@ class Crystal:
 
         atoms_for_spill = self.atoms
         if isinstance(self.atoms, ShardedAtoms):
-            dropped_devs.extend(jax.tree.leaves((self.atoms.cover_sharded, self.atoms.slabs)))
             keep_basis = self.atoms.basis
             if self._wyckoff_basis_reps is not None and keep_basis is not None:
                 if isinstance(keep_basis, jax.Array):
                     dropped_devs.append(keep_basis)
                 keep_basis = None
-            atoms_for_spill = replace(
-                self.atoms, basis=keep_basis, cover_sharded=None, slabs=None, n_r_pad=0, m_cov_full=0,
-            )
+            atoms_for_spill = replace(self.atoms, basis=keep_basis)
 
         ast_in = None if self.atom_states is None else (
             self.atom_states.g, self.atom_states.fold, self.atom_states.c,
@@ -1089,8 +1086,6 @@ def shard_atoms_and_sphere_kernels(
     pos_host,
     counts_all,
     grid: tuple[int, int, int],
-    n_sets: int,
-    g_axis: int,
     mesh_xy,
     k_star: BandTailKStar | None = None,
     gather_wyckoff_reps: bool = True,
@@ -1142,12 +1137,8 @@ def shard_atoms_and_sphere_kernels(
         basis_sh = _shard_atoms_np(basis.basis)
         k_sh = _shard_atoms_np(np.moveaxis(np.asarray(kernels_unused, dtype=np.float64), 2, 0))
         safe_delete(basis.basis, kernels_unused)
-    ax_pg, n_pg_est, n_blk_est = choose_plane_blocks(grid, int(n_sets), axis=g_axis)
     atoms_sh = build_sharded_atoms(
-        index_host, basis_sh, counts_all, mesh_xy,
-        grid=grid, n_atoms=share.n_atoms, axis=ax_pg,
-        n_blk=n_blk_est, n_pg=n_pg_est, basis_is_sharded=True,
-    )
+        index_host, basis_sh, counts_all, mesh_xy, grid=grid, n_atoms=share.n_atoms, basis_is_sharded=True)
     wyckoff_basis_reps = None
     if gather_wyckoff_reps and k_star is not None and k_star.orbits is not None and len(k_star.orbits.reps) > 0:
         reps_dev = device_put_process_local(
@@ -1306,7 +1297,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
             weights=blocks.per_slot(np.stack(sets_use)) / nk_norm,
             unit=levels.edge_ry, tol=kernel_tol, orbital_tol=orbital_tol, band_of=blocks.band_of,
             index_host=index_host, pos_host=pos_host, counts_all=counts_all,
-            grid=grid, n_sets=len(levels.sets), g_axis=g_grid.axis,
+            grid=grid,
             mesh_xy=mesh_xy, k_star=k_star, gather_wyckoff_reps=True,
         )
         del u, orbitals
