@@ -974,7 +974,7 @@ def test_distrib_la_solve_lu_aliased_a_is_b_donate_true(cpu_distrib_la_stubs, mo
 
 def test_distrib_la_staged_pad_no_invalid_donation_and_exception_cleanup(cpu_distrib_la_stubs, monkeypatch):
     """P2-3: shape-changing pad/unpad JITs carry NO donate_argnums, and mid-pipeline
-    exceptions delete intermediate buffers (whole/W/Q and A_p/B_p/X/a_dead)."""
+    exceptions delete intermediate buffers (operand/vectors and A_p/B_p/X/a_dead)."""
     from distrib_la import _cusolvermp as mp, loader
 
     _lib, tgts = cpu_distrib_la_stubs
@@ -1016,13 +1016,13 @@ def test_distrib_la_staged_pad_no_invalid_donation_and_exception_cleanup(cpu_dis
         by_name = dict(jit_calls)
         assert by_name["_pad_only"] == ()
         assert by_name["_unpad_only"] == ()
-        assert by_name["_call"] == (0,)
+        assert by_name["_solve"] == (0,)
 
-        # Inject mid-pipeline exceptions in staged_pad eigh and verify cleanup!
-        eigh_key = next(k for k in mp._JIT_CACHE if k[0] == "batched_eigh")
-        jit_pad, jit_call, jit_unpad = mp._JIT_CACHE[eigh_key]
+        # Inject mid-pipeline exceptions in the padded eigh and verify cleanup!
+        eigh_key = next(k for k in mp._JIT_CACHE if k[0] == "donated_eigh")
+        jit_pad, jit_solve, jit_order, jit_unpad = mp._JIT_CACHE[eigh_key]
 
-        # 1a. Failure inside jit_call -> whole must be deleted.
+        # 1a. Failure inside the solve -> the padded operand must be deleted.
         captured_whole = []
 
         def wrap_pad(x):
@@ -1030,32 +1030,41 @@ def test_distrib_la_staged_pad_no_invalid_donation_and_exception_cleanup(cpu_dis
             captured_whole.append(w)
             return w
 
-        def boom_call(_whole):
-            raise RuntimeError("boom in eigh jit_call")
+        def boom(*_a):
+            raise RuntimeError("boom in eigh program")
 
-        mp._JIT_CACHE[eigh_key] = (wrap_pad, boom_call, jit_unpad)
-        with pytest.raises(RuntimeError, match="boom in eigh jit_call"):
+        mp._JIT_CACHE[eigh_key] = (wrap_pad, boom, jit_order, jit_unpad)
+        with pytest.raises(RuntimeError, match="boom in eigh program"):
             mp.batched_distributed_eigh(
                 jax.device_put(eye_np, face), mesh=mesh, block=10, side=20, _columns=True, donate=True)
         assert len(captured_whole) == 1 and captured_whole[0].is_deleted()
 
-        # 1b. Failure inside jit_unpad -> W and Q must be deleted.
-        captured_wq = []
+        # 1b. Failure while ordering -> the operand's tile and the raw vectors must be deleted.
+        captured = []
 
-        def wrap_call(w):
-            W, Q = jit_call(w)
-            captured_wq.append((W, Q))
-            return W, Q
+        def wrap_solve(w):
+            captured.extend(jit_solve(w))
+            return tuple(captured)
 
-        def boom_unpad(_W, _Q):
-            raise RuntimeError("boom in eigh jit_unpad")
-
-        mp._JIT_CACHE[eigh_key] = (jit_pad, wrap_call, boom_unpad)
-        with pytest.raises(RuntimeError, match="boom in eigh jit_unpad"):
+        mp._JIT_CACHE[eigh_key] = (jit_pad, wrap_solve, boom, jit_unpad)
+        with pytest.raises(RuntimeError, match="boom in eigh program"):
             mp.batched_distributed_eigh(
                 jax.device_put(eye_np, face), mesh=mesh, block=10, side=20, _columns=True, donate=True)
-        assert len(captured_wq) == 1
-        assert captured_wq[0][0].is_deleted() and captured_wq[0][1].is_deleted()
+        used, _values, raw, _bad = captured
+        assert used.is_deleted() and raw.is_deleted()
+
+        # 1c. Failure while unpadding -> the ordered vectors must be deleted.
+        ordered = []
+
+        def wrap_order(q, bad):
+            ordered.append(jit_order(q, bad))
+            return ordered[-1]
+
+        mp._JIT_CACHE[eigh_key] = (jit_pad, jit_solve, wrap_order, boom)
+        with pytest.raises(RuntimeError, match="boom in eigh program"):
+            mp.batched_distributed_eigh(
+                jax.device_put(eye_np, face), mesh=mesh, block=10, side=20, _columns=True, donate=True)
+        assert len(ordered) == 1 and ordered[0].is_deleted()
 
         # 2. Staged-pad batched_distributed_solve_lu (side=20 > n=16): pad/unpad JITs have NO donate_argnums.
         jit_calls.clear()

@@ -303,12 +303,14 @@ def test_xla_zero_copy_donation_aliasing_lu_and_eigh(tmp_path, monkeypatch):
         )
         assert A_e_don.is_deleted() and W_d.shape == (1, n) and Q_d.shape == (1, n, n)
 
-        eigh_don_key = next(
-            k for k in mp._JIT_CACHE if k[0] == "batched_eigh" and "donated" in k
-        )
-        c_eigh = mp._JIT_CACHE[eigh_don_key].lower(A_e_keep).compile()
-        ma_eigh = c_eigh.memory_analysis()
+        # The solve is a program of its own: the operand's tile goes in and out, the raw vectors
+        # are its only other tile, and it reserves no temporary beside the solver's workspace.
+        eigh_don_key = next(k for k in mp._JIT_CACHE if k[0] == "donated_eigh")
+        _pad, solve, _order, _unpad = mp._JIT_CACHE[eigh_don_key]
+        ma_eigh = solve.lower(A_e_keep).compile().memory_analysis()
         assert ma_eigh.alias_size_in_bytes == M
+        assert ma_eigh.output_size_in_bytes < 2.01 * M
+        assert ma_eigh.temp_size_in_bytes < 0.01 * M
     finally:
         mp._JIT_CACHE.clear()
         mp._JIT_CACHE.update(saved)

@@ -53,7 +53,10 @@ trace-safe callable (`auto` demotes once on rank 0; explicit requests refuse).
 resolves `op ∈ {'eigh', 'cholesky', 'solve_lu'}`. Eigenvalues return ascending
 and replicated `P()`; eigenvectors return as columns (`A Z = Z diag(w)`) in the
 input's face layout. `DONATES` is per op: `eigh: ()`, `cholesky: (0,)`,
-`solve_lu: (0, 1)`. `ensure_sharding(x, sharding)` constrains traced operands and
+`solve_lu: (0, 1)`. Where `Plan.solves_in_place(shape, dtype)` holds (cuSOLVERMp on the
+whole mesh), an eager `batched(A, donate=True)` eigh works in `A`'s own tiles:
+`last=k` returns the vectors of the `k` largest eigenvalues only, and `reload`, a
+callable, gives the operand back for the retries of a failed check. `ensure_sharding(x, sharding)` constrains traced operands and
 passes matching concrete arrays untouched. `budget_bytes=0` refuses with `GATE distrib_la_room` unless wrapped in
 `RoomExhausted` (`room_or_exhausted`) or `price_only=True`
 (`GATE distrib_la_price_only`); an `auto` `eigh` plan whose whole-mesh capacity

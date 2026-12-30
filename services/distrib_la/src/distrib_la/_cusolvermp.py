@@ -994,6 +994,7 @@ def batched_distributed_eigh(
     side: int | None = None,
     _columns: bool = False,
     donate: bool = False,
+    last: int | None = None,
 ) -> Tuple[jax.Array, jax.Array]:
     """Batched distributed Hermitian eigendecomposition via cuSOLVERMp.
 
@@ -1005,10 +1006,11 @@ def batched_distributed_eigh(
     tripping ``_checked_eigh`` retry / ``GATE distrib_la_result_check``.
     When ``donate=True`` and the CUDA library exports
     ``CusolverMpBatchedEighDonatedFfi``, ``A`` is donated and transposed
-    in-place (eliminating ``d_A_col`` scratch and letting XLA recycle ``A``'s
-    buffer for ``Q``, saving ``2*M`` GPU HBM).  Falls back to ``lax.scan``
-    over :func:`distributed_eigh` on older libraries lacking
-    ``lorrax_cusolvermp_batched_eigh``.
+    in-place (eliminating ``d_A_col`` scratch).  An eager donated call runs in
+    programs of its own (:func:`_donated_eigh`), which is also where ``last``
+    applies: the eigenvectors of at least the ``last`` largest eigenvalues
+    only.  Falls back to ``lax.scan`` over :func:`distributed_eigh` on older
+    libraries lacking ``lorrax_cusolvermp_batched_eigh``.
     """
     p, q, n = _validate_eigh_args(
         A, mesh, ndim=3, compute_evecs=compute_evecs, who="batched_distributed_eigh")
@@ -1034,7 +1036,9 @@ def batched_distributed_eigh(
         use_donated and bool(compute_evecs) and bool(_columns) and (mb == side // p)
     )
     is_traced = isinstance(A, jax.core.Tracer)
-    staged_pad = use_donated and (side != n) and not is_traced
+    if use_donated and not is_traced:
+        return _donated_eigh(A, mesh=mesh, n=n, side=side, mb=mb, ctx_key=int(ctx_key),
+                             columns=bool(_columns), last=last)
 
     def _build_call_and_padded():
         W_local = jax.ShapeDtypeStruct((nq, side), jnp.float64)
@@ -1114,56 +1118,131 @@ def batched_distributed_eigh(
         _call, _padded, _ = _build_call_and_padded()
         return _call(A) if side == n else _padded(A)
 
-    base_key = ("batched_eigh", _mesh_key(mesh), A.dtype, nq, n, side, mb, nb,
-                bool(compute_evecs), bool(_columns), int(ctx_key))
-    key = base_key if not use_donated else (*base_key, "donated", staged_pad)
+    key = ("batched_eigh", _mesh_key(mesh), A.dtype, nq, n, side, mb, nb,
+           bool(compute_evecs), bool(_columns), int(ctx_key))
     cached = _JIT_CACHE.get(key)
     if cached is None:
-        _call, _padded, face = _build_call_and_padded()
-
-        if staged_pad:
-            def _pad_only(a):
-                return jax.lax.with_sharding_constraint(
-                    jax.vmap(lambda m: pad_with_sentinels(m, side))(a), face)
-
-            def _unpad_only(W, Q):
-                if _columns:
-                    W, Q = W[:, side - n:], Q[:, :n, side - n:]
-                else:
-                    W, Q = W[:, side - n:], Q[:, side - n:, :n]
-                return W, jax.lax.with_sharding_constraint(Q, face)
-
-            cached = (
-                jax.jit(_pad_only),
-                jax.jit(_call, donate_argnums=(0,)),
-                jax.jit(_unpad_only),
-            )
-        else:
-            cached = jax.jit(
-                _call if side == n else _padded,
-                donate_argnums=(0,) if use_donated else (),
-            )
-        _JIT_CACHE[key] = cached
-
-    if staged_pad:
-        jit_pad, jit_call, jit_unpad = cached
-        whole = jit_pad(A)
-        if not A.is_deleted():
-            A.delete()
-        W = Q = None
-        try:
-            try:
-                W, Q = jit_call(whole)
-            finally:
-                if not whole.is_deleted():
-                    whole.delete()
-            return jit_unpad(W, Q)
-        finally:
-            if W is not None and not W.is_deleted():
-                W.delete()
-            if Q is not None and not Q.is_deleted():
-                Q.delete()
+        _call, _padded, _ = _build_call_and_padded()
+        cached = _JIT_CACHE[key] = jax.jit(_call if side == n else _padded)
     return cached(A)
+
+
+def solves_in_place() -> bool:
+    """Whether the loaded library has the eigh that works in its operand's tiles."""
+    return loader.has_target(_BATCHED_EIGH_TARGET, "CUDA") and _has_optional_target(
+        _BATCHED_EIGH_DONATED_TARGET, "CusolverMpBatchedEighDonatedFfi")
+
+
+def kept_eigenvectors(last: int | None, side: int, p: int, mb: int) -> int:
+    """Eigenvectors a donated solve returns for a caller that reads the ``last`` largest eigenvalues.
+
+    ``last`` rounded up to whole rounds of blocks (``p * mb`` indices): those lie in the same local
+    rows on every rank, so the cut needs no exchange. All ``side`` without ``last``.
+    """
+    if last is None:
+        return int(side)
+    whole = int(p) * int(mb)
+    return min(int(side), max(1, -(-int(last) // whole)) * whole)
+
+
+def _donated_eigh(A, *, mesh: Mesh, n: int, side: int, mb: int, ctx_key: int, columns: bool,
+                  last: int | None):
+    """The eager in-place eigh of :func:`batched_distributed_eigh`: pad, solve, order, each its own program.
+
+    cusolverMpSyevd's workspace is allocated while the program that calls it runs, beside everything
+    that program has reserved. So the solve holds the operand and the raw vectors only, and the
+    block-cyclic order of the eigenvalue index, which takes two further tiles, is undone once the
+    operand and the workspace are gone. With ``last`` the order program keeps the rows of the
+    :func:`kept_eigenvectors` largest eigenvalues and exchanges only those. ``A`` is deleted.
+    """
+    nq, p = int(A.shape[0]), int(mesh.shape["x"])
+    tile, dtype = side // p, A.dtype
+    keep = min(kept_eigenvectors(last, side, p, mb), side)
+    in_ffi = columns and mb == tile          # one block per rank: the handler turns the vectors in place
+    face, rep = P(None, "x", "y"), P()
+    key = ("donated_eigh", _mesh_key(mesh), dtype, nq, n, side, mb, columns, keep, ctx_key)
+    programs = _JIT_CACHE.get(key)
+    if programs is None:
+        tiles = jax.ShapeDtypeStruct((nq, tile, tile), dtype)
+        attrs = dict(nq=nq, n=side, mb=mb, nb=mb, ctx_key=ctx_key, compute_evecs=True, transpose_q=in_ffi)
+        across = tuple((r * p + c, c * p + r) for r in range(p) for c in range(p))
+
+        @partial(shard_map, mesh=mesh, in_specs=face, out_specs=(face, rep, face, rep), check_vma=False)
+        def _solve(local_A):
+            # The destroyed operand comes first, so the donated input is matched to it, not to Q.
+            W, Q, infos, used = jax.ffi.ffi_call(
+                _BATCHED_EIGH_DONATED_TARGET,
+                (jax.ShapeDtypeStruct((nq, side), jnp.float64), tiles,
+                 jax.ShapeDtypeStruct((nq,), jnp.int32), tiles),
+                input_output_aliases={0: 3})(local_A, **attrs)
+            bad = jax.lax.pmax((infos != 0).astype(jnp.int32), ("x", "y")) != 0
+            return used, jnp.where(bad[:, None], jnp.nan, W), Q, bad
+
+        def _one(q, bad):
+            # Raw rows are the eigenvalue index, cyclic over 'y'; the largest are the last local rows.
+            if not in_ffi:
+                q = q[(side - keep) // p:]
+                if mb != tile:
+                    q = cyclic_to_block(q, n=keep, p=p, mb=mb, axis="y")
+                if columns:
+                    q = jnp.swapaxes(q, -1, -2)
+                else:
+                    q = jnp.conj(q)
+                    q = jax.lax.ppermute(q, ("x", "y"), perm=across) if p > 1 else q
+            return jnp.where(bad, jnp.asarray(jnp.nan, dtype=dtype), q)
+
+        @partial(shard_map, mesh=mesh, in_specs=(face, rep), out_specs=face, check_vma=False)
+        def _order(Q, bad):
+            if nq == 1:
+                return _one(Q[0], bad[0])[None]
+            if keep < side:
+                return jax.lax.map(lambda x: _one(*x), (Q, bad))
+
+            def step(buf, i):        # one slice at a time in place: two tiles of scratch whatever nq
+                out = _one(jax.lax.dynamic_index_in_dim(buf, i, axis=0, keepdims=False), bad[i])
+                return jax.lax.dynamic_update_slice_in_dim(buf, out[None], i, axis=0), None
+            return jax.lax.scan(step, Q, jnp.arange(nq, dtype=jnp.int32), unroll=1)[0]
+
+        named = NamedSharding(mesh, face)
+
+        def _pad_only(a):
+            return jax.lax.with_sharding_constraint(jax.vmap(lambda m: pad_with_sentinels(m, side))(a), named)
+
+        def _unpad_only(Q):
+            # Sentinels are the side - n lowest eigenvalues and the last rows of the vectors.
+            lo = max(0, keep - n)
+            return jax.lax.with_sharding_constraint(Q[:, :n, lo:] if columns else Q[:, lo:, :n], named)
+
+        programs = _JIT_CACHE[key] = (
+            None if side == n else jax.jit(_pad_only), jax.jit(_solve, donate_argnums=(0,)),
+            jax.jit(_order, donate_argnums=(0,) if keep == side else ()),
+            None if side == n else jax.jit(_unpad_only))
+    pad, solve, order, unpad = programs
+    held = []            # whatever a failing program would leave on the device
+
+    def drop():
+        for a in held:
+            if not a.is_deleted():
+                a.delete()
+        held.clear()
+    try:
+        if pad is not None:
+            held.append(pad(A))
+            A.delete()
+            A = held[0]
+        used, W, Q, bad = solve(A)
+        held.extend((used, Q))
+        # The operand's tile is free for the order program only once the solve has ended.
+        jax.block_until_ready(bad)
+        used.delete()
+        out = order(Q, bad)
+        drop()
+        if unpad is None:
+            return W, out
+        held.append(out)
+        return W[:, side - n:], unpad(out)
+    finally:
+        drop()
 
 
 # =========================================================================
