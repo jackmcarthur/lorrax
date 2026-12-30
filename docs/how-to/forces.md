@@ -133,13 +133,14 @@ GW keeps it in the Hartree potential. The same 46 atoms, an S₂ pair and an ele
 
 | start | GW gap (eV) | lowest exciton (eV) | gap in QSGW from this start (eV) |
 |---|---|---|---|
-| filling by hand, level lowered by 3.2 eV | 1.46 | 0.42 | 2.42 |
-| Gaussian of 0.7 Ry in the empty site | 1.23 | 0.18 | 2.57 |
-| the same, level lowered by 2 eV | 1.23 | 0.07 | |
+| filling by hand, self-consistent, level lowered by 3.2 eV | 1.09 | −0.03 | |
+| the same, orbitals only one step from the density of the next row | 1.56 | 0.42 | 2.42 |
+| Gaussian of 0.7 Ry in the empty site | 1.28 | 0.18 | 2.57 |
+| the same, level lowered by 2 eV | 1.28 | 0.07 | |
 | flat well of 0.35 Ry on S₂ | 0.08 | −1.38 | 1.96 |
 
-A potential where hardly any electrons are is tolerable, one on the filled level is not. The last column does not depend on the start except through the 45 empty bands that may mix. It also shows
-what one-shot GW on PBE levels misses here. Use the quasiparticle states above in any case.
+Self-consistency matters as much as the potential. A potential where hardly any electrons are costs 0.2 eV here, one on the filled level 1.4 eV. The last column does not depend on the start
+except through the 45 empty bands that may mix. Use the quasiparticle states above in any case.
 
 ### Weights alone {#weights}
 
