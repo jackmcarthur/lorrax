@@ -110,6 +110,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "refuse_lattice_rows": ("file_io.centroids", "refuse_lattice_rows"),
     "validate_centroid_selection": ("file_io.centroids", "validate_centroid_selection"),
     "write_centroid_file": ("file_io.centroids", "write_centroid_file"),
+    # forces_output
+    "FORCES_H5_FILENAME": ("file_io.forces_output", "FORCES_H5_FILENAME"),
+    "write_forces_h5": ("file_io.forces_output", "write_forces_h5"),
+    "read_forces_h5": ("file_io.forces_output", "read_forces_h5"),
+    "merge_forces_h5": ("file_io.forces_output", "merge_forces_h5"),
 }
 
 __all__ = list(_LAZY_EXPORTS)
