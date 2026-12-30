@@ -672,7 +672,7 @@ def forces_plan(
     ``(2*N_tau + 10) * QM_eff`` for ground-state RPA forces or
     ``(2*N_tau + 2*N_line + 21) * QM_eff`` with carriers/excitons; the 8 or 16 moments wait on the
     host), peak HBM across the 4 sub-stages (``forces.orbitals``, ``forces.matrices``, ``forces.bands``,
-    ``forces.closure``), and host peak per rank (stacks, moments, ``fields_aside``).
+    ``forces.closure``), and host peak per rank (stacks, moments, what is set aside).
     See ``docs/architecture/forces.md``.
     """
     from common.stage_plan import choose_q_batch_width
@@ -745,7 +745,8 @@ def forces_plan(
     # otherwise they spill to host (and disk beyond 0.75 * host_budget_bytes), and
     # Preparation.fields_aside parks fields_dev on host during forces.matrices.
     roomy_floor = max(FORCES_FREE * eff_budget, FORCES_RESERVE * group_m)
-    persist_base = max(0.0, float(resident_bytes)) + fields_dev + orbitals_dev + QM_eff
+    atoms_kept = 8.0 * n_r * float(FORCES_ATOMS) / float(p_ranks)   # wait on the host with the fields
+    persist_base = max(0.0, float(resident_bytes)) + fields_dev + orbitals_dev + QM_eff + atoms_kept
     if for_min_p or float(budget_bytes) <= 0.0:
         stacks_dev = 0.0
         fields_aside = not is_cpu
@@ -755,6 +756,8 @@ def forces_plan(
         fields_aside = (not is_cpu) and ((eff_budget - persist_base - stacks_dev) <= roomy_floor)
     spilled_stacks_raw = max(0.0, stack_pool_bytes - stacks_dev)
     fields_aside_host = fields_dev if fields_aside else 0.0
+    # The atoms' arrays, and the matrices of every frequency until those per time are made of them.
+    others_aside_host = (atoms_kept + (2.0 if carriers else 1.0) * float(n_nu_eff) * QM_eff) if fields_aside else 0.0
     fields_in_matrices_dev = 0.0 if fields_aside else fields_dev
 
     finite_host = (
@@ -770,7 +773,7 @@ def forces_plan(
     else:
         stacks_host_live = spilled_stacks_raw
         stacks_disk_per_rank = 0.0
-    host_bytes = stacks_host_live + moments_host + fields_aside_host
+    host_bytes = stacks_host_live + moments_host + fields_aside_host + others_aside_host
     disk_bytes_total = stacks_disk_per_rank * float(p_ranks)
 
     # 1. forces.orbitals: build_crystal (bounded orbital tables + sharded G-tables/atoms) + _fields.
@@ -837,7 +840,6 @@ def forces_plan(
         C16 * float(d.nk) * (float(nb_face * nb_face) + float(n_occ_pad * n_occ_pad)) / float(p_ranks)
         + sets * (nb_rows_b + occ_rows_b) + occ_rows_b
     )
-    atoms_kept = 8.0 * n_r * float(FORCES_ATOMS) / float(p_ranks)   # wait on the host with the fields
     per_pt_fields = C16 * real_fields * float(d.nq) * float(ng_z)
     per_pt_others = C16 * 4.0 * float(d.nk) * float(d.ns * d.ns) * float(d.ng)
     per_rank_mu = max(1.0, mu / float(p_ranks))
@@ -928,6 +930,7 @@ def forces_plan(
         spilled_stacks_host_bytes=float(stacks_host_live),
         moments_host_bytes=float(moments_host),
         fields_aside_host_bytes=float(fields_aside_host),
+        others_aside_host_bytes=float(others_aside_host),
         host_bytes=float(host_bytes),
         disk_bytes=float(disk_bytes_total),
         n_stacks=int(n_stacks),
