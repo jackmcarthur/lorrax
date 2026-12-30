@@ -126,6 +126,21 @@ _PANEL_FLOOR_CAP_BYTES = 16 * 1024 * 1024  # 16 MiB minimum skinny-output panel 
 _PANEL_K_TARGET = 512                       # target contraction columns per SUMMA panel
 _PANEL_ROOM_CAP_MAX = 2 << 30               # 2 GiB hard panel ceiling
 _PANEL_ROOM_CAP_MIN = 64 << 20              # 64 MiB minimum room-scaled cap
+_PANEL_UNCLAMP_ROOM_MIN = 8 << 30           # 8 GiB min room/budget to widen square tile 1x -> 4x
+
+
+def _has_ample_panel_room(room: int | float | None) -> bool:
+    """True when explicit ``room`` or static ``memory.run()['budget']`` is finite and >= 8 GiB."""
+    from lxkit import memory
+
+    raw = room if room is not None else memory.run().get("budget")
+    if raw is None or isinstance(raw, bool) or type(raw).__name__ == "RoomExhausted":
+        return False
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return False
+    return val == val and val != float("inf") and val >= float(_PANEL_UNCLAMP_ROOM_MIN)
 
 
 def summa_panel_bytes(
@@ -135,11 +150,13 @@ def summa_panel_bytes(
 ) -> int:
     """Geometry-aware per-rank SUMMA panel budget for :func:`distrib_la.panel_matmul`.
 
-    Equals one output face tile for square/large outputs, and scales skinny
-    outputs by a ``K_TARGET = 512`` panel budget bounded by ``a_tile + b_tile``
-    and the power-of-2 bucketed cap from :func:`lxkit.memory.panel_budget_bytes`
-    in ``[floor, ceil]``.  Exhausted ``room <= 0`` or ``RoomExhausted`` clamps
-    to ``floor`` rather than falling back to ``ceil``.
+    Targets ``4 * out_tile`` when explicit ``room`` (or static ``memory.run()['budget']``)
+    is ``>= 8 GiB`` (cutting square-matrix SUMMA panels 4x, e.g. 17 -> 4 at P=16), and
+    ``1 * out_tile`` when room is tighter or unset; scales skinny outputs by a
+    ``K_TARGET = 512`` panel budget bounded by ``a_tile + b_tile``.  Always clamped by
+    the power-of-2 bucketed cap from :func:`lxkit.memory.panel_budget_bytes` in
+    ``[floor, ceil]``.  Exhausted ``room <= 0`` or ``RoomExhausted`` clamps to ``floor``
+    rather than falling back to ``ceil``.
     """
     from lxkit import memory
 
@@ -151,11 +168,12 @@ def summa_panel_bytes(
     hi = max(1, int(ceil))
     lo = max(1, min(int(floor), hi))
     room_cap = memory.panel_budget_bytes(0.10, floor=lo, ceil=hi, room_bytes=room)
+    tile_target = (4 if _has_ample_panel_room(room) else 1) * out_tile
     return max(
         1,
         min(
             room_cap,
-            max(out_tile, min(a_tile + b_tile, max(_PANEL_FLOOR_CAP_BYTES, k_floor))),
+            max(tile_target, min(a_tile + b_tile, max(_PANEL_FLOOR_CAP_BYTES, k_floor))),
         ),
     )
 

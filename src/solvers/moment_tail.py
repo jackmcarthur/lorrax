@@ -6,9 +6,10 @@ Let ``dmu(x)`` be a positive Hermitian matrix measure on ``x >= edge`` and
 
 Nothing else about the measure is known.  This module turns the moments into
 
-* :func:`shifted_sum`, the Rayleigh-Ritz value of ``A(X) = int dmu(x) / (x + X)``.
-  It keeps the four moments exactly and never exceeds the true ``A(X)`` for
-  ``X >= 0``; :func:`dynamic_sum`, the same at an imaginary frequency;
+* :func:`ritz_value_and_vectors`, the Rayleigh-Ritz value and trial vectors of
+  ``A(X) = int dmu(x) / (x + X)`` (keeps the four moments exact and never exceeds the
+  true ``A(X)`` for ``X >= 0``); :func:`dynamic_value_and_vectors`, the same at an
+  imaginary frequency;
 * :func:`consistent_third` and :func:`confine_zeroth`, which move ``M_3`` and ``M_0`` to
   where a positive measure with that edge can have them.  ``M_0`` is the moment that
   carries the error of whatever was subtracted from it (small-``x`` weight counts most
@@ -62,16 +63,17 @@ class DenseOps:
     ``first_sound(f, values, like=None, x=)``, matrix by matrix, is ``f(value)`` for the first
     value that gives finite results and, with ``like``, a first result whose ``top`` scale
     is at most ``x`` times that of ``like``; else for the last value.
-    Optional face-friendly helpers: ``top(a)`` (``(b,)`` unitarily- and pad-invariant Rayleigh
-    spectral scale ``Tr(a^2)/Tr(a)`` capped at ``||a||_F``), ``norm_bound(a)``
-    (``(b,)`` Frobenius norm ``||a||_F >= ||a||_2``), ``col_scale(a, vec)`` (``a * vec[:, None, :]``),
-    ``conj_mul_add(a0, b0, a1, b1)`` (``conj(a0) * b0 + conj(a1) * b1``), ``eigh(a)``,
-    ``all_finite(a)``, ``cho_factor(a)`` (``L`` only), ``tri_solve(l, b, *, trans='N'|'C')``,
-    ``cho_solve(a, b, *, assume_hermitian=False, return_logdet=False)`` (``a^-1 b`` via Cholesky),
-    ``cho_solve_fwd(a, b, *, return_factor=False, assume_hermitian=False)`` (fused Cholesky +
-    1- or 2-RHS forward TRSM ``L Y = B``), ``hpd_check(a, *, assume_hermitian=False)`` (``(b,)``
-    bool HPD certificate without forming ``L^-1``), ``adj(a)`` (``a^dagger``), and zero-comm
-    rank-local column concatenation/split ``hcat(a, b)`` / ``hsplit(x)``.
+    Required helpers: ``top(a)`` (``(b,)`` unitarily- and pad-invariant Rayleigh spectral
+    scale ``Tr(a^2)/Tr(a)`` capped at ``||a||_F``), ``norm_bound(a)`` (``(b,)`` Frobenius
+    norm ``||a||_F >= ||a||_2``), ``col_scale(a, vec)`` (``a * vec[:, None, :]``),
+    ``conj_mul_add(a0, b0, a1, b1)`` (``conj(a0) * b0 + conj(a1) * b1``),
+    ``tri_solve(l, b, *, trans='N'|'C')``, ``cho_solve(a, b, *, assume_hermitian=False,
+    return_logdet=False)``, ``cho_solve_fwd(a, b, *, return_factor=False,
+    assume_hermitian=False)``, ``hpd_check(a, *, assume_hermitian=False)``, and
+    ``adj(a)`` (``a^dagger``).
+    Optional helpers: ``eigh(a)``, ``all_finite(a)``, ``cho_factor(a)``, and zero-comm
+    rank-local concatenation/split ``hcat``/``hsplit`` (axis 2) and ``vcat``/``vsplit``
+    (axis 1).
     """
 
     mm: Callable
@@ -81,20 +83,22 @@ class DenseOps:
     lift: Callable
     herm: Callable
     first_sound: Callable
-    top: Callable | None = None
-    norm_bound: Callable | None = None
-    col_scale: Callable | None = None
-    conj_mul_add: Callable | None = None
+    top: Callable
+    norm_bound: Callable
+    col_scale: Callable
+    conj_mul_add: Callable
+    tri_solve: Callable
+    cho_solve: Callable
+    cho_solve_fwd: Callable
+    hpd_check: Callable
+    adj: Callable
     eigh: Callable | None = None
     all_finite: Callable | None = None
     cho_factor: Callable | None = None
-    tri_solve: Callable | None = None
-    cho_solve: Callable | None = None
-    cho_solve_fwd: Callable | None = None
-    hpd_check: Callable | None = None
-    adj: Callable | None = None
     hcat: Callable | None = None
     hsplit: Callable | None = None
+    vcat: Callable | None = None
+    vsplit: Callable | None = None
 
 
 def _dagger(a):
@@ -165,8 +169,13 @@ def _local_first_sound(f, values, like=None, x=1.0):
         i, done, kept = state
         out = f(table[i])
         leaves = jax.tree.leaves(out)
-        sound = jnp.all(jnp.stack([jnp.all(jnp.isfinite(a), axis=(1, 2)) for a in leaves]), axis=0)
-        kept = jax.tree.map(lambda new, old: jnp.where(done[:, None, None], old, new), out, kept)
+        sound = jnp.all(jnp.stack([
+            jnp.all(jnp.isfinite(a), axis=tuple(range(1, a.ndim))) for a in leaves
+        ]), axis=0)
+        kept = jax.tree.map(
+            lambda new, old: jnp.where(done.reshape((-1,) + (1,) * (new.ndim - 1)), old, new),
+            out, kept,
+        )
         return i + 1, done | (sound & (_local_top(leaves[0]) <= most)), kept
     empty = jax.tree.map(lambda a: jnp.zeros(a.shape, a.dtype), jax.eval_shape(f, table[0]))
     done = jnp.zeros(jax.tree.leaves(empty)[0].shape[0], bool)
@@ -181,6 +190,15 @@ def _local_hcat(a, b):
 def _local_hsplit(x):
     half = int(x.shape[2]) // 2
     return x[:, :, :half], x[:, :, half:]
+
+
+def _local_vcat(a, b):
+    return jnp.concatenate([a, b], axis=1)
+
+
+def _local_vsplit(x):
+    half = int(x.shape[1]) // 2
+    return x[:, :half, :], x[:, half:, :]
 
 
 def local_ops() -> DenseOps:
@@ -199,112 +217,43 @@ def local_ops() -> DenseOps:
         cho_solve=block_cho_solve_local, cho_solve_fwd=block_cho_solve_fwd_local,
         hpd_check=block_hpd_check_local, adj=_dagger,
         hcat=_local_hcat, hsplit=_local_hsplit,
+        vcat=_local_vcat, vsplit=_local_vsplit,
     )
 
 
-def norm_bound(ops: DenseOps, a):
-    """Overflow-safe Frobenius norm bound ``||a||_F >= ||a||_2`` via ``ops.norm_bound`` or local fallback."""
-    return _local_norm_bound(a) if ops.norm_bound is None else ops.norm_bound(a)
-
-
-_ops_norm_bound = norm_bound
-
-
-def _ops_col_scale(ops: DenseOps, a, vec):
-    return _local_col_scale(a, vec) if ops.col_scale is None else ops.col_scale(a, vec)
-
-
 def _ops_cho_solve(ops: DenseOps, a, b, *, assume_hermitian: bool = False):
-    if ops.cho_solve is not None:
-        if assume_hermitian:
-            try:
-                return ops.cho_solve(a, b, assume_hermitian=True)
-            except TypeError:
-                pass
-        return ops.cho_solve(a, b)
-    if ops.cho_factor is not None and ops.tri_solve is not None:
-        if assume_hermitian:
-            try:
-                low = ops.cho_factor(a, assume_hermitian=True)
-            except TypeError:
-                low = ops.cho_factor(a)
-        else:
-            low = ops.cho_factor(a)
-        y = ops.tri_solve(low, b, trans="N")
-        out = ops.tri_solve(low, y, trans="C")
-        del low, y
-        return out
-    return ops.mm(ops.inv(a), b)
+    if assume_hermitian:
+        try:
+            return ops.cho_solve(a, b, assume_hermitian=True)
+        except TypeError:
+            pass
+    return ops.cho_solve(a, b)
 
 
 def cho_solve_fwd(ops: DenseOps, a, b, *, return_factor: bool = False, assume_hermitian: bool = False):
     """Cholesky + 1- or 2-RHS forward triangular solve ``L Y = B`` via ``ops``."""
-    if ops.cho_solve_fwd is not None:
-        if assume_hermitian:
-            try:
-                return ops.cho_solve_fwd(a, b, return_factor=return_factor, assume_hermitian=True)
-            except TypeError:
-                pass
-        return ops.cho_solve_fwd(a, b, return_factor=return_factor)
-    if ops.cho_factor is not None and ops.tri_solve is not None:
-        if assume_hermitian:
-            try:
-                low = ops.cho_factor(a, assume_hermitian=True)
-            except TypeError:
-                low = ops.cho_factor(a)
-        else:
-            low = ops.cho_factor(a)
-        if isinstance(b, tuple):
-            ys = tuple(ops.tri_solve(low, bi, trans="N") for bi in b)
-            return (low, *ys) if return_factor else ys
-        y = ops.tri_solve(low, b, trans="N")
-        return (low, y) if return_factor else y
     if assume_hermitian:
         try:
-            low, low_inv = ops.cholesky(a, assume_hermitian=True)
+            return ops.cho_solve_fwd(a, b, return_factor=return_factor, assume_hermitian=True)
         except TypeError:
-            low, low_inv = ops.cholesky(a)
-    else:
-        low, low_inv = ops.cholesky(a)
-    if isinstance(b, tuple):
-        ys = tuple(ops.mm(low_inv, bi) for bi in b)
-        return (low, *ys) if return_factor else ys
-    y = ops.mm(low_inv, b)
-    return (low, y) if return_factor else y
-
-
-_ops_cho_solve_fwd = cho_solve_fwd
+            pass
+    return ops.cho_solve_fwd(a, b, return_factor=return_factor)
 
 
 def _ops_hpd_ok(ops: DenseOps, a, *, assume_hermitian: bool = False) -> bool | None:
-    """Eager host bool: True iff every matrix in ``a`` is HPD, or ``None`` if unavailable/traced."""
+    """Eager host bool: True iff every matrix in ``a`` is HPD, or ``None`` if traced."""
     if isinstance(a, jax.core.Tracer):
         return None
-    if ops.hpd_check is not None:
-        if assume_hermitian:
-            try:
-                res = ops.hpd_check(a, assume_hermitian=True)
-            except TypeError:
-                res = ops.hpd_check(a)
-        else:
+    if assume_hermitian:
+        try:
+            res = ops.hpd_check(a, assume_hermitian=True)
+        except TypeError:
             res = ops.hpd_check(a)
-        if isinstance(res, jax.core.Tracer):
-            return None
-        return bool(np.all(np.asarray(res)))
-    if ops.all_finite is not None:
-        if assume_hermitian:
-            try:
-                l_chk, linv_chk = ops.cholesky(a, assume_hermitian=True)
-            except TypeError:
-                l_chk, linv_chk = ops.cholesky(a)
-        else:
-            l_chk, linv_chk = ops.cholesky(a)
-        if isinstance(l_chk, jax.core.Tracer):
-            return None
-        ok = bool(np.all(np.asarray(ops.all_finite(l_chk))))
-        _free_device(l_chk, linv_chk)
-        return ok
-    return None
+    else:
+        res = ops.hpd_check(a)
+    if isinstance(res, jax.core.Tracer):
+        return None
+    return bool(np.all(np.asarray(res)))
 
 
 #: Every matrix is lifted by this fraction of its Rayleigh spectral scale before it is
@@ -313,10 +262,6 @@ def _ops_hpd_ok(ops: DenseOps, a, *, assume_hermitian: bool = False) -> bool | N
 #: when the smallest eigenvalue is 1e-9 of the largest.  A lift ``d`` changes ``int dmu / x``
 #: by at most about ``d``; silicon: 2e-7 of a tail of 1e-2 (docs/theory/band-tail.md).
 FLOOR = 1.0e-6
-
-
-def _definite(ops: DenseOps, *terms):
-    return ops.inv(ops.lift(ops.lin(*terms), FLOOR))
 
 
 # ---------------------------------------------------------------------------
@@ -360,7 +305,7 @@ def _polar_sign(ops: DenseOps, a):
     early-exit check before the final NS polish.
     """
     tiny = float(np.finfo(np.float64).tiny)
-    s2 = norm_bound(ops, a)
+    s2 = ops.norm_bound(a)
     fin = jnp.isfinite(s2)
     live = (s2 > tiny) & fin
     inv_s2 = jnp.where(fin, jnp.where(live, 1.0 / jnp.where(live, s2, 1.0), 0.0), jnp.nan)
@@ -368,7 +313,7 @@ def _polar_sign(ops: DenseOps, a):
     if not isinstance(u, jax.core.Tracer) and bool(np.all(np.asarray(fin))) and not bool(np.any(np.asarray(live))):
         return u
     u2 = ops.herm(ops.mm(u, u))
-    r2 = norm_bound(ops, u2)
+    r2 = ops.norm_bound(u2)
     r_live = r2 > tiny
     inv_r = jnp.where(r_live, 1.0 / jnp.sqrt(jnp.where(r_live, r2, 1.0)), 1.0)
     inv_r2 = jnp.where(r_live, 1.0 / jnp.where(r_live, r2, 1.0), 1.0)
@@ -417,7 +362,7 @@ def _polar_sign(ops: DenseOps, a):
             del mat
             x_next = ops.herm(ops.lin((bk / ck, x), (ak - bk / ck, z)))
             del z
-        if idx + 1 < n_steps and ck <= 3.05 and ops.norm_bound is not None:
+        if idx + 1 < n_steps and ck <= 3.05:
             # All modes >= l0 are already in [0.996, 1.0]; quadratic NS gives
             # 1 - |x_next| <= 1.55 * ||x_next - x||_F^2 <= 1.4e-11 when diff <= 3e-6.
             diff = ops.lin((1.0, x_next), (-1.0, x))
@@ -444,15 +389,13 @@ def _eigh_spectral_map(ops: DenseOps, a, fn):
     safe = jnp.where(finite[:, None, None], h, 0.0)
     w, v = ops.eigh(safe)
     mapped = fn(jnp.real(w))
-    out = ops.herm(ops.mm(_ops_col_scale(ops, v, mapped), v, tb="C"))
+    out = ops.herm(ops.mm(ops.col_scale(v, mapped), v, tb="C"))
     return jnp.where(finite[:, None, None], out, jnp.nan)
 
 
 def _bypass_if_hpd(ops: DenseOps, x, check_fns, fallback, *, eager: bool = True):
     """Return ``ops.herm(x)`` if all HPD checks pass, else ``fallback()``."""
     if ops.eigh is not None:
-        if ops.hpd_check is None:
-            return fallback()
         ok = jnp.bool_(True)
         for mk in check_fns:
             ok = ok & jnp.all(ops.hpd_check(mk()))
@@ -525,7 +468,7 @@ def positive_part(ops: DenseOps, a):
     or bounded-``c`` QDWH polar-sign congruence ``Q_+ A Q_+`` on distributed faces.
     """
     def _check():
-        alpha = norm_bound(ops, a)
+        alpha = ops.norm_bound(a)
         # Absorbs O(1e-13) float64 nullspace noise at large N while staying strictly < 1e-12 passivity margin.
         eps = jnp.maximum(5.0e-13 * jnp.minimum(alpha, 1.0), 1.0e-30)
         return ops.lin((1.0, a), one=eps)
@@ -551,31 +494,18 @@ def _whiten_cap(ops: DenseOps, bound, target, alpha, t_scale):
     b_live = ops.lin((mask, bound))
     t_live = ops.lin((mask, target))
     delta = jnp.where(live, 1.0e-10 * alpha, 1.0)
-    if ((ops.cho_solve_fwd is not None or ops.cho_factor is not None)
-            and ops.tri_solve is not None and ops.adj is not None):
-        b_shifted = ops.lin((1.0, b_live), one=delta)
-        l_fac, h_dag = cho_solve_fwd(ops, b_shifted, b_live, return_factor=True)
-        del b_shifted, b_live
-        h = ops.adj(h_dag)
-        del h_dag
-        p_proj = ops.herm(ops.tri_solve(l_fac, h, trans="N"))
-        h_inv_dag = ops.tri_solve(l_fac, p_proj, trans="C")
-        del p_proj, l_fac
-        th = ops.mm(t_live, h_inv_dag)
-        del t_live
-        w_t = ops.herm(ops.mm(h_inv_dag, th, ta="C"))
-        del h_inv_dag, th
-        return mask, h, w_t
-    _, l_inv = ops.cholesky(ops.lin((1.0, b_live), one=delta))
-    h = ops.mm(b_live, l_inv, tb="C")
-    del b_live
-    p_proj = ops.herm(ops.mm(l_inv, h))
-    h_inv = ops.mm(p_proj, l_inv)
-    del p_proj, l_inv
-    ht = ops.mm(h_inv, t_live)
+    b_shifted = ops.lin((1.0, b_live), one=delta)
+    l_fac, h_dag = cho_solve_fwd(ops, b_shifted, b_live, return_factor=True)
+    del b_shifted, b_live
+    h = ops.adj(h_dag)
+    del h_dag
+    p_proj = ops.herm(ops.tri_solve(l_fac, h, trans="N"))
+    h_inv_dag = ops.tri_solve(l_fac, p_proj, trans="C")
+    del p_proj, l_fac
+    th = ops.mm(t_live, h_inv_dag)
     del t_live
-    w_t = ops.herm(ops.mm(ht, h_inv, tb="C"))
-    del h_inv, ht
+    w_t = ops.herm(ops.mm(h_inv_dag, th, ta="C"))
+    del h_inv_dag, th
     return mask, h, w_t
 
 
@@ -587,14 +517,14 @@ def cap_psd(ops: DenseOps, bound, target):
     faces, with 1-sided QDWH fallback whenever only one bound is violated).  Guarantees
     ``0 <= out <= bound`` even when ``bound`` and ``target`` do not commute.
     """
-    alpha = norm_bound(ops, bound)
+    alpha = ops.norm_bound(bound)
     # Keep pre-whitening bypass tolerance strictly below 1e-12 passivity margin and >= 10x below
     # common_pole_samples's 1e-11 lift while absorbing O(1e-13) float64 nullspace noise at large N.
     eps = jnp.maximum(5.0e-13 * jnp.minimum(alpha, 1.0), 1.0e-30)
     eager = not (isinstance(bound, jax.core.Tracer) or isinstance(target, jax.core.Tracer))
 
     def _fallback():
-        t_scale = norm_bound(ops, target)
+        t_scale = ops.norm_bound(target)
         mask, h, w_t = _whiten_cap(ops, bound, target, alpha, t_scale)
         if ops.eigh is not None:
             w_clip = _eigh_spectral_map(ops, w_t, lambda w: jnp.clip(w, 0.0, 1.0))
@@ -623,16 +553,6 @@ def cap_psd(ops: DenseOps, bound, target):
     )
 
 
-def _reduced(ops: DenseOps, k11, k12, k22, g0, g1):
-    """Fallback Schur reduction using explicit ``ops.inv`` for custom ``DenseOps``."""
-    r22 = _definite(ops, (1.0, k22))
-    y, phi = ops.mm(r22, k12), ops.mm(r22, g1)
-    del r22
-    r = ops.mm(k12, phi, c=ops.lin((1.0, g0)), alpha=-1.0)
-    schur = ops.mm(k12, y, c=ops.lin((1.0, k11)), alpha=-1.0)
-    return y, phi, r, ops.mm(_definite(ops, (1.0, ops.herm(schur))), r)
-
-
 def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, need_vectors: bool,
                     assume_hermitian: bool = False):
     """Cholesky-Schur elimination for Hermitian ``K = [[k11, k12], [k12, k22]]`` (zero inverses).
@@ -644,11 +564,6 @@ def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, n
     (skipping the entry ``hermitian_part`` on ``k22_lifted``); ``schur_l`` is always strictly
     Hermitian because it passes through ``ops.herm(schur)`` locally.
     """
-    if ops.tri_solve is None or (ops.cho_solve_fwd is None and ops.cho_factor is None):
-        y, phi, r, t0 = _reduced(ops, k11, k12, k22, g0, g1)
-        val = ops.herm(ops.mm(r, t0, ta="C", c=ops.mm(g1, phi))) if need_value else None
-        vecs = (t0, ops.mm(y, t0, c=phi, alpha=-1.0)) if need_vectors else None
-        return val, vecs
     if not need_value and not need_vectors:
         return None, None
 
@@ -716,14 +631,6 @@ def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, n
     return val, (t0, t1)
 
 
-def _ritz_value(ops: DenseOps, k11, k12, k22, g0, g1, *, assume_hermitian: bool = False):
-    """``(g0; g1)^dagger K^-1 (g0; g1)``."""
-    return _schur_cholesky(
-        ops, k11, k12, k22, g0, g1, need_value=True, need_vectors=False,
-        assume_hermitian=assume_hermitian,
-    )[0]
-
-
 def _ritz_value_and_vectors(ops: DenseOps, k11, k12, k22, g0, g1, *, assume_hermitian: bool = False):
     """``(value, (T_0, T_1))`` from a single Cholesky-Schur reduction (zero explicit inverses)."""
     return _schur_cholesky(
@@ -756,15 +663,6 @@ def ritz_value_and_vectors(ops: DenseOps, moments, shift: float = 0.0, *, assume
         ops.lin((1.0, m3), (x, m2)), m0, m1, assume_hermitian=assume_hermitian)
 
 
-def shifted_sum(ops: DenseOps, moments, shift: float = 0.0, *, assume_hermitian: bool = False):
-    """Rayleigh-Ritz value of ``int dmu(x) / (x + shift)`` from ``M_0..M_3``, ``shift >= 0``."""
-    m0, m1, m2, m3 = moments
-    x = float(shift)
-    return _ritz_value(
-        ops, ops.lin((1.0, m1), (x, m0)), ops.lin((1.0, m2), (x, m1)),
-        ops.lin((1.0, m3), (x, m2)), m0, m1, assume_hermitian=assume_hermitian)
-
-
 def dynamic_value_and_vectors(ops: DenseOps, moments, static, nu: float, *, need_value: bool = True,
                               assume_hermitian: bool = False):
     """``(Re A(i nu), (T_0, T_1))`` for ``int dmu(x) x / (x^2 + nu^2)`` with zero extra factorizations.
@@ -779,21 +677,84 @@ def dynamic_value_and_vectors(ops: DenseOps, moments, static, nu: float, *, need
         assume_hermitian=assume_hermitian)
 
 
-def functional(ops: DenseOps, m, t, nu2=0.0, static=None, *, t_dag=None):
+#: Minimum free room floor (6 GiB) and per-matrix multiplier (6 * M_eff) for packed ``panel_matmul``.
+_PACK_MM_MIN_ROOM_BYTES = 6 << 30
+_PACK_MM_MIN_MATRICES = 6.0
+
+
+def _can_pack_mm(
+    ops: DenseOps, sample, *, pack_mm: bool | None = None,
+    need_vcat: bool = True, need_hcat: bool = False,
+) -> bool:
+    """Budget-gated permission for rank-local packed ``panel_matmul`` (zero cross-rank resharding)."""
+    if need_vcat and (ops.vcat is None or ops.vsplit is None):
+        return False
+    if need_hcat and (ops.hcat is None or ops.hsplit is None):
+        return False
+    if isinstance(sample, jax.core.Tracer):
+        return False
+    if sample.ndim != 3 or int(sample.shape[1]) == 0 or int(sample.shape[2]) == 0:
+        return False
+    if pack_mm is not None:
+        return bool(pack_mm)
+    from lxkit import memory
+
+    room = memory.room_or_none(bucketed=True)
+    if room is None:
+        return False
+    sh = getattr(sample, "sharding", None)
+    ranks = int(sh.mesh.size) if isinstance(sh, NamedSharding) else 1
+    m_eff = float(sample.nbytes) / max(1, ranks)
+    return float(room) >= max(_PACK_MM_MIN_MATRICES * m_eff, float(_PACK_MM_MIN_ROOM_BYTES))
+
+
+def functional(ops: DenseOps, m, t, nu2=0.0, static=None, *, t_dag=None, pack_mm: bool | None = None):
     """``F[m; t]`` at ``nu^2`` (over the edge squared); ``static`` is ``F[m; t_0]`` at ``nu = 0``."""
     (m0, m1, m2, m3), (a, b) = m[:4], t
     a_dag, b_dag = (None, None) if t_dag is None else t_dag
-    b00 = m1 if static is None else ops.lin((1.0, m1), (nu2, static))
-    b01 = m2 if static is None else ops.lin((1.0, m2), (nu2, m0))
-    b11 = m3 if static is None else ops.lin((1.0, m3), (nu2, m1))
+    own_b = static is not None
+    b00 = ops.lin((1.0, m1), (nu2, static)) if own_b else m1
+    b01 = ops.lin((1.0, m2), (nu2, m0)) if own_b else m2
+    b11 = ops.lin((1.0, m3), (nu2, m1)) if own_b else m3
     # Since b01 is Hermitian, herm(a^H b01 b + b^H b01 a) = herm(2 a^H b01 b),
-    # eliminating ops.mm(b01, a) (5 N^3 GEMMs instead of 6).
-    r0 = ops.mm(b00, a, c=ops.lin((2.0, ops.mm(b01, b))))
-    r1 = ops.mm(b11, b)
-    rhs0 = ops.lin((2.0, m0), (-1.0, r0))
-    rhs1 = ops.lin((2.0, m1), (-1.0, r1))
+    # eliminating ops.mm(b01, a) (5 N^3 GEMMs instead of 6, or 4 with packed [b01; b11] @ b).
+    if (
+        _can_pack_mm(ops, b, pack_mm=pack_mm, need_vcat=True, need_hcat=False)
+        and b01.shape == b11.shape
+        and b01.dtype == b11.dtype == b.dtype
+    ):
+        b01_b11 = ops.vcat(b01, b11)
+        if own_b:
+            _free_device(b01, b11)
+        prod_b = ops.mm(b01_b11, b)
+        _free_device(b01_b11)
+        b01_b, r1 = ops.vsplit(prod_b)
+        _free_device(prod_b)
+        two_b01_b = _lin_acc(ops, (2.0, b01_b))
+        r0 = ops.mm(b00, a, c=two_b01_b)
+        if own_b:
+            _free_device(b00)
+    else:
+        b01_b = ops.mm(b01, b)
+        if own_b:
+            _free_device(b01)
+        two_b01_b = _lin_acc(ops, (2.0, b01_b))
+        r0 = ops.mm(b00, a, c=two_b01_b)
+        if own_b:
+            _free_device(b00)
+        r1 = ops.mm(b11, b)
+        if own_b:
+            _free_device(b11)
+    rhs0 = _lin_acc(ops, (-1.0, r0), (2.0, m0))
+    rhs1 = _lin_acc(ops, (-1.0, r1), (2.0, m1))
     half = ops.mm(a_dag, rhs0) if a_dag is not None else ops.mm(a, rhs0, ta="C")
-    return ops.herm(ops.mm(b_dag, rhs1, c=half) if b_dag is not None else ops.mm(b, rhs1, ta="C", c=half))
+    _free_device(rhs0)
+    raw = ops.mm(b_dag, rhs1, c=half) if b_dag is not None else ops.mm(b, rhs1, ta="C", c=half)
+    _free_device(rhs1)
+    out = ops.herm(raw)
+    if out is not raw:
+        _free_device(raw)
+    return out
 
 
 _FACE = P(None, "x", "y")
@@ -945,60 +906,164 @@ def pull_low_rank(ops: DenseOps, s, g, t, nu2=0.0, *, shift=None, alpha=1.0) -> 
     ))
 
 
-def pull(ops: DenseOps, w, t, nu2=0.0, *, shift=None, t_dag=None, symmetrize: bool = True) -> list:
+def _free_if_distinct(out, *inps):
+    for a in inps:
+        if a is not out:
+            _free_device(a)
+
+
+def _assemble_pull(ops: DenseOps, w_a, w_b, aa_raw, ba_raw, bb_raw, nu2, *, shift, symmetrize: bool) -> list:
+    """Assemble ``[p0..p3(, p_static)]`` donating ``ba, bb, aa`` in place (0 extra HBM)."""
+    if symmetrize:
+        aa, ba, wa_use = ops.herm(aa_raw), ops.herm(ba_raw), ops.herm(w_a)
+        _free_if_distinct(aa, aa_raw)
+        _free_if_distinct(ba, ba_raw)
+        _free_if_distinct(wa_use, w_a)
+        bb, wb_use = ops.herm(bb_raw), ops.herm(w_b)
+        _free_if_distinct(bb, bb_raw)
+        _free_if_distinct(wb_use, w_b)
+    else:
+        aa, ba, wa_use, bb, wb_use = aa_raw, ba_raw, w_a, bb_raw, w_b
+    p0 = (ops.lin((2.0, wa_use), (-shift, aa)) if shift is not None
+          else ops.lin((2.0, wa_use), (-2.0 * nu2, ba)))
+    _free_device(wa_use)
+    if shift is not None:
+        p1 = ops.lin((2.0, wb_use), (-1.0, aa), (-2.0 * shift, ba))
+        _free_device(wb_use, aa)
+        p2 = _lin_acc(ops, (-2.0, ba), (-shift, bb))
+        p3 = _lin_acc(ops, (-1.0, bb))
+        return [p0, p1, p2, p3]
+    p1 = ops.lin((2.0, wb_use), (-1.0, aa), (-nu2, bb))
+    _free_device(wb_use)
+    p2 = _lin_acc(ops, (-2.0, ba))
+    p3 = _lin_acc(ops, (-1.0, bb))
+    p4 = _lin_acc(ops, (-nu2, aa))
+    return [p0, p1, p2, p3, p4]
+
+
+def pull(ops: DenseOps, w, t, nu2=0.0, *, shift=None, t_dag=None, symmetrize: bool = True,
+         pack_mm: bool | None = None) -> list:
     """``[p0, p1, p2, p3, p_static]`` with ``Tr[w dF] = sum_k Tr[p_k dm_k] + Tr[p_static dstatic]``.
 
     With ``shift`` (the shifted resolvent ``B = x + shift``), returns ``[p0, p1, p2, p3]``.
     When ``symmetrize=False``, omits all five ``ops.herm(...)`` calls so linear frequency sums
     can apply ``ops.herm`` once in :func:`gw.forces.matrices.closing_stage` or at the end of
-    :func:`stationary_moments`.
+    :func:`stationary_moments`.  When budget allows (``room >= max(6 * M_eff, 6 GiB)``), packs
+    ``[a; b] @ w`` and ``w_a @ [a_dag | b_dag]`` via rank-local ``vcat``/``hcat`` (3 GEMMs vs 5).
     """
     a, b = t
     a_dag, b_dag = (None, None) if t_dag is None else t_dag
+    if (
+        _can_pack_mm(ops, w, pack_mm=pack_mm, need_vcat=True, need_hcat=True)
+        and a.shape == b.shape == w.shape
+        and a.dtype == b.dtype == w.dtype
+    ):
+        own_ad = a_dag is None
+        own_bd = b_dag is None
+        a_d = ops.adj(a) if own_ad else a_dag
+        b_d = ops.adj(b) if own_bd else b_dag
+        ab = ops.vcat(a, b)
+        wab = ops.mm(ab, w)
+        _free_device(ab)
+        w_a, w_b = ops.vsplit(wab)
+        _free_device(wab)
+        ab_d = ops.hcat(a_d, b_d)
+        if own_ad:
+            _free_device(a_d)
+        aaba = ops.mm(w_a, ab_d)
+        _free_device(ab_d)
+        aa_raw, ba_raw = ops.hsplit(aaba)
+        _free_device(aaba)
+        bb_raw = ops.mm(w_b, b_d)
+        if own_bd:
+            _free_device(b_d)
+        return _assemble_pull(ops, w_a, w_b, aa_raw, ba_raw, bb_raw, nu2, shift=shift, symmetrize=symmetrize)
     w_a = ops.mm(a, w)
     aa_raw = ops.mm(w_a, a_dag) if a_dag is not None else ops.mm(w_a, a, tb="C")
     ba_raw = ops.mm(w_a, b_dag) if b_dag is not None else ops.mm(w_a, b, tb="C")
     if symmetrize:
-        aa = ops.herm(aa_raw)
-        ba = ops.herm(ba_raw)
-        wa_use = ops.herm(w_a)
+        aa, ba, wa_use = ops.herm(aa_raw), ops.herm(ba_raw), ops.herm(w_a)
+        _free_if_distinct(aa, aa_raw)
+        _free_if_distinct(ba, ba_raw)
+        _free_if_distinct(wa_use, w_a)
     else:
         aa, ba, wa_use = aa_raw, ba_raw, w_a
-    del aa_raw, ba_raw
     p0 = (ops.lin((2.0, wa_use), (-shift, aa)) if shift is not None
           else ops.lin((2.0, wa_use), (-2.0 * nu2, ba)))
-    del w_a, wa_use
+    _free_device(wa_use)
     w_b = ops.mm(b, w)
     bb_raw = ops.mm(w_b, b_dag) if b_dag is not None else ops.mm(w_b, b, tb="C")
     if symmetrize:
-        bb = ops.herm(bb_raw)
-        wb_use = ops.herm(w_b)
+        bb, wb_use = ops.herm(bb_raw), ops.herm(w_b)
+        _free_if_distinct(bb, bb_raw)
+        _free_if_distinct(wb_use, w_b)
     else:
         bb, wb_use = bb_raw, w_b
-    del bb_raw
     if shift is not None:
         p1 = ops.lin((2.0, wb_use), (-1.0, aa), (-2.0 * shift, ba))
-        del w_b, wb_use
-        return [p0, p1, ops.lin((-2.0, ba), (-shift, bb)), ops.lin((-1.0, bb))]
+        _free_device(wb_use, aa)
+        return [p0, p1, _lin_acc(ops, (-2.0, ba), (-shift, bb)), _lin_acc(ops, (-1.0, bb))]
     p1 = ops.lin((2.0, wb_use), (-1.0, aa), (-nu2, bb))
-    del w_b, wb_use
-    return [p0, p1, ops.lin((-2.0, ba)), ops.lin((-1.0, bb)), ops.lin((-nu2, aa))]
+    _free_device(wb_use)
+    return [p0, p1, _lin_acc(ops, (-2.0, ba)), _lin_acc(ops, (-1.0, bb)), _lin_acc(ops, (-nu2, aa))]
 
 
-def dynamic_sum(ops: DenseOps, moments, static, nu: float, *, assume_hermitian: bool = False):
-    """The same for ``int dmu(x) x / (x^2 + nu^2)``; ``static`` is :func:`shifted_sum` at 0.
+def pull_dual(ops: DenseOps, w1, w2, t, nu2=0.0, *, t_dag=None, symmetrize: bool = True,
+              pack_mm: bool | None = None) -> tuple[list, list]:
+    """Simultaneous ``(pull(w1), pull(w2))`` at shared ``t = (a, b)`` using 3 packed GEMMs when roomy.
 
-    ``x / (x^2 + nu^2) = 1 / (x + nu^2 / x)`` is a resolvent of a positive operator.  Its
-    matrix between ``1`` and ``x`` needs one moment more, ``int dmu / x``, and with
-    ``static`` for it the value is exactly ``Re A(i nu)`` of the two-point quadrature
-    behind :func:`shifted_sum`.  So everything stays Hermitian, and real where the
-    moments are real.
+    Packs ``[a; b] @ [w1 | w2]``, ``[w1_a; w2_a] @ [a_dag | b_dag]``, and ``[w1_b; w2_b] @ b_dag``
+    via rank-local ``vcat``/``hcat`` (3 ``panel_matmul`` calls instead of 10, cutting NCCL comm 45%)
+    only when ``room >= max(6 * M_eff, 6 GiB)``; otherwise falls back cleanly to two sequential
+    unpacked :func:`pull` calls.
     """
-    m0, m1, m2, m3 = moments
-    x = float(nu) ** 2
-    return _ritz_value(
-        ops, ops.lin((1.0, m1), (x, static)), ops.lin((1.0, m2), (x, m0)),
-        ops.lin((1.0, m3), (x, m1)), m0, m1, assume_hermitian=assume_hermitian)
+    a, b = t
+    a_dag, b_dag = (None, None) if t_dag is None else t_dag
+    if (
+        _can_pack_mm(ops, w1, pack_mm=pack_mm, need_vcat=True, need_hcat=True)
+        and a.shape == b.shape == w1.shape == w2.shape
+        and a.dtype == b.dtype == w1.dtype == w2.dtype
+    ):
+        own_ad = a_dag is None
+        own_bd = b_dag is None
+        a_d = ops.adj(a) if own_ad else a_dag
+        b_d = ops.adj(b) if own_bd else b_dag
+        ab = ops.vcat(a, b)
+        w12 = ops.hcat(w1, w2)
+        prod_ab = ops.mm(ab, w12)
+        _free_device(ab, w12)
+        top_w, bot_w = ops.vsplit(prod_ab)
+        _free_device(prod_ab)
+        w1_a, w2_a = ops.hsplit(top_w)
+        _free_device(top_w)
+        w1_b, w2_b = ops.hsplit(bot_w)
+        _free_device(bot_w)
+        wa12 = ops.vcat(w1_a, w2_a)
+        ab_d = ops.hcat(a_d, b_d)
+        if own_ad:
+            _free_device(a_d)
+        prod_a = ops.mm(wa12, ab_d)
+        _free_device(wa12, ab_d)
+        a_top, a_bot = ops.vsplit(prod_a)
+        _free_device(prod_a)
+        aa1, ba1 = ops.hsplit(a_top)
+        _free_device(a_top)
+        aa2, ba2 = ops.hsplit(a_bot)
+        _free_device(a_bot)
+        wb12 = ops.vcat(w1_b, w2_b)
+        prod_bb = ops.mm(wb12, b_d)
+        _free_device(wb12)
+        if own_bd:
+            _free_device(b_d)
+        bb1, bb2 = ops.vsplit(prod_bb)
+        _free_device(prod_bb)
+        p1 = _assemble_pull(ops, w1_a, w1_b, aa1, ba1, bb1, nu2, shift=None, symmetrize=symmetrize)
+        p2 = _assemble_pull(ops, w2_a, w2_b, aa2, ba2, bb2, nu2, shift=None, symmetrize=symmetrize)
+        return p1, p2
+    return (
+        pull(ops, w1, t, nu2, t_dag=t_dag, symmetrize=symmetrize, pack_mm=False),
+        pull(ops, w2, t, nu2, t_dag=t_dag, symmetrize=symmetrize, pack_mm=False),
+    )
 
 
 #: :func:`consistent_third`: ``(c, a)``, tried in turn: how negative ``t`` may be and the size of
@@ -1013,20 +1078,16 @@ def consistent_third(ops: DenseOps, moments):
 
     They do if ``t = 1 - M_3^-1 M_2 M_1^-1 M_2 >= 0``, the relative spread of the energies.  An
     orbital that is far from an eigenstate (an unconverged d shell) violates it by several
-    per cent in single directions, and there :func:`shifted_sum` would even have the wrong
+    per cent in single directions, and there :func:`ritz_value_and_vectors` would even have the wrong
     sign.  ``M_3 t`` gets ``a c M_3 (c / (c + t))^8`` added, for ``c = 0.05`` 0.01 % of ``M_3`` at
     ``t = c``, 2.5 % at ``t = 0`` and six times ``M_3`` at ``t = -c / 2``.  That takes the second
     trial function out, and the sum falls back to ``M_0 M_1^-1 M_0``, a lower bound for any
     measure.
     """
     _, m1, m2, m3 = moments
-    if ops.cho_solve_fwd is not None or (ops.cho_factor is not None and ops.tri_solve is not None):
-        x1 = cho_solve_fwd(ops, ops.lift(m1, FLOOR), m2, return_factor=False, assume_hermitian=True)
-        rest = ops.herm(ops.mm(x1, x1, ta="C", c=ops.lin((1.0, m3)), alpha=-1.0))
-        del x1
-    else:
-        rest = ops.herm(ops.mm(m2, ops.mm(_definite(ops, (1.0, m1)), m2), c=ops.lin((1.0, m3)),
-                               alpha=-1.0))
+    x1 = cho_solve_fwd(ops, ops.lift(m1, FLOOR), m2, return_factor=False, assume_hermitian=True)
+    rest = ops.herm(ops.mm(x1, x1, ta="C", c=ops.lin((1.0, m3)), alpha=-1.0))
+    del x1
 
     def raised(repair):
         c, a = repair[0], repair[1]
@@ -1073,43 +1134,26 @@ def confine_zeroth(ops: DenseOps, moments):
     1-sided QDWH fallback on distributed 2D faces).
     """
     m0, m1, m2, m3 = moments
-    if ops.cho_solve_fwd is not None or (ops.cho_factor is not None and ops.tri_solve is not None):
-        x2 = cho_solve_fwd(ops, ops.lift(m2, FLOOR), m1, return_factor=False, assume_hermitian=True)
-        low = ops.herm(ops.mm(x2, x2, ta="C"))
-        del x2
-    else:
-        low = ops.herm(ops.mm(m1, ops.mm(_definite(ops, (1.0, m2)), m1)))
-    m0_scale = norm_bound(ops, m0)
+    x2 = cho_solve_fwd(ops, ops.lift(m2, FLOOR), m1, return_factor=False, assume_hermitian=True)
+    low = ops.herm(ops.mm(x2, x2, ta="C"))
+    del x2
+    m0_scale = ops.norm_bound(m0)
     eps_m = jnp.maximum(5.0e-13 * m0_scale, 1.0e-30)
     last_top: list[tuple[float, object]] = []
 
     def _whiten_and_clip(m0_in, low_in, up_in):
         width = ops.lift(ops.lin((1.0, up_in), (-1.0, low_in)), FLOOR)
-        if ((ops.cho_solve_fwd is not None or ops.cho_factor is not None)
-                and ops.tri_solve is not None and ops.adj is not None):
-            e = ops.lin((2.0, m0_in), (-1.0, low_in), (-1.0, up_in))
-            r_chol, y_e = cho_solve_fwd(ops, width, e, return_factor=True, assume_hermitian=True)
-            del width, e
-            if ops.all_finite is not None and not isinstance(r_chol, jax.core.Tracer):
-                if not bool(np.any(np.asarray(ops.all_finite(r_chol)))):
-                    _free_device(y_e)
-                    return r_chol
-            y_e_adj = ops.adj(y_e)
-            del y_e
-            e_tilde = ops.herm(ops.tri_solve(r_chol, y_e_adj, trans="N"))
-            del y_e_adj
-        else:
-            r_chol, r_inv = ops.cholesky(width)
-            del width
-            if ops.all_finite is not None and not isinstance(r_chol, jax.core.Tracer):
-                if not bool(np.any(np.asarray(ops.all_finite(r_chol)))):
-                    _free_device(r_inv)
-                    return r_chol
-            e = ops.lin((2.0, m0_in), (-1.0, low_in), (-1.0, up_in))
-            er = ops.mm(e, r_inv, tb="C")
-            del e
-            e_tilde = ops.herm(ops.mm(r_inv, er))
-            del r_inv, er
+        e = ops.lin((2.0, m0_in), (-1.0, low_in), (-1.0, up_in))
+        r_chol, y_e = cho_solve_fwd(ops, width, e, return_factor=True, assume_hermitian=True)
+        del width, e
+        if ops.all_finite is not None and not isinstance(r_chol, jax.core.Tracer):
+            if not bool(np.any(np.asarray(ops.all_finite(r_chol)))):
+                _free_device(y_e)
+                return r_chol
+        y_e_adj = ops.adj(y_e)
+        del y_e
+        e_tilde = ops.herm(ops.tri_solve(r_chol, y_e_adj, trans="N"))
+        del y_e_adj
 
         if ops.eigh is None and not isinstance(e_tilde, jax.core.Tracer):
             ok_p = bool(_ops_hpd_ok(ops, ops.lin((1.0, e_tilde), one=1.0 + 5.0e-13), assume_hermitian=True))
@@ -1138,19 +1182,12 @@ def confine_zeroth(ops: DenseOps, moments):
             if cache_key is not None and last_top:
                 _free_device(last_top.pop()[1])
             d = ops.lin((1.0, m2), (-e0, m1))
-            if (ops.cho_solve_fwd is not None
-                    or (ops.cho_factor is not None and ops.tri_solve is not None)):
-                m3_shift = ops.lift(ops.lin((1.0, m3), (-e0, m2)), FLOOR)
-                y3 = cho_solve_fwd(ops, m3_shift, d, return_factor=False, assume_hermitian=True)
-                del m3_shift, d
-                top = ops.herm(ops.lin((1.0 / e0, ops.mm(
-                    y3, y3, ta="C", c=ops.lin((1.0, m1)), alpha=-1.0))))
-                del y3
-            else:
-                top = ops.herm(ops.lin((1.0 / e0, ops.mm(
-                    d, ops.mm(_definite(ops, (1.0, m3), (-e0, m2)), d),
-                    c=ops.lin((1.0, m1)), alpha=-1.0))))
-                del d
+            m3_shift = ops.lift(ops.lin((1.0, m3), (-e0, m2)), FLOOR)
+            y3 = cho_solve_fwd(ops, m3_shift, d, return_factor=False, assume_hermitian=True)
+            del m3_shift, d
+            top = ops.herm(ops.lin((1.0 / e0, ops.mm(
+                y3, y3, ta="C", c=ops.lin((1.0, m1)), alpha=-1.0))))
+            del y3
             if cache_key is not None and not isinstance(top, jax.core.Tracer):
                 last_top.append((cache_key, top))
         up = ops.lin((1.0, top), (room, m1))
@@ -1253,23 +1290,23 @@ def stationary_moments(ops: DenseOps, trials, nodes, *, vectors, energies, resid
     lag = _interpolation(nodes, w)
     u0 = u1 = None
     for k, (t0, t1) in enumerate(trials):
-        v = _ops_col_scale(ops, vectors, lag[k])
+        v = ops.col_scale(vectors, lag[k])
         u0, u1 = ops.mm(t0, v, c=u0), ops.mm(t1, v, c=u1)
         del v
-    u0w = _ops_col_scale(ops, u0, weight)
-    wu0 = _ops_col_scale(ops, u0, w)
+    u0w = ops.col_scale(u0, weight)
+    wu0 = ops.col_scale(u0, w)
     # Half of every S_l; the Hermitian conjugate is added at the end.
     rhs0 = ops.lin((1.0, vectors), (-0.5, wu0))
     s0 = ops.mm(u0w, rhs0, tb="C")
     del rhs0
-    u1w = _ops_col_scale(ops, u1, weight)
+    u1w = ops.col_scale(u1, weight)
     rhs1 = ops.lin((1.0, vectors), (-1.0, wu0))
     del wu0
     c1 = ops.mm(u0w, u0, tb="C", alpha=-0.5)
     del u0w
     s1 = ops.mm(u1w, rhs1, tb="C", c=c1)
     del rhs1, c1
-    wu1 = _ops_col_scale(ops, u1, w)
+    wu1 = ops.col_scale(u1, w)
     rhs2 = ops.lin((1.0, u0), (0.5, wu1))
     del u0, wu1
     s2 = ops.mm(u1w, rhs2, tb="C", alpha=-1.0)

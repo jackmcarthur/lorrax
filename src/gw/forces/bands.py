@@ -28,11 +28,12 @@ from jax import lax
 
 from common import collectives
 
+from ..degen_average import TOL_DEGENERACY_RY
 from ..wave_rows import real_rows_sharded_program
 from .planewaves import (
     FACE, REP, ROWS, Convolution, Orbitals, RealGammaGauge, _compiled, _concat_rows_local_program,
-    _contiguous_to_cyclic_rows, _energy_diff_program, _padded, _slice_face_cols_local_program,
-    _slice_face_rows_local_program, _slice_mirrored_local_program, _slice_rows_local_program, _wave_chunks,
+    _contiguous_to_cyclic_rows, _energy_diff_program, _multiplet_groups, _padded, _part_program,
+    _slice_mirrored_local_program, _slice_rows_local_program, _wave_chunks,
     at_points, build_real_gamma_gauge, combine, combine_all, complex_rows, everywhere, is_hybrid_occ_prefix,
     join, load_orbital_rows, load_orbitals, make_real_gamma_orbitals, mirror_rows, overlaps, part,
     part_spin_up, partners, parts, piece, project_out_rows, read_spheres, row_products, split, zeros)
@@ -260,19 +261,78 @@ def _slice_leading_rows(rows, n_keep: int, n_out: int, mesh):
     return _slice_leading_rows_program(mesh, int(n_out))(rows, everywhere(np.int32(n_keep), mesh))
 
 
+#: Share of agreed free room that transient mirrored basis rows may occupy.
+_MIRRORED_ROWS_ROOM_FRAC = 0.1
+#: Share of agreed free room that cached ``y``-mirrored ``fields`` may occupy (Safe Lever 1).
+_MIRRORED_FIELDS_ROOM_FRAC = 0.25
+#: Explicit post-mirror free-room safety floor for ``acquire_mirrored_fields``:
+#: ``room - p * shard_bytes >= max(0.35 * device_budget, 8 GiB)``.
+_MIRRORED_FIELDS_SAFETY_FLOOR_FRAC = 0.35
+_MIRRORED_FIELDS_SAFETY_FLOOR_BYTES = 8 << 30
+
+
 def _maybe_mirror_rows(rows, mesh, room: float | None):
     """Mirror ``rows`` to ``MIRRORED_ROWS`` if ``p > 1`` and ``p * shard_bytes <= 0.1 * room``."""
     p = int(mesh.shape["x"])
     if p <= 1 or rows is None or room is None or float(room) <= 0.0:
         return None
     shard_bytes = float(rows.nbytes) / max(1, int(mesh.size))
-    if float(p) * shard_bytes > _MIRRORED_FIELDS_ROOM_FRAC * float(room):
+    if float(p) * shard_bytes > _MIRRORED_ROWS_ROOM_FRAC * float(room):
         return None
     return mirror_rows(rows, mesh)
 
 
-#: Share of agreed free room that cached ``y``-mirrored ``fields`` may occupy (Speedup #8b).
-_MIRRORED_FIELDS_ROOM_FRAC = 0.1
+def _real_gamma_gauge_compatible(energy, count: int, n_occ: int, *, carriers=None, kernel=None) -> bool:
+    """Whether rotating degenerate Gamma multiplets via :class:`RealGammaGauge` preserves ``carriers`` and ``kernel``.
+
+    Forward carrier sums read unrotated WFN orbitals weighted by ``carriers[0]``, while ``Kernel.rest``
+    subtracts the diagonal ``carriers`` from rotated ``kernel.density_matrix[0]``.  Rotating a degenerate
+    Gamma multiplet leaves both invariant iff ``carriers[0]`` is constant across every degenerate multiplet
+    and ``kernel.density_matrix[0]`` is a scalar multiple of identity on every degenerate multiplet.
+    """
+    if carriers is None and kernel is None:
+        return True
+    e_arr = np.asarray(energy, dtype=np.float64)
+    if e_arr.ndim != 2 or e_arr.shape[0] != 1 or int(count) <= 0:
+        return True
+    n_b = min(int(count), int(e_arr.shape[1]))
+    n_chk = n_b
+    if kernel is not None:
+        n_chk = min(int(e_arr.shape[1]), max(n_b, int(kernel.stop)))
+    groups = _multiplet_groups(e_arr[0], n_chk, n_occ=int(n_occ), tol=TOL_DEGENERACY_RY)
+    if carriers is not None:
+        c_arr = np.asarray(carriers)
+        if c_arr.ndim == 2 and c_arr.shape[0] >= 1:
+            p0 = np.zeros(n_b, dtype=np.result_type(c_arr.dtype, np.float64))
+            n_c = min(n_b, int(c_arr.shape[1]))
+            p0[:n_c] = c_arr[0, :n_c]
+            scale_p = max(float(np.max(np.abs(p0))) if p0.size else 0.0, 1.0e-30)
+            for lo, hi in groups:
+                if lo >= n_b:
+                    break
+                hi_b = min(hi, n_b)
+                if hi_b - lo > 1:
+                    sub = p0[lo:hi_b]
+                    if float(np.max(np.abs(sub - sub[0]))) > 1.0e-12 * scale_p:
+                        return False
+    if kernel is not None:
+        dm_all = np.asarray(kernel.density_matrix)
+        if dm_all.ndim == 3 and dm_all.shape[0] >= 1:
+            dm = dm_all[0]
+            k_lo, k_hi = int(kernel.first), int(kernel.stop)
+            scale_dm = max(float(np.max(np.abs(dm))) if dm.size else 0.0, 1.0e-30)
+            for lo, hi in groups:
+                if hi <= k_lo or lo >= k_hi:
+                    continue
+                if lo < k_lo or hi > k_hi:
+                    return False
+                d = hi - lo
+                if d > 1:
+                    sub = dm[lo - k_lo:hi - k_lo, lo - k_lo:hi - k_lo]
+                    mean_diag = np.trace(sub) / float(d)
+                    if float(np.max(np.abs(sub - mean_diag * np.eye(d, dtype=sub.dtype)))) > 1.0e-12 * scale_dm:
+                        return False
+    return True
 
 
 def _active_local_range(g_arr, bands: Orbitals, n_occ: int, ranks: int) -> tuple[int, int]:
@@ -298,17 +358,25 @@ def _active_local_range(g_arr, bands: Orbitals, n_occ: int, ranks: int) -> tuple
 class StoredBands:
     """The orbitals of one ground state as rows, and the two operators."""
 
-    def __init__(self, prep):
+    def __init__(self, prep, *, kernel=None):
         from common.host_spill import safe_delete
         self.prep, self.mesh = prep, prep.mesh
         self.spheres = spheres = read_spheres(prep.wfn, prep.meta)
         n_stored, n_occ = int(prep.levels.n_stored), int(prep.n_occ)
         ranks = int(self.mesh.size)
         n_emp = n_stored - n_occ
+        allow_rg = _real_gamma_gauge_compatible(
+            prep.energy, n_stored, n_occ,
+            carriers=getattr(prep, "carriers", None), kernel=kernel,
+        )
         if n_emp <= 0:
             occ_rows = load_orbital_rows(prep.wfn, spheres, (0, n_stored), self.mesh)
-            gauged = build_real_gamma_gauge(
-                occ_rows, prep.energy, n_stored, spheres, prep.wfn, self.mesh, n_occ=n_occ,
+            gauged = (
+                build_real_gamma_gauge(
+                    occ_rows, prep.energy, n_stored, spheres, prep.wfn, self.mesh, n_occ=n_occ,
+                )
+                if allow_rg
+                else None
             )
             if gauged is not None:
                 rows_rot, self.gauge = gauged
@@ -332,8 +400,12 @@ class StoredBands:
             # Hybrid contiguous-occupied + cyclic-empty layout (1.0x WFN read, 1x at_points/split, 0-comm occ slice).
             occ_rows = load_orbital_rows(prep.wfn, spheres, (0, n_occ), self.mesh)
             emp_rows = load_orbital_rows(prep.wfn, spheres, (n_occ, n_stored), self.mesh)
-            occ_gauged = build_real_gamma_gauge(
-                occ_rows, prep.energy[:, :n_occ], n_occ, spheres, prep.wfn, self.mesh, n_occ=n_occ,
+            occ_gauged = (
+                build_real_gamma_gauge(
+                    occ_rows, prep.energy[:, :n_occ], n_occ, spheres, prep.wfn, self.mesh, n_occ=n_occ,
+                )
+                if allow_rg
+                else None
             )
             emp_gauged = (
                 build_real_gamma_gauge(
@@ -389,7 +461,7 @@ class StoredBands:
                     None if all_split is None
                     else _slice_rows_local_program(self.mesh, 2 * l_occ)(all_split, zero_i32)
                 )
-            occ_pts = _slice_face_rows_local_program(self.mesh, l_occ)(all_pts, zero_i32)
+            occ_pts = _part_program(self.mesh, 1, l_occ)(all_pts, zero_i32)
             self.bands = Orbitals(
                 all_rows, all_pts, all_energy, 0, n_stored, all_split, real_gamma=self.real_gamma, order=order,
             )
@@ -415,7 +487,7 @@ class StoredBands:
         self._mirrored_fields_src = None
 
     def acquire_mirrored_fields(self) -> bool:
-        """Cache ``y``-mirrored ``prep.fields`` when ``p * shard_bytes <= 0.1 * room`` (zero input comms)."""
+        """Cache ``y``-mirrored ``prep.fields`` when ``p * shard_bytes <= 0.25 * room`` and safe headroom holds."""
         from lxkit import memory
         p = int(self.mesh.shape["x"])
         fields = getattr(self.prep, "fields", None)
@@ -431,8 +503,18 @@ class StoredBands:
             room = getattr(self.prep, "device_budget", None)
         if room is None or float(room) <= 0.0:
             return False
+        room_f = float(room)
         shard_bytes = float(fields.nbytes) / max(1, int(self.mesh.size))
-        if float(p) * shard_bytes > _MIRRORED_FIELDS_ROOM_FRAC * float(room):
+        need = float(p) * shard_bytes
+        budget = float(getattr(self.prep, "device_budget", 0.0) or 0.0)
+        floor_min = float(_MIRRORED_FIELDS_SAFETY_FLOOR_BYTES)
+        if 0.0 < budget < floor_min:
+            room_frac = _MIRRORED_ROWS_ROOM_FRAC
+            safety_floor = _MIRRORED_FIELDS_SAFETY_FLOOR_FRAC * budget
+        else:
+            room_frac = _MIRRORED_FIELDS_ROOM_FRAC
+            safety_floor = max(_MIRRORED_FIELDS_SAFETY_FLOOR_FRAC * budget, floor_min)
+        if need > room_frac * room_f or room_f - need < safety_floor:
             return False
         self._mirrored_fields = mirror_rows(fields, self.mesh)
         self._mirrored_fields_src = fields
@@ -451,10 +533,10 @@ class StoredBands:
         """Release transient device caches held by :class:`StoredBands`."""
         self.release_mirrored_fields()
 
-    def load(self, first: int, stop: int) -> Orbitals:
+    def load(self, first: int, stop: int, *, use_gauge: bool = True) -> Orbitals:
         return load_orbitals(
             self.prep.wfn, self.spheres, self.prep.energy, (first, stop), self.prep.meta, self.mesh,
-            gauge=getattr(self, "gauge", None),
+            gauge=(getattr(self, "gauge", None) if use_gauge else None),
         )
 
     def act(
@@ -626,7 +708,7 @@ class StoredBands:
                     elif k_w == l_tot:
                         final_g = final
                     else:
-                        final_g = _slice_face_cols_local_program(mesh, k_w)(final, j_lo_dev)
+                        final_g = _part_program(mesh, 2, k_w)(final, j_lo_dev)
                     try:
                         out_grp = sums(rows_g, split_g, final_g, w_grp, bands_rg, mir_g)
                     finally:
@@ -874,3 +956,9 @@ class Backward:
             y_r = project_out_rows(x_r, self.stored.bands.split, mesh, mirrored_basis=mirrored_basis)
             return complex_rows(y_r, real_gamma_partner, mesh)
         return project_out_rows(x, self.stored.bands.rows, mesh, mirrored_basis=mirrored_basis)
+
+
+def __getattr__(name: str):
+    if name == "_slice_face_cols_local_program":
+        return lambda mesh, count: _part_program(mesh, 2, count)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
