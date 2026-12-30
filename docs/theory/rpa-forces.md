@@ -188,7 +188,7 @@ P_{-1}&=-\nu^2\,t_0C t_0^\dagger .
 $$
 
 $P_{-1}$ goes through the same formulas once more, at $\nu=0$ and with the $t$ of $\nu=0$, and leaves four matrices.
-In $K$, $C=(2g_s/\Delta)\,\bar K$. When both `rpa_forces` and `gw_density_file` run together (`energies._screen_both`,
+In $K$, $C=(2g_s/\Delta)\,\bar K$. When both `rpa_forces` and `gw_density_file` run together (`energies._screen(..., both=True)`,
 `matrices.frequency_stage_both`), $t$, $K$, the Cholesky factor of $1+K$, and $S=(1+K)^{-1}K$ are computed once per
 frequency. Because $C_{\rm RPA}=-(2g_sw_\nu/\Delta)\,S+(2g_s/\Delta)\,\bar K_{\rm head}$ while the carriers' omitted-band
 cotangent is $C_{\rm car}=-(2w_\nu/\Delta)\,S$ [(EF 4)](exciton-forces.md#line), exact linearity of `pull` gives
@@ -328,7 +328,7 @@ GEMM batches. With both legs in the basis of the band tail the
 $E_c$ force is off by 51 % in GaAs, where the projectors hold the Ga 3d shell, and by 2.8 % in silicon.
 
 A moment is off by about the orbital weight that the basis drops, its derivative by the square root of that weight.
-So the forces let the basis drop $10^{-5}$ (`preparation._KERNEL_TOL`), where the band tail of $W$ allows $10^{-3}$.
+So both the forces (`preparation._KERNEL_TOL`) and the band tail of $W$ (`band_tail_crystal._KERNEL_TOL`) let the basis drop $10^{-5}$.
 The value that JAX differentiates and the one the energy is made of come from two programs. They agree to about
 $10^{-7}$, and the run refuses above 1 % (`GATE forces_closure`).
 
@@ -460,9 +460,15 @@ ground state.
 $2N_\tau+18$ matrices $N_\mu^2$ per q, 14 of them for the factor of the Coulomb matrix, the moments and their pulls. Carriers
 add $2N_{\rm line}+19$ (channels of the internal line, moments, and near-axis response). `gw.stage_inventory.forces_plan`
 prices all four sub-stages (`forces.orbitals`, `forces.matrices`, `forces.bands`, `forces.closure`) in `MemoryPlan`.
+Four memory-wall controls keep peak HBM bounded: `prep.fields` streams through a `QStore` when device memory is tight (Wall F1);
+`MeanField` builds its ground-state potentials lazily from `ForceGroundCache` (reused from `band_tail_crystal`, including
+optional `v_loc_host` for `energy_pseudo_dir`) and materializes `psi` only when needed (Wall F2); `matrices.frequency_stage_both`
+streams one face at a time with live `_can_pack_mm` packing (Wall F3); and closure differentiation shrinks its FFT tape while
+`Closure.register_dual_reuse` shares orbital closure across dual RPA+carrier runs (Wall F4).
 All matrices are split over the ranks. They stay on the devices if half the budget and room for 80 matrices are left there, else in
-host memory, and on disk where that is full; Tier-2 host `Stack`s combine and accumulate rows directly in host RAM
-(`Stack.mixed`, `Stack.add`, and zero-copy `QHostSpill(readonly_ok=True)`) to avoid repeated PCIe round-trips. They are real,
+host memory, and on disk where that is full; Tier-2 host `Stack`s (including cold `force_host=True` `closure`/`stored` stacks)
+combine and accumulate rows directly in host RAM (`Stack.mixed`, async `Stack.add`, and zero-copy `QHostSpill(readonly_ok=True)`)
+to avoid repeated PCIe round-trips. They are real,
 half the size, if every q equals its opposite under time reversal. The matrices of the frequencies are mixed from them and added
 back as many at a time as the room allows; with carriers one frequency works on about 35–40 matrices at once, which sets the
 smallest number of GPUs.
@@ -492,7 +498,7 @@ With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 15
 1.20 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. In an MoS₂ sheet, 61 points per occupied band instead of 121 change
 the $E_c$ force by 1.6 % and that of $E_x-E_{xc}$ by 0.15 %. [Carriers](exciton-forces.md#accuracy) are 0.5 % off in the median.
 
-The forces sum to zero if the energy does not change when all atoms shift together and if its derivative is complete. Rank 0 prints the sum, and the code does not remove it. In a
+The forces sum to zero if the energy does not change when all atoms shift together and if its derivative is complete. Rank 0 prints the net sum $\vert\sum_A F_A\vert$, its per-atom value, and the per-atom RMS error $\sqrt{\frac{1}{3N_{\rm at}}\sum_\alpha(\sum_A F_{A\alpha})^2 / N_{\rm at}}$ as a fraction of the RMS force (`driver.check_net_force`, warning above 5 %), and the code does not remove it. In a
 two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 86 and 83 meV/bohr. Cells folded from the small ones and with their atoms in another order
 give the $E_c$ force of the small cell on every atom to 0.02 % (Si, 16 atoms), 0.6 % (GaAs, 16 atoms) and 0.13 % (MoS₂, 108 atoms at $\Gamma$ against 3 atoms with
 $6\times6\times1$ k points and 12 symmetry operations), that of $E_x-E_{xc}$ to 0.02 % or better. The difference comes from the bands within 1 Ry of the
@@ -523,13 +529,16 @@ The closure above the stored bands has an error of its own, 5 meV per band at 55
 
 | the run needs | else |
 |---|---|
-| `w_band_tail = true` and all that it needs: a one-shot RPA run with `compute_mode = tangential`, a PBE start without +U, time reversal, one spin channel | `GATE forces_need_band_tail`, `w_band_tail_*` |
-| every band full or empty | `GATE forces_insulator` |
+| `w_band_tail = true` and all that it needs: a one-shot RPA run with `compute_mode = tangential`, a PBE start without +U, time reversal, one spin channel | `GATE forces_need_band_tail`, `w_band_tail_*`, `GATE forces_spin`, `GATE forces_trs` |
+| `sys_dim` in `{2, 3}` and `head_correction` in `{full, off}` | `GATE forces_sys_dim`, `GATE forces_head_policy` |
+| nonmagnetic spin–orbit coupling (`nspinor = 2` with time reversal) | `GATE forces_magnetic_soc` |
+| every band full or empty, and a stored-band edge that does not split a degenerate multiplet | `GATE forces_insulator`, `GATE forces_multiplet_split` |
 | a k grid that contains Γ | `GATE forces_kgrid` |
 | norm-conserving pseudopotentials with nonlocal projectors | `GATE forces_projectors` |
 | a DFT ground state that is a minimum on the k grid of the WFN: the SCF run on the same grid | `GATE forces_response` |
 | a positive Coulomb matrix; $1+K$ and the moments of the omitted bands positive | `GATE forces_coulomb`, `forces_finite` |
 | the closure's two values within 1 % | `GATE forces_closure` |
+| valid `nlcc` / `kin_ion.h5` core-XC provenance, `level_shift` on complete occupied multiplets, and matching projectors/core charges under `energy_pseudo_dir` | `GATE nlcc`, `GATE kin_ion_nlcc`, `GATE level_shift` |
 | `force_frequencies` at least 0, `gw_density_state` at least 1; `rpa_forces` or `gw_density_file` with `forces_only` | `GATE forces_values`, `forces_only` |
 
 * The forces of the DFT run are in neither file.

@@ -807,8 +807,56 @@ def flatten_gw_bse_toml(
         _set_unique(flat, "sigma_regularization_ev", float(gw_tbl["broadening"]), "[gw] broadening", origins)
     if "band_extrapolation" in gw_tbl:
         _set_unique(flat, "use_band_extrapolation", bool(gw_tbl["band_extrapolation"]), "[gw] band_extrapolation", origins)
-    for name, kind in (("gw_density_file", str), ("gw_density_state", int), ("force_frequencies", int),
-                       ("energy_pseudo_dir", str), ("level_shift", str)):
+    if "gw_density_file" in gw_tbl:
+        raw_df = gw_tbl["gw_density_file"]
+        if isinstance(raw_df, str):
+            val_df = raw_df
+        elif isinstance(raw_df, (list, tuple)):
+            if not raw_df:
+                raise ValueError(
+                    f"GATE toml_invalid_value: [gw] gw_density_file = {raw_df!r}; "
+                    "want a path string or a non-empty list of non-empty path strings."
+                )
+            parts_df: list[str] = []
+            for item in raw_df:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(
+                        f"GATE toml_invalid_value: [gw] gw_density_file = {raw_df!r}; "
+                        "want a path string or a list of non-empty path strings."
+                    )
+                parts_df.append(item.strip())
+            val_df = ", ".join(parts_df)
+        else:
+            raise ValueError(
+                f"GATE toml_invalid_value: [gw] gw_density_file = {raw_df!r}; "
+                "want a path string or a list of path strings."
+            )
+        _set_unique(flat, "gw_density_file", val_df, "[gw] gw_density_file", origins)
+    if "gw_density_state" in gw_tbl:
+        raw_ds = gw_tbl["gw_density_state"]
+        if isinstance(raw_ds, bool):
+            raise ValueError(
+                f"GATE toml_invalid_value: [gw] gw_density_state = {raw_ds!r}; "
+                "want an integer >= 1, a range string like '1-3', or a list of integers."
+            )
+        if isinstance(raw_ds, int):
+            val_ds: Any = int(raw_ds)
+        elif isinstance(raw_ds, str):
+            val_ds = raw_ds.strip()
+        elif isinstance(raw_ds, (list, tuple)):
+            if not raw_ds or any(isinstance(x, bool) or not isinstance(x, int) for x in raw_ds):
+                raise ValueError(
+                    f"GATE toml_invalid_value: [gw] gw_density_state = {raw_ds!r}; "
+                    "want a non-empty list of integers >= 1."
+                )
+            val_ds = ", ".join(str(int(x)) for x in raw_ds)
+        else:
+            raise ValueError(
+                f"GATE toml_invalid_value: [gw] gw_density_state = {raw_ds!r}; "
+                "want an integer >= 1, a range string like '1-3', or a list of integers."
+            )
+        _set_unique(flat, "gw_density_state", val_ds, "[gw] gw_density_state", origins)
+    for name, kind in (("force_frequencies", int), ("energy_pseudo_dir", str), ("level_shift", str)):
         if name in gw_tbl:
             _set_unique(flat, name, kind(gw_tbl[name]), f"[gw] {name}", origins)
     for bk in ("w_band_tail", "sigma_band_tail", "rpa_forces", "forces_only", "nlcc"):

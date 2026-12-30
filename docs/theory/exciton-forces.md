@@ -112,7 +112,7 @@ order in the difference.
 
 Backwards, $dJ_c$ has two parts. In ${\rm Tr}[\bar K_s\,dK_s]$ the outer states are the occupied ones, as in the RPA
 energy. In ${\rm Tr}[S_s\,dL_s]$ they are the carriers, and $\Sigma_x$ joins them as one more term. When `rpa_forces` and
-`gw_density_file` run together (`energies._screen_both`, `matrices.frequency_stage_both`), $K$, $S$, and the tail trial
+`gw_density_file` run together (`energies._screen(..., both=True)`, `matrices.frequency_stage_both`), $K$, $S$, and the tail trial
 vectors $t$ are evaluated once per imaginary frequency, and RPA reuses $g_s$ times the carrier omitted-band pull
 `carrier_pull` by exact linearity of `solvers.moment_tail.pull` (adding any $\Gamma$-cell head pull strictly to RPA).
 
@@ -226,7 +226,7 @@ exciton energies of the BSE run are the same to $2\cdot10^{-5}$ eV with `head_co
 the heads out for an exciton, value and slope.
 
 **Degenerate excitons**, for example those of two valleys, have one defined slope, that of their sum. Give them equal weights;
-the BSE run warns otherwise.
+the BSE run refuses otherwise (`GATE exciton_weights_degeneracy`).
 
 ## 6 Excitons between quasiparticle states {#active}
 
@@ -351,11 +351,12 @@ The [limits of the backward pass](rpa-forces.md#limits), and:
 
 | the run needs | else |
 |---|---|
-| weights between DFT bands, finite and nonzero, on the k grid of the WFN. Amplitudes between quasiparticle states (`qp_rotations_file`) do not fit | `GATE gw_density_file` |
+| weights between DFT bands, finite and nonzero, on the k grid of the WFN; `eigenvectors.h5` refuses quasiparticle-rotated amplitudes (use `exciton_gradient.h5` with `qp_rotations_file` / `bse.qp_apart` per [section 6](#active)) | `GATE gw_density_file` |
 | no crystal symmetry in the WFN, and weights that are even in k | `GATE gw_density_symmetry` |
 | a time rule for the deepest carrier | `GATE carrier_times`, `GATE carrier_rule` |
 | no weight above the bands of $\Sigma$ (`ncond`), to whose pairs the interpolation is fitted | `GATE gw_density_window` |
-| for the kernel, a BSE run without `full_bse`, `local_fields` and `kgrid_fine` | `GATE exciton_gradient` |
+| equal weights on degenerate excitons in `exciton_weights` | `GATE exciton_weights_degeneracy` |
+| for the kernel, a BSE run without `full_bse`, `local_fields`, `kgrid_fine`, or shifted $k_0$, with one spin channel, time reversal, insulator occupations, real static $W(0)$, and an in-bounds QP rotation window | `GATE exciton_gradient`, `exciton_gradient_q0_head`, `_spin`, `_trs`, `_occupations`, `_complex_w`, `_qp_rotation` |
 | eigenvectors good enough that the energy which is differentiated is the solver's to $10^{-5}$ Ry | `GATE exciton_gradient_energy` |
 
 * The smallest weights are left out, as many as together make 0.2 % of the electrons, or of the holes. The others

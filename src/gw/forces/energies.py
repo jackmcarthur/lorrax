@@ -16,8 +16,10 @@ inside, so :func:`_outer_slope` serves both.  Theory: docs/theory/rpa-forces.md,
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, is_dataclass, replace
 from functools import partial
+import inspect
+import time
 
 import jax
 import jax.numpy as jnp
@@ -56,9 +58,26 @@ def _weights(prep: Preparation) -> tuple:
     """``N_k p`` of the stored bands, as chi0 counts the occupied ones, and how deep (Ry) electrons and holes lie."""
     p, n = np.zeros(prep.energy.shape), min(prep.energy.shape[1], prep.carriers.shape[1])
     p[:, :n] = prep.carriers[:, :n]
-    if prep.states is not None:                                     # the bands only stand for the omitted ones
-        return p, prep.states.depth(prep.gap)
+    states = getattr(prep, "states", None)
+    if states is not None:                                          # the bands only stand for the omitted ones
+        return p, states.depth(prep.gap)
     return p, tuple(float(max(np.max(np.where(p != 0.0, d, 0.0)), 0.0)) for d in (prep.energy - prep.gap, -prep.energy))
+
+
+def _accepts_kwarg(fn, name: str) -> bool:
+    """True when ``fn`` accepts keyword argument ``name`` (or ``**kwargs``)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _call_cg(apply, rhs, precondition, mesh, *, what: str, stats: dict | None = None):
+    """Call :func:`conjugate_gradients`, forwarding ``stats`` when supported."""
+    if stats is not None and _accepts_kwarg(conjugate_gradients, "stats"):
+        return conjugate_gradients(apply, rhs, precondition, mesh, what=what, stats=stats)
+    return conjugate_gradients(apply, rhs, precondition, mesh, what=what)
 
 
 @dataclass
@@ -73,16 +92,24 @@ class Workspace:
     chi: Stack                          # stored sums of chi0: the times of the rule, then the powers
 
     @classmethod
-    def of(cls, prep: Preparation, n_nu: int = 0) -> "Workspace":
-        max_depth = max(_weights(prep)[1]) if prep.carriers is not None else 0.0
-        deep = prep.carriers is not None and max_depth > quadrature.REACH * prep.gap
-        freq_tol = (
-            quadrature.frequency_tolerance(
-                prep.gap, has_carriers=prep.carriers is not None, max_depth=max_depth,
-            )
-            if n_nu <= 0
-            else None
+    def of(cls, prep: Preparation, n_nu: int = 0, *, kernel: Kernel | None = None,
+           max_depth_override: float | None = None,
+           freq_tol_override: float | None = None) -> "Workspace":
+        max_depth = (
+            float(max_depth_override)
+            if max_depth_override is not None
+            else (max(_weights(prep)[1]) if prep.carriers is not None else 0.0)
         )
+        has_car = (prep.carriers is not None) or (max_depth_override is not None and float(max_depth_override) > 0.0)
+        deep = has_car and max_depth > quadrature.REACH * prep.gap
+        if n_nu <= 0:
+            freq_tol = (
+                float(freq_tol_override)
+                if freq_tol_override is not None
+                else quadrature.frequency_tolerance(prep.gap, has_carriers=has_car, max_depth=max_depth)
+            )
+        else:
+            freq_tol = None
         rule = quadrature.shared(lambda: quadrature.response_rule(
             prep.gap, float(np.ptp(prep.energy)), n_nu, deep=deep, freq_tol=freq_tol))
         if rule.frequency_error > 1.0e-2:
@@ -91,7 +118,11 @@ class Workspace:
                 f"{prep.gap * RYD_TO_EV:.3f} eV with an error of {rule.frequency_error:.0e}; raise "
                 "force_frequencies.")
         with timing.section("forces.stored", announce=True, label="Forces: orbitals and stored bands"):
-            stored = StoredBands(prep)
+            stored = (
+                StoredBands(prep, kernel=kernel)
+                if (kernel is not None and _accepts_kwarg(StoredBands.__init__, "kernel"))
+                else StoredBands(prep)
+            )
             field = MeanField(prep, stored)
             closure = Closure(prep, field.setup, stored.spheres)
             prep.lap("orbitals and mean field")
@@ -157,6 +188,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
     held = 3 if both else (2 if carriers else 1)
     ops_face = algebra.face_ops(prep.mesh)
     stats_prog = algebra.trial_stats_program(prep.mesh) if both else None
+    kept_all = np.zeros(prep.n_q, dtype=np.float64)
 
     def samples(on, rows):
         return chi.mixed(c[on], rows), line.mixed(c_line[on], rows) if carriers else None
@@ -201,7 +233,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
 
     def one_group(rows):                                            # its matrices go before the next one starts
         q_weight = prep.q_weight[rows.start:rows.stop]
-        whole = algebra.group_width(prep.n_q, prep.n_mu, prep.mesh) > 1
+        whole = len(rows) > 1 and algebra.group_width(len(rows), prep.n_mu, prep.mesh) > 1
         h = prep.frame.get(0, rows)
         h_args = [h] if whole else [h, ops_face.adj(h)]
         h_kw = {"with_h_dag": not whole}
@@ -214,6 +246,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         mine = prep.run(matrices.carrier_stage, [*moments(1), *h_args, *t0], edge=edge, **h_kw) if carriers else ()
         # LorraX leaves the tail out where it is lost in the error of the subtraction.
         kept = (np.abs(algebra.diagonal(occupied[1], prep.mesh)).max(axis=1) > 0.0) * 1.0
+        kept_all[rows.start:rows.stop] = kept
         freq_cell = cell_rpa if both else cell
         has_freq_cell = freq_cell is not None and freq_cell.logarithm and freq_cell.row in rows
         for on in blocks(n_nu, rows, held, dual=both):
@@ -325,6 +358,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
     except BaseException:
         _release(z, z_line, pulls, z_rpa, pulls_rpa)
         raise
+    prep.receipt["tail_kept_mask"] = kept_all.copy()
     if both:
         return (energy_rpa, z_rpa, pulls_rpa), (energy, z, z_line, pulls)
     return energy, z, z_line, pulls
@@ -403,6 +437,7 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
         slope.rhs = slope.rhs + back.outside(back.final)
         slope.pairs.append((bands, jnp.zeros_like(bands.rows)))
         work.prep.receipt.setdefault("steps_border", []).append(0)
+        work.prep.receipt.setdefault("border_residuals", []).append(0.0)
         return
     room = memory.room_or_none(bucketed=True)
     if room is None:
@@ -411,6 +446,7 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
     as_rows, basis = (field.real, bands.split) if real else ((lambda x: x), bands.rows)
     mir_bands = _maybe_mirror_rows(basis, mesh, room)
     outside = partial(project_out_rows, basis=basis, mesh=mesh, mirrored_basis=mir_bands)
+    cg_stats: dict = {}
     try:
         slope.rhs = slope.rhs + field.as_complex(outside(as_rows(back.final)))
         ranks = int(mesh.size)
@@ -427,9 +463,10 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
             rows = _slice_rows_local_program(mesh, k_act)(rows, j_lo_dev)
             on, e_act = (a.reshape(n_k, ranks, l_tot)[:, :, j_lo:j_hi].reshape(n_k, ranks * k_act) for a in (low, energy))
             own = replace(bands, rows=rows, points=None, energy=e_act, split=None, order=None)
-        chi, steps = conjugate_gradients(
+        chi, steps = _call_cg(
             lambda x: outside(field.shifted(x, own)), -1.0 * outside(rows * everywhere((on * 1.0)[..., None], mesh)),
-            lambda r: outside(r * field.short_waves), mesh, what="mixing of the empty bands with the omitted ones")
+            lambda r: outside(r * field.short_waves), mesh, what="mixing of the empty bands with the omitted ones",
+            stats=cg_stats)
         if sliced:
             chi = _embed_rows_local_program(mesh, l_tot)(chi, j_lo_dev)
         chi = field.as_complex(chi)
@@ -438,6 +475,7 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
             safe_delete(mir_bands)
     slope.pairs.append((bands, chi))
     work.prep.receipt.setdefault("steps_border", []).append(steps)
+    work.prep.receipt.setdefault("border_residuals", []).append(float(cg_stats.get("final_rel_residual", 0.0)))
 
 
 # ---------------------------------------------------------------------------
@@ -559,17 +597,19 @@ def _following(work: Workspace, outer: Outer, back: Backward) -> jax.Array:
     if room is None:
         room = getattr(work.prep, "device_budget", None)
     mir_bands = _maybe_mirror_rows(bands.rows, mesh, room)
+    cg_stats: dict = {}
     try:
-        above, steps = conjugate_gradients(
+        above, steps = _call_cg(
             lambda x: back.outside(work.field.shifted(x, own), mirrored_basis=mir_bands),
             -1.0 * back.outside(outer.open, mirrored_basis=mir_bands),
             lambda r: back.outside(r * work.field.short_waves, mirrored_basis=mir_bands), mesh,
-            what="mixing of the carriers with bands above the stored ones")
+            what="mixing of the carriers with bands above the stored ones", stats=cg_stats)
     finally:
         if mir_bands is not None:
             safe_delete(mir_bands)
-    work.prep.receipt["steps_above"] = steps
-    return (chi + above) * jnp.asarray(live)[None, :, None]
+    work.prep.receipt.setdefault("steps_above", []).append(steps)
+    work.prep.receipt.setdefault("above_residual", []).append(float(cg_stats.get("final_rel_residual", 0.0)))
+    return (chi + above) * everywhere(np.asarray(live)[None, :, None], mesh)
 
 
 def _follow_kernel(work: Workspace, kernel: Kernel, outer: Outer, own) -> None:
@@ -618,16 +658,18 @@ def _prepare_carriers(work: Workspace, broadening: float, kernel: Kernel | None)
         if len(waves):
             near = prep.band_sums(list(response_terms(energy, n_occ, waves)), c.shape[1] - n_chi)
             chi = Joined(work.chi, near)
-        states = prep.states
+        states = getattr(prep, "states", None)
         p_line, e_line = (p, None) if states is None else (n_k * states.weight, (states.energy, states.read_at(gap)))
         terms = list(carrier_terms(energy, n_occ, p_line, gap, rule, e_line))
-        line = prep.band_sums(terms, n_line, states)
+        line = prep.band_sums(terms, n_line) if states is None else prep.band_sums(terms, n_line, states)
         prep.lap("sums of the carriers")
         pairs = None if kernel is None else kernel.line(prep)
         cell = None
         if kernel is None and head_wanted(prep.config):            # an exciton is neutral: nothing is left
-            cell = Cell(work, [0.0], [1.0],
-                        charge=(np.maximum(p, 0.0).sum() / n_k, np.maximum(-p, 0.0).sum() / n_k))
+            n_e = float(p[:, n_occ:].sum()) / n_k
+            n_h = -float(p[:, :n_occ].sum()) / n_k
+            if abs(n_e) > 1.0e-14 or abs(n_h) > 1.0e-14:
+                cell = Cell(work, [0.0], [1.0], charge=(n_e, n_h))
     except BaseException:
         _release(near, line, pairs)
         raise
@@ -647,10 +689,14 @@ def _check_kernel_screening(direct: float, kernel: Kernel | None) -> None:
 def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pulls: Stack, *,
                      rule, waves, terms, p, depth, held, kernel: Kernel | None, cell: Cell | None) -> tuple:
     """Backward pass for carriers/excitons from screening outputs; releases ``z_chi``, ``z``, ``pulls``."""
-    prep, stored, field, states = work.prep, work.stored, work.field, work.prep.states
+    from common.host_spill import safe_delete
+    from . import bands as _bands_mod
+    prep, stored, field, states = work.prep, work.stored, work.field, getattr(work.prep, "states", None)
+    shift = getattr(prep, "shift", 0.0)
     n_k, energy, n_occ, n_line = len(prep.energy), prep.energy, prep.n_occ, rule.c.shape[1]
     p_line = p if states is None else n_k * states.weight
     correlation, direct, around = energy_parts
+    win = win_ret = None
     try:
         _check_kernel_screening(direct, kernel)
         # Backwards: W follows chi0 ...
@@ -668,24 +714,50 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
             first, stop = min(first, kernel.first), max(stop, kernel.stop)
         if states is None:
             gauge = getattr(stored, "gauge", None)
+            compat_fn = getattr(_bands_mod, "_real_gamma_gauge_compatible", None)
+            if gauge is not None and compat_fn is not None and not compat_fn(
+                energy, int(energy.shape[1]), n_occ, carriers=prep.carriers, kernel=kernel,
+            ):
+                gauge = None
             if gauge is not None:
                 first, stop = gauge.expand_window(first, stop)
                 if kernel is not None and getattr(kernel, "gauge_m", None) is None:
                     kernel = kernel.rotated(gauge)
-            orbitals = stored.load(first, stop)
+            if (
+                gauge is None
+                and getattr(stored, "gauge", None) is not None
+                and _accepts_kwarg(stored.load, "use_gauge")
+            ):
+                orbitals = stored.load(first, stop, use_gauge=False)
+            else:
+                orbitals = stored.load(first, stop)
         else:
-            orbitals = rotated(stored, states.window(stored), states.mix, states.energy)
+            win = states.window(stored)
+            orbitals = rotated(stored, win, states.mix, states.energy)
         outer, own = Outer(orbitals, prep.mesh), orbitals.pad(p_line) / n_k
         v_xc = field.v_xc()
         outer.add(-1.0 * field.on(field.replaced(), orbitals), own, 0.0 * own)
         captured_y = {n_line: None}
         terms = [*terms, exchange_term(energy, n_occ, p_line, n_line)]
         if states is None:
-            mine = _outer_slope(work, [*terms, *power_terms(prep.energy - prep.shift, p, n_line + 1)], z, pulls, 4, outer, own, back,
+            mine = _outer_slope(work, [*terms, *power_terms(prep.energy - shift, p, n_line + 1)], z, pulls, 4, outer, own, back,
                                 capture_y=captured_y)
         else:
-            mine, chi_states, of_window = follow(
-                work, kernel, states, outer, terms, z, pulls, 4, n_line + 1, back, _SAME_ORBITALS, captured_y)
+            if _accepts_kwarg(follow, "window"):
+                mine, chi_states, of_window = follow(
+                    work, kernel, states, outer, terms, z, pulls, 4, n_line + 1, back,
+                    _SAME_ORBITALS, captured_y, window=win)
+                # Free window points/split once follow consumes them; keep rows alive for slope.pairs -> MeanField.force().
+                safe_delete(getattr(win, "points", None), getattr(win, "split", None))
+                win_ret = replace(win, points=None, split=None) if is_dataclass(win) else win
+                of_window = (win_ret, of_window[1])
+                win = None
+            else:
+                mine, chi_states, of_window = follow(
+                    work, kernel, states, outer, terms, z, pulls, 4, n_line + 1, back,
+                    _SAME_ORBITALS, captured_y)
+                safe_delete(getattr(win, "rows", None), getattr(win, "points", None), getattr(win, "split", None))
+                win = None
         exchange = float((own * captured_y[n_line]).sum())
         _release(z, pulls)
         z = pulls = None
@@ -696,7 +768,7 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
             prep.receipt["cell_tensor"] = cell.tensor
         _internal_bands(work, back, slope)
         work.prep.lap("border mixing", slope.rhs, slope.pairs[-1][1])
-        half = orbitals.rows * jnp.asarray(0.5 * own)[..., None]
+        half = orbitals.rows * everywhere(np.asarray(0.5 * own)[..., None], prep.mesh)
         density = field.density(orbitals, half)
         # e_n itself follows H; so do the states, among themselves and with all others.
         chi_n = half + (back.rotation(orbitals, outer.mixing) + _following(work, outer, back)
@@ -705,6 +777,12 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
         slope.local, slope.projector = slope.local + mine.local, slope.projector + mine.projector
         slope.xc, slope.start = slope.xc - density, density
         prep.lap("carriers follow", chi_n)
+    except BaseException:
+        if win is not None:
+            safe_delete(getattr(win, "rows", None), getattr(win, "points", None), getattr(win, "split", None))
+        if win_ret is not None:
+            safe_delete(getattr(win_ret, "rows", None))
+        raise
     finally:
         _release(z_chi, z, pulls)
     prep.receipt.update(
@@ -714,12 +792,13 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
              "Sigma_x": exchange, "Sigma_c": correlation}
     if field.other is not None:
         parts["ions - start"] = float(density @ field.missing)
-    if np.any(prep.shift):
-        parts["levels - start"] = -float((p * prep.shift).sum()) / n_k
+    if np.any(shift):
+        parts["levels - start"] = -float((p * shift).sum()) / n_k
     # The slope is that of <H> with the potential of this program.  Where there is little charge the levels of the WFN can be
     # others: QE cuts the core charge at its density cutoff, and the ripples lower a level in an empty cage by 0.27 eV.
-    own_h = row_products(orbitals.rows, field.hamiltonian(orbitals.rows), prep.mesh) - prep.levels.top_ry
-    parts["H - levels"] = float((own * own_h).sum()) - parts["e_DFT"] - parts.get("levels - start", 0.0)
+    if hasattr(field, "hamiltonian") and getattr(prep, "levels", None) is not None:
+        own_h = row_products(orbitals.rows, field.hamiltonian(orbitals.rows), prep.mesh) - prep.levels.top_ry
+        parts["H - levels"] = float((own * own_h).sum()) - parts["e_DFT"] - parts.get("levels - start", 0.0)
     if kernel is not None:
         parts |= {"exchange": kernel.exchange, "attraction": direct}
     if cell is not None:
@@ -754,10 +833,23 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
             _release(z_chi, z, pulls)
 
 
-def rpa_and_carrier_energies(work: Workspace, *, broadening: float, kernel: Kernel | None = None) -> tuple:
+def _receipt_diag_snapshot(receipt: dict) -> tuple[int, int, int, int]:
+    above = receipt.get("steps_above")
+    n_above = len(above) if isinstance(above, (list, tuple)) else (1 if "steps_above" in receipt else 0)
+    return (
+        len(receipt.get("response_steps", ())),
+        len(receipt.get("steps_border", ())),
+        len(receipt.get("closure_error", ())),
+        n_above,
+    )
+
+
+def rpa_and_carrier_energies(work: Workspace, *, broadening: float, kernel: Kernel | None = None,
+                             diag_slices: dict | None = None) -> tuple:
     """``((e_c, slope_rpa), (parts_car, slope_car))`` sharing K, S, and band tail once per frequency."""
     prep = work.prep
     with timing.section("forces.both", announce=True, label="Forces: RPA correlation and carriers"):
+        t_shared0 = time.monotonic()
         rule, waves, c, chi, near, terms, line, pairs, cell_car, p, depth, held = _prepare_carriers(
             work, broadening, kernel)
         z_rpa = pulls_rpa = z_chi = z_line = pulls_car = None
@@ -771,13 +863,88 @@ def rpa_and_carrier_energies(work: Workspace, *, broadening: float, kernel: Kern
             finally:
                 _release(near, line, pairs)
             _check_kernel_screening(energy_car[1], kernel)
+            t_shared_s = time.monotonic() - t_shared0
+            rpa_before = _receipt_diag_snapshot(prep.receipt)
+            t_rpa0 = time.monotonic()
             rpa_out = _finish_rpa(work, energy_rpa, z_rpa, pulls_rpa, cell_rpa, lap_screen=False)
             z_rpa = pulls_rpa = None
+            t_rpa_s = time.monotonic() - t_rpa0
+            rpa_after = _receipt_diag_snapshot(prep.receipt)
+            car_before = rpa_after
+            t_car0 = time.monotonic()
             car_out = _finish_carriers(
                 work, energy_car, z_chi, z_line, pulls_car,
                 rule=rule, waves=waves, terms=terms, p=p, depth=depth, held=held, kernel=kernel, cell=cell_car)
             z_chi = z_line = pulls_car = None
+            t_car_s = time.monotonic() - t_car0
+            car_after = _receipt_diag_snapshot(prep.receipt)
+            if diag_slices is not None:
+                diag_slices["shared_wall_s"] = t_shared_s
+                diag_slices["rpa"] = (rpa_before, rpa_after, t_rpa_s)
+                diag_slices["car"] = (car_before, car_after, t_car_s)
         finally:
+            if hasattr(work.closure, "clear_dual_reuse"):
+                work.closure.clear_dual_reuse()
             _release(z_rpa, pulls_rpa, z_chi, z_line, pulls_car)
     return rpa_out, car_out
+
+
+def _eval_field_force(field, slope: Slope, *, symmetrize: bool, return_parts: bool):
+    """Evaluate ``field.force`` supporting optional ``return_parts=True`` and stub fields."""
+    if return_parts:
+        try:
+            res = field.force(slope, symmetrize=symmetrize, return_parts=True)
+        except TypeError:
+            return field.force(slope, symmetrize=symmetrize), {}
+        if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], dict):
+            return res
+        return res, {}
+    return field.force(slope, symmetrize=symmetrize)
+
+
+def rpa_forces(work: Workspace, *, symmetrize: bool = True, return_parts: bool = False) -> tuple:
+    """Evaluate RPA ground-state gradients ``(e_c, e_x, grad_total, grad_corr, grad_ex[, parts])``."""
+    e_c, rpa_slope = rpa_correlation(work)
+    corr_res = _eval_field_force(work.field, rpa_slope, symmetrize=symmetrize, return_parts=return_parts)
+    del rpa_slope
+    e_x, ex_slope = exchange_minus_xc(work)
+    ex_res = _eval_field_force(work.field, ex_slope, symmetrize=symmetrize, return_parts=return_parts)
+    del ex_slope
+    if return_parts:
+        g_corr, p_corr = corr_res
+        g_ex, p_ex = ex_res
+        parts = {k: p_corr[k] + p_ex[k] for k in p_corr if k in p_ex}
+        return e_c, e_x, g_corr + g_ex, g_corr, g_ex, parts
+    return e_c, e_x, corr_res + ex_res, corr_res, ex_res
+
+
+def carrier_forces(work: Workspace, *, broadening: float, kernel: Kernel | None = None,
+                   symmetrize: bool = False, return_parts: bool = False) -> tuple:
+    """Evaluate carrier/exciton energy parts and gradient ``(energy_parts, grad[, force_parts])``."""
+    en_parts, car_slope = carrier_energy(work, broadening=broadening, kernel=kernel)
+    res = _eval_field_force(work.field, car_slope, symmetrize=symmetrize, return_parts=return_parts)
+    if return_parts:
+        return en_parts, res[0], res[1]
+    return en_parts, res
+
+
+def rpa_and_carrier_forces(work: Workspace, *, broadening: float, kernel: Kernel | None = None,
+                           symmetrize_rpa: bool = True, symmetrize_carriers: bool = False,
+                           return_parts: bool = False) -> tuple:
+    """Dual RPA + carrier gradients sharing K, S, and band tail once per frequency."""
+    (e_c, rpa_slope), (en_parts, car_slope) = rpa_and_carrier_energies(
+        work, broadening=broadening, kernel=kernel)
+    corr_res = _eval_field_force(work.field, rpa_slope, symmetrize=symmetrize_rpa, return_parts=return_parts)
+    del rpa_slope
+    e_x, ex_slope = exchange_minus_xc(work)
+    ex_res = _eval_field_force(work.field, ex_slope, symmetrize=symmetrize_rpa, return_parts=return_parts)
+    del ex_slope
+    car_res = _eval_field_force(work.field, car_slope, symmetrize=symmetrize_carriers, return_parts=return_parts)
+    del car_slope
+    if return_parts:
+        g_corr, p_corr = corr_res
+        g_ex, p_ex = ex_res
+        rpa_parts = {k: p_corr[k] + p_ex[k] for k in p_corr if k in p_ex}
+        return (e_c, e_x, g_corr + g_ex, g_corr, g_ex, rpa_parts), (en_parts, car_res[0], car_res[1])
+    return (e_c, e_x, corr_res + ex_res, corr_res, ex_res), (en_parts, car_res)
 

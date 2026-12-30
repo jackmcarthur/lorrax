@@ -21,7 +21,7 @@
 #              Ignored when the script runs from inside a checkout: the image is
 #              then built from that checkout's HEAD commit (not from uncommitted
 #              changes; for those, see --in-place).
-#   --with-xc  also install the patched jax_xc 0.0.11 (the nscf driver only).
+#   --with-xc  also install the patched jax_xc 0.0.11 (magnetic psp.run_dense_h only).
 #   --node-dir DIR  the node-local directory the runtime is built in and every
 #              job restores it to (default /tmp/lorrax-rt, sticky 1777 so group
 #              members share one node-local unpack; /dev/shm and $TMPDIR are

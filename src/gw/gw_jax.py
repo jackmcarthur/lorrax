@@ -757,9 +757,10 @@ def _run_do_preprocessing_if_needed(
 def _check_core_xc(config, wfn, mesh_xy, print0) -> None:
     """``GATE kin_ion_nlcc``: refuse, before any work, a one-body file that does not fit the deck's ``nlcc``."""
     from file_io import read_kin_ion_provenance
+    from file_io.commit_state import agreed_path_exists, rank0_read_payload
     from file_io.kin_ion import CORE_XC_ATTR, CORE_XC_INCLUDED, CORE_XC_NOT_AVAILABLE, core_xc_mismatch
     path = config.paths.kin_ion_file
-    if not (path and os.path.exists(path)):
+    if not (path and agreed_path_exists(path, mesh=mesh_xy)):
         return          # the start-of-run report refuses a missing file
 
     def elements() -> list[str]:
@@ -773,14 +774,20 @@ def _check_core_xc(config, wfn, mesh_xy, print0) -> None:
         state = core_xc_state(wfn, pseudos, nlcc=True, named=named, mesh=mesh_xy)
         return core_charge_elements(wfn, pseudos) if state == CORE_XC_INCLUDED else []
 
-    stored, named = read_kin_ion_provenance(path).get(CORE_XC_ATTR), "nlcc" in config.raw_input_keys
-    wrong = core_xc_mismatch(stored, config.nlcc, named, elements)
+    stored = rank0_read_payload(
+        path, stage="gw.kin_ion.core_xc",
+        read=lambda: read_kin_ion_provenance(path).get(CORE_XC_ATTR),
+        mesh=mesh_xy,
+    )
+    stored_str = stored.decode() if isinstance(stored, bytes) else stored
+    named = "nlcc" in config.raw_input_keys
+    wrong = core_xc_mismatch(stored_str, config.nlcc, named, elements)
     if wrong:
         raise ValueError(
             f"GATE kin_ion_nlcc: got: {path}: {wrong}; want: a file that fits nlcc = {str(config.nlcc).lower()}; why: "
             "the xc between the valence electrons and the core charge is in this file or nowhere; fix: rewrite the file "
             f"from this deck (lorrax onebody), or set nlcc = {str(not config.nlcc).lower()} to keep its energies.")
-    if config.nlcc and stored == CORE_XC_NOT_AVAILABLE:
+    if config.nlcc and stored_str == CORE_XC_NOT_AVAILABLE:
         print0("  WARNING: the energies leave out the xc between the valence electrons and the core charge of the "
                "pseudopotentials (nlcc), which is rebuilt for nonmagnetic PBE only")
 
@@ -2748,12 +2755,26 @@ def _forces_file_rows(*, args, config, input_dir, tensors_filename, report):
                 "written" if os.path.exists(rpa_path) else "absent",
                 rpa_path,
             ))
+        has_density_cfg = bool(
+            forces_cfg is not None
+            and (getattr(forces_cfg, "density_file", "") or getattr(forces_cfg, "density_files", ()))
+        )
         dens_path = os.path.join(base_dir, "gw_density_forces.dat")
-        if (forces_cfg is not None and bool(getattr(forces_cfg, "density_file", ""))) or os.path.exists(dens_path):
+        if has_density_cfg or os.path.exists(dens_path):
             rows.append((
                 "GW carrier/exciton forces",
                 "written" if os.path.exists(dens_path) else "absent",
                 dens_path,
+            ))
+        forces_h5_path = os.path.join(base_dir, "forces.h5")
+        if (
+            forces_cfg is not None
+            and (bool(getattr(forces_cfg, "rpa", False)) or has_density_cfg)
+        ) or os.path.exists(forces_h5_path):
+            rows.append((
+                "Structured forces (HDF5)",
+                "written" if os.path.exists(forces_h5_path) else "absent",
+                forces_h5_path,
             ))
         if report is not None and getattr(report, "path", None):
             rows.append(("calculation report", "written", report.path))
@@ -3023,6 +3044,7 @@ def _report_file_rows_rank0(args, config, input_dir, report, sigma_omega_h5_path
     for _force_role, _force_name in (
         ("RPA ground-state forces", "rpa_forces.dat"),
         ("GW carrier/exciton forces", "gw_density_forces.dat"),
+        ("Structured forces (HDF5)", "forces.h5"),
     ):
         _force_p = os.path.join(input_dir, _force_name)
         if os.path.exists(_force_p):
