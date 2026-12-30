@@ -67,6 +67,7 @@ class Kernel:
     rotation_first: int = 0
     #: ``H_QP`` (Ry) ``(n_k, m, m)`` between filled and empty bands, if the states are those of either kind alone.
     rotation_between: np.ndarray | None = None
+    exciton_weights: np.ndarray | None = None
 
     @property
     def stop(self) -> int:
@@ -114,6 +115,7 @@ class Kernel:
             self.path, self.first, omega=self.omega, bands=self.bands, exchange=self.exchange, direct=self.direct,
             kgrid=self.kgrid, density_matrix=dm_rot, slope=slope_rot, virial=self.virial, gauge_m=new_gauge_m,
             k_order=self.k_order, slope_shape=self.slope_shape, _mesh=self._mesh,
+            exciton_weights=self.exciton_weights,
         )
 
     def virial_from_overlaps(self, orbitals: Orbitals, r_face, mesh) -> np.ndarray:
@@ -282,5 +284,5 @@ def read_kernel(path: str, k_crys, mesh) -> Kernel | None:
         kgrid=eg.kgrid, density_matrix=eg.density_matrix, virial=eg.virial, slope=slope,
         k_order=eg.k_order, slope_shape=eg.psi_slope_shape, _mesh=mesh,
         rotation=eg.rotation, rotation_energy=eg.rotation_energy, rotation_first=eg.rotation_first,
-        rotation_between=eg.rotation_between,
+        rotation_between=eg.rotation_between, exciton_weights=getattr(eg, "exciton_weights", None),
     )

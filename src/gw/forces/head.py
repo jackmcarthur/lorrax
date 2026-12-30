@@ -68,13 +68,6 @@ def _weights(x, nu) -> tuple:
 # Three of them, one per direction, are a tuple.
 # ---------------------------------------------------------------------------
 
-def _pairs(energy, n_occ, shape):
-    """``e_n - e_i`` of this tile (contiguous bands), one where the pair does not count, and where it does."""
-    rows, cols = (lax.axis_index(s) * n + jnp.arange(n) for s, n in zip(("x", "y"), shape[-2:]))
-    live = (rows >= n_occ)[:, None] & (cols < n_occ)
-    return jnp.where(live, energy[:, rows][:, :, None] - energy[:, cols][:, None], 1.0), live
-
-
 def _pairs_masked(e_bands, e_occ, empty_mask, occ_mask, shape):
     """``e_n - e_i`` of this tile using slot-aware ``(e_bands, e_occ, empty_mask, occ_mask)``."""
     rows, cols = (lax.axis_index(s) * n + jnp.arange(n) for s, n in zip(("x", "y"), shape[-2:]))
@@ -83,53 +76,22 @@ def _pairs_masked(e_bands, e_occ, empty_mask, occ_mask, shape):
 
 
 @lru_cache(maxsize=2)
-def _forward_program(mesh, n_occ: int):
-    """``(sum conj(v_a) v_b / [d (d^2 + nu^2)], v_a / (d^2 + nu^2))`` (contiguous bands)."""
-    from lxkit import ordered_psum
-
-    def local(v, energy, nu):
-        v = jnp.stack(v)
-        d, live = _pairs(energy, n_occ, v.shape)
-        f = live / (d * d + nu * nu)
-        return (ordered_psum(jnp.einsum("akni,bkni->ab", jnp.conj(v), v * (f / d)), ("x", "y")), tuple(v * f))
-    return _compiled(mesh, local, (FACE, REP, REP), (REP, FACE))
-
-
-@lru_cache(maxsize=2)
 def _forward_masked_program(mesh):
     """Slot-aware ``(sum conj(v_a) v_b / [d (d^2 + nu^2)], v_a / (d^2 + nu^2))`` for any band ordering."""
     from lxkit import ordered_psum
 
-    def local(v, e_bands, e_occ, empty_mask, occ_mask, nu):
+    def _head_forward_masked(v, e_bands, e_occ, empty_mask, occ_mask, nu):
         v = jnp.stack(v)
         d, live = _pairs_masked(e_bands, e_occ, empty_mask, occ_mask, v.shape)
         f = live / (d * d + nu * nu)
         return (ordered_psum(jnp.einsum("akni,bkni->ab", jnp.conj(v), v * (f / d)), ("x", "y")), tuple(v * f))
-    return _compiled(mesh, local, (FACE, REP, REP, REP, REP, REP), (REP, FACE))
-
-
-@lru_cache(maxsize=2)
-def _backward_program(mesh, n_occ: int):
-    """Slopes of ``sum_ab b_ab Re sum_ni {conj(v_a) v_b f_1 - 2 conj(v_a) r_b f_2}`` in ``v``, ``r`` and ``e_n - e_i``.
-
-    ``dE = 2 Re sum conj(dv_a) v_bar_a + 2 Re sum conj(dr_b) r_bar_b + sum dd e_bar``.
-    """
-    def local(v, r, energy, nu, b):
-        v, r = jnp.stack(v), jnp.stack(r)
-        d, live = _pairs(energy, n_occ, v.shape)
-        s = d * d + nu * nu
-        f_1, f_2 = live / (d * s), live / s
-        bv, br = jnp.einsum("ab,bkni->akni", b, v), jnp.einsum("ab,bkni->akni", b, r)
-        e_bar = jnp.sum((jnp.conj(v) * bv).real, axis=0) * (-(3.0 * d * d + nu * nu) / (d * s) * f_1)
-        e_bar = e_bar + jnp.sum((jnp.conj(v) * br).real, axis=0) * (4.0 * d / s * f_2)
-        return tuple(bv * f_1 - br * f_2), tuple(-bv * f_2), e_bar
-    return _compiled(mesh, local, (FACE, FACE, REP, REP, REP), (FACE, FACE, FACE))
+    return _compiled(mesh, _head_forward_masked, (FACE, REP, REP, REP, REP, REP), (REP, FACE))
 
 
 @lru_cache(maxsize=2)
 def _backward_masked_program(mesh):
     """Slot-aware slopes of ``sum_ab b_ab Re sum_ni {conj(v_a) v_b f_1 - 2 conj(v_a) r_b f_2}``."""
-    def local(v, r, e_bands, e_occ, empty_mask, occ_mask, nu, b):
+    def _head_backward_masked(v, r, e_bands, e_occ, empty_mask, occ_mask, nu, b):
         v, r = jnp.stack(v), jnp.stack(r)
         d, live = _pairs_masked(e_bands, e_occ, empty_mask, occ_mask, v.shape)
         s = d * d + nu * nu
@@ -138,7 +100,7 @@ def _backward_masked_program(mesh):
         e_bar = jnp.sum((jnp.conj(v) * bv).real, axis=0) * (-(3.0 * d * d + nu * nu) / (d * s) * f_1)
         e_bar = e_bar + jnp.sum((jnp.conj(v) * br).real, axis=0) * (4.0 * d / s * f_2)
         return tuple(bv * f_1 - br * f_2), tuple(-bv * f_2), e_bar
-    return _compiled(mesh, local, (FACE, FACE, REP, REP, REP, REP, REP, REP), (FACE, FACE, FACE))
+    return _compiled(mesh, _head_backward_masked, (FACE, FACE, REP, REP, REP, REP, REP, REP), (FACE, FACE, FACE))
 
 
 @lru_cache(maxsize=2)
@@ -146,10 +108,10 @@ def _point_sum_program(mesh, spins: int):
     """``sum_kn a_n(mu) b_n(mu)`` at every interpolation point, summed over the components."""
     from lxkit import ordered_psum
 
-    def local(a, b):
+    def _head_point_sum(a, b):
         own = jnp.sum(jnp.sum(a * b, axis=(0, 1)).reshape(-1, spins), axis=1)
         return lax.all_gather(ordered_psum(own, "x"), "y", tiled=True)
-    return _compiled(mesh, local, (FACE, FACE), REP)
+    return _compiled(mesh, _head_point_sum, (FACE, FACE), REP)
 
 
 @lru_cache(maxsize=2)
@@ -157,31 +119,19 @@ def _row_sum_program(mesh):
     """``Re sum_mu conj(a_n(mu)) b_n(mu)`` of every row."""
     from lxkit import ordered_psum
 
-    def local(a, b):
+    def _head_row_sum(a, b):
         own = ordered_psum(jnp.sum((jnp.conj(a) * b).real, axis=2), "y")
         return lax.all_gather(own.T, "x", axis=0, tiled=True).T
-    return _compiled(mesh, local, (FACE, FACE), REP)
+    return _compiled(mesh, _head_row_sum, (FACE, FACE), REP)
 
 
 @lru_cache(maxsize=2)
 def _times_points_program(mesh, spins: int):
     """``a_n(mu) u(mu)``, all components alike."""
-    def local(a, u):
+    def _head_times_points(a, u):
         n = a.shape[2] // spins
         return a * jnp.repeat(lax.dynamic_slice_in_dim(u, lax.axis_index("y") * n, n), spins)
-    return _compiled(mesh, local, (FACE, REP), FACE)
-
-
-@lru_cache(maxsize=2)
-def _band_slopes_program(mesh):
-    """``sum_i x_ni - sum_n' x_n'n`` of every band ``n``, the second for the occupied ones."""
-    from lxkit import ordered_psum
-
-    def local(x):
-        rows = lax.all_gather(ordered_psum(jnp.sum(x, axis=2), "y").T, "x", axis=0, tiled=True)
-        cols = lax.all_gather(ordered_psum(jnp.sum(x, axis=1), "x").T, "y", axis=0, tiled=True)
-        return rows.at[:len(cols)].add(-cols).T
-    return _compiled(mesh, local, (FACE,), REP)
+    return _compiled(mesh, _head_times_points, (FACE, REP), FACE)
 
 
 @lru_cache(maxsize=2)
@@ -189,11 +139,11 @@ def _band_slopes_parts_program(mesh):
     """Return ``(sum_i x_ni, sum_n' x_n'i)`` separately for slot-aware host subtraction via ``slots_of``."""
     from lxkit import ordered_psum
 
-    def local(x):
+    def _head_band_slopes_parts(x):
         rows = lax.all_gather(ordered_psum(jnp.sum(x, axis=2), "y").T, "x", axis=0, tiled=True)
         cols = lax.all_gather(ordered_psum(jnp.sum(x, axis=1), "x").T, "y", axis=0, tiled=True)
         return rows.T, cols.T
-    return _compiled(mesh, local, (FACE,), (REP, REP))
+    return _compiled(mesh, _head_band_slopes_parts, (FACE,), (REP, REP))
 
 
 @lru_cache(maxsize=2)
@@ -205,11 +155,11 @@ def _real_imag_rows_program(mesh):
 @lru_cache(maxsize=4)
 def _select_program(mesh, shape: tuple):
     """The identity ``(n_k, n, m)`` as a face: rows of one set of orbitals from those of another."""
-    def local():
+    def _head_select_identity():
         rows, cols = (lax.axis_index(a) * (n // mesh.shape[a]) + jnp.arange(n // mesh.shape[a])
                       for a, n in zip(("x", "y"), shape[1:]))
         return jnp.broadcast_to((rows[:, None] == cols) * (1.0 + 0.0j), (shape[0], len(rows), len(cols)))
-    return _compiled(mesh, local, (), FACE)
+    return _compiled(mesh, _head_select_identity, (), FACE)
 
 
 # ---------------------------------------------------------------------------
@@ -220,34 +170,32 @@ def _select_program(mesh, shape: tuple):
 def _velocity_program_cached(mesh, all_axes: bool, cap_bytes: int):
     """LorraX's ``dH/dk`` on rows: 3-tuple (``all_axes=True``) or dynamic-axis single axis (``all_axes=False``)."""
     from psp.dft_operators import apply_kinetic_velocity_to_ket
-    from psp.vnl_ops import _apply_vnl_streamed_core_one_k
+    from psp.vnl_ops import apply_vnl_velocity_streamed
 
     if all_axes:
-        def local_all(rows, g, k, live, pack):
+        def _head_velocity_all(rows, g, k, live, pack):
             def one(args):
                 c, g_k, k_k, live_k = args
                 psi = c.reshape(len(c), -1, len(g_k))
                 live_f = jnp.asarray(live_k, dtype=jnp.float64)
                 kin = apply_kinetic_velocity_to_ket(psi, g_k, k_k, pack.B) * live_f
-                vnl = _apply_vnl_streamed_core_one_k(
-                    psi, g_k, k_k, live_f, pack, basis_mode="vel_all", axis=0, cap_bytes=cap_bytes)
+                vnl = apply_vnl_velocity_streamed(psi, g_k, k_k, live_f, pack, axis=None, cap_bytes=cap_bytes)
                 return (kin + vnl).reshape(3, *c.shape)
             moved = lax.map(one, (rows, g, k, live))
             return tuple(moved[:, a] for a in range(3))
-        return _compiled(mesh, local_all, (ROWS, *([REP] * 4)), (ROWS, ROWS, ROWS))
+        return _compiled(mesh, _head_velocity_all, (ROWS, *([REP] * 4)), (ROWS, ROWS, ROWS))
 
-    def local_axis(rows, g, k, live, pack, axis_idx):
+    def _head_velocity_axis(rows, g, k, live, pack, axis_idx):
         def one(args):
             c, g_k, k_k, live_k = args
             psi = c.reshape(len(c), -1, len(g_k))
             live_f = jnp.asarray(live_k, dtype=jnp.float64)
             k_a = (2.0 * ((g_k.astype(jnp.float64) + k_k[None, :]) @ pack.B[:, axis_idx])) * live_f
             kin = k_a[None, None, :] * psi
-            vnl = _apply_vnl_streamed_core_one_k(
-                psi, g_k, k_k, live_f, pack, basis_mode="vel_axis", axis=axis_idx, cap_bytes=cap_bytes)
+            vnl = apply_vnl_velocity_streamed(psi, g_k, k_k, live_f, pack, axis=axis_idx, cap_bytes=cap_bytes)
             return (kin + vnl).reshape(c.shape)
         return lax.map(one, (rows, g, k, live))
-    return _compiled(mesh, local_axis, (ROWS, *([REP] * 5)), ROWS)
+    return _compiled(mesh, _head_velocity_axis, (ROWS, *([REP] * 5)), ROWS)
 
 
 def _velocity_program(mesh, axis: int | None = None, *, cap_bytes: int = _VNL_STREAM_CAP_BYTES):
@@ -268,42 +216,14 @@ def _velocity_program(mesh, axis: int | None = None, *, cap_bytes: int = _VNL_ST
     return _bound
 
 
-@lru_cache(maxsize=4)
-def _from_points_real_gamma_program(mesh, plan, lattice, scale: float, unique_points: bool = False):
-    """2-for-1 real Gamma ``from_points``: real ``float64`` ``ROWS`` ``(1, n_b, n_mu)`` -> complex ``ROWS``."""
-    from runtime.tiles import tile_units
-    from ..wave_rows import pack_real_pairs
-
-    def local(values, index, points, partner):
-        v_real, ix, part = values[0], index[0], partner[0]
-        n_b, n_mu, n_g = int(v_real.shape[0]), int(points.shape[0]), int(index.shape[1])
-        pairs, n_even = pack_real_pairs(v_real)
-        n_pairs = n_even // 2
-        few = tile_units(16.0 * 3 * plan.full_size, n_pairs, balanced=True)
-        batched = jnp.pad(pairs, ((0, -n_pairs % few), (0, 0))).reshape(-1, few, n_mu)
-        z_g = lax.map(
-            lambda x: plan.from_points(
-                x, ix, r_mu=points, lattice=lattice, kvecs_frac=None,
-                norm="forward", mesh=mesh, compact_index=True, unique_points=unique_points,
-            ),
-            batched,
-        ).reshape(-1, n_g)[:n_pairs] * scale
-        z_neg = jnp.conj(jnp.take(z_g, part, axis=-1))
-        even = 0.5 * (z_g + z_neg)
-        odd = -0.5j * (z_g - z_neg)
-        return jnp.stack([even, odd], axis=1).reshape(n_even, n_g)[:n_b][None]
-
-    return _compiled(mesh, local, (ROWS, REP, REP, REP), ROWS)
-
-
 @lru_cache(maxsize=2)
 def _to_rows_program(mesh):
     """A face (bands, points) as rows of whole bands."""
     from lxkit import all_to_all
 
-    def local(x):
+    def _head_face_to_rows(x):
         return all_to_all(x, "y", split_axis=1, concat_axis=2, tiled=True)
-    return _compiled(mesh, local, (FACE,), ROWS)
+    return _compiled(mesh, _head_face_to_rows, (FACE,), ROWS)
 
 
 #: Stack of ``n_keep`` compressed-basis ``FACE`` tiles ``(n_keep, n_k, m, n)``, sharded on ``('x', 'y')``.
@@ -326,19 +246,19 @@ def _get_basis_slice_program(mesh):
 @lru_cache(maxsize=2)
 def _combine_basis_program(mesh):
     """``r[b] = sum_k c_all[k, i, b] * r_basis[k]`` on rank-local ``FACE`` tiles (1 dispatch, 0 collectives)."""
-    def local(r_basis, c_all, i):
+    def _head_combine_basis(r_basis, c_all, i):
         out = jnp.tensordot(c_all[:, i, :], r_basis, axes=([0], [0]))
         return out[0], out[1], out[2]
-    return _compiled(mesh, local, (_BASIS_FACE, REP, REP), (FACE, FACE, FACE))
+    return _compiled(mesh, _head_combine_basis, (_BASIS_FACE, REP, REP), (FACE, FACE, FACE))
 
 
 @lru_cache(maxsize=2)
 def _accum_basis_program(mesh):
     """``r_bar_basis[k] += sum_b conj(c_all[k, i, b]) * r_bar[b]`` in place on ``_BASIS_FACE`` (0 collectives)."""
-    def local(r_bar_basis, r_bar, c_all, i):
+    def _head_accum_basis(r_bar_basis, r_bar, c_all, i):
         rb = jnp.stack(r_bar, axis=0)
         return r_bar_basis + jnp.tensordot(jnp.conj(c_all[:, i, :]), rb, axes=([1], [0]))
-    return _compiled(mesh, local, (_BASIS_FACE, FACE, REP, REP), _BASIS_FACE, donate_argnums=(0,))
+    return _compiled(mesh, _head_accum_basis, (_BASIS_FACE, FACE, REP, REP), _BASIS_FACE, donate_argnums=(0,))
 
 
 # ---------------------------------------------------------------------------
@@ -357,9 +277,18 @@ class Cell:
         self.row = int(np.flatnonzero(prep.qids == 0)[0])
         self.n_k, self.logarithm = len(prep.energy), charge is None
         wfn, spheres, mesh = prep.wfn, stored.spheres, prep.mesh
+        sys_dim = int(prep.meta.sys_dim)
+        if sys_dim not in (2, 3):
+            raise ValueError(
+                f"GATE forces_sys_dim: got: sys_dim = {sys_dim}; want: 2 (2D slab) or 3 (3D bulk); "
+                "why: the q -> 0 Gamma-cell head correction is only defined for 2D slabs and 3D bulk crystals; "
+                "fix: set sys_dim = 2 or 3, or disable head_correction / forces."
+            )
+        self.slab = sys_dim == 2
+        self._far_axes = (0, 1) if self.slab else (0, 1, 2)
         self.volume = float(wfn.cell_volume)
         weight, coulomb, self.dyads = cell_nodes(
-            float(wfn.blat) * np.asarray(wfn.bvec, float), spheres.kgrid, slab=int(prep.meta.sys_dim) == 2,
+            float(wfn.blat) * np.asarray(wfn.bvec, float), spheres.kgrid, slab=self.slab,
             volume=self.volume)
         self.weight = weight if charge is None else 0.5 * sum(charge) * coulomb
         self.constant = 0.0 if charge is None else charge[1] * float(coulomb.sum())
@@ -409,10 +338,18 @@ class Cell:
         finally:
             if hasattr(field, "rest"):
                 field.rest()
-        self.shape = np.array([[row_products(a, b, mesh) for b in self.far] for a in self.far])
-        self.norm = np.maximum(np.einsum("aaki->ki", self.shape), 1.0e-30)
-        self.mean = sum(row_products(a, b, mesh) for a, b in zip(self.far, self.raised)) / self.norm
-        self.mean = np.where(self.mean > 0.0, self.mean, 1.0)
+        raw_shape = np.array([[row_products(a, b, mesh) for b in self.far] for a in self.far])
+        norm_raw = sum(raw_shape[a, a] for a in self._far_axes)
+        norm_max = float(np.max(norm_raw)) if norm_raw.size else 0.0
+        norm_tol = max(1.0e-24, 1.0e-20 * norm_max)
+        num_raw = sum(row_products(self.far[a], self.raised[a], mesh) for a in self._far_axes)
+        safe_norm = np.where(norm_raw > norm_tol, norm_raw, 1.0)
+        mean_raw = np.where(norm_raw > norm_tol, num_raw / safe_norm, 0.0)
+        live_occ = np.asarray(stored.occupied.live, dtype=bool)[None, :]
+        self.active_far = live_occ & (norm_raw > norm_tol) & (mean_raw > 0.0)
+        self.norm = np.where(self.active_far, norm_raw, 1.0)
+        self.mean = np.where(self.active_far, mean_raw, 1.0)
+        self.shape = np.where(self.active_far[None, None, :, :], raw_shape, 0.0)
         self.far_points = (
             tuple(at_points(-1.0j * x, spheres, prep.meta, mesh, real_gamma=True) for x in self.far)
             if self._real_gamma
@@ -430,6 +367,8 @@ class Cell:
                 self.v, self.energy, self._occ_energy, self._empty_mask, self._occ_mask, everywhere(x, mesh),
             )
             f_1, f_2 = _weights(self.mean, x)[:2]
+            f_1 = np.where(self.active_far, f_1, 0.0)
+            f_2 = np.where(self.active_far, f_2, 0.0)
             f_2_dev = everywhere(f_2[..., None], mesh)
             self.direct[i] = scale / self.volume * (
                 np.asarray(here(direct)).real + np.einsum("abki,ki->ab", self.shape, f_1))
@@ -625,6 +564,10 @@ class Cell:
                 safe_delete(*r, *r_bar)
             # The same for |r_i> at its mean energy.
             f_1, f_2, df_1, df_2 = _weights(self.mean, x)
+            f_1 = np.where(self.active_far, f_1, 0.0)
+            f_2 = np.where(self.active_far, f_2, 0.0)
+            df_1 = np.where(self.active_far, df_1, 0.0)
+            df_2 = np.where(self.active_far, df_2, 0.0)
             f_2_dev = everywhere(f_2[..., None], mesh)
             mix_far += b_ab[:, :, None, None] * f_1
             energy_far += np.einsum("ab,abki->ki", b_ab, self.shape) * df_1
@@ -646,40 +589,18 @@ class Cell:
         safe_delete(r_bar_basis)
         del q_dev
         basis = prep.meta.mu_basis
-        can_pair_waves = bool(
-            real_follow
-            and spheres.partner is not None
-            and len(spheres.k_crys) == 1
-            and np.allclose(spheres.k_crys, 0.0, atol=1.0e-12)
-        )
-        if can_pair_waves:
-            from common.fft_helpers import SphereBoxPlan
-            pts = np.asarray(basis.packed_indices, np.int32)
-            lat_t = tuple(int(n) for n in basis.lattice)
-            box = spheres.grid
-            if lat_t != spheres.grid and np.any(spheres.live):
-                max_g = np.max(np.abs(spheres.g[spheres.live]), axis=0)
-                box = tuple(max(int(n), 2 * int(m) + 2) for n, m in zip(spheres.grid, max_g))
-            w_plan, w_index = SphereBoxPlan.from_gvecs_with_index(spheres.g, box, spheres.live)
-            w_scale = 1.0 / np.sqrt(np.prod(spheres.grid))
-            w_unique = False
-            if lat_t == box and len(pts) > 0:
-                bx, by, bz = box
-                flat_pts = ((pts[:, 0] % bx) * by + (pts[:, 1] % by)) * bz + (pts[:, 2] % bz)
-                w_unique = (np.unique(flat_pts).size == flat_pts.size)
-            w_prog = _from_points_real_gamma_program(mesh, w_plan, lat_t, w_scale, unique_points=w_unique)
-            w_args = (everywhere(w_index, mesh), everywhere(pts, mesh), everywhere(spheres.partner, mesh))
 
         def waves(x):
-            if can_pair_waves and not jnp.iscomplexobj(x):
-                return w_prog(_to_rows_program(mesh)(x), *w_args)
-            x_c = x.astype(jnp.complex128) if not jnp.iscomplexobj(x) else x
-            return from_points(_to_rows_program(mesh)(x_c), spheres, basis.packed_indices, basis.lattice, mesh)
+            return from_points(
+                _to_rows_program(mesh)(x), spheres, basis.packed_indices, basis.lattice, mesh,
+                real_gamma=real_follow,
+            )
 
         opened, of_occupied = waves(at_empty), waves(at_occupied)
         moved = self._moved if getattr(self, "_moved", None) is not None else self.velocity(occupied.rows)
         self._moved = None
-        projector, per_norm = 0.0, energy_far / self.norm
+        energy_far = np.where(self.active_far, energy_far, 0.0)
+        projector, per_norm = 0.0, np.where(self.active_far, energy_far / self.norm, 0.0)
         empty = everywhere((bands.live & (bands.band_indices >= prep.n_occ))[None, :, None] * 1.0, mesh)
         mean_dev = everywhere(self.mean[..., None], mesh)
         per_norm_dev = everywhere(per_norm[..., None], mesh)
@@ -694,17 +615,20 @@ class Cell:
                 far_w = waves(at_far[a])
             # What |r_i> has to follow: its own weights, the wings, and its mean energy.
             far = sum(self.far[b] * everywhere(mix_far[a, b][..., None], mesh) for b in range(3))
-            far = far + self.outside(far_w) + (
-                self.raised[a] - self.far[a] * mean_dev) * per_norm_dev
-            slope.pairs.append((replace(occupied, rows=self.far[a]),
-                                self.far[a] * half_per_norm_dev))
+            far = far + self.outside(far_w)
+            if a in self._far_axes:
+                far = far + (self.raised[a] - self.far[a] * mean_dev) * per_norm_dev
+                slope.pairs.append((replace(occupied, rows=self.far[a]),
+                                    self.far[a] * half_per_norm_dev))
             of_occupied = of_occupied - combine(overlaps(occupied.rows, moved[a], mesh), far, mesh, conj=True)
+            of_occupied = of_occupied - combine(overlaps(occupied.rows, far_w, mesh), self.far[a], mesh, conj=True)
             if real_follow:
                 opened = opened + 1.0j * combine(v_use[a], far, mesh) * empty
                 g = far + 1.0j * combine(collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
             else:
                 opened = opened - combine(v_use[a], far, mesh, conj=True) * empty
                 g = far + combine(collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
+            opened = opened - combine(overlaps(bands.rows, far_w, mesh), self.far[a], mesh, conj=True) * empty
             g_axes.append(g)
         cap = _quantize_vnl_stream_cap_bytes(budget_bytes=getattr(prep, "device_budget", None))
         try:

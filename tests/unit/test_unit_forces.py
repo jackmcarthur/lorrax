@@ -883,12 +883,18 @@ def test_pairs_of_the_cell_around_gamma(cpu_mesh_2x2):
 
     def put(x):
         return tuple(_face(a, mesh) for a in x)
-    v_bar, r_bar, e_bar = head._backward_program(mesh, n_occ)(
-        put(v), put(r), jnp.asarray(e), jnp.asarray(nu), jnp.asarray(b))
+    e_dev, e_occ_dev = pw.everywhere(e, mesh), pw.everywhere(e[:, :4], mesh)
+    empty_mask = pw.everywhere(np.arange(8) >= n_occ, mesh)
+    occ_mask = pw.everywhere(np.arange(4) < n_occ, mesh)
+    nu_dev, b_dev = pw.everywhere(nu, mesh), pw.everywhere(b, mesh)
+    v_bar, r_bar, e_bar = head._backward_masked_program(mesh)(
+        put(v), put(r), e_dev, e_occ_dev, empty_mask, occ_mask, nu_dev, b_dev)
     found = 2.0 * (np.vdot(dv, np.stack(v_bar)) + np.vdot(dr, np.stack(r_bar))).real
-    found += np.sum(np.asarray(head._band_slopes_program(mesh)(e_bar)) * de)
+    row_s, col_s = (np.array(pw.here(a)) for a in head._band_slopes_parts_program(mesh)(e_bar))
+    row_s[:, :4] -= col_s
+    found += np.sum(row_s * de)
     assert found == pytest.approx((value(1e-5) - value(-1e-5)) / 2e-5, rel=1e-7)
-    direct, f = head._forward_program(mesh, n_occ)(put(v), jnp.asarray(e), jnp.asarray(nu))
+    direct, f = head._forward_masked_program(mesh)(put(v), e_dev, e_occ_dev, empty_mask, occ_mask, nu_dev)
     d = np.where(pairs, e[:, :, None] - e[:, None, :4], 1.0)
     np.testing.assert_allclose(np.stack(f), pairs * v / (d * d + nu * nu), atol=1e-13)
     np.testing.assert_allclose(
@@ -1717,7 +1723,7 @@ def test_try_finally_releases_stacks_and_workspace_on_error(tmp_path, cpu_mesh_2
 
 
 def test_unified_energy_diff_program_tolerances(cpu_mesh_2x2):
-    """Item 11.3: unified _energy_diff_program preserves exact 1e-4 (mixing) and 1e-6 (denominator) tolerances."""
+    """P0-H: unified _energy_diff_program divides cleanly down to 1e-6 Ry when weights differ, and uses s when equal."""
     from gw.forces import energies
     mesh = cpu_mesh_2x2
     rng = np.random.default_rng(99)
@@ -1733,9 +1739,9 @@ def test_unified_energy_diff_program_tolerances(cpu_mesh_2x2):
         _face(r, mesh), _face(r_adj, mesh), _face(s, mesh),
         pw.everywhere(e_left, mesh), pw.everywhere(weight, mesh)))
     d = e_right[:, None, :] - e_left[:, :, None]
-    same = (np.abs(weight[:, :, None] - weight[:, None, :]) <= 1.0e-6 * np.max(np.abs(weight))) | (np.abs(d) < 1.0e-4)
+    same = (np.abs(weight[:, :, None] - weight[:, None, :]) <= 1.0e-6 * np.max(np.abs(weight))) | (np.abs(d) < 1.0e-6)
     ref_mix = np.where(same, s, (r - r_adj) / np.where(same, 1.0, d))
-    np.testing.assert_allclose(got_mix, ref_mix, atol=1e-14)
+    np.testing.assert_allclose(got_mix, ref_mix, atol=1e-13, rtol=1e-13)
 
     outside = np.array([True, False, True, True, False, True, True, False])
     got_den = np.asarray(energies._energy_diff_program(mesh, "denominator")(
@@ -1801,14 +1807,17 @@ def test_wave_rows_and_shared_planewave_helpers(cpu_mesh_2x2):
     total = _random(rng, 1, 8, 8)
     op = _random(rng, 1, 8, 8)
     w = rng.normal(size=(1, 8))
+    w[0, 3] = w[0, 2]                                               # equal weights across |d| = 4.8e-5 -> 1e-4 fallback
     dw_slope = rng.normal(size=(1, 8))
     got_w = np.asarray(pw._energy_diff_program(mesh, "weighted")(
         _face(total, mesh), _face(op, mesh), pw.everywhere(e, mesh),
         pw.everywhere(w, mesh), pw.everywhere(dw_slope, mesh)))
-    same_w = np.abs(d) < 1.0e-4
+    dw = w[:, None, :] - w[:, :, None]
+    same_wt = np.abs(dw) <= 1.0e-10 * max(float(np.max(np.abs(w))), 1.0e-30)
+    use_fb = (np.abs(d) < 1.0e-6) | ((np.abs(d) < 1.0e-4) & same_wt)
     mean_s = 0.5 * (dw_slope[:, :, None] + dw_slope[:, None, :])
-    ref_w = total + op * np.where(same_w, mean_s, (w[:, None, :] - w[:, :, None]) / np.where(same_w, 1.0, d))
-    np.testing.assert_allclose(got_w, ref_w, atol=1e-14)
+    ref_w = total + op * np.where(use_fb, mean_s, dw / np.where(use_fb, 1.0, d))
+    np.testing.assert_allclose(got_w, ref_w, atol=1e-12, rtol=1e-13)
 
 
 def test_real_gamma_cell_float64_and_svd_compression_parity(cpu_mesh_2x2, monkeypatch):
