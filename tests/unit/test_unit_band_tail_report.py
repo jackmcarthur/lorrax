@@ -300,8 +300,8 @@ def test_band_tail_plan_parity_with_runtime_and_concurrent_disk():
     assert est_disk["park_to_disk"] is True
     assert est_disk["screening_disk_bytes"] == pytest.approx(0.75 * qm_m * 4.0)
 
-    # 1b. Single-q Gamma with sigma_band_tail (n_sets=2): n_held = 3.5, write_zeta_file=True ->
-    #     fields_park = 0, write_zeta_file=False -> fields_park > 0.
+    # 1b. Single-q Gamma with sigma_band_tail (n_sets=2): n_held = 3.5 and the fields wait in host memory; where
+    #     they do not fit, write_zeta_file=True makes them anew and write_zeta_file=False parks all on disk.
     d_gamma_s2 = Deck(
         nk=1, n_parent=1, nq=1, ns=1, nb=64, nb_qp=16, ng=2000, ng_zeta=2000,
         fft=(32, 32, 32), nmu=2000, kgrid=(1, 1, 1),
@@ -309,12 +309,16 @@ def test_band_tail_plan_parity_with_runtime_and_concurrent_disk():
     )
     d_gamma_s2_ephem = Deck(**{**d_gamma_s2.__dict__, "write_zeta_file": False})
     qm = 16.0 * 1 * 2000 * 2000 / 4.0  # 16 MB
-    est_z_file = band_tail_plan(d_gamma_s2, 4, budget_bytes=32e9, resident_bytes=0.0)
-    est_z_ephem = band_tail_plan(d_gamma_s2_ephem, 4, budget_bytes=32e9, resident_bytes=0.0)
-    assert est_z_file["n_held"] == pytest.approx(3.5)
-    assert est_z_file["park_bytes"] == pytest.approx(0.5 * 3.5 * qm)
-    expected_fields_b = 0.5 * 16.0 * 2000.0 * 2000.0 / 4.0
-    assert est_z_ephem["park_bytes"] - est_z_file["park_bytes"] == pytest.approx(expected_fields_b)
+    held_b, fields_b = 0.5 * 3.5 * qm, 0.5 * 16.0 * 2000.0 * 2000.0 / 4.0
+    keep_b = 8.0 * 32**3 * float(BAND_TAIL_BASES) / 4.0             # the atoms' tables wait there too
+    for deck, room, parked, to_disk in (
+        (d_gamma_s2, 1.01, held_b + fields_b, False), (d_gamma_s2, 0.99, held_b, False),
+        (d_gamma_s2_ephem, 1.01, held_b + fields_b, False), (d_gamma_s2_ephem, 0.99, held_b + fields_b, True),
+    ):
+        est = band_tail_plan(deck, 4, budget_bytes=32e9, resident_bytes=0.0,
+                             host_budget_bytes=room * (held_b + fields_b + keep_b) / 0.375)
+        assert est["n_held"] == pytest.approx(3.5)
+        assert (est["park_bytes"], est["park_to_disk"]) == (pytest.approx(parked), to_disk)
 
     # 2. Sharded acc_G (101 * 8 * n_2zeta / P) and sharded crystal_keep (250 * 8 * n_r / P)
     #    plus device-resident low stores priced in s2_hbm.
@@ -367,8 +371,8 @@ def test_band_tail_plan_parity_with_runtime_and_concurrent_disk():
     d_large_g2 = Deck(**{**d_large_g.__dict__, "ng_zeta": 400000})
     est_cap2 = band_tail_plan(d_large_g2, 4, budget_bytes=64e9, resident_bytes=0.0)
     # Untiled r_s would grow by 16*4000*200000*8/4 = 25.6 GB; capped at r_super_cap (4 GiB),
-    # only f_local grows by 3*16*4000*200000/4 = 9.6 GB.
-    expected_f_local_delta = 3.0 * 16.0 * 4000.0 * 200000.0 / 4.0
+    # only f_local grows by 2*16*4000*200000/4 = 6.4 GB.
+    expected_f_local_delta = 2.0 * 16.0 * 4000.0 * 200000.0 / 4.0
     assert est_cap2["s1_hbm_bytes"] - est_cap1["s1_hbm_bytes"] == pytest.approx(expected_f_local_delta)
     assert est_cap1["r_super_cap_bytes"] == pytest.approx(float(4 << 30))
     est_small_b = band_tail_plan(d_large_g, 4, budget_bytes=8e9, resident_bytes=0.0)

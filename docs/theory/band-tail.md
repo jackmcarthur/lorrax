@@ -340,10 +340,12 @@ and communication. All retained tables and atomic structures scale as $1/P$:
   for one group of atoms per rank at a time, on the GPUs only: `AtomValues.read` makes a group in a
   sweep over the orbitals, `sphere_kernels` reduces it to local functions, and the next group follows.
   The free memory at that point sets the size of the groups, so few ranks cost more sweeps, not memory.
-- **Rows over plane waves:** the right factors of (BT 2) and the products $S_\kappa F$ of the electron
-  pull are made for a tile of rows at a time (4 GB each on an 80 GB device). Every tile needs the
-  rows of $F$ of a whole mesh column. They come in panels of 256 MB: one is multiplied while the
-  next one crosses to the transpose partner and the one after is gathered.
+- **Rows over plane waves:** zeta becomes $F$ part by part. Where $q=-q$ only the real rows of its
+  even part are kept, half as large, and $F$ is one real product, so at most two such sets of rows
+  are live. The right factors of (BT 2) and the products $S_\kappa F$ of the electron pull are made
+  for a tile of rows at a time (4 GB each on an 80 GB device). Every tile needs the rows of a
+  whole mesh column. They come in panels of 256 MB: one is multiplied while the next one crosses to
+  the transpose partner and the one after is gathered.
 - **Products with the tables:** the 24 products per pair of fields and the 101 channels of the pull
   are limited by memory bandwidth, not by arithmetic. Arrays are ordered (plane, field, channel,
   row, column): all channels of one plane fit in the GPU's cache, and a 2D transform takes any order
@@ -351,12 +353,14 @@ and communication. All retained tables and atomic structures scale as $1/P$:
   tables are transformed a few channels at a time and kept for all tiles of rows where they take
   less than a tenth of the device budget; the boxes of the fields are made anew for every block of
   planes.
-- **Dense faces & parking:** dense face stages keep at most `FACES_PER_Q = 18`
-  $(N_\mu, N_\mu)$ faces live per q. Between Stage 1 and Stage 2, the frame $(h, h^{-1})$ is recomputed from live
-  $V_q$ (zero parked frame matrices), Hermitian faces (`weak`, `change`, and `window`) are
-  mirror-half packed on square meshes ($P_x = P_y$), real TRIM grids park natively in `float64`,
-  and file-backed `zeta_q.h5` re-streams fields in Stage 2 (spilling to rank-local disk scratch
-  when host RAM exceeds the 0.375 parking headroom).
+- **Dense faces:** the matrix stages keep at most `FACES_PER_Q = 18` $(N_\mu, N_\mu)$ faces live
+  per q.
+- **Between the two stages:** $F$ waits in host memory beside the matrices, `float64` on real
+  grids. Hermitian faces (`weak`, `change`, and `window`) are mirror-half packed on square meshes
+  ($P_x = P_y$), and the frame $(h, h^{-1})$ is recomputed from the live $V_q$. All of it may take
+  0.375 of the free host memory, where a host copy of zeta counts as free because it goes with the
+  first stage. If $F$ does not fit and zeta is in a file, stage 2 reads it and makes $F$ again; else
+  everything goes to rank-local disk scratch.
 
 **Frame.** Any factor $V=hh^\dagger$ serves in place of $H$ above, with $F=v\zeta\,h^{-\dagger}$,
 $X_\kappa\to h^\dagger X_\kappa h$ and $\tilde V=h\,C\,h^\dagger$. The code takes a Cholesky factor.

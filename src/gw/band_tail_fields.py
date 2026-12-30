@@ -438,45 +438,41 @@ def pulled_tables(acc: Pulled):
 # ---------------------------------------------------------------------------
 
 
-def _even_part(f, partner):
-    """Even part ``0.5 * (f + conj f(-G-2q))`` and max relative odd norm across all ranks."""
-    mirror = jnp.conj(jnp.take(f, partner, axis=-1))
-    odd = jnp.sum(jnp.abs(f - mirror) ** 2, axis=-1)
-    size = jnp.sum(jnp.abs(f) ** 2, axis=-1)
-    worst = jnp.sqrt(jnp.max(odd / jnp.where(size > 0, size, 1.0)))
-    return 0.5 * (f + mirror), lax.pmax(worst, ("x", "y"))
-
-
-def _compute_field_rows(zeta, h_inv, v, p: int):
-    return _apply_face_to_wave_rows(jnp.conj(h_inv[0]), zeta[0], p) * v
-
-
 @lru_cache(maxsize=4)
 def field_program(mesh):
-    """``F = v sum_mu zeta_mu (h^-1)^+_(mu nu)`` as rows ``(1, nu, n_G)`` like ``zeta``'s."""
+    """``F = v sum_mu zeta_mu (h^-1)^+_(mu nu)`` as rows ``(1, nu, n_G)`` like ``zeta``'s: complex, or real rows."""
     p = int(mesh.shape["x"])
-    return _compiled(mesh, lambda zeta, h_inv, v: _compute_field_rows(zeta, h_inv, v, p)[None],
+    return _compiled(mesh, lambda zeta, h_inv, v: (_apply_face_to_wave_rows(jnp.conj(h_inv[0]), zeta[0], p) * v)[None],
                      (_BY_ROW, _FACE, P()), _BY_ROW)
 
 
 @lru_cache(maxsize=4)
-def even_program(mesh):
-    """The part of ``F`` with ``F(-G-2q) = conj F(G)``, and the largest relative odd part of a row."""
-    def local(field, partner):
-        even, odd = _even_part(field[0], partner)
-        return even[None], odd
-    return _compiled(mesh, local, (_BY_ROW, P()), (_BY_ROW, P()))
+def even_rows_program(mesh):
+    """Rows of zeta to the :func:`real_rows` of their even part ``(zeta(G) + conj zeta(-G-2q)) / 2``.
 
+    ``(rows, odd, part, partner, first) -> (rows, odd)``: every rank writes the ``m`` rows it has of ``part`` ``(1, m P, n_G)``
+    into its own of ``rows (1, N, n_G)`` from ``first`` on.  ``odd`` is the largest relative norm of what was left out.
+    A real matrix between fields, and a potential even in ``G + q``, act on the real rows as on the fields.
+    """
+    from runtime.tiles import tile_units
 
-@lru_cache(maxsize=4)
-def field_even_real_program(mesh):
-    """Fused :func:`field_program` + :func:`even_program` returning ``float64`` :func:`real_rows` and ``odd``."""
-    p = int(mesh.shape["x"])
+    def local(rows, odd, part, partner, first):
+        m, n_g = part.shape[1:]
+        few = tile_units(64.0 * n_g, m, balanced=True)              # the work space of a few rows at a time
 
-    def local(zeta, h_inv, v, partner):
-        even, odd = _even_part(_compute_field_rows(zeta, h_inv, v, p), partner)
-        return real_rows(even)[None], odd
-    return _compiled(mesh, local, (_BY_ROW, _FACE, P(), P()), (_BY_ROW, P()))
+        def one(carry, start):
+            out, odd = carry
+            x = lax.dynamic_slice_in_dim(part[0], start, few, axis=0)
+            mirror = jnp.conj(jnp.take(x, partner, axis=-1))
+            size = jnp.sum(jnp.abs(x) ** 2, axis=-1)
+            left = jnp.sum(jnp.abs(x - mirror) ** 2, axis=-1) / jnp.where(size > 0, size, 1.0)
+            out = lax.dynamic_update_slice_in_dim(out, real_rows(0.5 * (x + mirror)), first + start, axis=0)
+            return (out, jnp.maximum(odd, jnp.sqrt(jnp.max(left)))), None
+
+        starts = lax.optimization_barrier(jnp.minimum(jnp.arange(0, m, few, dtype=jnp.int32), m - few))
+        (out, odd), _ = lax.scan(one, (rows[0], odd), starts, unroll=1)
+        return out[None], lax.pmax(odd, ("x", "y"))
+    return _compiled(mesh, local, (_BY_ROW, P(), _BY_ROW, P(), P()), (_BY_ROW, P()), donate_argnums=(0,))
 
 
 # ===========================================================================

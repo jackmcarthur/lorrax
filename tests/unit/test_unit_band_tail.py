@@ -336,12 +336,17 @@ def test_mesh_programs_equal_one_device(cpu_mesh_2x2, monkeypatch, q, n_mu, bloc
     zeta = np.linalg.solve(np.conj(h_inv), f / v)
     field = btf.field_program(mesh)(put(zeta[None], by_row), put(h_inv[None], face), put(v))
     np.testing.assert_allclose(np.asarray(field)[0], f, atol=1e-9)
-    if paired:                                                      # an odd error is taken out
+    if paired:                                  # zeta in parts of two rows of every rank; an odd error is taken out
         noise = 1e-3 * (rng.standard_normal(f.shape) + 1j * rng.standard_normal(f.shape))
-        noise = noise - np.conj(noise[:, waves.partner])
-        even, odd = btf.even_program(mesh)(field + put(noise[None], by_row), put(waves.partner))
+        own = (zeta + noise - np.conj(noise[:, waves.partner])).reshape(4, n_mu // 4, -1)
+        rows, odd = put(np.zeros((1, *f.shape)), by_row), put(np.float64(0.0))
+        for first in range(0, n_mu // 4, 2):
+            part = own[:, first:first + 2].reshape(1, -1, f.shape[1])
+            rows, odd = btf.even_rows_program(mesh)(rows, odd, put(part, by_row), put(waves.partner), put(np.int32(first)))
         assert 1e-5 < float(odd) < 1e-1
-        np.testing.assert_allclose(np.asarray(even)[0], f, atol=1e-9)
+        np.testing.assert_allclose(np.asarray(rows)[0], btf.real_rows(zeta), atol=1e-9)
+        real = btf.field_program(mesh)(rows, put(h_inv[None], face), put(v))
+        np.testing.assert_allclose(np.asarray(real)[0], btf.real_rows(f), atol=1e-9)
 
     on = put(waves)
     g_grid = btf.S2ZetaGrid.from_cutoff(grid, cart, 1.0, int(mesh.size), force_full_box=True)
@@ -1539,22 +1544,19 @@ def test_r4_lane_f_finish_band_tail_seeds_cum_host_with_live_parked_bytes(
         seen_tiers.append(st.tier)
         return st
 
-    meta = SimpleNamespace(mu_basis=SimpleNamespace(n_packed=n), tangential_capacity=None)
     with monkeypatch.context() as mp:
         mp.setenv("LORRAX_SCRATCH_DIR", str(tmp_path))
         mp.setattr(distrib_la, "mesh_is_cpu", lambda _m: False)
         mp.setattr(gpu_utils, "host_bytes_per_process", lambda frac=0.9: h_cap_per_dev * float(n_loc))
         mp.setattr(band_tail, "matrix_store", _spy_matrix_store)
-        # Abort right after store allocation (before reading fake handle) to inspect tiers cleanly.
-        mp.setattr(
-            "file_io.tangential_store.validate_tangential_model",
-            lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("stop_after_alloc")),
-        )
-        with pytest.raises(RuntimeError, match="stop_after_alloc"):
-            band_tail.finish_band_tail(
-                tail, {"path": "fake.h5", "identity": {}}, wfns=None, meta=meta,
-                config=None, sym=None, mesh_xy=mesh,
-            )
+        residues, low = [], []
+        band_tail._result_stores(
+            residues, low, n_q, n, mesh, line=False, device_bytes=0.0,
+            host_bytes=band_tail._live_tail_parked_host_bytes(tail, mesh))
+        assert (len(residues), low) == (3, [])
+        for st in residues:
+            st.release()
+    tail.release_all()
 
     # 1st residue: park + QM <= h_cap -> host (cum_host advances to park + QM).
     # 2nd & 3rd residues: (park + QM) + QM > h_cap -> disk (cum_host stays park + QM)!

@@ -1065,7 +1065,7 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
                                            rtol=1e-13, atol=1e-13 * np.abs(np.asarray(pb_untiled.kernel)).max())
 
         # 3. 4-device Arch P-G moment_program & pull_program + finish_and_fold_pull_g_program
-        #    (real_rows f64 + complex128, hoisted vs unhoisted _mirrored(left)).
+        #    (real rows f64 + complex128, one and many panels and tiles).
         w_on = put(waves_np)
         rf_exact = np.asarray(btf.right_factors(jnp.asarray(f), waves_j, osets, atoms, plan))
         want_m = np.conj(np.swapaxes(np.einsum("mx,sknx->skmn", np.conj(f), rf_exact), 2, 3)).reshape(
@@ -1077,18 +1077,20 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
         if paired:
             z_raw = (rng.standard_normal((n_mu, n_g + pad)) + 1j * rng.standard_normal((n_mu, n_g + pad))) * live
             v_sc = np.abs(rng.standard_normal(n_g + pad)) + 0.5
+            v_sc = 0.5 * (v_sc + v_sc[waves_np.partner])
             h_m = rng.standard_normal((n_mu, n_mu))
             h_m = 0.5 * (h_m + h_m.T)
-            z_d = put(z_raw[None], P(None, ("x", "y"), None))
-            v_d = put(v_sc[None], P())
-            h_d = put(h_m[None], P(None, "x", "y"))
-            f_c = btf.field_program(cpu_mesh_2x2)(z_d, h_d, v_d)
-            f_ev, odd_ref = btf.even_program(cpu_mesh_2x2)(f_c, w_on.partner)
-            f_rr, odd_got = btf.field_even_real_program(cpu_mesh_2x2)(z_d, h_d, v_d, w_on.partner)
+            mirror = np.conj(z_raw[:, waves_np.partner])
+            by_row = P(None, ("x", "y"), None)
+            rows, odd = btf.even_rows_program(cpu_mesh_2x2)(
+                put(np.zeros((1, *z_raw.shape)), by_row), put(np.float64(0.0)), put(z_raw[None], by_row),
+                w_on.partner, put(np.int32(0)))
+            f_rr = btf.field_program(cpu_mesh_2x2)(rows, put(h_m[None], P(None, "x", "y")), put(v_sc))
             assert f_rr.dtype == jnp.float64
-            np.testing.assert_allclose(np.asarray(odd_got), np.asarray(odd_ref), rtol=1e-12, atol=1e-13)
+            np.testing.assert_allclose(float(odd), np.sqrt(np.max(
+                np.sum(np.abs(z_raw - mirror) ** 2, axis=1) / np.sum(np.abs(z_raw) ** 2, axis=1))), rtol=1e-12)
             np.testing.assert_allclose(
-                np.asarray(f_rr), np.asarray(btf.real_rows(np.asarray(f_ev))), rtol=1e-12, atol=1e-12)
+                np.asarray(f_rr)[0], btf.real_rows(h_m @ (0.5 * (z_raw + mirror)) * v_sc), rtol=1e-12, atol=1e-12)
             f_r64 = put(btf.real_rows(f)[None], P(None, ("x", "y"), None))
             f_inputs.append(f_r64)
 

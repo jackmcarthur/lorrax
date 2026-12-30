@@ -446,19 +446,16 @@ def band_tail_plan(
     # - weak + change[0..1] (+ window[0..3] when n_sets >= 2) = 3 or 7 Hermitian faces,
     #   mirror-half packed on square meshes Px == Py (B >= 2) -> 1.5 or 3.5 * QM;
     # - real TRIM grids (single-q AND multi-q) park natively as float64 (real_park = 0.5);
-    # - file-backed zeta_q.h5 (write_zeta_file=True) re-streams fields in Stage 2 (0 parked).
+    # - the fields too; where they do not fit in host memory and zeta is in a file, Stage 2 makes them anew.
     real_park = 0.5 if real < 1.0 else 1.0
     herm_factor = 0.5 if (px == py and int(u["mu"]) // max(1, px) >= 2) else 1.0
     n_held = herm_factor * (3.0 + (4.0 if n_sets >= 2 else 0.0))
-    fields_park = (
-        0.0 if (n_sets < 2 or bool(d.write_zeta_file))
-        else C16 * float(d.nq) * mu * ng_z / float(P)
-    )
+    fields_park = 0.0 if n_sets < 2 else C16 * float(d.nq) * mu * ng_z / float(P)
     park_b = real_park * (float(n_held) * QM + fields_park)
-    park_to_disk = (
-        h_cap_park is not None
-        and (park_b + v_scr_host + crystal_keep) > h_cap_park
-    )
+    room_park = None if h_cap_park is None else h_cap_park - v_scr_host - crystal_keep
+    if bool(d.write_zeta_file) and room_park is not None and park_b > room_park:
+        park_b = real_park * float(n_held) * QM
+    park_to_disk = room_park is not None and park_b > room_park
     park_host = 0.0 if park_to_disk else park_b
     park_disk = park_b if park_to_disk else 0.0
 
@@ -505,7 +502,7 @@ def band_tail_plan(
     ))
     if 0.0 < float(tile_bytes) < float(1 << 30):
         r_super_cap = min(r_super_cap, float(tile_bytes))
-    f_local = 3.0 * C16 * real * mu * ng_z / float(P)
+    f_local = 2.0 * C16 * real * mu * ng_z / float(P)               # rows of zeta and the fields made of them
     s1_factors = (
         (2.0 + 4.0 * n_sets) * real * M
         + min(untiled_r, r_super_cap) + f_local
@@ -787,7 +784,7 @@ def forces_plan(
     if 0.0 < float(tile_bytes) < float(1 << 30):
         r_super_cap = min(r_super_cap, float(tile_bytes))
     untiled_r = C16 * real * mu * ng_z * (4.0 * n_sets) / float(p_ranks)
-    f_local = 3.0 * C16 * real * mu * ng_z / float(p_ranks)
+    f_local = 2.0 * C16 * real * mu * ng_z / float(p_ranks)
     sym_g_ws = min(float(128 << 20), 16.0 * n_2zeta * 18.0) if spatial_sym else 0.0
     s_orb_tables = (
         max(orbital_tables_rbox, theta_g_bytes if spatial_sym else 0.0)

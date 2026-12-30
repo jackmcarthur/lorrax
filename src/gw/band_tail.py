@@ -43,7 +43,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 import numpy as np
 
 from common import collectives, q_store, timing
-from common.gpu_utils import device_budget_bytes, host_bytes_per_process, record_host_hold
+from common.gpu_utils import device_budget_bytes, host_bytes_per_process, host_holds, record_host_hold
 from common.gvec_fft_box import pad_mask
 from common.host_spill import (
     release_spill_tree, restore_tree_from_host, safe_delete, safe_delete_owned,
@@ -524,7 +524,10 @@ def _remaining_hbm(mesh_xy, *residents, extra_bytes: float = 0.0) -> float:
 
 
 def _should_park_to_disk(proposed_host_bytes: float, mesh_xy) -> bool:
-    """Agreed decision to park Stage-1->Stage-2 intermediates on rank-local disk scratch."""
+    """Agreed decision to park Stage-1->Stage-2 intermediates on rank-local disk scratch.
+
+    A copy of zeta in host memory counts as free: it goes when the first stage ends.
+    """
     from common.stage_plan import choose_q_tier
     from distrib_la import mesh_is_cpu
     pol, tpin = collectives.disk_q_spill_policy(), collectives.tier_pin_policy()
@@ -533,7 +536,8 @@ def _should_park_to_disk(proposed_host_bytes: float, mesh_xy) -> bool:
     if pol == "off" or (mesh_xy is not None and mesh_is_cpu(mesh_xy)) or tpin in ("gpu", "host"):
         return False
     n_loc = max(1, len(mesh_xy.local_devices)) if mesh_xy is not None else 1
-    hcap = float(host_bytes_per_process(BAND_TAIL_PARK_HOST_FRAC)) / float(n_loc)
+    free = float(host_bytes_per_process(BAND_TAIL_PARK_HOST_FRAC)) + BAND_TAIL_PARK_HOST_FRAC * host_holds().get("zeta", 0.0)
+    hcap = free / float(n_loc)
     local_disk = choose_q_tier(
         float(proposed_host_bytes), room_bytes=0.0, host_budget_bytes=hcap,
         device_headroom_frac=0.0, host_headroom_frac=1.0,
@@ -715,16 +719,36 @@ class Potentials:
         return self._block_units(paired, 48.0)
 
     def make(self, iq: int, h_inv, *, real: bool, sync_odd: bool = True) -> tuple:
-        """``(F, waves, paired, odd part taken out)`` of one q; ``h_inv`` ``(1, nu, mu)``."""
+        """``(F, waves, paired, odd part taken out)`` of one q; ``h_inv`` ``(1, nu, mu)``.
+
+        Where two fields may share a transform they are real functions.  Then the parts of zeta become real
+        rows as they come, half as large, and so are the products with ``h_inv``.
+        """
         waves, paired = self.waves(iq)
-        zeta, odd = self._read(iq), 0.0
-        paired = paired and real
-        v_q = collectives.replicate_to_mesh(self.v[iq], self.mesh)
-        if paired:
-            f, odd = btf.field_even_real_program(self.mesh)(zeta, h_inv, v_q, waves.partner)
+        paired, v, odd = paired and real, self.v[iq], 0.0
+        if not paired:
+            rows = self._read(iq)
         else:
-            f = btf.field_program(self.mesh)(zeta, h_inv, v_q)
-        safe_delete(zeta)
+            partner = np.asarray(waves.partner.addressable_data(0))
+            v, rep = 0.5 * (v + v[partner]), NamedSharding(self.mesh, P())
+            put, rows = btf.even_rows_program(self.mesh), None
+            odd = collectives.device_put_process_local_cached(np.float64(0.0), rep)
+
+            def take(part, first: int) -> None:
+                nonlocal rows, odd
+                if rows is None:
+                    rows = jnp.zeros((1, int(h_inv.shape[2]), int(part.shape[2])), jnp.float64,
+                                     device=NamedSharding(self.mesh, _BY_MU))
+                rows, odd = put(rows, odd, part, waves.partner,
+                                collectives.device_put_process_local_cached(np.int32(first), rep))
+                safe_delete(part)
+
+            if getattr(self._read, "takes_parts", False):
+                self._read(iq, take=take)
+            else:
+                take(self._read(iq), 0)
+        f = btf.field_program(self.mesh)(rows, h_inv, collectives.replicate_to_mesh(v, self.mesh))
+        safe_delete(rows)
         return f, waves, paired, (float(odd) if sync_odd else odd)
 
     def closure(self, f, waves, paired: bool):
@@ -1635,7 +1659,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     fields = Potentials(crystal, op, wfn, meta, config, zeta_source=zeta_source, mesh_xy=mesh_xy)
                 coulomb = VSource.of(V_q, mesh_xy=mesh_xy).store
                 zeta_path = _file_backed_zeta_path(zeta_source, mesh_xy) if line else None
-                tail._zeta_path, tail._defer_frame = zeta_path, bool(defer_frame)
+                tail._defer_frame = bool(defer_frame)
                 tail._herm_pack_shape = _hermitian_pack_shape(n, mesh_xy)
                 ranks = max(1, int(mesh_xy.size))
                 if prebuilt is not None:
@@ -1656,12 +1680,19 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 proposed_park_bytes = (
                     park_elem * float(n_q) * (
                         float((0 if tail._defer_frame else 2) * n * n) + float(3 + (4 if line else 0)) * herm_elems
-                        + (float(n * n_g_fields) if (line and zeta_path is None) else 0.0)
                     ) / float(ranks)
                     + (16.0 * float(n_q * n * n) / float(ranks) if v_store.tier == "host" else 0.0)
                     + (_crystal_park_estimate_bytes(crystal, mesh_xy) if line else 0.0)
                 )
-                tail._park_to_disk = _should_park_to_disk(proposed_park_bytes, mesh_xy)
+                with_fields = proposed_park_bytes + (
+                    park_elem * float(n_q) * float(n * n_g_fields) / float(ranks) if line else 0.0)
+                # Where the fields find room in host memory too, zeta need not be read a second time.
+                if zeta_path is not None and not _should_park_to_disk(with_fields, mesh_xy):
+                    zeta_path, tail._park_to_disk = None, False
+                else:
+                    tail._park_to_disk = _should_park_to_disk(
+                        with_fields if zeta_path is None else proposed_park_bytes, mesh_xy)
+                tail._zeta_path = zeta_path
                 # Route uses static run budget + real/complex dtype for restart determinism.
                 width = algebra.group_width(n_q, n, mesh_xy, dtype=route_dtype)
                 from distrib_la import mesh_platform, record_routing_decision
@@ -1748,6 +1779,24 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
     return tail
 
 
+def _result_stores(residues: list, low: list, n_q: int, n: int, mesh_xy, *, line: bool, host_bytes: float,
+                   device_bytes: float) -> None:
+    """Fill the lists with stores of the second stage's matrices, each placed beside those before it.
+
+    ``host_bytes``: what waits in host memory already.  The residues wait for Sigma_c there, the matrices of
+    the internal electrons are used at once and stay on the device where they are small.
+    """
+    qm_bytes = 16.0 * float(n_q) * float(n * n) / max(1, int(mesh_xy.size))
+    for count, waits, target in ((len(COMMON_POLES), True, residues), (4 if line else 0, False, low)):
+        for _ in range(count):
+            st = matrix_store(n_q, n, mesh_xy, waits=waits, live_host_bytes=host_bytes, available_device_bytes=device_bytes)
+            if not waits and st.tier == "device":
+                device_bytes = max(0.0, device_bytes - qm_bytes)
+            elif st.tier == "host":
+                host_bytes += qm_bytes
+            target.append(st)
+
+
 def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy,
                      V_q=None) -> None:
     """Stage 2, after the W model: two Dyson inverses fix the residues of the common poles.
@@ -1763,11 +1812,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
     n_q, n = int(tail.wedge.n_wedge), int(meta.mu_basis.n_packed)
     line = tail.crystal is not None
     acc, weights = None, tail.wedge.star_sizes()
-    qm_bytes = 16.0 * float(n_q) * float(n * n) / max(1, int(mesh_xy.size))
     # W ~ 2 B_k g_k / (z^2 - g_k^2), and the matrices that wait for the stored bands' part.
-    # Coordinate cumulative host bytes across live parked Stage-1->Stage-2 intermediates
-    # plus all 3 + 4 Stage-2 stores so they spill cleanly to DiskQStore instead of
-    # over-committing host RAM (matches gw.stage_inventory.band_tail_plan: cum_h = park_host).
     tail.residues, low = [], []
     close_zeta, prev_pot_read = None, None
 
@@ -1802,16 +1847,8 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
             if line else 0.0
         )
         avail_finish = _remaining_hbm(mesh_xy, wfns, tail.crystal if line else None, extra_bytes=acc_bytes)
-        cum_host, dev_left = _live_tail_parked_host_bytes(tail, mesh_xy), avail_finish
-        for count, waits, target in ((len(COMMON_POLES), True, tail.residues), (4 if line else 0, False, low)):
-            for _ in range(count):
-                st = matrix_store(n_q, n, mesh_xy, waits=waits, live_host_bytes=cum_host,
-                                  available_device_bytes=(avail_finish if waits else dev_left))
-                if not waits and st.tier == "device":
-                    dev_left = max(0.0, dev_left - qm_bytes)
-                elif st.tier == "host":
-                    cum_host += qm_bytes
-                target.append(st)
+        cum_host = _live_tail_parked_host_bytes(tail, mesh_xy)
+
         if tail._sym_policy is None and not tail.wedge.is_whole_zone():
             tail._sym_policy = _symmetry_policy(tail.wedge, meta, sym)
         header = validate_tangential_model(
@@ -1847,6 +1884,9 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                         del operands, to_release, held, b
                         _refuse_unsound(mesh_xy, out)
                         lap("common poles", out)
+                        if not tail.residues:                       # now: they would lie beside the peak of the algebra
+                            _result_stores(tail.residues, low, n_q, n, mesh_xy, line=line,
+                                           host_bytes=cum_host, device_bytes=avail_finish)
                         _res_out = list(out.pop("residues"))
                         _low_out = list(out.pop("low"))
                         for store, x in zip((*tail.residues, *low), (*_res_out, *_low_out)):
