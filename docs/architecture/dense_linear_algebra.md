@@ -64,6 +64,10 @@ FLOPs/rank; $O(s B (m+n) k / p)$ comms/rank):
   own trip (both travel contraction-major and are turned in `product`, not on
   arrival). The option alone does not show this: `tests/stress` `test_gpu_2_*`
   reads the compiled schedule.
+- **One real operand:** `distrib_la.matmul` multiplies a `float64` with a
+  `complex128` stack in half the flops. Real and imaginary part of the complex
+  tile lie side by side, as twice the columns (on the left: twice the rows) of
+  one real product.
 - **`batch_gram` & flat mesh:** `batch_gram` slices optional `(row_slice,
   col_slice)` on resident batch factors, runs local active-range GEMM, and sends
   only the output slab to `P(None,'x','y')` via one `all_to_all` (zero SUMMA;

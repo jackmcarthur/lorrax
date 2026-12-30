@@ -76,6 +76,10 @@ on square $P = P_x P_y$.
   per parent and caches it off-GPU (`host` or `disk` per `_DysonVPlusCache`'s
   host-budget and matrix-size policy), eliminating $(N_{\rm samples}-1)/N_{\rm samples}$
   of `H @ H` GEMMs while keeping donated 1-$q$ Dyson at `<= 3M + lu_ws`.
+- **Real $V$:** with one $q$ whose $V$ on the devices is real to rounding
+  (`_bank_coulomb.coulomb_is_real`: $\Gamma$ alone), $H$ comes from a real `eigh`
+  and every product with it has a real operand: 26.7 instead of 42.7 $N^3$ flops
+  for $W_c$ at one frequency. $H$ stays stored as `complex128`.
 - **Shared-node rule & 2-D sub-tile $\chi_0$:** `minimax.response_group_rules`
   fits shared complex times $t_j$ across samples so one Green-pair evaluation
   $A(t) = G_u(t)\,\overline{G_f(\bar t)}$ serves every member's value and

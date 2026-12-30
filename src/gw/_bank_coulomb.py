@@ -1532,10 +1532,26 @@ def _coulomb_canonical_pack(basis, mesh_xy, q0, q1):
     return pack_v
 
 
-def _packed_v(mesh_xy, n_q, n_packed):
+def _packed_v(mesh_xy, n_q, n_packed, real=False):
     """The abstract packed V of ``n_q`` parents, as ``_coulomb_roots`` hands it to H = V^(1/2)."""
-    return jax.ShapeDtypeStruct((int(n_q), int(n_packed), int(n_packed)), jnp.complex128,
+    return jax.ShapeDtypeStruct((int(n_q), int(n_packed), int(n_packed)),
+                                jnp.float64 if real else jnp.complex128,
                                 sharding=NamedSharding(mesh_xy, P(None, "x", "y")))
+
+
+def coulomb_is_real(resource, n_q, mesh_xy) -> bool:
+    """Whether the bank has one q and its V, on the devices, is real to rounding (real pair densities).
+
+    Its root is then real: a quarter of the flops for the root, half for every product with it.
+    """
+    from .band_tail_algebra import real_matrices
+    from .v_source import VSource
+    if int(n_q) != 1 or resource is None or resource.get("path") is not None:
+        return False
+    held = _rb_attr("_COULOMB_OPERATORS", _COULOMB_OPERATORS).get(resource.get("operator"))
+    v = None if held is None else VSource.of(held).source
+    return (isinstance(v, jax.Array) and not v.is_deleted() and v.ndim == 3 and int(v.shape[0]) == 1
+            and bool(real_matrices(v, mesh_xy, 1e-12).all()))
 
 
 def compile_coulomb_roots_ahead(meta, config, mesh_xy, n_q):
@@ -1619,7 +1635,8 @@ def _coulomb_roots(
         ) > max(0, int(room))
     ):
         kernel = coul_alg_fn(mesh_xy, basis.n_packed, basis.n_logical, "distributed", room, nb=shape[0])
-    compiled_fn(kernel, (_packed_v(mesh_xy, shape[0], basis.n_packed),), ahead=True)
+    real = coulomb_is_real(resource, shape[0], mesh_xy)
+    compiled_fn(kernel, (_packed_v(mesh_xy, shape[0], basis.n_packed, real),), ahead=True)
     if resource.get("path") is None:
         from .v_source import VSource
         values = VSource.of(ops_d[resource["operator"]]).source
@@ -1658,12 +1675,17 @@ def _coulomb_roots(
                 offset=(q_span[0], 0, 0), partition_spec=spec)
             v = compiled(canonical)
         del canonical
+    if real:
+        from .band_tail_algebra import in_field
+        v = in_field(v, mesh_xy, real=True)
     with timing.section("bank.plan.coulomb_roots"):
         kernel = select_fn(kernel, v, mesh_xy=mesh_xy,
                            n_logical=basis.n_logical, layout=layout, room=room)
     h, hi, negative, ranks = execute(kernel, (v,), "coulomb_sqrt")
     if bool(negative):
         raise ValueError("GATE response_coulomb_psd: resolved negative eigenvalue")
+    if real:                                              # stored complex, as for any other q
+        h, hi = in_field(h, mesh_xy, real=False), in_field(hi, mesh_xy, real=False)
     return h, hi, np.asarray(ranks).tolist()
 
 

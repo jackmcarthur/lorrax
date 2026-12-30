@@ -313,8 +313,11 @@ __all__ = (
 )
 
 
-def response_algebra(meta, config, *, mesh_xy, n, parents=None, ordered=False, photon=False):
-    """Plan physical Dyson samples and exact high-frequency moments."""
+def response_algebra(meta, config, *, mesh_xy, n, parents=None, ordered=False, photon=False, real_root=False):
+    """Plan physical Dyson samples and exact high-frequency moments.
+
+    ``real_root``: V and its root are real (one q, ``_bank_coulomb.coulomb_is_real``), stored complex.
+    """
     from .w_isdf import _w_solve_pref_scalar
 
     execution = dense_layout(meta, config, mesh_xy, n, parents)
@@ -322,7 +325,7 @@ def response_algebra(meta, config, *, mesh_xy, n, parents=None, ordered=False, p
     backend = "off" if execution == "local" else "distributed"
     pref = _w_solve_pref_scalar(meta)
     built = _response_programs(mesh_xy, n, backend, route, pref, ordered,
-                               float(meta.cell_volume) if photon else None)
+                               float(meta.cell_volume) if photon else None, bool(real_root) and not photon)
     ledger = getattr(meta, "tangential_capacity", None)
     dyson, moments, lu = built.bind(ledger)
     slope = built.bind_slope(ledger)
@@ -530,15 +533,16 @@ def _dyson_plan(mesh_xy, n, backend, route, room):
 
 
 @lru_cache(maxsize=None)
-def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
+def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume, real_root=False):
     """Reuse compiled algebra across SC maps without retaining state arrays."""
     from types import SimpleNamespace
     from distrib_la import (batch_layout, checked_program, cuda_lhs_compiler_options,
                             local_batch, matmul, plan, solve_local)
 
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
-    key = (mesh_xy, n, backend, route, pref, ordered, volume)
+    key = (mesh_xy, n, backend, route, pref, ordered, volume, real_root)
     ranks = int(mesh_xy.size)
+    root = (lambda h: h.real) if real_root else (lambda h: h)     # half the flops of every product with the root
 
     def _local_staged(fn, *, resident=(), layout="face"):
         if resident:
@@ -672,13 +676,13 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
         from .w_isdf import dyson_sym_pair, dyson_sym_wc
 
         def wc(h, chi_raw):
-            return dyson_sym_wc(h, chi_raw, n=n, pref=pref, mm=_mm, solve=solve)
+            return dyson_sym_wc(root(h), chi_raw, n=n, pref=pref, mm=_mm, solve=solve)
 
         def pair(h, chi_raw, dchi_raw):
-            return dyson_sym_pair(h, chi_raw, dchi_raw, n=n, pref=pref, mm=_mm, solve=solve)
+            return dyson_sym_pair(root(h), chi_raw, dchi_raw, n=n, pref=pref, mm=_mm, solve=solve)
 
         def pair_v(h, v, chi_raw, dchi_raw):
-            return dyson_sym_pair(h, chi_raw, dchi_raw, n=n, pref=pref, mm=_mm, solve=solve, v=v)
+            return dyson_sym_pair(root(h), chi_raw, dchi_raw, n=n, pref=pref, mm=_mm, solve=solve, v=v)
 
         if volume is None:
             resident = (0,) if backend == "off" else ()
@@ -734,6 +738,7 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
     if volume is None:
         def _moments_body(_mm):
             def _fn(h, a0, a1):
+                h = root(h)
                 b0 = congruence(h, a0, _mm=_mm)
                 b1 = congruence(h, a1, _mm=_mm)
                 return (0.5 * congruence(h, b0, _mm=_mm),
@@ -752,6 +757,7 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
 
         def _ordered_moments_body(_mm):
             def _fn(h, a0, a1, o0, o1):
+                h = root(h)
                 return _ordered_recurrence(
                     h, congruence(h, o0, _mm=_mm), congruence(h, a0, _mm=_mm),
                     congruence(h, o1, _mm=_mm), congruence(h, a1, _mm=_mm), _mm)
@@ -759,16 +765,17 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
 
         def _ordered_moments_tail_body(_mm):
             def _fn(h, x0, x1, o1, a1):
+                h = root(h)
                 return _ordered_recurrence(
                     h, x0, x1, congruence(h, o1, _mm=_mm), congruence(h, a1, _mm=_mm), _mm)
             return _fn
 
         _nosolve_specs = {
-            "slope": (lambda _mm: lambda h, wc, dchi_raw: derivative(wc + _mm(h, h), dchi_raw, _mm=_mm), 3, 1, (2,)),
+            "slope": (lambda _mm: lambda h, wc, dchi_raw: derivative(wc + _mm(root(h), root(h)), dchi_raw, _mm=_mm), 3, 1, (2,)),
             "slope_v": (lambda _mm: lambda v, wc, dchi_raw: derivative(wc + v, dchi_raw, _mm=_mm), 3, 1, (2,)),
             "moments": (_moments_body, 3, 2, (1, 2)),
             "ordered_moments": (_ordered_moments_body, 5, 4, (1, 2, 3, 4)),
-            "term": (lambda _mm: lambda h, chi: congruence(h, chi, _mm=_mm), 2, 1, (1,)),
+            "term": (lambda _mm: lambda h, chi: congruence(root(h), chi, _mm=_mm), 2, 1, (1,)),
             "ordered_moments_tail": (_ordered_moments_tail_body, 5, 4, (1, 2, 3, 4)),
         }
     else:
@@ -2907,8 +2914,10 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
     caller_live = ambient
     # With broken time reversal a rank-local solve does q and -q of a charge parent on two ranks at once.
     solves = len(qids) * (2 if partnered and vertex is None else 1)
+    from ._bank_coulomb import coulomb_is_real
     dyson, solve_slope, _, receipt["algebra"] = response_algebra(
-        meta, config, mesh_xy=mesh_xy, n=n, parents=solves, photon=vertex is not None)
+        meta, config, mesh_xy=mesh_xy, n=n, parents=solves, photon=vertex is not None,
+        real_root=vertex is None and coulomb_is_real(bank_io.get("coulomb"), len(qids), mesh_xy))
     from common import collectives as _coll_rb
 
     def _balance_span_width(nq_tot: int, width: int) -> int:

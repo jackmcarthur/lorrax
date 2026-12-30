@@ -1029,7 +1029,7 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                         vertex=None, contact=None, direct_head=None):
     """Stage B: six exact correlations, physical recurrence, scratch write."""
     from file_io.tangential_store import write_tangential_bank
-    from ._bank_coulomb import _coulomb_batch
+    from ._bank_coulomb import _coulomb_batch, coulomb_is_real
     from ._bank_quadrature import _parent_layer, parent_span, response_weights
 
     rw_fn = _rb_attr("response_weights", response_weights)
@@ -1067,7 +1067,8 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
     face_bytes = 16 * n ** 2 // mesh_xy.size
     ordered = vertex is not None or not bool(sym.trs_allowed)
     _, _, moments, receipt["algebra"] = alg_fn(
-        meta, config, mesh_xy=mesh_xy, n=n, parents=len(qids), ordered=ordered, photon=vertex is not None)
+        meta, config, mesh_xy=mesh_xy, n=n, parents=len(qids), ordered=ordered, photon=vertex is not None,
+        real_root=vertex is None and coulomb_is_real(bank_io.get("coulomb"), len(qids), mesh_xy))
     support_policy = (header["recipe"].get("tail_compression") or {}).get("physical_support")
     if support_policy is not None:
         from .tangential_ordered_support import POLICY, bounds, norm_program, transition_span
