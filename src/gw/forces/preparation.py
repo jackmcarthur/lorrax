@@ -38,6 +38,8 @@ _BLOCK_BOTH, _WORK_BOTH = 0.12, 45
 _FREE, _RESERVE = 0.5, 80
 #: Weight the atomic bases may drop.  One leg of a varied moment is off by its square root.
 _KERNEL_TOL = 1.0e-5
+#: Maximum share of per-device HBM ``prep.fields`` may occupy when ``n_q > 1`` before QStore backing.
+_FIELDS_QSTORE_SHARE = 0.12
 
 
 class _Laps(bt.Laps):
@@ -50,12 +52,33 @@ class _Laps(bt.Laps):
             log.info(f"    {name}: {self.last - before:.0f} s")
 
 
-def uneven_in_time(wfn, weights) -> float:
-    """Largest difference between the weights ``(n_k, n)`` at k and -k, relative to the largest weight."""
+def uneven_in_time(wfn, weights, energy=None) -> float:
+    """Largest TRS violation of ``weights`` ``(n_k, n)``: ``k <-> -k`` asymmetry plus multiplet spread."""
     from common.kpoint_utils import match_kpoints_periodic
+    from ..degen_average import TOL_DEGENERACY_RY, average_within_degenerate_sets
+
+    w = np.asarray(weights, dtype=np.float64)
     k = np.asarray(wfn.kvecs(k="full_bz"), float)
     opposite, _ = match_kpoints_periodic(k, k, sign=+1, tol=1.0e-6, require_bijection=True)
-    return float(np.abs(weights[opposite] - weights).max() / max(np.abs(weights).max(), 1.0e-300))
+    scale = max(float(np.abs(w).max()), 1.0e-300)
+    diff = float(np.abs(w[opposite] - w).max() / scale)
+
+    e_arr = energy if energy is not None else getattr(wfn, "energy", None)
+    if e_arr is not None:
+        e_np = np.asarray(e_arr, dtype=np.float64)
+        n_w = int(w.shape[1])
+        if e_np.ndim == 2 and e_np.shape[0] == w.shape[0] and e_np.shape[1] >= n_w:
+            w_avg = average_within_degenerate_sets(w, e_np[:, :n_w], TOL_DEGENERACY_RY)
+            diff = max(diff, float(np.abs(w - w_avg).max() / scale))
+    elif int(getattr(wfn, "nspinor", 1)) == 2:
+        # Without energies on nspinor=2, Kramers doublets at TRIM k = -k cannot be checked; fail closed
+        # unless weights are constant across bands at every TRIM k-point.
+        trim_rows = np.flatnonzero(opposite == np.arange(len(k)))
+        for ik in trim_rows:
+            row_w = w[int(ik)]
+            if row_w.size > 1 and float(np.max(np.abs(row_w - row_w[0]))) > 1.0e-12 * scale:
+                return 1.0
+    return diff
 
 
 @contextmanager
@@ -145,22 +168,32 @@ class Stack:
     and have not written yet.
     """
 
-    def __init__(self, prep: "Preparation", n: int, *, readonly_ok: bool = False):
+    def __init__(self, prep: "Preparation", n: int, *, readonly_ok: bool = False,
+                 force_host: bool = False):
         from common.q_sweep import allocate_q_spill_output
         self.prep, self.n, self.written = prep, int(n), set()
         self._writer = None
         self.real = bool(prep.real.all())
         shape, kind = (self.n * prep.n_q, prep.n_mu, prep.n_mu), np.float64 if self.real else np.complex128
         size = float(np.prod(shape, dtype=float)) * np.dtype(kind).itemsize / prep.mesh.size
+        live_host = (
+            prep._live_host_bytes()
+            if hasattr(prep, "_live_host_bytes")
+            else sum(s.promised for s in prep.stacks)
+        )
+        tier = None if force_host else ("device" if prep.roomy(size) else None)
         self.store = allocate_q_spill_output(
             shape, kind, NamedSharding(prep.mesh, FACE), tag="forces", as_q_store=True,
-            live_host_bytes=sum(s.promised for s in prep.stacks), tier="device" if prep.roomy(size) else None)
+            live_host_bytes=live_host, tier=tier)
         if readonly_ok and self.store.tier == "host" and hasattr(self.store, "readonly_ok"):
             self.store.readonly_ok = True
         self.host_bytes = size if self.store.tier == "host" else 0.0
         prep.stacks.add(self)
+        fields_h = prep._fields_host_bytes() if hasattr(prep, "_fields_host_bytes") else 0.0
         prep.receipt["host_gb_per_rank"] = round(max(
-            prep.receipt.get("host_gb_per_rank", 0.0), sum(s.host_bytes for s in prep.stacks) / 1e9), 3)
+            prep.receipt.get("host_gb_per_rank", 0.0),
+            (sum(s.host_bytes for s in prep.stacks) + fields_h) / 1e9,
+        ), 3)
 
     @property
     def promised(self) -> float:
@@ -431,8 +464,9 @@ class Preparation:
         self.sym, self.device_budget = sym, float(device_budget_bytes())
         op, self.qids = QirrOperator.of(V_q), np.asarray(sym.q_irr_full_idx, np.int64)
         self.q_neg = np.asarray(q_negation_index((int(meta.nkx), int(meta.nky), int(meta.nkz))), np.int64)
-        trs_attr = getattr(wfn, "trs_holds", None)
-        self.trs_holds = bool(getattr(sym, "trs_allowed", True)) if trs_attr is None else bool(trs_attr)
+        trs_wfn = getattr(wfn, "trs_holds", False)
+        trs_sym = getattr(sym, "trs_allowed", False)
+        self.trs_holds = bool(trs_wfn) and bool(trs_sym)
         nspin = int(getattr(wfn, "nspin", getattr(meta, "nspin_wfnfile", 1)))
         if nspin != 1:
             raise ValueError(
@@ -441,13 +475,32 @@ class Preparation:
                 "why: forces assume a single spin channel with factor g_s = 2 / nspinor; "
                 "fix: use a spin-unpolarized WFN (nspin = 1) or disable forces.")
         nspinor = int(getattr(wfn, "nspinor", getattr(meta, "nspinor_wfnfile", 1)))
-        if nspinor == 2 and not self.trs_holds:
+        nspinor_meta = int(getattr(meta, "nspinor_wfnfile", nspinor))
+        if nspinor != nspinor_meta:
             raise ValueError(
-                f"GATE forces_magnetic_soc: got: nspinor = {nspinor} with trs_holds = {self.trs_holds} "
-                "(magnetic SOC breaking time-reversal symmetry); "
-                "want: nspinor == 1 or time-reversal-symmetric SOC (trs_holds = True); "
-                "why: magnetic SOC forces require spin-current / magnetization xc kernels not yet implemented; "
-                "fix: use a non-magnetic SOC WFN with time-reversal symmetry or disable forces.")
+                f"GATE forces_spin: got: wfn.nspinor = {nspinor} != meta.nspinor_wfnfile = {nspinor_meta}; "
+                "want: identical spinor counts on WFN and Meta; "
+                "why: spin degeneracy g_s = 2 / nspinor and spinor operators must agree across metadata; "
+                "fix: rebuild Meta from the same WFN.h5.")
+        if not self.trs_holds:
+            gate = "forces_magnetic_soc" if nspinor == 2 else "forces_trs"
+            raise ValueError(
+                f"GATE {gate}: got: nspinor = {nspinor} with trs_holds = {self.trs_holds} "
+                "(time-reversal symmetry absent or unverified); "
+                "want: time-reversal-symmetric WFN and SymMaps (wfn.trs_holds = True and sym.trs_allowed = True); "
+                "why: forces require time-reversal symmetry (and non-magnetic xc kernels); "
+                "fix: use a non-magnetic WFN with time-reversal symmetry or disable forces.")
+        if hasattr(wfn, "kvecs") and callable(wfn.kvecs):
+            from common.kpoint_utils import match_kpoints_periodic
+            k_full = np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64)
+            try:
+                match_kpoints_periodic(k_full, k_full, sign=+1, tol=1.0e-6, require_bijection=True)
+            except ValueError as exc:
+                raise ValueError(
+                    f"GATE forces_kgrid: got: k-grid is not inversion-closed under k -> -k ({exc}); "
+                    "want: an inversion-closed k-grid (for every k, -k mod G is present); "
+                    "why: forces pair (k, q) with (-k, -q) under time-reversal symmetry; "
+                    "fix: use an unshifted or inversion-symmetric k-grid.") from exc
         self.n_q, self.n_mu = int(op.values.shape[0]), int(meta.mu_basis.n_packed)
         self.q_weight = np.asarray(op.star_sizes(), float) / int(sym.nk_tot)
         self.g_s = 2.0 / max(1, int(meta.nspinor_wfnfile))
@@ -457,6 +510,9 @@ class Preparation:
         self._handoff_defer_frame = bool(handoff_defer_frame)
         self._handoff_atom_states = None
         self._frame_h_inv = None
+        self._ground_cache = None
+        self._meanfield_share = None
+        self._fields_aside_host_bytes = 0.0
         self._has_bt_window = False
         self._bt_n_external = 0
         self._bt_n_internal = 0
@@ -466,8 +522,22 @@ class Preparation:
         self.crystal = self.potentials = self.fields = self.frame = self.closure = self.stored = None
         want_bt_sigma = bool(self._keep_handoff and bt.internal_electrons_enabled(config))
         if carriers is not None:
-            n_ext = carriers.shape[1]
-            levels = read_levels(wfns, wfn, meta, n_external=n_ext)
+            n_ext = int(carriers.shape[1])
+            levels = read_levels(wfns, wfn, meta, n_external=0)
+            if n_ext > int(levels.n_stored):
+                raise ValueError(
+                    f"GATE forces_carriers: got: carriers spans {n_ext} bands > {levels.n_stored} stored bands; "
+                    f"want: carriers.shape[1] <= {levels.n_stored}; why: carrier weights must live in the stored "
+                    "bands; fix: raise number_bands or narrow the carrier band window.")
+            n_use = max(int(levels.occupation.shape[1]), n_ext)
+            if n_use > int(levels.occupation.shape[1]):
+                pad = n_use - int(levels.occupation.shape[1])
+                levels = replace(
+                    levels,
+                    energy=np.asarray(levels.band_energy[:, :n_use], float),
+                    occupation=np.pad(levels.occupation, ((0, 0), (0, pad))),
+                    scf_occupation=np.pad(levels.scf_occupation, ((0, 0), (0, pad))),
+                )
             # Signed weights in the place of the external window; LorraX divides sets by N_k.
             p = np.zeros(levels.occupation.shape)
             p[:, :n_ext] = carriers * len(carriers)
@@ -483,6 +553,19 @@ class Preparation:
         else:
             levels = read_levels(wfns, wfn, meta, n_external=0)
             self.levels, self.carriers = levels, None
+        from ..degen_average import TOL_DEGENERACY_RY
+        n_avail = int(levels.band_energy.shape[1])
+        if 0 < int(levels.n_stored) < n_avail:
+            e_all = np.asarray(levels.band_energy, dtype=np.float64)
+            edge_gap = np.abs(e_all[:, int(levels.n_stored)] - e_all[:, int(levels.n_stored) - 1])
+            if float(np.ptp(e_all)) > 0.0 and bool(np.any(edge_gap < TOL_DEGENERACY_RY)):
+                min_gap_ev = float(edge_gap.min()) * RYD_TO_EV
+                raise ValueError(
+                    f"GATE forces_multiplet_split: got: n_stored = {levels.n_stored} splits a degenerate "
+                    f"multiplet (gap {min_gap_ev:.2e} eV < {TOL_DEGENERACY_RY * RYD_TO_EV:.2e} eV); "
+                    "want: a clean gap between band n_stored - 1 and n_stored at every k; "
+                    "why: splitting a degenerate subspace between stored bands and closure breaks gauge "
+                    "invariance; fix: adjust number_bands to include the complete multiplet.")
         self.energy = levels.band_energy[:, :levels.n_stored] - levels.top_ry
         self.n_occ = int(np.flatnonzero((levels.occupation > 1e-10).any(axis=0)).max()) + 1
         self.gap = float(self.energy[:, self.n_occ:].min())
@@ -493,9 +576,18 @@ class Preparation:
                 "and a Fermi surface moves with the atoms; fix: a system with a gap.")
         stored = None
         try:
+            from .meanfield import head_wanted
+            head_cfg = getattr(config, "head", None)
+            vnl_derivs = bool(head_wanted(config)) if getattr(head_cfg, "correction", None) is not None else False
             with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
-                self.crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
-                                             kernel_tol=_KERNEL_TOL)
+                built = build_crystal(
+                    wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
+                    kernel_tol=_KERNEL_TOL, keep_ground_cache=True, vnl_derivatives=vnl_derivs,
+                )
+                if isinstance(built, tuple) and len(built) == 2:
+                    self.crystal, self._ground_cache = built
+                else:
+                    self.crystal, self._ground_cache = built, None
                 self.lap("orbital tables")
             with _bind_live_stages(meta):
                 with timing.section("forces.moments", announce=True, label="Forces: moments"):
@@ -509,8 +601,8 @@ class Preparation:
                     self.real = np.zeros(self.n_q, bool)                    # q = -q, and so are its matrices (under TRS)
                     self._fields(V_q)
                     self.potentials.close()
-                    #: Moments of the stored bands and (``closure``) of all: row ``4 set + kappa``.
-                    self.stored = Stack(self, 4 * self.n_sets, readonly_ok=True)
+                    #: Moments of the stored bands and (``closure``) of all: row ``4 set + kappa`` (cold host-pinned).
+                    self.stored = Stack(self, 4 * self.n_sets, readonly_ok=True, force_host=True)
                     with AsyncQStoreWriter(self.stored.store) as writer:
                         for rows in self.groups:
                             for row in range(self.stored.n):
@@ -538,10 +630,13 @@ class Preparation:
             #: then time reversal maps every term at (k, q) to its conjugate at (-k, -q).
             all_trim = all(int(row) == int(self.q_neg[int(row)]) for row in self.qids)
             self.even = bool(self.trs_holds) and ((bool(self.real.all()) and all_trim) or self.n_q == int(sym.nk_tot)) and (
-                carriers is None or uneven_in_time(wfn, carriers) < 1.0e-6)
-        except BaseException:
+                carriers is None or uneven_in_time(wfn, carriers, energy=self.energy) < 1.0e-6)
+        except BaseException as exc:
             if stored is not None:
                 stored.release()
+            potentials, self.potentials = getattr(self, "potentials", None), None
+            if potentials is not None and callable(getattr(potentials, "close", None)):
+                potentials.close(type(exc), exc, exc.__traceback__)
             self.release()
             raise
 
@@ -632,10 +727,42 @@ class Preparation:
             all_fixed_trim=all_fixed_trim,
         )
 
+    def release_ground_cache(self) -> None:
+        """Release host-parked :class:`ForceGroundCache` once ``MeanField`` and ``Closure`` finish startup."""
+        cache, self._ground_cache = getattr(self, "_ground_cache", None), None
+        if cache is not None and callable(getattr(cache, "release", None)):
+            cache.release()
+        self._meanfield_share = None
+
+    def _fields_host_bytes(self) -> float:
+        """Per-device host RAM bytes currently held by QStore-backed or ``fields_aside``-parked ``fields``."""
+        from common.q_store import is_q_store
+        fields_h = 0.0
+        f = getattr(self, "fields", None)
+        if is_q_store(f) and f.tier == "host":
+            p_sz = max(1, int(self.mesh.size)) if getattr(self, "mesh", None) is not None else 1
+            fields_h = float(f.nbytes_total()) / float(p_sz)
+        return fields_h + float(getattr(self, "_fields_aside_host_bytes", 0.0))
+
+    def _live_host_bytes(self) -> float:
+        """Total promised Stack + live/parked ``fields`` host bytes per device for QDiskSpill accounting."""
+        return sum(s.promised for s in self.stacks) + self._fields_host_bytes()
+
+    def fields_for(self, rows):
+        """Return device slice ``(len(rows), nu, n_G)`` for ``q`` in ``rows`` (array or QStore)."""
+        from common.q_store import is_q_store
+        f = getattr(self, "fields", None)
+        if f is None:
+            return None
+        if is_q_store(f):
+            return f.get_device(rows.start, rows.stop, copy_if_resident=True)
+        return f[rows.start:rows.stop]
+
     def release(self) -> None:
-        """Release all live Stacks, device fields, potentials, and crystal, breaking ``Preparation <-> Stack`` cycles."""
+        """Release all live Stacks, device fields, potentials, ground cache, and crystal."""
         from common.collectives import is_host_spill
-        from common.host_spill import release_spill_tree, safe_delete
+        from common.host_spill import release_spill_tree
+        self.release_ground_cache()
         for stack in list(self.stacks):
             stack.release()
         self.stacks.clear()
@@ -645,7 +772,8 @@ class Preparation:
                 stack.release()
                 setattr(self, attr, None)
         fields, self.fields = getattr(self, "fields", None), None
-        safe_delete(fields)
+        release_spill_tree(fields)
+        self._fields_aside_host_bytes = 0.0
         ast, self._handoff_atom_states = getattr(self, "_handoff_atom_states", None), None
         if ast is not None:
             release_spill_tree((ast.g, ast.fold, ast.c), is_leaf=is_host_spill)
@@ -678,10 +806,13 @@ class Preparation:
 
     def blocks(self, n: int, rows, held: int, *, both: bool = False) -> list:
         """``n`` samples in blocks; ``held`` matrices of these q per sample may be on the devices at once."""
+        from lxkit import memory
         matrix = self.matrix(rows)
         share = _BLOCK_BOTH if both else _BLOCK
         work = _WORK_BOTH if both else _WORK
-        room = min(share * self.device_budget, max(matrix, self.device_budget - work * matrix))
+        live_room = memory.room_or_none(bucketed=True)
+        avail = self.device_budget if live_room is None else min(self.device_budget, float(live_room))
+        room = min(share * self.device_budget, max(matrix, avail - work * matrix))
         raw = max(1, int(room / max(held * matrix, 1.0)))
         size = 1 << (raw.bit_length() - 1)
         return [np.arange(i, min(i + size, n)) for i in range(0, n, size)]
@@ -690,15 +821,28 @@ class Preparation:
     def fields_aside(self):
         """The fields, the largest array on the devices, wait on the host if the matrices need the room."""
         from common.host_spill import restore_from_host, spill_to_host
-        if self.roomy() or self.fields is None:
+        from common.q_store import is_q_store
+        if self.fields is None or (is_q_store(self.fields) and not self.fields.is_resident) or self.roomy():
             yield
             return
         x, self.fields = self.fields, None
-        held = spill_to_host(x, delete=True)
+        p_sz = max(1, int(self.mesh.size)) if getattr(self, "mesh", None) is not None else 1
+        parked_bytes = (
+            float(x.nbytes_total()) / float(p_sz) if is_q_store(x) else float(x.nbytes) / float(p_sz)
+        )
+        held = spill_to_host(x.raw if is_q_store(x) else x, delete=True)
         del x
+        self._fields_aside_host_bytes = float(getattr(self, "_fields_aside_host_bytes", 0.0)) + parked_bytes
+        self.receipt["host_gb_per_rank"] = round(max(
+            self.receipt.get("host_gb_per_rank", 0.0),
+            (sum(s.host_bytes for s in self.stacks) + self._fields_host_bytes()) / 1e9,
+        ), 3)
         try:
             yield
         finally:
+            self._fields_aside_host_bytes = max(
+                0.0, float(getattr(self, "_fields_aside_host_bytes", 0.0)) - parked_bytes,
+            )
             self.fields = restore_from_host(held, consume=True)
 
     def run(self, stage, operands, *tables, **static):
@@ -708,12 +852,12 @@ class Preparation:
     def _fields(self, V_q) -> None:
         """``F`` of every q as rows ``(n_q, nu, n_G)``, their frame ``h`` and closure moments."""
         from common.host_spill import safe_delete_owned
-        from common.q_store import AsyncQStoreWriter, slice_q_span, update_q_span
+        from common.q_store import AsyncQStoreWriter, is_q_store, slice_q_span, update_q_span
         from ..v_source import VSource
         mesh, potentials, self.fields = self.mesh, self.potentials, None
         coulomb = VSource.of(V_q, mesh_xy=mesh).store
         groups = self.groups
-        trs = bool(getattr(self, "trs_holds", True))
+        trs = bool(getattr(self, "trs_holds", False))
         # Determine self.real across ALL q before constructing frame/closure Stacks (P2-4)
         # so multi-q TRIM grids allocate float64 (2x smaller). Gate on TRS so magnetic SOC
         # systems without TRS never assume real matrices at q = -q.
@@ -748,7 +892,7 @@ class Preparation:
             self.frame = Stack(self, 1, readonly_ok=True)
             if getattr(self, "_keep_handoff", False) and not getattr(self, "_handoff_defer_frame", False):
                 self._frame_h_inv = Stack(self, 1, readonly_ok=True)
-            self.closure = Stack(self, 4 * self.n_sets, readonly_ok=True)
+            self.closure = Stack(self, 4 * self.n_sets, readonly_ok=True, force_host=True)
             stores = [self.frame.store, self.closure.store]
             if getattr(self, "_frame_h_inv", None) is not None:
                 stores.append(self._frame_h_inv.store)
@@ -792,8 +936,30 @@ class Preparation:
                             self.fields = f
                         else:
                             if self.fields is None:                     # filled in place: a second copy may not fit
-                                self.fields = jnp.zeros((self.n_q, *f.shape[1:]), f.dtype, device=f.sharding)
-                            self.fields = update_q_span(self.fields, f, iq, mesh)
+                                total_fields_bytes = (
+                                    float(self.n_q) * float(np.prod(f.shape[1:], dtype=float))
+                                    * float(np.dtype(f.dtype).itemsize) / max(1, int(mesh.size))
+                                )
+                                budget = float(getattr(self, "device_budget", 0.0) or 0.0)
+                                if budget > 0.0 and total_fields_bytes > _FIELDS_QSTORE_SHARE * budget:
+                                    from common.q_sweep import allocate_q_spill_output
+                                    self.fields = allocate_q_spill_output(
+                                        (self.n_q, *f.shape[1:]), f.dtype, f.sharding,
+                                        tag="forces_fields", as_q_store=True,
+                                        live_host_bytes=self._live_host_bytes(), tier=None,
+                                    )
+                                    if self.fields.tier == "host" and hasattr(self.fields, "readonly_ok"):
+                                        self.fields.readonly_ok = True
+                                    self.receipt["host_gb_per_rank"] = round(max(
+                                        self.receipt.get("host_gb_per_rank", 0.0),
+                                        (sum(s.host_bytes for s in self.stacks) + self._fields_host_bytes()) / 1e9,
+                                    ), 3)
+                                else:
+                                    self.fields = jnp.zeros((self.n_q, *f.shape[1:]), f.dtype, device=f.sharding)
+                            if is_q_store(self.fields):
+                                self.fields.put_device(iq, f, delete=True)
+                            else:
+                                self.fields = update_q_span(self.fields, f, iq, mesh)
                     self.frame.put(0, rows, frame["h_sub"], writer=writer)
                     if getattr(self, "_frame_h_inv", None) is not None:
                         self._frame_h_inv.put(0, rows, frame["h_inv"], writer=writer)
@@ -801,10 +967,14 @@ class Preparation:
             for cv in cached_v.values():
                 safe_delete_owned(cv, coulomb.raw)
             cached_v.clear()
-        if self.real.all() and int(self.wfn.nspinor) == 1 and jnp.iscomplexobj(self.fields):
+        if (not is_q_store(self.fields) and self.real.all()
+                and int(self.wfn.nspinor) == 1 and jnp.iscomplexobj(self.fields)):
             spec = getattr(getattr(self.fields, "sharding", None), "spec", ROWS)
             self.fields = real_rows_sharded_program(mesh, spec)(self.fields)
-        self.lap("fields and closure moments", self.fields)
+        self.lap(
+            "fields and closure moments",
+            *(() if (is_q_store(self.fields) and not self.fields.is_resident) else (self.fields,)),
+        )
 
     # -----------------------------------------------------------------------
     # Sums over stored bands

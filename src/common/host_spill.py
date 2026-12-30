@@ -637,6 +637,15 @@ def _parallel_multi_lincomb_2d(
     input slot from CPU DRAM at most once for all outputs.  Accepts either a stacked
     C-contiguous ``(n_out, *shape)`` destination ndarray (direct strided BLAS output with zero
     unpack copy) or a sequence of ``n_out`` destination ndarrays of identical shape and dtype.
+
+    Notes
+    -----
+    When the destination dtype is real (``not np.issubdtype(dst.dtype, np.complexfloating)``),
+    imaginary parts of ``weight_mat`` and ``src_list`` are dropped before forming the real GEMM
+    (``Re(W) @ Re(src)``) rather than computing ``Re(W @ src)`` with full complex arithmetic;
+    real destinations therefore assume real weights (or real sources).  Complex destinations
+    accumulate exact complex products (using the 2x-faster real-view GEMM when ``weight_mat``
+    has zero imaginary part).
     """
     import numpy as np
 
@@ -771,7 +780,9 @@ def _parallel_multi_lincomb_2d(
     if len(ranges) <= 1:
         _run_stripe((0, n_el))
     else:
-        _host_pool_map(_run_stripe, ranges, workers=len(ranges))
+        from runtime.blas_env import blas_thread_pool
+        with blas_thread_pool(1):
+            _host_pool_map(_run_stripe, ranges, workers=len(ranges))
 
 
 # ---------------------------------------------------------------------------

@@ -281,6 +281,50 @@ def _gather_wyckoff_reps_program(mesh):
 
 
 @dataclass
+class ForceGroundCache:
+    """Host-parked ground-state artifacts built once in :func:`build_crystal` for ``MeanField`` and ``Closure``.
+
+    Populated ONLY when ``build_crystal(..., keep_ground_cache=True)`` is passed by
+    :class:`gw.forces.preparation.Preparation` (GW-only ``build_band_tail`` retains 0 bytes).
+    All large arrays are parked as host NumPy arrays so ZERO extra GPU HBM is held across
+    ``Preparation._fields``; :meth:`release` drops every reference once ``Closure.__init__`` finishes.
+    """
+
+    species_list: list | None = None
+    slab: bool = False
+    rho_host: np.ndarray | None = None
+    core_host: np.ndarray | None = None
+    core_g_host: np.ndarray | None = None
+    has_core: bool = False
+    setup: object = None
+    rows: object = None
+    share: object = None
+    indices_own: np.ndarray | None = None
+    counts_own: np.ndarray | None = None
+    couplings_own: list | None = None
+    z_own_host: np.ndarray | None = None
+    b_own_host: np.ndarray | None = None
+    c_own_host: np.ndarray | None = None
+
+    def release(self) -> None:
+        """Drop all host buffers and cached references cleanly."""
+        self.species_list = None
+        self.rho_host = None
+        self.core_host = None
+        self.core_g_host = None
+        self.has_core = False
+        self.setup = None
+        self.rows = None
+        self.share = None
+        self.indices_own = None
+        self.counts_own = None
+        self.couplings_own = None
+        self.z_own_host = None
+        self.b_own_host = None
+        self.c_own_host = None
+
+
+@dataclass
 class Crystal:
     """What the closure moments need that does not depend on q.
 
@@ -697,6 +741,9 @@ def _resolve_band_tail_k_star(
         return None, "full_bz", "sym is None"
     if getattr(sym, "parent_k_domain", None) == "full_bz":
         return None, "full_bz", "sym.parent_k_domain is 'full_bz'"
+    # Fail closed on missing or broken time-reversal symmetry on the WFN.
+    if not bool(getattr(wfn, "trs_holds", False)):
+        return None, "full_bz", "wfn.trs_holds is False or unset"
 
     from symmetry_maps import can_symmetrize_band_tail_k, star_wedge_rows
     from .hartree import star_wedge_kspec
@@ -758,6 +805,21 @@ def _resolve_band_tail_k_star(
         if float(np.max(np.abs(arr - ref))) > tol_s:
             return None, "full_bz", f"levels.{name} is not star-invariant"
 
+    from .degen_average import TOL_DEGENERACY_RY, average_within_degenerate_sets
+    e_np = np.asarray(levels.energy, dtype=np.float64)
+    for name, arr in (
+        ("occupation", levels.occupation),
+        ("scf_occupation", levels.scf_occupation),
+        ("window", levels.window),
+    ):
+        if arr is None:
+            continue
+        arr_np = np.asarray(arr, dtype=np.float64)
+        arr_avg = average_within_degenerate_sets(arr_np, e_np, TOL_DEGENERACY_RY)
+        arr_scale = max(float(np.max(np.abs(arr_np))), 1.0)
+        if float(np.max(np.abs(arr_np - arr_avg))) > 1.0e-8 * arr_scale:
+            return None, "full_bz", f"levels.{name} is not constant across degenerate multiplets"
+
     star_counts = np.bincount(irr_idx_wedge, minlength=int(nk_star)).astype(np.float64)
     return (
         BandTailKStar(
@@ -778,7 +840,8 @@ def _compute_own_atoms(
     setup, share: _Share, v0, *, grid, cart, g_cart_dev,
     indices_own_arr, pos_own_arr, counts_own_arr, ecutwfc: float, mesh,
     rows: _ProjectorRows | None = None,
-) -> tuple[_ProjectorRows, btm.OwnAtoms]:
+    keep_cache: bool = False,
+):
     """Build this rank's batched nonlocal powers ``(b_own, c_own)`` and :class:`btm.OwnAtoms`."""
     if rows is None:
         rows = _ProjectorRows.of(setup, grid, cart, 4.0 * float(ecutwfc))
@@ -796,11 +859,35 @@ def _compute_own_atoms(
         indices=indices_own_arr, counts=counts_own_arr, t=t_dev,
         z_is_real=(inv_err <= 1.0e-10),
     )
-    return rows, btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev)
+    own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev)
+    if not keep_cache:
+        return rows, own
+    from . import band_tail_electrons as bte
+    live_own = np.array([a is not None for a in share.own], dtype=bool)
+    b_host = np.asarray(b_own_dev.real if jnp.iscomplexobj(b_own_dev) else b_own_dev, dtype=np.float64)
+    c_host = np.stack(
+        [np.asarray(bte.real_coupling(c_own_dev[i]), dtype=np.float64) for i in range(len(share.own))],
+        axis=0,
+    )
+    if not live_own.all():
+        b_host = np.where(live_own[:, None, None], b_host, 0.0)
+        c_host = np.where(live_own[:, None, None, None, None, None], c_host, 0.0)
+    cache_parts = dict(
+        rows=rows,
+        share=share,
+        indices_own=np.array(indices_own_arr, dtype=np.int32, copy=True),
+        counts_own=np.array(counts_own_arr, dtype=np.int32, copy=True),
+        couplings_own=[np.array(c, dtype=np.complex128, copy=True) for c in couplings],
+        z_own_host=np.asarray(z_batch, dtype=np.complex128),
+        b_own_host=b_host,
+        c_own_host=c_host,
+    )
+    return rows, own, cache_parts
 
 
 def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
-                      g_cart_dev, mesh, species_list=None, k_star: BandTailKStar | None = None):
+                      g_cart_dev, mesh, species_list=None, k_star: BandTailKStar | None = None,
+                      keep_cache: bool = False):
     """Build sharded ``O(N_at/P)`` projectors on spheres and this rank's atoms for ``sphere_kernels``."""
     from common.collectives import all_gather_processes
     n_r, avec = int(np.prod(grid)), _lattice_bohr_for(wfn, cart)
@@ -853,11 +940,20 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
         pos_own_arr = np.stack([np.pad(pos, ((0, n_s - len(pos)), (0, 0))) for _, pos in points]).astype(np.float64, copy=False)
         counts_own_arr = np.array([0 if a is None else len(idx) for a, (idx, _) in zip(share.own, points)], dtype=np.int32)
 
-    rows, own = _compute_own_atoms(
-        setup, share, v0, grid=grid, cart=cart, g_cart_dev=g_cart_dev,
-        indices_own_arr=indices_own_arr, pos_own_arr=pos_own_arr,
-        counts_own_arr=counts_own_arr, ecutwfc=float(wfn.ecutwfc), mesh=mesh, rows=rows,
-    )
+    if keep_cache:
+        rows, own, cache_parts = _compute_own_atoms(
+            setup, share, v0, grid=grid, cart=cart, g_cart_dev=g_cart_dev,
+            indices_own_arr=indices_own_arr, pos_own_arr=pos_own_arr,
+            counts_own_arr=counts_own_arr, ecutwfc=float(wfn.ecutwfc), mesh=mesh,
+            rows=rows, keep_cache=True,
+        )
+    else:
+        cache_parts = None
+        rows, own = _compute_own_atoms(
+            setup, share, v0, grid=grid, cart=cart, g_cart_dev=g_cart_dev,
+            indices_own_arr=indices_own_arr, pos_own_arr=pos_own_arr,
+            counts_own_arr=counts_own_arr, ecutwfc=float(wfn.ecutwfc), mesh=mesh, rows=rows,
+        )
     b_own_dev = own.b
 
     if index_host is None:
@@ -903,11 +999,12 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
                 found=("max inter-atomic projector overlap", f"{max_overlap:.3g}"),
                 needs=f"below {_ATOM_OVERLAP_WARN:g} for negligible cross-atom nonlocal terms",
                 fix="verify accuracy on short covalent bonds, or use harder pseudopotentials"))
-    return (
+    res = (
         projectors, own,
         dict(sphere_points=n_s, sphere_radius_bohr=float(radii.max()), max_atom_overlap=max_overlap),
         orbits, sym_spheres, index_host, pos_host, counts_all,
     )
+    return (*res, cache_parts) if keep_cache else res
 
 
 @lru_cache(maxsize=4)
@@ -933,75 +1030,94 @@ def _max_atom_projector_overlap_sharded(
     n_r: int,
     mesh,
 ) -> float:
-    """Exact ``max_{a < b} ||<beta_a|beta_b>||_2`` without persistent ``beta`` replication."""
+    """Exact ``max_{a < b} ||<beta_a|beta_b>||_2`` via vectorized cover pairs without fake proxies."""
     from common.collectives import all_gather_leading_device, gather_to_host
     from common.host_spill import safe_delete
 
     n_at = int(proj.n_atoms)
-    if n_at < 2:
+    n_beta = int(proj.beta.shape[1]) if getattr(proj.beta, "ndim", 0) >= 3 else 0
+    if n_at < 2 or n_beta == 0:
         return 0.0
     n_s = int(index_host.shape[1])
-    live = np.arange(n_s)[None] < np.asarray(counts_all, dtype=np.int32)[:n_at, None]
-    a_ids, s_ids = np.nonzero(live)
-    if a_ids.size < 2:
+    cov_h = btm.cover_table(index_host[:n_at], counts_all[:n_at], n_r)
+    if cov_h.ndim != 2 or cov_h.shape[1] < 2:
         return 0.0
-    pts = index_host[a_ids, s_ids]
-    order = np.argsort(pts, kind="stable")
-    pts_s, a_s, s_s = pts[order], a_ids[order], s_ids[order]
-    # Quick check: if every covered grid point is unique, zero spheres overlap -> 0.0!
-    if not bool(np.any(pts_s[1:] == pts_s[:-1])):
+    sentinel = n_at * n_s
+    rows = cov_h[cov_h[:, 1] < sentinel]
+    if rows.shape[0] == 0:
         return 0.0
 
-    # When total beta fits <= 64 MiB, temporarily gather beta once and delegate to btm's exact routine.
-    total_beta_bytes = int(proj.beta.nbytes)
-    if total_beta_bytes <= (64 << 20):
-        cov_h = btm.cover_table(index_host[:n_at], counts_all[:n_at], n_r)
-        if int(mesh.size) == 1:
-            beta_tmp = proj.beta[:n_at]
-            owns = False
-        elif len(mesh.local_devices) == 1:
-            beta_tmp = all_gather_leading_device(proj.beta.addressable_data(0), n_at, mesh)
-            owns = True
-        else:
-            beta_tmp = jnp.asarray(np.asarray(proj.beta)[:n_at])
-            owns = True
-        try:
-            proxy = btm.Projectors(
-                None, None, beta_tmp, None, None, couplings_is_real=proj.couplings_is_real)
-            return float(btm.max_atom_projector_overlap(proxy, cover_host=cov_h))
-        finally:
-            if owns:
-                safe_delete(beta_tmp)
+    # Vectorized extraction of unique overlapping (a < b) pairs and their flat sphere offsets.
+    ncols = int(rows.shape[1])
+    key_dtype = np.int32 if n_at * n_at < (1 << 31) else np.int64
+    valid_cols = [rows[:, c] < sentinel for c in range(ncols)]
+    lo_ss, hi_ss, keys_list = [], [], []
+    for i in range(ncols - 1):
+        for j in range(i + 1, ncols):
+            valid = valid_cols[j] if i == 0 else (valid_cols[i] & valid_cols[j])
+            if not bool(valid.any()):
+                continue
+            s1, s2 = rows[valid, i], rows[valid, j]
+            a1, a2 = s1 // n_s, s2 // n_s
+            diff = a1 != a2
+            if not bool(diff.any()):
+                continue
+            s1, s2, a1, a2 = s1[diff], s2[diff], a1[diff], a2[diff]
+            swap = a1 > a2
+            lo_ss.append(np.where(swap, s2, s1))
+            hi_ss.append(np.where(swap, s1, s2))
+            keys_list.append(
+                np.minimum(a1, a2).astype(key_dtype) * n_at + np.maximum(a1, a2).astype(key_dtype)
+            )
+    if not lo_ss:
+        return 0.0
+    pair_keys = np.concatenate(keys_list)
+    order = np.argsort(pair_keys, kind="quicksort")
+    keys_s = pair_keys[order]
+    lo_s_s = np.concatenate(lo_ss)[order]
+    hi_s_s = np.concatenate(hi_ss)[order]
+    breaks = np.flatnonzero(keys_s[1:] != keys_s[:-1]) + 1
+    starts = np.concatenate(([0], breaks))
+    ends = np.concatenate((breaks, [keys_s.size]))
 
-    # Large-system streaming overlap (never materializes full (N_at, n_beta, n_s) on device!).
+    # On non-CPU devices with small total beta (<= 64 MiB), evaluate directly on device (no proxy).
+    if int(proj.beta.nbytes) <= (64 << 20) and isinstance(proj.beta, jax.Array):
+        from lxkit import device_vendor
+        devs = proj.beta.devices()
+        if devs and device_vendor(next(iter(devs))) != "cpu":
+            if int(mesh.size) == 1:
+                beta_tmp, owns = proj.beta[:n_at], False
+            elif len(mesh.local_devices) == 1:
+                beta_tmp = all_gather_leading_device(proj.beta.addressable_data(0), n_at, mesh)
+                owns = True
+            else:
+                beta_tmp = jnp.asarray(np.asarray(gather_to_host(proj.beta))[:n_at])
+                owns = True
+            try:
+                return float(btm._max_atom_projector_overlap_device(
+                    beta_tmp, lo_s_s, hi_s_s, starts, ends, sentinel,
+                ))
+            finally:
+                if owns:
+                    safe_delete(beta_tmp)
+
+    # Sharded device unit-normalization -> host SVD over unique overlapping neighbor pairs only.
     unit_sh = _sharded_unit_beta_overlap_program(mesh)(proj.beta)
     try:
-        run_starts = np.concatenate(([0], np.flatnonzero(pts_s[1:] != pts_s[:-1]) + 1))
-        run_ends = np.concatenate((run_starts[1:], [pts_s.size]))
-        pair_map: dict[tuple[int, int], tuple[list[int], list[int]]] = {}
-        for idx_r in np.flatnonzero((run_ends - run_starts) >= 2):
-            r0, r1 = int(run_starts[idx_r]), int(run_ends[idx_r])
-            aa, ss = a_s[r0:r1], s_s[r0:r1]
-            for i in range(aa.size):
-                for j in range(i + 1, aa.size):
-                    ai, aj, si, sj = int(aa[i]), int(aa[j]), int(ss[i]), int(ss[j])
-                    if ai == aj:
-                        continue
-                    if ai > aj:
-                        ai, aj, si, sj = aj, ai, sj, si
-                    sa_l, sb_l = pair_map.setdefault((ai, aj), ([], []))
-                    sa_l.append(si)
-                    sb_l.append(sj)
-        if not pair_map:
-            return 0.0
         unit_h = np.asarray(gather_to_host(unit_sh), dtype=np.float64)[:n_at]
     finally:
         safe_delete(unit_sh)
-    return max(
-        (float(np.linalg.svd(unit_h[ai][:, sa_l] @ unit_h[aj][:, sb_l].T, compute_uv=False).max())
-         for (ai, aj), (sa_l, sb_l) in pair_map.items()),
-        default=0.0,
-    )
+    best = 0.0
+    for s_idx, e_idx in zip(starts, ends):
+        ai = int(lo_s_s[s_idx] // n_s)
+        aj = int(hi_s_s[s_idx] // n_s)
+        sa = lo_s_s[s_idx:e_idx] - ai * n_s
+        sb = hi_s_s[s_idx:e_idx] - aj * n_s
+        gram = unit_h[ai][:, sa] @ unit_h[aj][:, sb].T
+        val = float(np.linalg.svd(gram, compute_uv=False)[0])
+        if val > best:
+            best = val
+    return best
 
 
 @lru_cache(maxsize=4)
@@ -1201,7 +1317,9 @@ def _release_handoff_base(base_crystal: Crystal, keep: Crystal | None = None) ->
 
 def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None,
                   kernel_tol: float = _KERNEL_TOL,
-                  handoff_base: Crystal | None = None) -> Crystal:
+                  handoff_base: Crystal | None = None,
+                  keep_ground_cache: bool = False,
+                  vnl_derivatives: bool = False):
     """Potential of the WFN's own density, projectors, G-sharded tables; and the test of all three.
 
     When ``handoff_base`` is supplied, takes ownership of it and builds set-1 (``levels.window``)
@@ -1209,6 +1327,10 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
     ``g_grid`` / ``g_tables`` when symmetry permits) without recomputing density or DFT potential.
     ``kernel_tol``: relative orbital weight the atomic bases may drop.  Moments are off by about as
     much, their derivatives by its square root.
+
+    When ``keep_ground_cache=True`` (used by :class:`gw.forces.preparation.Preparation`), returns
+    ``(crystal, ForceGroundCache)`` parking host-side ground-state artifacts for ``MeanField`` and
+    ``Closure`` with zero extra GPU HBM while keeping :class:`Crystal` itself unchanged.
     """
     from common.collectives import gather_to_host, is_host_spill
     from common.host_spill import release_spill_tree, safe_delete
@@ -1233,6 +1355,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
     g_grid = handoff_base.g_grid if is_handoff else None
     g_tables = g_tables_base
     table = k_sh = atoms_sh = atom_states = wyckoff_basis_reps = blocks = None
+    ground_cache: ForceGroundCache | None = None
     try:
         if is_handoff:
             if levels.window is None:
@@ -1319,12 +1442,27 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
                 blocks, scf_occ, kweights, wfn=wfn, mesh_xy=mesh_xy, grid=grid,
                 spin_deg=spin_deg, k_star=k_star, k_chunk=k_chunk,
             )
+            rho_host = np.asarray(here(rho), dtype=np.float64) if keep_ground_cache else None
             g_cart_dev = btm.box_momenta_device(grid, cart)
-            v_scf, _, _ = build_dft_potentials(
-                wfn, pseudos, here(rho), truncation_2d=slab, build_vnl=False,
+            dft_kw = dict(
+                truncation_2d=slab, build_vnl=False,
                 species_list=species_list,
-                G_cart=jnp.moveaxis(g_cart_dev.reshape(3, *grid), 0, -1))
+                G_cart=jnp.moveaxis(g_cart_dev.reshape(3, *grid), 0, -1),
+            )
+            if keep_ground_cache:
+                dft_kw["return_core"] = True
+            dft_res = build_dft_potentials(wfn, pseudos, here(rho), **dft_kw)
             safe_delete(rho)
+            if keep_ground_cache and len(dft_res) >= 5:
+                v_scf, _, _, core_dev, core_g_dev = dft_res
+                has_core = True
+                core_host = None if core_dev is None else np.asarray(core_dev, dtype=np.float64)
+                core_g_host = None if core_g_dev is None else np.asarray(core_g_dev, dtype=np.complex128)
+                safe_delete(core_dev, core_g_dev)
+            else:
+                v_scf = dft_res[0]
+                has_core = False
+                core_host = core_g_host = None
             if need_spatial_sym:
                 from symmetry_maps import symmetrize_scalar_fft_field
                 # Project out even-box Nyquist-plane asymmetry in V_loc/V_xc so H = p^2 + V_scf + V_NL
@@ -1334,17 +1472,37 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
             laps.append(time.monotonic())
 
             setup = build_vnl_setup(
-                wfn, pseudos=pseudos, nspinor=ns, derivatives=False, build_compact=False,
+                wfn, pseudos=pseudos, nspinor=ns,
+                derivatives=bool(vnl_derivatives),
+                build_compact=bool(keep_ground_cache),
                 species_list=species_list, q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)))
+            proj_cache = None
             if int(setup.total_R) > 0:
                 share = _Share.of(int(setup.atom_tau.shape[0]), mesh_xy)
-                (projectors, own, found, orbits, sym_spheres,
-                 index_host, pos_host, counts_all) = _build_projectors(
+                proj_res = _build_projectors(
                     wfn, pseudos, setup, share, v_scf - levels.top_ry, grid=grid, cart=cart,
-                    g_cart_dev=g_cart_dev, mesh=mesh_xy, species_list=species_list, k_star=k_star)
+                    g_cart_dev=g_cart_dev, mesh=mesh_xy, species_list=species_list, k_star=k_star,
+                    keep_cache=bool(keep_ground_cache))
+                if keep_ground_cache:
+                    (projectors, own, found, orbits, sym_spheres,
+                     index_host, pos_host, counts_all, proj_cache) = proj_res
+                else:
+                    (projectors, own, found, orbits, sym_spheres,
+                     index_host, pos_host, counts_all) = proj_res
                 if k_star is not None and orbits is not None:
                     k_star = replace(k_star, orbits=orbits, sym_spheres=sym_spheres)
                 receipt.update(found)
+            if keep_ground_cache:
+                ground_cache = ForceGroundCache(
+                    species_list=list(species_list),
+                    slab=bool(slab),
+                    rho_host=rho_host,
+                    core_host=core_host,
+                    core_g_host=core_g_host,
+                    has_core=has_core,
+                    setup=setup,
+                    **(proj_cache or {}),
+                )
             ham = btm.Hamiltonian(g_cart_dev, jnp.asarray(cart), v_scf, projectors)
             laps.append(time.monotonic())
         else:
@@ -1499,6 +1657,8 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
             _cart_host=cart.copy(),
         )
     except BaseException:
+        if ground_cache is not None:
+            ground_cache.release()
         if is_handoff:
             safe_delete(table, k_sh)
             if v_scf is not v_scf_base:
@@ -1520,4 +1680,6 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
 
     if is_handoff:
         _release_handoff_base(handoff_base, keep=out_crystal)
+    if keep_ground_cache:
+        return out_crystal, ground_cache
     return out_crystal

@@ -604,17 +604,21 @@ def test_preparation_init_constructs_potentials_and_primes_prefetch_before_store
 
 
 def test_preparation_blocks_static_pow2_cold_warm_invariant_and_named_closures(cpu_mesh_2x2, monkeypatch):
-    """prep.blocks uses static device_budget power-of-2 sizing (zero memory.room calls) & named Stack closures."""
+    """prep.blocks uses memory.room(bucketed=True) (never bucketed=False) + pow2 snapping + named closures."""
     from lxkit import memory
 
     mesh = cpu_mesh_2x2
     prep = _make_prep(mesh, n_q=1, n_mu=4096, real_mask=[False], roomy=False, device_budget=40e9)
 
-    # Forbid memory.room inside prep.blocks (Class 4/8: zero live-HBM fluctuations!)
-    monkeypatch.setattr(
-        memory, "room",
-        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("prep.blocks must not call memory.room")),
-    )
+    room_calls: list[bool] = []
+    cur_room = [40e9]
+
+    def _spy_room(*, bucketed: bool = True):
+        assert bucketed is True, "prep.blocks must query memory.room(bucketed=True), never bucketed=False"
+        room_calls.append(bucketed)
+        return int(cur_room[0])
+
+    monkeypatch.setattr(memory, "room", _spy_room)
 
     for both in (False, True):
         for held in (1, 2, 3, 4):
@@ -622,13 +626,21 @@ def test_preparation_blocks_static_pow2_cold_warm_invariant_and_named_closures(c
             sz = len(chunks[0])
             assert sz >= 1 and (sz & (sz - 1)) == 0, f"non-power-of-2 block size {sz} (both={both}, held={held})"
             assert sum(len(c) for c in chunks) == 16
+    assert room_calls and all(room_calls)
 
     # both=True produces strictly smaller or equal blocks than both=False
     b_single = prep.blocks(16, range(0, 1), held=3, both=False)
     b_both = prep.blocks(16, range(0, 1), held=3, both=True)
     assert len(b_both[0]) <= len(b_single[0])
 
+    # Tight live residency gracefully shrinks block size down to pow2 (even down to 1 under heavy residency)
+    cur_room[0] = 2.0e9
+    chunks_res_tight = prep.blocks(16, range(0, 1), held=3, both=False)
+    assert len(chunks_res_tight[0]) <= len(b_single[0])
+    assert all(len(c) == 1 for c in chunks_res_tight) and len(chunks_res_tight) == 16
+
     # Tiny budget where work * matrix > device_budget clamps cleanly to size=1
+    cur_room[0] = 40e9
     prep_tight = _make_prep(mesh, n_q=1, n_mu=4096, real_mask=[False], roomy=False, device_budget=1e9)
     chunks_tight = prep_tight.blocks(8, range(0, 1), held=3, both=True)
     assert all(len(c) == 1 for c in chunks_tight) and len(chunks_tight) == 8
