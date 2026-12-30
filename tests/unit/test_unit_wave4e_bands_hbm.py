@@ -541,8 +541,11 @@ def test_need_t_false_and_captured_bare_exchange_parity(cpu_mesh_2x2, real_gamma
 # 5. Active-band sliced _internal_bands CG parity (< 1e-13)
 # ---------------------------------------------------------------------------
 
-def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch):
-    """Active-band sliced CG on hybrid cyclic-empty bands runs on k_act < L and matches full-band CG < 1e-13."""
+@pytest.mark.parametrize("real", [False, True])
+def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch, real):
+    """Active-band sliced CG on hybrid cyclic-empty bands runs on k_act < L and matches full-band CG < 1e-13.
+
+    ``real``: all functions are real at Gamma, and the solver works on their real rows; the reference is complex."""
     rng, mesh = np.random.default_rng(606), cpu_mesh_2x2
     n_occ, n_b = 3, 15
     spheres, c_all, energy, meta, n_mu = _make_gamma_system(rng, n_b, n_occ, real_gamma=True, n_k=1)
@@ -569,15 +572,24 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch):
     sb = bands.StoredBands(prep)
     l_tot = int(sb.bands.rows.shape[1]) // int(mesh.size)           # 1 + 3 = 4
 
+    mirrored = spheres.partner[0]
+    partner = pw.everywhere(spheres.partner, mesh)
     h_diag = np.linspace(5.0, 12.0, spheres.g.shape[1])
+    h_diag = 0.5 * (h_diag + h_diag[mirrored])
+
+    def random_functions(shape):
+        x = _random(rng, *shape)
+        return _rows(0.5 * (x + np.conj(x[..., mirrored])), mesh)
     field = NS(
         short_waves=pw.everywhere((1.0 / h_diag)[None, None, :], mesh),
         shifted=lambda x, orb: x * pw.everywhere(h_diag[None, None, :] - orb.energy[..., None], mesh),
+        _real_gamma=real, real=lambda x: _rows(np.asarray(x).real - np.asarray(x).imag, mesh),
+        as_complex=lambda x: x if jnp.iscomplexobj(x) else pw.complex_rows(x, partner, mesh),
     )
     work = NS(prep=prep, stored=sb, field=field)
     back = bands.Backward(sb)
-    back.open = _rows(_random(rng, *sb.bands.rows.shape), mesh)
-    back.final = _rows(_random(rng, *sb.occupied.rows.shape), mesh)
+    back.open = random_functions(sb.bands.rows.shape)
+    back.final = random_functions(sb.occupied.rows.shape)
     back.mixing = _face(_hermitian(rng, 1, sb.bands.rows.shape[1], sb.bands.rows.shape[1]), mesh)
 
     # Run on tiny synthetic system: default _ACTIVE_CG_MIN_SAVED_ELEMS gate skips slicing (avoids +6 cold compiles)
@@ -585,6 +597,7 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch):
     orig_cg = energies.conjugate_gradients
 
     def _spy_cg(apply, rhs, precond, m, **kw):
+        assert jnp.iscomplexobj(rhs) != real
         cg_widths.append(int(rhs.shape[1]) // int(m.size))
         return orig_cg(apply, rhs, precond, m, **kw)
 
@@ -614,6 +627,7 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch):
     )
     assert work.prep.receipt["steps_border"][-1] == steps_ref
     np.testing.assert_allclose(np.asarray(slope_sliced.pairs[-1][1]), np.asarray(chi_ref), atol=1e-13, rtol=1e-13)
+    np.testing.assert_allclose(np.asarray(slope_sliced.rhs), np.asarray(back.outside(back.final)), atol=1e-13)
 
 
 # ---------------------------------------------------------------------------
@@ -621,21 +635,20 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_quadrature_mos2_n_line_and_accuracy():
-    """MoS2 108-atom parameters recover n_line <= 8 (7) with < 0.01 error, while small-gap stays < 0.05."""
+    """MoS2 108-atom parameters need n_line <= 12 for an error below 1e-3."""
     gap_mos2 = 1.7872 / RYD_TO_EV
     depth_mos2 = (0.570 / RYD_TO_EV, 0.973 / RYD_TO_EV)
     edge_mos2 = 50.848 / RYD_TO_EV
     top_mos2 = 60.0 / RYD_TO_EV
-    ftol = quadrature.frequency_tolerance(gap_mos2, has_carriers=True, max_depth=max(depth_mos2))
-    rule = quadrature.response_rule(gap_mos2, top_mos2, deep=False, freq_tol=ftol)
+    rule = quadrature.response_rule(gap_mos2, top_mos2, deep=False, closest=gap_mos2 - max(depth_mos2))
     line = quadrature.carrier_rule(
         rule, depth=depth_mos2, lowest=gap_mos2,
         far=(top_mos2 - gap_mos2, 13.0 / RYD_TO_EV),
         edge=edge_mos2 - gap_mos2 - depth_mos2[0],
         eta=0.25 / RYD_TO_EV,
     )
-    assert line.c.shape[1] <= 8
-    assert line.error < 0.01
+    assert line.c.shape[1] <= 12
+    assert line.error < 1.0e-3
 
     # Narrow definite window keeps <= 1e-4 relative accuracy
     t_narrow = quadrature._box_times(1.0, 2.0, 0.0, False)

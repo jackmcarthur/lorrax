@@ -76,7 +76,9 @@ class Workspace:
     def of(cls, prep: Preparation, n_nu: int = 0) -> "Workspace":
         max_depth = max(_weights(prep)[1]) if prep.carriers is not None else 0.0
         deep = prep.carriers is not None and max_depth > quadrature.REACH * prep.gap
-        rule = quadrature.shared(lambda: quadrature.response_rule(prep.gap, float(np.ptp(prep.energy)), n_nu, deep=deep))
+        closest = None if prep.carriers is None else prep.gap - (0.0 if deep else max_depth)
+        rule = quadrature.shared(lambda: quadrature.response_rule(
+            prep.gap, float(np.ptp(prep.energy)), n_nu, deep=deep, closest=closest))
         if rule.frequency_error > 1.0e-2:
             log.warning(
                 f"forces: {len(rule.nu)} frequencies integrate a pair of transitions at the gap of "

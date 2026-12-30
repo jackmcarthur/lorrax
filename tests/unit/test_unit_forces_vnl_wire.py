@@ -587,6 +587,34 @@ def test_from_points_real_gamma_2for1_parity(cpu_mesh_2x2, off_grid, n_b):
 # ===========================================================================
 
 
+def test_real_functions_at_gamma_in_hamiltonian_density_and_potential(cpu_mesh_2x2, monkeypatch):
+    """``H`` on the real rows of real functions, their density with the occupied ones and ``v psi_n`` are those of the
+    complex coefficients.  Where the projectors of all atoms do not fit on a rank, ``H`` takes the complex way."""
+    from lxkit import memory
+    rng, mesh, grid = np.random.default_rng(8300), cpu_mesh_2x2, (6, 6, 6)
+    spheres = _make_spheres(rng, gamma_only=True, n_k=1, grid=grid, spins=1, n_pad=3)
+    c = _make_orthonormal_bands(rng, spheres, 8, real_gamma=True)
+    rows, chi = _rows(c, mesh), _rows(c[:, 4:], mesh)
+    occupied = pw.Orbitals(_rows(c[:, :4], mesh), None, np.linspace(-1.2, -0.3, 4)[None], 0, 4, real_gamma=True)
+    mf = _construct_real_meanfield(monkeypatch, mesh, _make_vnl_setup(variant="scalar_diag", derivatives=True, seed=8301),
+                                   spheres, rng.normal(scale=0.3, size=grid), occupied)
+    want = np.asarray(mf.hamiltonian(rows))
+    assert np.abs(want).max() > 0.1
+    for room in (1 << 34, 0):
+        monkeypatch.setattr(memory, "room_or_none", lambda *_a, room=room, **_kw: room)
+        mf._projectors = None
+        assert (mf.real_projectors() is None) == (room == 0)
+        got = mf.hamiltonian(mf.real(rows))
+        assert got.dtype == jnp.float64
+        np.testing.assert_allclose(np.asarray(mf.as_complex(got)), want, atol=1e-12)
+    want = mf.density(occupied, chi)
+    assert np.abs(want).max() > 1e-3
+    np.testing.assert_allclose(mf.density(occupied, mf.real(chi)), want, atol=1e-13)
+    v = rng.normal(size=int(np.prod(grid)))
+    got = meanfield._real_programs(mesh, mf.plan)[1](mf.psi, mf.put(v), mf.index, mf._partner)
+    np.testing.assert_allclose(np.asarray(mf.as_complex(got)), np.asarray(mf.on(v, occupied)), atol=1e-13)
+
+
 def _dense_cell_reference(work, nu, share, potentials, slopes):
     """Reference Cell forward + backward using dense ``Z_dZ`` and uncompressed complex ``from_points``."""
     from distrib_la import adjoint_face, matmul

@@ -540,7 +540,7 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
     prep.g_s, prep.q_weight, prep.qids = 2.0, np.array([0.4, 0.6]), np.array([0, 1])
     prep.real = np.array([True, False]) if not whole else np.array([False, False])
     prep.energy, prep.carriers = energy, carriers * n_k
-    prep.levels = NS(edge_ry=EDGE, n_stored=n_b)
+    prep.levels = NS(edge_ry=EDGE, n_stored=n_b, top_ry=0.2)
     prep.config = NS(head_correction="full" if with_cell else "off")
     prep.receipt, prep.stacks = {"seconds": {}}, set()
     prep.lap = lambda *_a, **_kw: None
@@ -680,9 +680,12 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
         def on(self, v, orbitals):
             return orbitals.rows * jnp.asarray(v)[None, None, :]
 
+        def hamiltonian(self, x):
+            return x * jnp.asarray(h_diag)[None, None, :]
+
         def shifted(self, x, orbitals):
             shift = jnp.asarray(np.maximum(1.5 - orbitals.energy, 0.5))[..., None]
-            return x * (jnp.asarray(h_diag)[None, None, :] + shift)
+            return self.hamiltonian(x) + shift * x
 
         def density(self, orbitals, half):
             return np.sum((np.asarray(orbitals.rows).conj() * np.asarray(half)).real, axis=(0, 1))
@@ -1247,7 +1250,7 @@ def test_the_stored_bands_backwards(cpu_mesh_2x2, even, spins):
         return pw.Orbitals(_rows(rows, mesh), _face(on_grid(rows), mesh), e[:, on], 0, count)
     live, stored = np.ones((3, 9), bool), object.__new__(bands.StoredBands)
     stored.mesh, stored.chunk, stored.wide, stored.opposite = mesh, 5, 13, None
-    stored.prep = NS(n_mu=64, even=even, fields=_rows(fields, mesh))
+    stored.prep = NS(n_mu=64, n_q=3, even=even, fields=_rows(fields, mesh))
     stored.spheres = pw.Spheres((8, 8, 1), (3, 1, 1), k, np.arange(3), g, live, spins=spins)
     stored.bands, stored.occupied = orbitals(n_b), orbitals(n_occ)
     stored.by_point = _face(np.swapaxes(np.asarray(stored.bands.points), 1, 2), mesh)
@@ -1307,22 +1310,18 @@ def test_real_functions_take_the_short_way(cpu_mesh_2x2):
 
 
 @pytest.mark.parametrize("spins", [1, 2])
-def test_one_atom_with_a_coupling_between_the_components(spins):
-    """``sum d_i Re <f| b^T C_m b |g>`` over the pull ``half basis^T``, ``f`` and ``g`` orbital or remainder."""
-    from gw import band_tail_moments as btm
-    from gw.forces import closure
-    rng, n_s, n_x, rank, n = np.random.default_rng(23), 11, 5, 4, 3
-    phi, b = _random(rng, 2, n, spins, n_s), rng.normal(size=(n_x, n_s))
+def test_coupling_between_real_numbers(spins):
+    """``Re sum conj(f_s) C_st g_t`` from real and imaginary parts of all components with the real form of ``C``."""
+    from gw import band_tail_electrons as bte
+    rng, n_x = np.random.default_rng(23), 5
+    f, g = _random(rng, spins, n_x), _random(rng, spins, n_x)
     c = _random(rng, 3, spins, spins, n_x, n_x) if spins == 2 else rng.normal(size=(3, 1, 1, n_x, n_x))
-    half, basis, shift = rng.normal(size=(n_s, 3, rank)), rng.normal(size=(n_s, rank)), jnp.asarray(rng.uniform(size=n))
-    d, parts = btm._pair_coefficients(shift), jnp.asarray(np.moveaxis(np.concatenate([phi.real, phi.imag], 2), 2, 0))
-    found = closure._atom_value(parts, jnp.einsum("puns,xs,sr->punxr", parts, b, basis), jnp.asarray(b),
-                                closure._real_coupling(jnp.asarray(c)), jnp.asarray(half), d)
-    each = np.einsum("unis,xs,mijxy,yt,vnjt,skr,tr->kmuvn", phi.conj(), b, c, b, phi, half, basis, optimize=True).real
-    d = np.asarray(d)
-    exact = sum(d[i, 0] * x[0, 0] + d[i, 1] * (x[0, 1] + x[1, 0]) + d[i, 2] * x[1, 1]
-                for i, x in enumerate(each[k - 1, m - 1] for k, m in btm._POWERS))
-    np.testing.assert_allclose(found, exact, rtol=1e-12)
+    real = np.asarray(bte.real_coupling(jnp.asarray(c)))
+    if spins == 1:                                                  # the same for both parts
+        real = np.einsum("pq,mxy->mpqxy", np.eye(2), real[:, 0, 0])
+    f_parts, g_parts = (np.concatenate([x.real, x.imag]) for x in (f, g))
+    np.testing.assert_allclose(np.einsum("px,mpqxy,qy->m", f_parts, real, g_parts),
+                               np.einsum("sx,mstxy,ty->m", f.conj(), c, g).real, rtol=1e-12)
 
 
 # ---------------------------------------------------------------------------
@@ -2079,10 +2078,10 @@ def test_bands_mirrored_split_cache_and_slice_leading_rows_parity(cpu_mesh_2x2, 
 
     orig_mirror = bands.mirror_rows
 
-    def _run_backward(allow_mirror: bool, allow_slice_occ: bool):
+    def _run_backward(allow_mirror: bool, allow_slice_occ: bool, states=None, captured=None):
         stored = object.__new__(bands.StoredBands)
         stored.mesh, stored.spheres = mesh, spheres
-        stored.prep = NS(n_mu=n_mu, even=True, fields=_rows(fields_real, mesh),
+        stored.prep = NS(n_mu=n_mu, n_q=1, even=True, fields=_rows(fields_real, mesh),
                          device_budget=1e9 if allow_mirror else 0.0)
         stored.chunk, stored.wide = 2, 4
         stored.bands = orb_b
@@ -2111,16 +2110,17 @@ def test_bands_mirrored_split_cache_and_slice_leading_rows_parity(cpu_mesh_2x2, 
 
         monkeypatch.setattr(bands, "mirror_rows", spy_mirror)
         # Keep Outer on a distinct orbitals object (occupied) so BOTH mir_bands and mir_outer are cached & freed.
-        outer = bands.Outer(orb_o, mesh)
+        outer = bands.Outer(orb_o if states is None else states, mesh)
         back = bands.Backward(stored)
         # Deterministic weights across calls: rebuild with fixed seed.
         w_rng = np.random.default_rng(777)
         terms = [
             bands.Term(c_i, None, w_rng.normal(size=(1, n_b)), w_rng.normal(size=(1, n_b)),
-                       w_rng.normal(size=(1, n_b)), w_rng.normal(size=(1, n_b)), share=sh, block=0)
+                       w_rng.normal(size=(1, n_b)), w_rng.normal(size=(1, n_b)), share=sh,
+                       block=0 if captured is None else c_i)        # what is captured is that of a block with one matrix
             for c_i, sh in ((0, 0.7), (1, 1.3))
         ]
-        back.add(terms, NS(all_q=lambda ch: _face(z_sym[:, ch], mesh)), outer)
+        back.add(terms, NS(all_q=lambda ch: _face(z_sym[:, ch], mesh)), outer, capture_y=captured)
         return back, outer, mir_buffers
 
     ref_b, ref_o, ref_mirs = _run_backward(allow_mirror=False, allow_slice_occ=False)
@@ -2133,6 +2133,23 @@ def test_bands_mirrored_split_cache_and_slice_leading_rows_parity(cpu_mesh_2x2, 
                  (opt_o.mixing, ref_o.mixing), (opt_o.open, ref_o.open)):
         assert np.max(np.abs(np.asarray(b))) > 1e-3
         np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-12, rtol=1e-12)
+
+    # As few outer states as matrices, all real: one state after the other gives what the general way does.
+    if real_gamma:
+        two = _make_orb(np.pad(c_raw[:, 1:3], ((0, 0), (0, 2), (0, 0))), e_full[:, [1, 2, 2, 2]], 2)
+        way, made = bands.Backward.takes_few, {}
+        for few in (True, False):
+            chosen = []
+            monkeypatch.setattr(bands.Backward, "takes_few",
+                                lambda self, *a, few=few: (chosen.append(way(self, *a)), few and chosen[-1])[1])
+            captured = {0: None, 1: None}
+            back, outer, _ = _run_backward(True, True, two, captured)
+            assert chosen == [True]
+            made[few] = [np.asarray(x) for x in (back.mixing, back.final, back.open, outer.mixing, outer.open)] + [
+                np.asarray(captured[c])[:, :2] for c in (0, 1)]
+        for got, want in zip(made[True], made[False], strict=True):
+            assert np.abs(want).max() > 1e-3
+            np.testing.assert_allclose(got, want, rtol=0.0, atol=1e-11 * np.abs(want).max())
 
     # 3. Gamma Convolution phase-skip (orb_gamma=True, field_gamma=True) matches explicit phase=1 path.
     conv_gamma = pw.Convolution(spheres, k, g, live, mesh)

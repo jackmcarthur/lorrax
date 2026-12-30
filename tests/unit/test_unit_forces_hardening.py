@@ -37,6 +37,7 @@ from common.q_store import HostQStore, allocate_q_store  # noqa: E402
 from gw.forces import bands, meanfield, planewaves as pw, quadrature  # noqa: E402
 from gw.forces.kernel import Kernel  # noqa: E402
 from gw.forces.preparation import Joined, Preparation, Stack, _bind_live_stages  # noqa: E402
+from tests._closure_tools import assert_same, atom_slopes, table_slopes  # noqa: E402
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -652,9 +653,9 @@ def test_quadrature_hardening_and_small_gap_accuracy(monkeypatch):
     gap = 0.03 / ry
     depth = (0.75 * gap, 0.7 * gap)
     top, edge, eta = 60.0 / ry, 40.0 / ry, 0.25 / ry
-    rule = quadrature.response_rule(gap, top, deep=False)
+    rule = quadrature.response_rule(gap, top, deep=False, closest=gap - max(depth))
     line = quadrature.carrier_rule(rule, depth=depth, lowest=gap, far=(top - gap, 13.0 / ry), edge=edge, eta=eta)
-    assert line.error < 0.05
+    assert line.error < 0.01
     rng = np.random.default_rng(1)
     first = 0
     for window in line.windows:
@@ -679,7 +680,7 @@ def test_quadrature_hardening_and_small_gap_accuracy(monkeypatch):
             d = x[:, None] + w
             samples = quadrature._samples(w, rule.nu, line.points)
             err = (np.abs(quadrature._waves(window.times, x) @ c.T @ samples.T - 1.0 / d) * np.abs(d)).max()
-            assert err < 0.05
+            assert err < 0.01
 
     # 5. Narrow definite window (r < 10) in _box_times keeps <= 0.1 * _DEFINITE_ERROR (no 10x loosening)
     times_narrow = quadrature._box_times(1.0, 2.0, 0.0, False)
@@ -828,7 +829,8 @@ def _build_toy_stored_bands(mesh, *, spins: int, even: bool, trs_holds: bool, n_
     live = np.ones((3, n_pw), bool)
     stored = object.__new__(bands.StoredBands)
     stored.mesh, stored.chunk, stored.wide, stored.opposite = mesh, 5, 13, None
-    stored.prep = NS(n_mu=64, even=even, trs_holds=trs_holds, fields=_rows(fields, mesh), wfn=NS(trs_holds=trs_holds))
+    stored.prep = NS(n_mu=64, n_q=len(fields), even=even, trs_holds=trs_holds, fields=_rows(fields, mesh),
+                     wfn=NS(trs_holds=trs_holds))
     stored.spheres = pw.Spheres((8, 8, 1), (3, 1, 1), k, np.arange(3), g, live, spins=spins)
     stored.bands, stored.occupied = orbitals(n_b), orbitals(n_occ)
     stored.by_point = _face(np.swapaxes(np.asarray(stored.bands.points), 1, 2), mesh)
@@ -915,7 +917,7 @@ def test_spinor_trs_half_blocks_parity_and_magnetic_fallback(cpu_mesh_2x2, monke
         # Mismatched prep.trs_holds=False (even if wfn.trs_holds=True) must also fail-closed!
         trs_flags.clear()
         stored_trs.prep = NS(
-            n_mu=stored_trs.prep.n_mu, even=True, trs_holds=False,
+            n_mu=stored_trs.prep.n_mu, n_q=stored_trs.prep.n_q, even=True, trs_holds=False,
             fields=stored_trs.prep.fields, wfn=NS(trs_holds=True),
         )
         stored_trs.act(
@@ -926,7 +928,7 @@ def test_spinor_trs_half_blocks_parity_and_magnetic_fallback(cpu_mesh_2x2, monke
         # Run identical problem with trs_holds=False on wfn (even if prep.trs_holds=True) -> MUST fall back to full 4-block
         trs_flags.clear()
         stored_trs.prep = NS(
-            n_mu=stored_trs.prep.n_mu, even=True, trs_holds=True,
+            n_mu=stored_trs.prep.n_mu, n_q=stored_trs.prep.n_q, even=True, trs_holds=True,
             fields=stored_trs.prep.fields, wfn=NS(trs_holds=False),
         )
         back_full, outer_full = bands.Backward(stored_trs), bands.Outer(stored_trs.occupied, mesh)
@@ -974,118 +976,117 @@ def test_spinor_trs_half_blocks_parity_and_magnetic_fallback(cpu_mesh_2x2, monke
 
 
 # ---------------------------------------------------------------------------
-# Wave 2A Speedup #3: Regime-gated wide-gap frequencies
+# The frequencies: Zolotarev's points
 # ---------------------------------------------------------------------------
 
-def test_regime_gated_wide_gap_frequencies(monkeypatch):
-    """Speedup #3: wide-gap frequency reduction (MoS2->12, hBN->10), Si preserved, mid-gap 0.75*gap < 5%."""
+_RY = 13.605693
+
+
+def _pair_error(nu, weight, a, b):
+    """Largest relative error of ``int dnu/2pi 4ab / [(a^2+nu^2)(b^2+nu^2)] = 1/(a+b)`` over all pairs."""
+    line = [2.0 * x[:, None] / (x[:, None] ** 2 + nu[None] ** 2) for x in (a, b)]
+    return np.abs((line[0] * weight) @ line[1].T * (a[:, None] + b[None]) - 1.0).max()
+
+
+def test_frequencies_integrate_every_pair_of_transitions_as_well_as_they_say():
+    """``frequency_rule`` keeps its error between the points it was measured at, loses nothing up to the highest transition,
+    and is better than as many mapped Gauss-Legendre points, which the forces took before."""
+    rng, top = np.random.default_rng(3), quadrature._HIGHEST_TRANSITION
+    for gap in np.array([0.03, 0.4, 1.23, 1.7, 4.5]) / _RY:
+        a, b = (gap * (top / gap) ** rng.uniform(0.0, 1.0, 400) for _ in range(2))
+        errors = []
+        for n in (8, 12, 16):
+            nu, weight, error = quadrature.frequency_rule(n, gap)
+            assert nu.shape == weight.shape == (n,) and (nu > 0.0).all() and (weight > 0.0).all()
+            assert _pair_error(nu, weight, a, b) < 1.05 * error
+            t, w = np.polynomial.legendre.leggauss(n)
+            c = np.sqrt(gap * top)
+            assert error < 0.5 * _pair_error(c * (1 + t) / (1 - t), w * c / (1 - t) ** 2 / np.pi, a, b)
+            errors.append(error)
+        # Every point more divides the error of the best rational function by exp(pi^2 / ln(4 top / gap)).
+        rate = np.exp(4.0 * np.pi**2 / np.log(4.0 * top / gap))
+        assert errors[1] / errors[2] > 0.6 * rate
+
+
+def test_automatic_frequencies_are_as_few_as_the_tolerance_allows(monkeypatch):
     from gw.forces import energies
-    ry = 13.605693
-    top, edge, eta = 60.0 / ry, 40.0 / ry, 0.25 / ry
-
-    # 1. Invalid freq_tol refuses cleanly
-    with pytest.raises(ValueError, match="GATE forces_quadrature"):
-        quadrature.response_rule(0.1, 5.0, freq_tol=0.0)
-    with pytest.raises(ValueError, match="GATE forces_quadrature"):
-        quadrature.response_rule(0.1, 5.0, freq_tol=-1e-3)
-
-    # 2. Exact n_nu counts across regimes (MoS2 1.7 eV -> 12, hBN 4.5 eV -> 10, Si 0.6/0.4 eV -> 22/24)
-    for g_ev, want_n in ((1.7, 12), (4.5, 10), (0.6, 22), (0.4, 24), (0.03, 44)):
-        gap = g_ev / ry
-        ftol = quadrature.frequency_tolerance(gap, has_carriers=False, max_depth=0.0)
-        rule = quadrature.response_rule(gap, top, freq_tol=ftol)
-        assert len(rule.nu) == want_n, f"gap={g_ev} eV: got {len(rule.nu)}, want {want_n}"
-        assert rule.frequency_error < 1.0e-2
-        if g_ev <= 0.6:
-            # Small-gap systems stay strictly at full _FREQUENCY_ERROR (no reduction).
-            assert ftol == pytest.approx(quadrature._FREQUENCY_ERROR)
-            assert len(rule.nu) == len(quadrature.response_rule(gap, top).nu)
-        # Explicit n_nu > 0 overrides automatic selection
-        fixed = quadrature.response_rule(gap, top, n_nu=14, freq_tol=ftol)
-        assert len(fixed.nu) == 14
-
-    # 3. MoS2 (1.7 eV) band-edge & shallow carrier (<= 0.35 * gap): 12 freqs, well below 5%
-    gap_mos2 = 1.7 / ry
-    ftol_mos2 = quadrature.frequency_tolerance(gap_mos2, has_carriers=True, max_depth=0.30 * gap_mos2)
-    assert ftol_mos2 == pytest.approx(9.5e-3)
-    rule_mos2 = quadrature.response_rule(gap_mos2, top, deep=False, freq_tol=ftol_mos2)
-    assert len(rule_mos2.nu) == 12
-    line_mos2_edge = quadrature.carrier_rule(
-        rule_mos2, depth=(0.0, 0.0), lowest=gap_mos2,
-        far=(top - gap_mos2, 13.0 / ry), edge=edge, eta=eta,
-    )
-    assert line_mos2_edge.error < 0.009
-    line_mos2_shallow = quadrature.carrier_rule(
-        rule_mos2, depth=(0.30 * gap_mos2, 0.20 * gap_mos2), lowest=gap_mos2,
-        far=(top - gap_mos2, 13.0 / ry), edge=edge, eta=eta,
-    )
-    assert line_mos2_shallow.error < 0.02
-
-    # 4. Wide-gap mid-gap boundary (g = 6.0 eV, depth = 0.75 * gap): tightens to 6e-4 -> 14 freqs & < 5%
-    gap_6 = 6.0 / ry
-    depth_6 = (0.75 * gap_6, 0.0)
-    ftol_6 = quadrature.frequency_tolerance(gap_6, has_carriers=True, max_depth=max(depth_6))
-    assert ftol_6 == pytest.approx(6.0e-4)
-    rule_6 = quadrature.response_rule(gap_6, top, deep=False, freq_tol=ftol_6)
-    assert len(rule_6.nu) == 14 and rule_6.frequency_error < 6.0e-4
-    line_6 = quadrature.carrier_rule(
-        rule_6, depth=depth_6, lowest=gap_6, far=(top - gap_6, 13.0 / ry), edge=edge, eta=eta,
-    )
-    assert line_6.error < 0.05
-    # Verify between-point accuracy on g=6.0 eV, f=0.75
-    rng = np.random.default_rng(7)
-    first = 0
-    for window in line_6.windows:
-        n_ch = sum(1 if s is None else 2 for _, s in quadrature.channels(window.times))
-        c = line_6.c[:, first:first + n_ch]
-        first += n_ch
-        for (low, high), own, other, end in (
-            (window.electrons, *depth_6, top - gap_6),
-            (window.holes, *depth_6[::-1], 13.0 / ry),
-        ):
-            if high == low:
-                continue
-            stop = min(high, end) + gap_6 + other
-            x = np.concatenate([
-                rng.uniform(low - own, min(low - own + 1.0, stop), 300),
-                rng.uniform(low - own, stop, 150),
-            ])
-            w = np.concatenate([
-                rng.uniform(gap_6, gap_6 + max(depth_6) + 0.4, 300),
-                gap_6 * (20.0 / gap_6) ** rng.uniform(0, 1, 150),
-            ])
-            d = x[:, None] + w
-            samples = quadrature._samples(w, rule_6.nu, line_6.points)
-            err = float((np.abs(quadrature._waves(window.times, x) @ c.T @ samples.T - 1.0 / d) * np.abs(d)).max())
-            assert err < 0.05
-
-    # 5. Deep wide-gap carrier (> REACH * gap) also gets wide-gap tolerance (10 freqs for hBN)
-    gap_hbn = 4.5 / ry
-    assert quadrature.frequency_tolerance(gap_hbn, has_carriers=True, max_depth=0.9 * gap_hbn) == pytest.approx(9.5e-3)
-
-    # 6. Workspace.of wires frequency_tolerance into response_rule cleanly
     monkeypatch.setattr(energies, "StoredBands", lambda prep: NS(spheres=None))
     monkeypatch.setattr(energies, "MeanField", lambda prep, stored: NS(setup=None))
     monkeypatch.setattr(energies, "Closure", lambda prep, setup, spheres: None)
     monkeypatch.setattr(energies, "Joined", lambda a, b, n: (a, b, n))
-    for g_ev, carriers, frac, want_n in (
-        (1.7, None, 0.0, 12),
-        (4.5, None, 0.0, 10),
-        (0.6, None, 0.0, 22),
-        (6.0, np.array([[0.0, 0.0, 1.0]]), 0.74, 14),
-        (6.0, np.array([[0.0, 0.0, 1.0]]), 0.85, 10),
-    ):
-        gap = g_ev / ry
-        e_arr = np.array([[-0.5, 0.0, gap + frac * gap, top - 0.5]])
-        prep_stub = NS(
-            gap=gap, energy=e_arr, n_occ=2, carriers=carriers, stored=None,
-            lap=lambda *_a, **_kw: None,
-            states=None,
-            band_sums=lambda terms, n, states=None: NS(release=lambda: None),
-        )
-        work = energies.Workspace.of(prep_stub, n_nu=0)
-        assert len(work.rule.nu) == want_n, f"Workspace.of gap={g_ev} frac={frac}: got {len(work.rule.nu)}, want {want_n}"
-        assert work.rule.frequency_error < 1.0e-2
+    top, counts = 60.0 / _RY, []
+    for g_ev in (0.4, 0.6, 1.7, 4.5):
+        gap = g_ev / _RY
+        rule = quadrature.response_rule(gap, top)
+        n = len(rule.nu)
+        counts.append(n)
+        assert rule.frequency_error < quadrature._FREQUENCY_ERROR
+        assert n == 8 or quadrature.frequency_rule(n - 2, gap)[2] >= quadrature._FREQUENCY_ERROR
+        assert len(quadrature.response_rule(gap, top, n_nu=11).nu) == 11
+        for asked, want in ((0, n), (11, 11)):
+            prep = NS(gap=gap, energy=np.array([[-0.5, 0.0, gap, top - 0.5]]), n_occ=2, carriers=None, stored=None,
+                      lap=lambda *_a, **_kw: None, states=None,
+                      band_sums=lambda terms, n, states=None: NS(release=lambda: None))
+            assert len(energies.Workspace.of(prep, n_nu=asked).rule.nu) == want
+    assert counts == sorted(counts, reverse=True) and counts[0] <= 16
+
+
+def test_times_of_chi0_give_values_and_slopes():
+    """The sums of :func:`response_rule` against ``x/(x^2 + nu^2)`` and its derivative between the points of the fit, and fewer or
+    better times than LorraX's rule for ``1/x`` with a fit to the values alone."""
+    rng = np.random.default_rng(11)
+    for g_ev, top_ev in ((0.7, 55.0), (1.23, 84.0), (6.0, 80.0)):
+        gap, top = g_ev / _RY, top_ev / _RY
+        rule = quadrature.response_rule(gap, top)
+        x, n = gap * (top / gap) ** rng.uniform(0.0, 1.0, 500), len(rule.tau)
+        points, c = np.append(rule.nu, 0.0), np.vstack([rule.c, rule.static])
+        value, step = x[:, None] / (x[:, None] ** 2 + points**2), 1.0e-6
+        size = np.where(points > gap, 0.5 / np.maximum(points, gap), gap / (gap**2 + points**2))
+
+        def made(x):
+            return np.concatenate([np.exp(-x[:, None] * rule.tau), x[:, None] ** np.arange(4)], axis=1) @ c.T
+        slope = x[:, None] * (made(x + step) - made(x - step)) / (2.0 * step)
+        exact = value * (points**2 - x[:, None] ** 2) / (x[:, None] ** 2 + points**2)
+        assert (np.abs(made(x) - value) / size).max() < rule.error < quadrature._TIME_ERROR
+        assert (np.abs(slope - exact) / size).max() < 1.05 * rule.error
+        before = next(t for t in (quadrature._decays(top / gap, 10.0**-k) / gap for k in range(4, 11)) if len(t) >= n)
+        fine = gap * (top / gap) ** np.linspace(0.0, 1.0, 400)
+        waves = np.concatenate([np.exp(-fine[:, None] * before), fine[:, None], fine[:, None] ** 3], axis=1)
+        fit = np.linalg.lstsq(waves, fine[:, None] / (fine[:, None] ** 2 + points**2), rcond=1e-13)[0]
+        moved = np.concatenate([-x[:, None] * before * np.exp(-x[:, None] * before), x[:, None], 3.0 * x[:, None] ** 3], axis=1)
+        assert (np.abs(moved @ fit - exact) / size).max() > 3.0 * rule.error
+
+
+def test_carriers_are_read_well_from_the_automatic_frequencies():
+    """``1/(X + w)`` of electrons and holes at the edge and inside the bands, also between the points of the fit."""
+    top, edge, eta, far = 60.0 / _RY, 40.0 / _RY, 0.25 / _RY, 13.0 / _RY
+    for g_ev, share in ((1.7, (0.0, 0.0)), (1.7, (0.30, 0.20)), (6.0, (0.75, 0.0))):
+        gap = g_ev / _RY
+        depth = tuple(x * gap for x in share)
+        rule = quadrature.response_rule(gap, top, closest=gap - max(depth))
+        assert rule.nu.min() < quadrature.response_rule(gap, top).nu.min()
+        line = quadrature.carrier_rule(rule, depth=depth, lowest=gap, far=(top - gap, far), edge=edge, eta=eta)
+        assert line.error < 5.0e-3
+        rng, first = np.random.default_rng(7), 0
+        for window in line.windows:
+            n_ch = sum(1 if s is None else 2 for _, s in quadrature.channels(window.times))
+            c = line.c[:, first:first + n_ch]
+            first += n_ch
+            for (low, high), own, other, end in (
+                (window.electrons, *depth, top - gap),
+                (window.holes, *depth[::-1], far),
+            ):
+                if high == low:
+                    continue
+                stop = min(high, end) + gap + other
+                x = np.concatenate([rng.uniform(low - own, min(low - own + 1.0, stop), 300),
+                                    rng.uniform(low - own, stop, 150)])
+                w = np.concatenate([rng.uniform(gap, gap + max(depth) + 0.4, 300),
+                                    gap * (20.0 / gap) ** rng.uniform(0, 1, 150)])
+                d = x[:, None] + w
+                samples = quadrature._samples(w, rule.nu, line.points)
+                err = float((np.abs(quadrature._waves(window.times, x) @ c.T @ samples.T - 1.0 / d) * np.abs(d)).max())
+                assert err < 5.0e-3
 
 
 # ---------------------------------------------------------------------------
@@ -1095,8 +1096,7 @@ def test_regime_gated_wide_gap_frequencies(monkeypatch):
 def test_real_gamma_gauge_3fold_multiplet_bse_and_closure_invariance(cpu_mesh_2x2):
     """Speedup #6: real Gamma gauge (3-fold complex multiplet + BSE Kernel + MeanField + Closure) invariant < 1e-11."""
     from common.fft_helpers import SphereBoxPlan
-    from gw import band_tail_electrons as bte, band_tail_fields as btf, band_tail_moments as btm
-    from gw.band_tail_orbitals import sharded_projectors_from_host
+    from gw import band_tail_moments as btm
     from gw.forces import energies
 
     mesh = cpu_mesh_2x2
@@ -1335,54 +1335,31 @@ def test_real_gamma_gauge_3fold_multiplet_bse_and_closure_invariance(cpu_mesh_2x
     m_occ = sb_rg.gauge.submatrix(0, n_occ)
     np.testing.assert_allclose(np.asarray(vpsi_rg)[:, :n_occ], np.einsum("mn,kng->kmg", m_occ, np.asarray(vpsi_cx)[:, :n_occ]), atol=1e-13)
 
-    # 6. Closure real-gamma pull parity against bte.closure_orbital_pull (with ShardedProjectors + atoms!)
-    n_at, n_s, n_beta, rank = 2, 5, 2, 3
-    at_idx = np.stack([rng.choice(n_r, size=n_s, replace=False) for _ in range(n_at)]).astype(np.int32)
-    at_pos = rng.uniform(0.0, 1.0, size=(n_at, n_s, 3))
-    at_beta = rng.normal(size=(n_at, n_beta, n_s))
-    at_coup = rng.normal(size=(n_at, 1, 1, n_beta, n_beta)) + 0.0j
-    at_coup = 0.5 * (at_coup + np.swapaxes(at_coup, -1, -2))
-    at_cnt = np.full(n_at, n_s, dtype=np.int32)
-    at_bas = rng.normal(size=(n_at, n_s, rank))
-    proj_sh = sharded_projectors_from_host(at_idx, at_pos, at_beta, at_coup, at_cnt, mesh=mesh)
-    cart_np = np.eye(3, dtype=np.float64) * 1.1
-    ham = btm.Hamiltonian(
-        pw.everywhere(btm.box_momenta_device(grid, cart_np), mesh),
-        pw.everywhere(cart_np, mesh),
-        pw.everywhere(rng.normal(size=grid), mesh),
-        proj_sh,
-    )
-    atoms_dev = btf.Atoms(pw.everywhere(at_idx, mesh), pw.everywhere(at_pos, mesh), pw.everywhere(at_bas, mesh), None)
-    b_dev = pw.everywhere(rng.normal(size=(n_at, 3 * n_beta, n_s)), mesh)
-    c_raw = rng.normal(size=(n_at, 3, 1, 1, 3 * n_beta, 3 * n_beta))
-    c_dev = pw.everywhere(0.5 * (c_raw + np.swapaxes(c_raw, -1, -2)), mesh)
-    half_dev = pw.everywhere(rng.normal(size=(n_at, n_s, 3, rank)), mesh)
-    table_dev = pw.everywhere(rng.normal(size=(btm.N_LEFT, btm.N_ORB, n_r)), mesh)
-    e_dev = pw.everywhere(sb_rg.occupied.energy, mesh)
-    w_dev = pw.everywhere(np.array([[0.3, 0.25, 0.25, 0.25]]), mesh)  # uniform on degenerate multiplet [1..3]
-    e_ref_dev = pw.everywhere(np.float64(0.0), mesh)
-
-    (op_rg, sl_rg), parts_rg = bte.closure_orbital_pull(
-        mesh, sb_rg.occupied.rows, idx_dev, pw.everywhere(k_crys, mesh), e_dev, w_dev, ham,
-        table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref_dev, plan=plan, with_table=True,
-        real_gamma=True, partner=pw.everywhere(partner, mesh),
-    )
-    (op_cx, sl_cx), parts_cx = bte.closure_orbital_pull(
-        mesh, sb_cx.occupied.rows, idx_dev, pw.everywhere(k_crys, mesh), e_dev, w_dev, ham,
-        table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref_dev, plan=plan, with_table=True,
-    )
-    # Parameter gradients (v_bar, beta_bar, b_bar, c_bar) and scalar value are strictly gauge-invariant!
-    for p_rg, p_cx in zip(parts_rg, parts_cx, strict=True):
-        np.testing.assert_allclose(np.asarray(p_rg), np.asarray(p_cx), rtol=1e-11, atol=1e-11)
-    # Orbital gradients (opened, slope) transform covariantly by M_occ!
-    np.testing.assert_allclose(
-        np.asarray(op_rg)[:, :n_occ], np.einsum("mn,kng->kmg", m_occ, np.asarray(op_cx)[:, :n_occ]),
-        rtol=1e-11, atol=1e-11,
-    )
-    np.testing.assert_allclose(
-        np.asarray(sl_rg)[:, :n_occ], np.einsum("mn,kng->kmg", m_occ, np.asarray(sl_cx)[:, :n_occ]),
-        rtol=1e-11, atol=1e-11,
-    )
+    # 6. The closure run backwards: slopes in potential, projectors, their powers and couplings do not depend on the
+    #    gauge of the multiplet, those in the orbitals turn with it.
+    n_at, n_s, n_beta = 2, 5, 2
+    coupling = rng.normal(size=(n_at, 1, 1, n_beta, n_beta)) + 0.0j
+    c = rng.normal(size=(n_at, 3, 1, 1, 3 * n_beta, 3 * n_beta))
+    cart = np.eye(3) * 1.1
+    pb = dict(
+        mesh=mesh, grid=grid, n_r=n_r, n_k=1, n_b=int(sb_rg.occupied.rows.shape[1]), nspinor=1, n_at=n_at, n_s=n_s,
+        index=np.stack([rng.choice(n_r, size=n_s, replace=False) for _ in range(n_at)]).astype(np.int32),
+        position=rng.uniform(0.0, 1.0, size=(n_at, n_s, 3)), count=np.full(n_at, n_s, np.int32),
+        beta=rng.normal(size=(n_at, n_beta, n_s)), coupling=0.5 * (coupling + np.swapaxes(coupling, -1, -2)),
+        b=rng.normal(size=(n_at, 3 * n_beta, n_s)), c=0.5 * (c + np.swapaxes(c, -1, -2)),
+        basis=rng.normal(size=(n_at, n_s, 3)), half=rng.normal(size=(n_at, n_s, 3, 3)), constant=np.zeros((3, n_r)),
+        tilde=np.tile(np.eye(n_s), (n_at, 1, 1)), v=rng.normal(size=grid), cart=cart, g_cart=btm.box_momenta(grid, cart),
+        plan=plan, compact=np.asarray(idx_dev), k_crys=np.asarray(k_crys), e_ref=0.0,
+        energy=np.asarray(sb_rg.occupied.energy), weight=np.array([[0.3, 0.25, 0.25, 0.25]]))      # equal in the multiplet
+    in_rg = NS(**pb, coeff=np.asarray(sb_rg.occupied.rows), real_gamma=True, partner=np.asarray(partner))
+    in_cx = NS(**pb, coeff=np.asarray(sb_cx.occupied.rows), real_gamma=False, partner=None)
+    table = pw.everywhere(rng.normal(size=(btm.N_LEFT, btm.N_ORB, n_r)), mesh)
+    for slopes in (lambda x: table_slopes(x, table), atom_slopes):
+        rg, cx = slopes(in_rg), slopes(in_cx)
+        for name in ("opened", "slope"):
+            cx[name] = np.einsum("mn,kng->kmg", m_occ, cx[name][:, :n_occ])
+            rg[name] = rg[name][:, :n_occ]
+        assert_same(rg, cx, 1e-11)
 
 
 # ---------------------------------------------------------------------------
@@ -1554,7 +1531,7 @@ def test_backward_add_mirror_exception_cleanup_and_complex_terms_skip_split_mirr
     def _make_stored():
         st = object.__new__(bands.StoredBands)
         st.mesh, st.spheres = mesh, spheres
-        st.prep = NS(n_mu=n_mu, even=True, fields=fields_rows, device_budget=1e9)
+        st.prep = NS(n_mu=n_mu, n_q=1, even=True, fields=fields_rows, device_budget=1e9)
         st.chunk, st.wide = 2, 4
         st.bands, st.occupied = orb_b, orb_o
         st.by_point = _face(np.swapaxes(np.asarray(orb_b.points), 1, 2), mesh)

@@ -14,8 +14,10 @@ from common.gvec_fft_box import has_nyquist_cells
 from gw import band_tail_electrons as bte
 from gw import band_tail_fields as btf
 from gw import band_tail_moments as btm
+from gw import band_tail_orbitals as bto
 from gw.band_tail_crystal import BandTailKStar, Crystal, Levels, _Share
 from gw.band_tail_orbitals import load_orbital_blocks
+from tests._closure_tools import atom_slopes, closure_problem, hamiltonian, orbital_blocks, pulls, put, table_slopes
 from symmetry_maps import (
     SymMaps,
     build_wyckoff_atom_orbits,
@@ -530,12 +532,10 @@ def test_end_to_end_ibz_k_star_vs_full_bz_parity_and_closure(
         g_grid = btf.S2ZetaGrid.from_cutoff(prob.grid, bvec, 1.0, int(mesh.size), force_full_box=True)
         g_tables = g_grid.device_tables(mesh)
         atoms_full = btf.build_sharded_atoms(
-            prob.index_sp, np.asarray(bas_full.basis), prob.counts_sp, mesh,
-            grid=prob.grid, n_atoms=prob.n_at, axis=g_grid.axis, n_blk=1,
+            prob.index_sp, np.asarray(bas_full.basis), prob.counts_sp, mesh, grid=prob.grid, n_atoms=prob.n_at,
         )
         atoms_ibz = btf.build_sharded_atoms(
-            prob.index_sp, np.asarray(bas_ibz.basis), prob.counts_sp, mesh,
-            grid=prob.grid, n_atoms=prob.n_at, axis=g_grid.axis, n_blk=1,
+            prob.index_sp, np.asarray(bas_ibz.basis), prob.counts_sp, mesh, grid=prob.grid, n_atoms=prob.n_at,
         )
         crys_full = Crystal(
             prob.grid, levels, b_full, ham, atoms_full, [], st_full, 1.5,
@@ -548,13 +548,12 @@ def test_end_to_end_ibz_k_star_vs_full_bz_parity_and_closure(
         tail_full = SimpleNamespace(crystal=crys_full, n_external=n_ext)
         tail_ibz = SimpleNamespace(crystal=crys_ibz, n_external=n_ext)
 
-        def _make_acc(crys, atoms_sh):
-            acc = btf.empty_pull_for_crystal(mesh, crys, plan=plan)
-            return btf.pull_program(mesh, plan, 2, paired, True)(acc, f_dev, s_dev, w_on, atoms_sh)
+        def _make_acc(crys):
+            return pulls(mesh, plan, 2, paired, f_dev, s_dev, w_on, crys)
 
         # Full end-to-end _closure_part (all 16 table cols + nonlocal atom_state_values).
-        got_full = bte._closure_part(tail_full, _make_acc(crys_full, atoms_full), irr_idx, mesh)
-        got_ibz = bte._closure_part(tail_ibz, _make_acc(crys_ibz, atoms_ibz), irr_idx, mesh)
+        got_full = bte._closure_part(tail_full, _make_acc(crys_full), irr_idx, mesh)
+        got_ibz = bte._closure_part(tail_ibz, _make_acc(crys_ibz), irr_idx, mesh)
         scale = max(1.0, float(np.abs(got_full).max()))
         np.testing.assert_allclose(
             got_ibz, got_full, rtol=1e-2, atol=1e-2 * scale,
@@ -563,8 +562,8 @@ def test_end_to_end_ibz_k_star_vs_full_bz_parity_and_closure(
 
         # Exact < 1e-10 dual table (cols 0..4, 9..15) + FULL nonlocal atom kernel closure parity
         # (isolates the exact dual symmetrizer math from coarse-box p_g edge wrapping in cols 5..8).
-        t_f_g, k_f_sh = bte._finish_and_fold_pull(_make_acc(crys_full, atoms_full), crys_full, mesh)
-        t_i_g, k_i_sh = bte._finish_and_fold_pull(_make_acc(crys_ibz, atoms_ibz), crys_ibz, mesh)
+        t_f_g, k_f_sh = bte._finish_and_fold_pull(_make_acc(crys_full), crys_full, mesh)
+        t_i_g, k_i_sh = bte._finish_and_fold_pull(_make_acc(crys_ibz), crys_ibz, mesh)
         t_f_r = btf.expand_table_g_to_rbox_program(mesh, g_grid)(t_f_g, g_tables)
         t_i_r = btf.expand_table_g_to_rbox_program(mesh, g_grid)(t_i_g, g_tables)
         k_f_full = jnp.asarray(np.transpose(np.asarray(k_f_sh)[:prob.n_at], (1, 2, 0, 3, 4)), dtype=jnp.float64)
@@ -778,8 +777,7 @@ def test_arch_pg_pulled_g_and_values_from_g_closure_parity(
     g_grid = btf.S2ZetaGrid.from_cutoff(prob.grid, bvec, e_zeta, int(mesh.size), long_waves=1.5)
     g_tables = g_grid.device_tables(mesh)
     atoms_sh = btf.build_sharded_atoms(
-        prob.index_sp, np.asarray(bas.basis), counts_sp, mesh,
-        grid=prob.grid, n_atoms=prob.n_at, axis=g_grid.axis, n_blk=1,
+        prob.index_sp, np.asarray(bas.basis), counts_sp, mesh, grid=prob.grid, n_atoms=prob.n_at,
     )
     crys_pg = Crystal(
         prob.grid, levels, blocks, ham_sh, atoms_sh, [], states, 1.5,
@@ -790,8 +788,7 @@ def test_arch_pg_pulled_g_and_values_from_g_closure_parity(
     for stream_cap in stream_caps:
         with monkeypatch.context() as mp:
             mp.setattr(bte, "_TABLE_RBOX_STREAM_BYTES", stream_cap)
-            acc_g = btf.empty_pull_for_crystal(mesh, crys_pg, plan=plan)
-            acc_g = btf.pull_program(mesh, plan, 2, paired, True)(acc_g, f_dev, s_dev, w_on, atoms_sh)
+            acc_g = pulls(mesh, plan, 2, paired, f_dev, s_dev, w_on, crys_pg)
             got_out = bte._closure_part(SimpleNamespace(crystal=crys_pg, n_external=n_ext), acc_g, irr_idx, mesh)
         assert got_out.shape == ref_out.shape == (2, levels.energy.shape[0], n_ext)
         scale = max(1.0, float(np.abs(ref_out).max()))
@@ -801,539 +798,60 @@ def test_arch_pg_pulled_g_and_values_from_g_closure_parity(
         )
 
 
-def test_closure_orbital_pull_pair_and_fd_gradients_on_sharded_projectors(cpu_mesh_2x2):
-    """Pair test (docs/architecture/forces.md:52) & full central-FD check on ``cpu_mesh_2x2``:
-    1. ``closure_orbital_pull`` value equals ``sum(w * (OrbitalBlocks.values + atom_state_values))``
-       to < 1e-12 with ``ShardedProjectors`` in BOTH ``sharded_hoisted`` and ``sharded_stream`` modes,
-       and matches legacy replicated ``Projectors``, pruned ``SphereBoxPlan``, and wide-batched
-       ``micro_batch=1`` (``n_sub > 1``) on value and all gradients.
-    2. ``with_table=False`` matches zeroed table to < 1e-12.
-    3. Central-FD check (< 1e-8) of every gradient ``(opened, slope, v_bar, beta_bar_own, b_bar, c_bar)``
-       confirming zero double-reduction on ``beta_bar_own`` across both sharded modes.
-    """
-    from common.fft_helpers import SphereBoxPlan
-    from gw.band_tail_orbitals import sharded_projectors_from_host
-    from jax.sharding import NamedSharding, PartitionSpec as P
-
-    mesh = cpu_mesh_2x2
-    grid = (7, 7, 7)
-    n_r = int(np.prod(grid))
-    bvec = np.array([[0.82, 0.05, 0.0], [0.03, 0.79, -0.04], [0.0, 0.02, 0.85]], dtype=np.float64)
-    rng = np.random.default_rng(202612)
-
-    # Pruned WFN G-sphere strictly inside the 7x7x7 FFT box (bbox 3x3x3 vs 7x7x7!).
-    g_wfn = np.array(
-        [(i, j, k) for i in range(-1, 2) for j in range(-1, 2) for k in range(-1, 2)],
-        dtype=np.int32,
-    )
-    n_g_live, n_g_pad = len(g_wfn), 3
-    n_g = n_g_live + n_g_pad
-    n_k, n_b, ns = 2, 8, 1                                          # 2 bands/rank on P=4
-    k_crys = np.array([[0.0, 0.0, 0.0], [0.25, -0.15, 0.1]], dtype=np.float64)
-    g_3d = np.zeros((n_k, n_g, 3), dtype=np.int32)
-    live_g = np.zeros((n_k, n_g), dtype=bool)
-    g_3d[:, :n_g_live] = g_wfn[None]
-    live_g[:, :n_g_live] = True
-    plan = SphereBoxPlan.from_gvecs_3d(g_3d, grid, mask=live_g)
-    assert not plan.is_full and plan.bbox_shape == (3, 3, 3)
-
-    flat_idx = np.ravel_multi_index(tuple(np.moveaxis(g_3d % np.asarray(grid), -1, 0)), grid)
-    box_idx = np.where(live_g, flat_idx, n_r + np.arange(n_g)).astype(np.int32)
-    compact_idx = plan.compact_box_index_np(box_idx).astype(np.int32)
-
-    coeff = (rng.standard_normal((n_k, n_b, ns, n_g)) + 1j * rng.standard_normal((n_k, n_b, ns, n_g))) * live_g[:, None, None, :]
-    coeff /= np.sqrt(np.sum(np.abs(coeff) ** 2, axis=(-1, -2), keepdims=True))
-    energy = rng.uniform(-0.4, 0.9, size=(n_k, n_b))
-    weight = rng.uniform(0.2, 1.0, size=(n_k, n_b))
-    e_ref = 1.25
-    v_scf = 0.25 * rng.standard_normal(grid)
-    g_cart = btm.box_momenta(grid, bvec)
-
-    # 5 atoms across 4 ranks (padded to 8, n_own=2/rank) with varying sphere point counts!
-    n_at, n_s, n_beta = 5, 9, 2
-    counts_sp = np.array([9, 7, 8, 6, 9], dtype=np.int32)
-    at_idx = np.zeros((n_at, n_s), dtype=np.int32)
-    at_pos = np.zeros((n_at, n_s, 3), dtype=np.float64)
-    beta_sp = np.zeros((n_at, n_beta, n_s), dtype=np.float64)
-    for a in range(n_at):
-        c_a = int(counts_sp[a])
-        at_idx[a, :c_a] = rng.choice(n_r, size=c_a, replace=False).astype(np.int32)
-        at_pos[a, :c_a] = rng.uniform(-0.35, 0.35, size=(c_a, 3))
-        beta_sp[a, :, :c_a] = 0.2 * rng.standard_normal((n_beta, c_a))
-    c_raw = 0.3 * rng.standard_normal((n_at, n_beta, n_beta))
-    coup_sp = (0.5 * (c_raw + np.swapaxes(c_raw, -1, -2)))[:, None, None].astype(np.complex128)
-    cover_sp = btm.cover_table(at_idx, counts_sp, n_r)
-
-    # Projector powers (b, c): n_x = 3 * n_beta = 6, real Hermitian couplings; orthonormal full-sphere basis
-    # so half = basis @ K_sym is exact on the sphere -> exact pair value parity & exact full-objective FD!
-    n_x = 3 * n_beta
-    b_pow = np.zeros((n_at, n_x, n_s), dtype=np.float64)
-    for a in range(n_at):
-        c_a = int(counts_sp[a])
-        b_pow[a, :n_beta, :c_a] = beta_sp[a, :, :c_a]
-        b_pow[a, n_beta:, :c_a] = 0.15 * rng.standard_normal((n_x - n_beta, c_a))
-    c_pow_raw = 0.2 * rng.standard_normal((n_at, 3, 1, 1, n_x, n_x))
-    c_pow_cplx = 0.5 * (c_pow_raw + np.swapaxes(c_pow_raw, -1, -2)) + 0.0j
-    c_pow_real = np.asarray(jax.vmap(bte.real_coupling)(jnp.asarray(c_pow_cplx)))
-
-    rank = n_s
-    basis = np.zeros((n_at, n_s, rank), dtype=np.float64)
-    for a in range(n_at):
-        c_a = int(counts_sp[a])
-        q_mat, _ = np.linalg.qr(rng.standard_normal((c_a, c_a)))
-        basis[a, :c_a, :c_a] = q_mat
-    k_raw = 0.15 * rng.standard_normal((n_at, 3, rank, rank))
-    k_sym = 0.5 * (k_raw + np.swapaxes(k_raw, -1, -2))
-    for a in range(n_at):
-        c_a = int(counts_sp[a])
-        k_sym[a, :, c_a:, :] = 0.0
-        k_sym[a, :, :, c_a:] = 0.0
-    half_np = np.einsum("asq,akqr->askr", basis, k_sym)
-    table_np = 0.1 * rng.standard_normal((btm.N_LEFT, btm.N_ORB, n_r))
-
-    def put(x, spec=P()):
-        return jax.device_put(jnp.asarray(x), NamedSharding(mesh, spec))
-
-    rows_dev = put(coeff.reshape(n_k, n_b, ns * n_g), P(None, ("x", "y"), None))
-    idx_dev = put(compact_idx)
-    k_dev = put(k_crys)
-    e_dev = put(energy)
-    w_dev = put(weight)
-    table_dev = put(table_np)
-    half_dev = put(half_np)
-    atoms_dev = btf.Atoms(put(at_idx), put(at_pos), put(basis), None)
-    b_dev = put(b_pow)
-    c_dev = put(c_pow_real)
-
-    proj_sh = sharded_projectors_from_host(at_idx, at_pos, beta_sp, coup_sp, counts_sp, mesh=mesh, couplings_is_real=True)
-    proj_rep = btm.Projectors(put(at_idx), put(at_pos), put(beta_sp), put(coup_sp), put(cover_sp), couplings_is_real=True)
-    ham_sh = btm.Hamiltonian(put(g_cart), put(bvec), put(v_scf), proj_sh)
-    ham_rep = btm.Hamiltonian(put(g_cart), put(bvec), put(v_scf), proj_rep)
-
-    # 1. Forward twin reference: sum(w * (OrbitalBlocks.values + atom_state_values))
-    class _WfnStub:
-        nspinor = 1
-        def kvecs(self, k="full_bz"):
-            return k_crys
-        def box_index(self, k="full_bz"):
-            return box_idx
-        def load_process_local(self, *, bands, k, as_numpy=True):
-            return coeff[np.asarray(k, dtype=np.int32), slice(*bands)]
-
-    blocks = load_orbital_blocks(_WfnStub(), energy, mesh=mesh, grid=grid, per_orbital_bytes=1.0, k_spec="full_bz")
-    loc_vals = blocks.values(table_np[None], ham_sh)[0]             # (n_k, n_b)
-    # Build exact AtomStates with identity local basis (tol=0, exact sphere projection) and evaluate atom_state_values!
-    _, _, u_dev = blocks.tables(weight[None], ham_sh, n_at_padded=n_at, u_on_device=True, nk_norm=1)
-    u_np = np.asarray(u_dev)                                        # (n_at, 2, n_slots, 1, n_s)
-    phase_slots = np.exp(2j * np.pi * np.einsum("kc,asc->aks", k_crys, at_pos))[:, blocks.k_of]
-    g_exact = u_np * phase_slots[:, None, :, None, :]               # (n_at, 2, n_slots, 1, n_s)
-    fold_exact = np.einsum("axs,asr->asxr", b_pow, basis)           # local_idx = s, exact!
-    states_exact = btm.AtomStates(
-        tuple(range(n_at)),
-        jnp.asarray(g_exact),
-        jnp.asarray(fold_exact),
-        jnp.asarray(c_pow_cplx),
-        e_ref - blocks.per_slot(energy),
-        n_r,
-    )
-    ker_for_states = jnp.asarray(np.transpose(k_sym, (1, 0, 2, 3))[None])   # (1, 3, n_at, rank, rank)
-    at_vals = blocks.from_slots(np.asarray(btm.atom_state_values(ker_for_states, states_exact, mesh_xy=mesh)))[0]
-    ref_value = float(np.sum(weight * (loc_vals + at_vals)))
-
-    # 2. Run closure_orbital_pull across sharded_hoisted, sharded_stream, replicated, full plan, and micro_batch=1!
-    res_hoisted = bte.closure_orbital_pull(
-        mesh, rows_dev, idx_dev, k_dev, e_dev, w_dev, ham_sh, table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref,
-        plan=plan, with_table=True, proj_mode="sharded_hoisted", a_chunk=2,
-    )
-    res_stream = bte.closure_orbital_pull(
-        mesh, rows_dev, idx_dev, k_dev, e_dev, w_dev, ham_sh, table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref,
-        plan=plan, with_table=True, proj_mode="sharded_stream", a_chunk=1,
-    )
-    res_wide = bte.closure_orbital_pull(
-        mesh, rows_dev, idx_dev, k_dev, e_dev, w_dev, ham_sh, table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref,
-        plan=plan, with_table=True, proj_mode="sharded_hoisted", a_chunk=2, max_batch=4, micro_batch=1,
-    )
-    res_rep = bte.closure_orbital_pull(
-        mesh, rows_dev, idx_dev, k_dev, e_dev, w_dev, ham_rep, table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref,
-        plan=plan, with_table=True, proj_mode="replicated", a_chunk=0,
-    )
-    res_full_plan = bte.closure_orbital_pull(
-        mesh, rows_dev, put(box_idx), k_dev, e_dev, w_dev, ham_sh, table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref,
-        plan=None, with_table=True, proj_mode="sharded_hoisted", a_chunk=2,
-    )
-
-    def _unpack(res, sharded_beta: bool):
-        (op_d, sl_d), (vb_d, betab_d, bb_d, cb_d, val_d) = res
-        if sharded_beta:
-            assert betab_d.sharding.spec == P(("x", "y"), None, None)
-        return (
-            np.asarray(op_d), np.asarray(sl_d), np.asarray(vb_d),
-            np.asarray(betab_d)[:n_at], np.asarray(bb_d), np.asarray(cb_d), float(np.asarray(val_d)),
-        )
-
-    u_hoist = _unpack(res_hoisted, True)
-    u_stream = _unpack(res_stream, True)
-    u_wide = _unpack(res_wide, True)
-    u_rep = _unpack(res_rep, False)
-    u_full = _unpack(res_full_plan, True)
-
-    # Value matches forward twin sum(w * (OrbitalBlocks.values + atom_state_values)) to < 1e-12!
-    assert abs(u_hoist[-1] - ref_value) <= 1e-12 * max(1.0, abs(ref_value))
-    # Sharded modes must leave pad-slot beta_bar strictly zero; legacy replicated matches on all live slots.
-    live_s = np.broadcast_to(np.arange(n_s)[None, None, :] < counts_sp[:, None, None], u_hoist[3].shape)
-    assert not np.any(u_hoist[3][~live_s])
-    assert not np.any(u_stream[3][~live_s])
-    u_rep_masked = (*u_rep[:3], np.where(live_s, u_rep[3], 0.0), *u_rep[4:])
-    # All variants (sharded_hoisted, sharded_stream, micro_batch=1 wide-batched, replicated, full-box) agree to < 1e-12!
-    names = ("opened", "slope", "v_bar", "beta_bar", "b_bar", "c_bar", "value")
-    for tag, got in (("sharded_stream", u_stream), ("wide_mb1", u_wide), ("replicated", u_rep_masked), ("full_plan", u_full)):
-        for nm, a, b_arr in zip(names, got, u_hoist):
-            scale = max(1.0, float(np.max(np.abs(b_arr))))
-            np.testing.assert_allclose(
-                a, b_arr, rtol=1e-12, atol=1e-12 * scale, err_msg=f"{tag} mismatch on {nm}",
-            )
-
-    # Verify with_table=False matches zero table to < 1e-12!
-    res_no_tab = bte.closure_orbital_pull(
-        mesh, rows_dev, idx_dev, k_dev, e_dev, w_dev, ham_sh, None, half_dev, atoms_dev, b_dev, c_dev, e_ref,
-        plan=plan, with_table=False, proj_mode="sharded_hoisted", a_chunk=2,
-    )
-    res_zero_tab = bte.closure_orbital_pull(
-        mesh, rows_dev, idx_dev, k_dev, e_dev, w_dev, ham_sh, put(np.zeros_like(table_np)),
-        half_dev, atoms_dev, b_dev, c_dev, e_ref,
-        plan=plan, with_table=True, proj_mode="sharded_hoisted", a_chunk=2,
-    )
-    for nm, a, b_arr in zip(names, _unpack(res_no_tab, True), _unpack(res_zero_tab, True)):
-        scale = max(1.0, float(np.max(np.abs(b_arr))))
-        np.testing.assert_allclose(a, b_arr, rtol=1e-12, atol=1e-12 * scale, err_msg=f"with_table=False mismatch on {nm}")
-
-    # 3. Central finite-difference verification (< 1e-8) of EVERY gradient (opened, slope, v_bar, beta_bar_own, b_bar, c_bar)!
-    h = 1.0e-5
-    opened, slope, v_bar, beta_bar, b_bar, c_bar, _ = u_hoist
-
-    def _eval_val_and_open(*, c_in=coeff, e_in=energy, v_in=v_scf, beta_in=beta_sp, b_in=b_pow, c_p_in=c_pow_real):
-        p_s = sharded_projectors_from_host(at_idx, at_pos, beta_in, coup_sp, counts_sp, mesh=mesh, couplings_is_real=True)
-        h_s = btm.Hamiltonian(put(g_cart), put(bvec), put(v_in), p_s)
-        (op_x, _), (*_, val_x) = bte.closure_orbital_pull(
-            mesh, put(c_in.reshape(n_k, n_b, ns * n_g), P(None, ("x", "y"), None)),
-            idx_dev, k_dev, put(e_in), w_dev, h_s, table_dev, half_dev, atoms_dev,
-            put(b_in), put(c_p_in), e_ref,
-            plan=plan, with_table=True, proj_mode="sharded_stream", a_chunk=1,
-        )
-        return float(np.asarray(val_x)), np.asarray(op_x)
-
-    # (a) opened: dE = 2 Re <dcoeff | opened>
-    d_coeff = (rng.standard_normal(coeff.shape) + 1j * rng.standard_normal(coeff.shape)) * live_g[:, None, None, :]
-    fd_c = (_eval_val_and_open(c_in=coeff + h * d_coeff)[0] - _eval_val_and_open(c_in=coeff - h * d_coeff)[0]) / (2.0 * h)
-    an_c = 2.0 * float(np.vdot(d_coeff.reshape(n_k, n_b, ns * n_g), opened).real)
-    np.testing.assert_allclose(an_c, fd_c, rtol=1e-8, atol=1e-8 * max(1.0, abs(fd_c)))
-
-    # (b) slope: d(opened) / de
-    fd_sl = (_eval_val_and_open(e_in=energy + h)[1] - _eval_val_and_open(e_in=energy - h)[1]) / (2.0 * h)
-    np.testing.assert_allclose(slope, fd_sl, rtol=1e-8, atol=1e-8 * max(1.0, float(np.max(np.abs(fd_sl)))))
-
-    # (c) v_bar: dE = sum(v_bar * dv)
-    dv = rng.standard_normal(grid)
-    fd_v = (_eval_val_and_open(v_in=v_scf + h * dv)[0] - _eval_val_and_open(v_in=v_scf - h * dv)[0]) / (2.0 * h)
-    np.testing.assert_allclose(float(np.sum(v_bar * dv)), fd_v, rtol=1e-8, atol=1e-8 * max(1.0, abs(fd_v)))
-
-    # (d) beta_bar_own: dE = sum(beta_bar * dbeta) across ALL 5 atoms spanning all 4 ranks!
-    dbeta = np.zeros_like(beta_sp)
-    for a in range(n_at):
-        dbeta[a, :, :counts_sp[a]] = rng.standard_normal((n_beta, int(counts_sp[a])))
-    fd_beta = (_eval_val_and_open(beta_in=beta_sp + h * dbeta)[0] - _eval_val_and_open(beta_in=beta_sp - h * dbeta)[0]) / (2.0 * h)
-    np.testing.assert_allclose(float(np.sum(beta_bar * dbeta)), fd_beta, rtol=1e-8, atol=1e-8 * max(1.0, abs(fd_beta)))
-
-    # (e) b_bar: dE = sum(b_bar * db)
-    db = np.zeros_like(b_pow)
-    for a in range(n_at):
-        db[a, :, :counts_sp[a]] = rng.standard_normal((n_x, int(counts_sp[a])))
-    fd_b = (_eval_val_and_open(b_in=b_pow + h * db)[0] - _eval_val_and_open(b_in=b_pow - h * db)[0]) / (2.0 * h)
-    np.testing.assert_allclose(float(np.sum(b_bar * db)), fd_b, rtol=1e-8, atol=1e-8 * max(1.0, abs(fd_b)))
-
-    # (f) c_bar: dE = sum(c_bar * dc)
-    dc_raw = rng.standard_normal(c_pow_real.shape)
-    dc = 0.5 * (dc_raw + np.swapaxes(dc_raw, -1, -2))
-    fd_cp = (_eval_val_and_open(c_p_in=c_pow_real + h * dc)[0] - _eval_val_and_open(c_p_in=c_pow_real - h * dc)[0]) / (2.0 * h)
-    np.testing.assert_allclose(float(np.sum(c_bar * dc)), fd_cp, rtol=1e-8, atol=1e-8 * max(1.0, abs(fd_cp)))
-
-    assert bte.closure_orbital_pull_bytes(grid, n_at, n_s, rank, n_x, spins=1, n_batch=16) > 0
-
-
 @pytest.mark.parametrize("nspinor", [1, 2])
-def test_closure_orbital_pull_sharded_projectors_spinor_soc_parity_and_fd(cpu_mesh_2x2, nspinor):
-    """Parametrized ``nspinor in (1, 2)`` test with ``ShardedProjectors`` and complex SOC couplings:
-    verifies ``sharded_hoisted`` == ``sharded_stream`` == legacy ``replicated`` to < 1e-12 and checks
-    ``opened``, ``slope``, ``v_bar``, ``beta_bar_own``, ``b_bar``, ``c_bar`` against central FD (< 1e-8)."""
-    from common.fft_helpers import SphereBoxPlan
-    from gw.band_tail_orbitals import sharded_projectors_from_host
-    from jax.sharding import NamedSharding, PartitionSpec as P
-
-    mesh = cpu_mesh_2x2
-    grid = (6, 6, 6)
-    n_r = int(np.prod(grid))
-    bvec = np.array([[0.8, 0.0, 0.0], [0.0, 0.85, 0.02], [0.0, 0.01, 0.9]], dtype=np.float64)
-    rng = np.random.default_rng(7300 + nspinor)
-
-    g_wfn = np.array(
-        [(i, j, k) for i in range(-1, 2) for j in range(-1, 2) for k in range(-1, 2)],
-        dtype=np.int32,
-    )
-    n_g = len(g_wfn)
-    n_k, n_b = 1, 4                                                 # 1 band/rank on P=4
-    k_crys = np.array([[0.15, -0.2, 0.05]], dtype=np.float64)
-    g_3d = g_wfn[None]
-    live_g = np.ones((n_k, n_g), dtype=bool)
-    plan = SphereBoxPlan.from_gvecs_3d(g_3d, grid, mask=live_g)
-    flat_idx = np.ravel_multi_index(tuple(np.moveaxis(g_3d % np.asarray(grid), -1, 0)), grid)
-    compact_idx = plan.compact_box_index_np(flat_idx).astype(np.int32)
-
-    coeff = rng.standard_normal((n_k, n_b, nspinor, n_g)) + 1j * rng.standard_normal((n_k, n_b, nspinor, n_g))
-    coeff /= np.sqrt(np.sum(np.abs(coeff) ** 2, axis=(-1, -2), keepdims=True))
-    energy = rng.uniform(-0.3, 0.7, size=(n_k, n_b))
-    weight = rng.uniform(0.3, 1.0, size=(n_k, n_b))
-    e_ref = 1.1
-    v_scf = 0.2 * rng.standard_normal(grid)
-    g_cart = btm.box_momenta(grid, bvec)
-
-    n_at, n_s, n_beta = 5, 7, 2
-    counts_sp = np.array([7, 6, 7, 5, 7], dtype=np.int32)
-    at_idx = np.zeros((n_at, n_s), dtype=np.int32)
-    at_pos = np.zeros((n_at, n_s, 3), dtype=np.float64)
-    beta_sp = np.zeros((n_at, n_beta, n_s), dtype=np.float64)
-    for a in range(n_at):
-        c_a = int(counts_sp[a])
-        at_idx[a, :c_a] = rng.choice(n_r, size=c_a, replace=False).astype(np.int32)
-        at_pos[a, :c_a] = rng.uniform(-0.3, 0.3, size=(c_a, 3))
-        beta_sp[a, :, :c_a] = 0.2 * rng.standard_normal((n_beta, c_a))
-
-    # Complex Hermitian SOC couplings when nspinor == 2 (non-zero imaginary off-diagonal spin blocks!).
-    if nspinor == 2:
-        raw_c = 0.25 * (rng.standard_normal((n_at, 2, 2, n_beta, n_beta))
-                        + 1j * rng.standard_normal((n_at, 2, 2, n_beta, n_beta)))
-        coup_sp = 0.5 * (raw_c + np.conj(np.transpose(raw_c, (0, 2, 1, 4, 3))))
-        assert float(np.max(np.abs(coup_sp.imag))) > 1e-2
-    else:
-        raw_c = 0.25 * rng.standard_normal((n_at, 1, 1, n_beta, n_beta))
-        coup_sp = (0.5 * (raw_c + np.swapaxes(raw_c, -1, -2))).astype(np.complex128)
-    cover_sp = btm.cover_table(at_idx, counts_sp, n_r)
-
-    n_x = 3 * n_beta
-    b_pow = np.zeros((n_at, n_x, n_s), dtype=np.float64)
-    for a in range(n_at):
-        c_a = int(counts_sp[a])
-        b_pow[a, :, :c_a] = 0.15 * rng.standard_normal((n_x, c_a))
-    if nspinor == 2:
-        cp_raw = 0.15 * (rng.standard_normal((n_at, 3, 2, 2, n_x, n_x))
-                         + 1j * rng.standard_normal((n_at, 3, 2, 2, n_x, n_x)))
-        c_pow_cplx = 0.5 * (cp_raw + np.conj(np.transpose(cp_raw, (0, 1, 3, 2, 5, 4))))
-    else:
-        cp_raw = 0.15 * rng.standard_normal((n_at, 3, 1, 1, n_x, n_x))
-        c_pow_cplx = (0.5 * (cp_raw + np.swapaxes(cp_raw, -1, -2))).astype(np.complex128)
-    c_pow_real = np.asarray(jax.vmap(bte.real_coupling)(jnp.asarray(c_pow_cplx)))
-
-    basis = np.zeros((n_at, n_s, n_s), dtype=np.float64)
-    for a in range(n_at):
-        c_a = int(counts_sp[a])
-        q_mat, _ = np.linalg.qr(rng.standard_normal((c_a, c_a)))
-        basis[a, :c_a, :c_a] = q_mat
-    k_raw = 0.12 * rng.standard_normal((n_at, 3, n_s, n_s))
-    k_sym = 0.5 * (k_raw + np.swapaxes(k_raw, -1, -2))
-    for a in range(n_at):
-        c_a = int(counts_sp[a])
-        k_sym[a, :, c_a:, :] = 0.0
-        k_sym[a, :, :, c_a:] = 0.0
-    half_np = np.einsum("asq,akqr->askr", basis, k_sym)
-    table_np = 0.1 * rng.standard_normal((btm.N_LEFT, btm.N_ORB, n_r))
-
-    def put(x, spec=P()):
-        return jax.device_put(jnp.asarray(x), NamedSharding(mesh, spec))
-
-    rows_dev = put(coeff.reshape(n_k, n_b, nspinor * n_g), P(None, ("x", "y"), None))
-    idx_dev, k_dev, e_dev, w_dev = put(compact_idx), put(k_crys), put(energy), put(weight)
-    table_dev, half_dev = put(table_np), put(half_np)
-    atoms_dev = btf.Atoms(put(at_idx), put(at_pos), put(basis), None)
-    b_dev, c_dev = put(b_pow), put(c_pow_real)
-
-    proj_sh = sharded_projectors_from_host(at_idx, at_pos, beta_sp, coup_sp, counts_sp, mesh=mesh)
-    assert proj_sh.couplings_is_real is (nspinor == 1)
-    proj_rep = btm.Projectors(put(at_idx), put(at_pos), put(beta_sp), put(coup_sp), put(cover_sp))
-    ham_sh = btm.Hamiltonian(put(g_cart), put(bvec), put(v_scf), proj_sh)
-    ham_rep = btm.Hamiltonian(put(g_cart), put(bvec), put(v_scf), proj_rep)
-
-    res_hoist = bte.closure_orbital_pull(
-        mesh, rows_dev, idx_dev, k_dev, e_dev, w_dev, ham_sh, table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref,
-        plan=plan, with_table=True, proj_mode="sharded_hoisted", a_chunk=2,
-    )
-    res_stream = bte.closure_orbital_pull(
-        mesh, rows_dev, idx_dev, k_dev, e_dev, w_dev, ham_sh, table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref,
-        plan=plan, with_table=True, proj_mode="sharded_stream", a_chunk=1,
-    )
-    res_rep = bte.closure_orbital_pull(
-        mesh, rows_dev, idx_dev, k_dev, e_dev, w_dev, ham_rep, table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref,
-        plan=plan, with_table=True, proj_mode="replicated", a_chunk=0,
-    )
-
-    def _u(res):
-        (op_d, sl_d), (vb_d, betab_d, bb_d, cb_d, val_d) = res
-        return (
-            np.asarray(op_d), np.asarray(sl_d), np.asarray(vb_d),
-            np.asarray(betab_d)[:n_at], np.asarray(bb_d), np.asarray(cb_d), float(np.asarray(val_d)),
-        )
-
-    uh, us, ur = _u(res_hoist), _u(res_stream), _u(res_rep)
-    live_s = np.broadcast_to(np.arange(n_s)[None, None, :] < counts_sp[:, None, None], uh[3].shape)
-    assert not np.any(uh[3][~live_s]) and not np.any(us[3][~live_s])
-    ur_masked = (*ur[:3], np.where(live_s, ur[3], 0.0), *ur[4:])
-    for tag, got in (("stream", us), ("replicated", ur_masked)):
-        for a, b_arr in zip(got, uh):
-            scale = max(1.0, float(np.max(np.abs(b_arr))))
-            np.testing.assert_allclose(a, b_arr, rtol=1e-12, atol=1e-12 * scale, err_msg=f"nspinor={nspinor} {tag}")
-
-    # Central-FD check (< 1e-8) of opened, slope, v_bar, beta_bar_own, b_bar, c_bar for spinor SOC!
-    h = 1.0e-5
-    opened, slope, v_bar, beta_bar, b_bar, c_bar, _ = us
-
-    def _val_op(*, c_in=coeff, e_in=energy, v_in=v_scf, beta_in=beta_sp, b_in=b_pow, cp_in=c_pow_real):
-        p_s = sharded_projectors_from_host(at_idx, at_pos, beta_in, coup_sp, counts_sp, mesh=mesh)
-        h_s = btm.Hamiltonian(put(g_cart), put(bvec), put(v_in), p_s)
-        (op_x, _), (*_, val_x) = bte.closure_orbital_pull(
-            mesh, put(c_in.reshape(n_k, n_b, nspinor * n_g), P(None, ("x", "y"), None)),
-            idx_dev, k_dev, put(e_in), w_dev, h_s, table_dev, half_dev, atoms_dev,
-            put(b_in), put(cp_in), e_ref,
-            plan=plan, with_table=True, proj_mode="sharded_hoisted", a_chunk=2,
-        )
-        return float(np.asarray(val_x)), np.asarray(op_x)
-
-    dc = rng.standard_normal(coeff.shape) + 1j * rng.standard_normal(coeff.shape)
-    fd_c = (_val_op(c_in=coeff + h * dc)[0] - _val_op(c_in=coeff - h * dc)[0]) / (2.0 * h)
+def test_backward_pass_starts_from_the_value_of_the_states(cpu_mesh_2x2, nspinor):
+    """``sum_n w_n X_n`` with the ``X_n`` that enter the energies of the states, ``OrbitalBlocks.values`` for the table
+    and ``atom_state_values`` for the atoms, is the value that the backward pass differentiates."""
+    pb = closure_problem(cpu_mesh_2x2, nspinor=nspinor, seed=41)
+    pb.constant = np.zeros_like(pb.constant)                        # folded into the matrices before they get here
+    mesh, ham = pb.mesh, hamiltonian(pb)
+    blocks = orbital_blocks(pb)
+    on_grid = blocks.values(pb.table[None], ham)[0]
     np.testing.assert_allclose(
-        2.0 * float(np.vdot(dc.reshape(n_k, n_b, nspinor * n_g), opened).real),
-        fd_c, rtol=1e-8, atol=1e-8 * max(1.0, abs(fd_c)),
-    )
-    fd_sl = (_val_op(e_in=energy + h)[1] - _val_op(e_in=energy - h)[1]) / (2.0 * h)
-    np.testing.assert_allclose(slope, fd_sl, rtol=1e-8, atol=1e-8 * max(1.0, float(np.max(np.abs(fd_sl)))))
-    dv = rng.standard_normal(grid)
-    fd_v = (_val_op(v_in=v_scf + h * dv)[0] - _val_op(v_in=v_scf - h * dv)[0]) / (2.0 * h)
-    np.testing.assert_allclose(float(np.sum(v_bar * dv)), fd_v, rtol=1e-8, atol=1e-8 * max(1.0, abs(fd_v)))
-    dbeta = np.zeros_like(beta_sp)
-    for a in range(n_at):
-        dbeta[a, :, :counts_sp[a]] = rng.standard_normal((n_beta, int(counts_sp[a])))
-    fd_bt = (_val_op(beta_in=beta_sp + h * dbeta)[0] - _val_op(beta_in=beta_sp - h * dbeta)[0]) / (2.0 * h)
-    np.testing.assert_allclose(float(np.sum(beta_bar * dbeta)), fd_bt, rtol=1e-8, atol=1e-8 * max(1.0, abs(fd_bt)))
-    db = np.zeros_like(b_pow)
-    for a in range(n_at):
-        db[a, :, :counts_sp[a]] = rng.standard_normal((n_x, int(counts_sp[a])))
-    fd_b = (_val_op(b_in=b_pow + h * db)[0] - _val_op(b_in=b_pow - h * db)[0]) / (2.0 * h)
-    np.testing.assert_allclose(float(np.sum(b_bar * db)), fd_b, rtol=1e-8, atol=1e-8 * max(1.0, abs(fd_b)))
-    # Symmetric perturbation of real_coupling C: M[P, Q, x, y] == M[Q, P, y, x]
-    dcp_r = rng.standard_normal(c_pow_real.shape)
-    dcp = 0.5 * (dcp_r + np.transpose(dcp_r, (0, 1, 3, 2, 5, 4)))
-    fd_cp = (_val_op(cp_in=c_pow_real + h * dcp)[0] - _val_op(cp_in=c_pow_real - h * dcp)[0]) / (2.0 * h)
-    np.testing.assert_allclose(float(np.sum(c_bar * dcp)), fd_cp, rtol=1e-8, atol=1e-8 * max(1.0, abs(fd_cp)))
+        np.sum(pb.weight * on_grid), table_slopes(pb, put(mesh, pb.table))["value"], rtol=1e-12)
+
+    _, _, on_spheres = blocks.tables(pb.weight[None], ham, n_at_padded=pb.n_at, u_on_device=True, nk_norm=1)
+    phase = np.exp(2j * np.pi * np.einsum("kc,asc->aks", pb.k_crys, pb.position))[:, blocks.k_of]
+    states = btm.AtomStates(                                        # local functions: the points themselves
+        tuple(range(pb.n_at)), jnp.asarray(np.asarray(on_spheres) * phase[:, None, :, None]),
+        jnp.asarray(np.einsum("axs,asr->asxr", pb.b, pb.basis)), jnp.asarray(pb.c_spin),
+        pb.e_ref - blocks.per_slot(pb.energy), pb.n_r)
+    kernels = np.einsum("asq,askr->kaqr", pb.basis, pb.half)[None]
+    on_atoms = blocks.from_slots(np.asarray(btm.atom_state_values(jnp.asarray(kernels), states, mesh_xy=mesh)))[0]
+    np.testing.assert_allclose(np.sum(pb.weight * on_atoms), atom_slopes(pb)["value"], rtol=1e-12)
 
 
-def test_closure_orbital_pull_real_gamma_modes_and_parity(cpu_mesh_2x2):
-    """Unified ``closure_orbital_pull(..., real_gamma=True, partner=...)`` parity (< 1e-11) vs complex path
-    across ``sharded_hoisted``, ``sharded_stream``, ``replicated``, ``none``, ``micro_batch=1`` (``n_sub > 1``),
-    ``with_table=False``, and ``has_atoms=False``."""
-    from common.fft_helpers import SphereBoxPlan
-    from common.gvec_fft_box import gvec_inversion_partner
-    from gw.band_tail_orbitals import sharded_projectors_from_host
-    from jax.sharding import NamedSharding, PartitionSpec as P
+@pytest.mark.parametrize("real_gamma,nspinor", [(False, 1), (False, 2), (True, 1)])
+def test_orbitals_on_the_spheres_in_parts(cpu_mesh_2x2, monkeypatch, real_gamma, nspinor):
+    """``OrbitalBlocks.on_spheres`` and ``tables(take=..)`` hand over in parts, each with its places, what ``tables``
+    returns at once: every orbital once and -1 for the steps behind the last one.  The tables stay the same.
 
-    mesh = cpu_mesh_2x2
-    grid = (7, 7, 7)
-    n_r = int(np.prod(grid))
-    bvec = np.array([[0.82, 0.05, 0.0], [0.03, 0.79, -0.04], [0.0, 0.02, 0.85]], dtype=np.float64)
-    rng = np.random.default_rng(20261229)
+    Ten bands on four ranks, two of a rank per step, three steps per part; all k at once and one after the other."""
+    pb = closure_problem(cpu_mesh_2x2, n_b=10, nspinor=nspinor, real_gamma=real_gamma, table=False, seed=42)
+    blocks, ham, how = orbital_blocks(pb, width=2), hamiltonian(pb), dict(n_at_padded=pb.n_at, nk_norm=1)
+    table, spill, want = (np.asarray(x) for x in blocks.tables(pb.weight[None], ham, u_on_device=True, **how))
+    live = blocks.band_of >= 0
+    assert want.shape[2] == len(live) and live.sum() == pb.n_k * pb.n_b < len(live)
+    monkeypatch.setattr(bto.OrbitalBlocks, "_sphere_steps", staticmethod(lambda per_step, steps: min(3, steps)))
 
-    g_wfn = np.array([(i, j, k) for i in range(-1, 2) for j in range(-1, 2) for k in range(-1, 2)], dtype=np.int32)
-    n_g, n_b = len(g_wfn), 8
-    g_3d = g_wfn[None]
-    live_g = np.ones((1, n_g), dtype=bool)
-    plan = SphereBoxPlan.from_gvecs_3d(g_3d, grid, mask=live_g)
-    flat_idx = np.ravel_multi_index(tuple(np.moveaxis(g_3d % np.asarray(grid), -1, 0)), grid)
-    compact_idx = plan.compact_box_index_np(flat_idx).astype(np.int32)
-    partner = gvec_inversion_partner(g_wfn, grid, require_complete=True)[None].astype(np.int32)
+    def collected(run) -> tuple:
+        got, times, sizes = np.zeros_like(want), np.zeros(len(live), int), []
 
-    raw = rng.standard_normal((1, n_b, n_g)) + 1j * rng.standard_normal((1, n_b, n_g))
-    coeff = 0.5 * (raw + np.conj(raw[:, :, partner[0]]))
-    coeff /= np.sqrt(np.sum(np.abs(coeff) ** 2, axis=-1, keepdims=True))
-    energy = rng.uniform(-0.4, 0.9, size=(1, n_b))
-    weight = rng.uniform(0.2, 1.0, size=(1, n_b))
-    v_scf = 0.25 * rng.standard_normal(grid)
-    g_cart = btm.box_momenta(grid, bvec)
-
-    n_at, n_s, n_beta = 5, 7, 2
-    counts_sp = np.array([7, 6, 7, 5, 7], dtype=np.int32)
-    at_idx = np.zeros((n_at, n_s), dtype=np.int32)
-    at_pos = np.zeros((n_at, n_s, 3), dtype=np.float64)
-    beta_sp = np.zeros((n_at, n_beta, n_s), dtype=np.float64)
-    for a in range(n_at):
-        c_a = int(counts_sp[a])
-        at_idx[a, :c_a] = rng.choice(n_r, size=c_a, replace=False).astype(np.int32)
-        at_pos[a, :c_a] = rng.uniform(-0.35, 0.35, size=(c_a, 3))
-        beta_sp[a, :, :c_a] = 0.2 * rng.standard_normal((n_beta, c_a))
-    c_raw = 0.3 * rng.standard_normal((n_at, n_beta, n_beta))
-    coup_sp = (0.5 * (c_raw + np.swapaxes(c_raw, -1, -2)))[:, None, None].astype(np.complex128)
-    n_x = 3 * n_beta
-    b_pow = 0.15 * rng.standard_normal((n_at, n_x, n_s))
-    c_pow_raw = 0.2 * rng.standard_normal((n_at, 3, 1, 1, n_x, n_x))
-    c_pow_real = 0.5 * (c_pow_raw + np.swapaxes(c_pow_raw, -1, -2))
-    basis = rng.standard_normal((n_at, n_s, 3))
-    half_np = rng.standard_normal((n_at, n_s, 3, 3))
-    table_np = 0.1 * rng.standard_normal((btm.N_LEFT, btm.N_ORB, n_r))
-
-    def put(x, spec=P()):
-        return jax.device_put(jnp.asarray(x), NamedSharding(mesh, spec))
-
-    rows_dev = put(coeff, P(None, ("x", "y"), None))
-    idx_dev, k_dev, part_dev = put(compact_idx), put(np.zeros((1, 3))), put(partner)
-    e_dev, w_dev, tab_dev, half_dev = put(energy), put(weight), put(table_np), put(half_np)
-    atoms_dev = btf.Atoms(put(at_idx), put(at_pos), put(basis), None)
-    b_dev, c_dev = put(b_pow), put(c_pow_real)
-
-    proj_sh = sharded_projectors_from_host(at_idx, at_pos, beta_sp, coup_sp, counts_sp, mesh=mesh, couplings_is_real=True)
-    proj_rep = btm.Projectors(
-        put(at_idx), put(at_pos), put(beta_sp), put(coup_sp),
-        put(btm.cover_table(at_idx, counts_sp, n_r)), couplings_is_real=True,
-    )
-    ham_sh = btm.Hamiltonian(put(g_cart), put(bvec), put(v_scf), proj_sh)
-    ham_rep = btm.Hamiltonian(put(g_cart), put(bvec), put(v_scf), proj_rep)
-    ham_none = btm.Hamiltonian(put(g_cart), put(bvec), put(v_scf), None)
-
-    def _u(res):
-        (op_d, sl_d), (vb_d, betab_d, bb_d, cb_d, val_d) = res
-        return (
-            np.asarray(op_d), np.asarray(sl_d), np.asarray(vb_d),
-            np.asarray(betab_d)[:n_at] if betab_d.ndim == 3 else np.asarray(betab_d),
-            np.asarray(bb_d), np.asarray(cb_d), float(np.asarray(val_d)),
-        )
-
-    def _check_pair(label, ham_in, atoms_in, half_in, **kw):
-        ref = _u(bte.closure_orbital_pull(
-            mesh, rows_dev, idx_dev, k_dev, e_dev, w_dev, ham_in, tab_dev, half_in, atoms_in,
-            b_dev, c_dev, 0.5, plan=plan, **kw,
-        ))
-        got = _u(bte.closure_orbital_pull(
-            mesh, rows_dev, idx_dev, None, e_dev, w_dev, ham_in, tab_dev, half_in, atoms_in,
-            b_dev, c_dev, 0.5, plan=plan, real_gamma=True, partner=part_dev, **kw,
-        ))
-        for a, b_arr in zip(got, ref, strict=True):
-            scale = max(1.0, float(np.max(np.abs(b_arr))))
-            np.testing.assert_allclose(a, b_arr, rtol=1e-11, atol=1e-11 * scale, err_msg=label)
-
-    _check_pair("sharded_hoisted", ham_sh, atoms_dev, half_dev, proj_mode="sharded_hoisted", a_chunk=2)
-    _check_pair("sharded_stream", ham_sh, atoms_dev, half_dev, proj_mode="sharded_stream", a_chunk=1)
-    _check_pair("wide_mb1", ham_sh, atoms_dev, half_dev, proj_mode="sharded_hoisted", a_chunk=2, max_batch=4, micro_batch=1)
-    _check_pair("with_table=False", ham_sh, atoms_dev, half_dev, proj_mode="sharded_hoisted", a_chunk=2, with_table=False)
-    _check_pair("has_atoms=False", ham_sh, None, None, proj_mode="sharded_hoisted", a_chunk=2)
-    _check_pair("replicated", ham_rep, atoms_dev, half_dev, proj_mode="replicated", a_chunk=0)
-    _check_pair("proj_none", ham_none, atoms_dev, half_dev, proj_mode="none", a_chunk=0)
-    assert bte.closure_orbital_pull_bytes(grid, n_at, n_s, 3, n_x, real_gamma=True) < (
-        bte.closure_orbital_pull_bytes(grid, n_at, n_s, 3, n_x, real_gamma=False)
-    )
-
-
-
+        def take(u, slots):
+            at = np.asarray(slots).reshape(-1)
+            assert u.shape == (*want.shape[:2], len(at), *want.shape[3:])
+            got[:, :, at[at >= 0]] = np.asarray(u)[:, :, at >= 0]
+            np.add.at(times, at[at >= 0], 1)
+            sizes.append((at < 0).sum())
+        out = run(take)
+        np.testing.assert_array_equal(times, 1)
+        np.testing.assert_allclose(got[:, :, live], want[:, :, live], atol=1e-13 * np.abs(want).max())
+        return out, sizes
+    for k_chunk in (None, 1):
+        _, empty = collected(lambda take: blocks.on_spheres(ham, take, n_at_padded=pb.n_at, k_chunk=k_chunk))
+        assert len(empty) >= pb.n_k and (real_gamma or k_chunk == 1 or max(empty) > 0)
+        (table_2, spill_2, nothing), _ = collected(
+            lambda take: blocks.tables(pb.weight[None], ham, take=take, k_chunk=k_chunk, **how))
+        assert nothing is None
+        np.testing.assert_allclose(np.asarray(table_2), table, atol=1e-13 * np.abs(table).max())
+        np.testing.assert_allclose(np.asarray(spill_2), spill, rtol=1e-12)

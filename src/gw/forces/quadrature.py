@@ -21,12 +21,14 @@ import numpy as np
 
 N_POWERS = 4
 #: Transitions (Ry) the frequencies are made for, from the gap up to here.
-_HIGHEST_TRANSITION = 120.0
-#: Largest error of the frequency integral, and of chi0 at each frequency.  The first one ripples with the energy of a
-#: transition, all the way from the gap up, and forces see its slope: 6e-4 gave 0.014 eV/A at a defect.
-_FREQUENCY_ERROR, _TIME_ERROR = 5.0e-5, 1.0e-3
+_HIGHEST_TRANSITION = 60.0
+#: Largest error of the frequency integral, and of the slope of chi0 in a transition energy at each frequency: forces see
+#: slopes, and those of a sum of exponentials are ten times less accurate than its values.
+_FREQUENCY_ERROR, _TIME_ERROR = 1.0e-4, 3.0e-3
 #: The same next to the real axis, where the weights of the samples are several times larger.
-_DEEP_TIME_ERROR = 1.0e-4
+_DEEP_TIME_ERROR = 1.0e-3
+#: Weight of the slopes beside the values where the times of chi0 are chosen.
+_SLOPES = 0.3
 #: A carrier may lie inside the bands by this part of the gap before W next to the real axis is needed.
 REACH = 0.75
 #: Height of the points over the real axis in units of the broadening, and the largest error of the
@@ -36,9 +38,9 @@ _HEIGHT, _POINT_ERROR = 1.5, 1.0e-3
 _RESPONSE_ERROR, _RESPONSE_TIMES = 1.0e-5, 96
 #: Internal states this much (Ry) further from their edge than the carriers cannot cross.
 _MARGIN = 0.15
-#: Errors of LorraX's rules for windows that hold a pole and for the others.  Next to a pole the slope of the
-#: fitted function, which the forces need, is five times less accurate than its value.
-_CROSSING_ERROR, _DEFINITE_ERROR = 3.0e-4, 1.0e-3
+#: Errors of LorraX's rules for windows that hold a pole and for the others.  The slope of the fitted function, which the
+#: forces need, is less accurate than its value: five times next to a pole, up to 100 times at the ends of the others.
+_CROSSING_ERROR, _DEFINITE_ERROR = 3.0e-4, 1.0e-5
 #: Largest error of 1/(X + w) for the carriers, relative to its size, that a run accepts.
 _LARGEST_ERROR = 0.05
 #: Damping of the weights: they would amplify errors of the samples.
@@ -60,7 +62,7 @@ class ResponseRule:
     tau: np.ndarray                     # (n_tau,)
     c: np.ndarray                       # (n_nu, n_tau + 4)
     static: np.ndarray                  # (n_tau + 4,): the same for 1/x, nu = 0
-    error: float                        # largest error, relative to the maximum over x
+    error: float                        # largest error of the slope x d/dx, relative to the maximum of the value over x
     frequency_error: float              # of the frequency integral for two transitions
 
 
@@ -92,10 +94,11 @@ def _decays(ratio: float, eps: float) -> np.ndarray:
     return np.asarray(found[0] if isinstance(found, tuple) else found.tau)
 
 
-def response_rule(lowest: float, highest: float, n_nu: int = 0, *, deep: bool = False) -> ResponseRule:
+def response_rule(lowest: float, highest: float, n_nu: int = 0, *, deep: bool = False, closest: float | None = None) -> ResponseRule:
     """The rule for transitions between ``lowest`` and ``highest``; ``n_nu = 0``: as many as they need.
 
-    ``deep``: some carrier needs W next to the real axis.
+    ``deep``: some carrier needs W next to the real axis.  ``closest``: the smallest ``X + w`` of a carrier's step ``X`` and an
+    excitation ``w``; ``1/(X + w)`` is no sum over frequencies that all lie above it, so they start at half of it.
     """
     if not (np.isfinite(lowest) and float(lowest) > 0.0):
         raise ValueError(
@@ -105,18 +108,37 @@ def response_rule(lowest: float, highest: float, n_nu: int = 0, *, deep: bool = 
         raise ValueError(
             f"GATE forces_quadrature: got: highest transition {highest!r} Ry; want: finite positive span; "
             "why: response quadrature spans [lowest, highest]; fix: check WFN band energies.")
+    start = float(lowest) if closest is None else min(float(lowest), 0.5 * float(closest))
     if n_nu <= 0:
-        n_nu = next((n for n in range(8, 65, 2) if frequency_rule(n, lowest)[2] < _FREQUENCY_ERROR), 64)
-    nu, weight, frequency_error = frequency_rule(n_nu, float(lowest))
-    ratio, best = max(float(highest) / float(lowest), 1.5), None
-    x = lowest * ratio ** (0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, 600)))
-    target = x[:, None] / (x[:, None] ** 2 + np.append(nu, 0.0)[None] ** 2)
-    for eps in (1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10):
-        tau = _decays(ratio, eps) / lowest
-        basis = np.concatenate([np.exp(-x[:, None] * tau[None]),
-                                np.stack([x / highest, (x / highest) ** 3], 1)], axis=1)
-        found = np.linalg.lstsq(basis, target, rcond=1e-13)[0].T
-        error = float((np.abs(found @ basis.T - target.T).max(1) / target.max(0)).max())
+        n_nu = next((n for n in range(8, 65, 2) if frequency_rule(n, start)[2] < _FREQUENCY_ERROR), 64)
+    nu, weight, frequency_error = frequency_rule(n_nu, start)
+    from scipy.optimize import least_squares
+    ratio, best, points = max(float(highest) / float(lowest), 1.5), None, np.append(nu, 0.0)
+
+    def exact(x):
+        """``x / (x^2 + nu^2)`` and its slope, the last one for ``nu = 0``."""
+        x = x[:, None]
+        return x / (x**2 + points**2), x * (points**2 - x**2) / (x**2 + points**2) ** 2
+
+    def basis(x, tau):
+        x, r = x[:, None], x[:, None] / highest
+        decay = np.exp(-x * tau)
+        return np.concatenate([decay, r, r**3], axis=1), np.concatenate([-x * tau * decay, r, 3.0 * r**3], axis=1)
+
+    def both(parts):
+        return np.concatenate([parts[0], _SLOPES * parts[1]])
+    x = lowest * ratio ** (0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, 240)))
+    fine = lowest * ratio ** np.linspace(0.0, 1.0, 2000)
+    top = exact(fine)[0].max(axis=0)
+    target = both(exact(x)) / top
+
+    def missed(log_tau):
+        q, _ = np.linalg.qr(both(basis(x, np.exp(log_tau))))
+        return (target - q @ (q.T @ target)).ravel()
+    for eps in (1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10):          # the best times for 1/x to start from
+        tau = np.exp(np.sort(least_squares(missed, np.log(_decays(ratio, eps) / lowest)).x))
+        found = (np.linalg.lstsq(both(basis(x, tau)), target, rcond=1e-13)[0] * top).T
+        error = float((np.abs(basis(fine, tau)[1] @ found.T - exact(fine)[1]) / top).max())
         if best is None or error < best.error:
             c = np.zeros((len(nu) + 1, len(tau) + N_POWERS))
             c[:, :len(tau)] = found[:, :-2]

@@ -18,6 +18,7 @@ from gw import band_tail_algebra as algebra, band_tail_fields as btf, band_tail_
 from gw.band_tail_algebra import common_pole_samples, omitted_moments, tail_kernels  # noqa: E402
 from solvers.moment_tail import (                                   # noqa: E402
     COMMON_NODES, COMMON_POLES, common_pole_residues, local_ops, shifted_sum)
+from tests._closure_tools import moments, pulls                     # noqa: E402
 
 G_S = 2.0
 EDGE = 4.7                                                          # Ry
@@ -349,7 +350,7 @@ def test_mesh_programs_equal_one_device(cpu_mesh_2x2, monkeypatch, q, n_mu, bloc
     n_at, n_s = int(atoms.index.shape[0]), int(atoms.index.shape[1])
     atoms_sh = btf.build_sharded_atoms(
         np.asarray(atoms.index), np.asarray(atoms.basis), np.full(n_at, n_s, dtype=np.int32),
-        mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+        mesh, grid=grid, n_atoms=n_at,
     )
     sets_g = tuple(btf.build_orbital_sets_g(
         np.stack([np.asarray(s.theta) for s in sets], axis=0),
@@ -360,7 +361,7 @@ def test_mesh_programs_equal_one_device(cpu_mesh_2x2, monkeypatch, q, n_mu, bloc
     right = np.asarray(btf.right_factors(jnp.asarray(f), jax.tree.map(jnp.asarray, waves), sets,
                                          atoms, plan))
     want = np.einsum("mx,sknx->skmn", np.conj(f), right).reshape(8, n_mu, n_mu)
-    got = btf.moment_program(mesh, plan, block, paired, 2, True)(field, on, sets_g, atoms_sh)
+    got = moments(mesh, plan, block, paired, field, on, sets_g, atoms_sh)
     assert got.dtype == (jnp.float64 if paired else jnp.complex128)
     np.testing.assert_allclose(np.asarray(got), np.conj(np.swapaxes(want, 1, 2)), rtol=1e-9,
                                atol=1e-9 * np.abs(want).max())
@@ -369,10 +370,9 @@ def test_mesh_programs_equal_one_device(cpu_mesh_2x2, monkeypatch, q, n_mu, bloc
         (4, n_mu, n_mu))
     s = s + np.conj(np.swapaxes(s, -1, -2))
     crys_stub = type("Stub", (), {"g_grid": g_grid, "g_tables": g_tables, "atoms": atoms_sh, "grid": grid})()
-    acc = btf.empty_pull_for_crystal(mesh, crys_stub, plan=plan)
-    pull = btf.pull_program(mesh, plan, block, paired, True)
+    acc = None
     for part in (0.25, 0.75):                                       # it accumulates
-        acc = pull(acc, field, put(part * s, face), on, atoms_sh)
+        acc = pulls(mesh, plan, block, paired, field, put(part * s, face), on, crys_stub, acc=acc)
     table_g, kernel_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, True)(acc, atoms_sh, long_waves)
     table = np.asarray(btf.expand_table_g_to_rbox_program(mesh, g_grid)(table_g, g_tables))
     kernel = np.transpose(np.asarray(kernel_sh)[:n_at], (1, 2, 0, 3, 4))
@@ -1019,8 +1019,7 @@ def test_r2_lane4_electrons_closure_fused_finish_and_seams(
         cov = btm.cover_table(idx, [n_s] * n_at, n_r)
         atoms_loc = btf.Atoms(jnp.asarray(idx), jnp.asarray(pos), jnp.asarray(bas), jnp.asarray(cov))
         atoms_sh = btf.build_sharded_atoms(
-            idx, bas, np.full(n_at, n_s, dtype=np.int32), mesh,
-            grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+            idx, bas, np.full(n_at, n_s, dtype=np.int32), mesh, grid=grid, n_atoms=n_at,
         )
     waves_np, paired = btf.make_waves(
         np.zeros(3), g_raw, np.ones(len(g_raw), bool), cart=cart, plan=plan,
@@ -1079,9 +1078,7 @@ def test_r2_lane4_electrons_closure_fused_finish_and_seams(
     irr_idx = np.array([0], dtype=np.int32)
 
     def _build_acc():
-        acc = btf.empty_pull_for_crystal(mesh, crystal, plan=plan)
-        return btf.pull_program(mesh, plan, 2, paired, with_atoms)(
-            acc, f_dev, s_dev, waves_rep, atoms_sh)
+        return pulls(mesh, plan, 2, paired, f_dev, s_dev, waves_rep, crystal)
 
     def _forbid(name):
         def _fn(*_a, **_kw):
@@ -1442,7 +1439,7 @@ def test_r3_lane4_closure_part_releases_blocks_device_cache_before_atoms(cpu_mes
     idx = np.arange(2, dtype=np.int32).reshape(1, 2) % n_r
     bas = np.ones((1, 2, 1), dtype=np.float64)
     atoms_sh = btf.build_sharded_atoms(
-        idx, bas, np.array([2], dtype=np.int32), mesh, grid=grid, n_atoms=1, axis=g_grid.axis, n_blk=1,
+        idx, bas, np.array([2], dtype=np.int32), mesh, grid=grid, n_atoms=1,
     )
     g_cart = jnp.asarray(btm.box_momenta(grid, cart))
     crystal = SimpleNamespace(
@@ -1947,6 +1944,54 @@ def test_b2_stage1_stage2_levers_1_to_4_parity_and_zeta_restream(
             meta=SimpleNamespace(mu_basis=SimpleNamespace(n_packed=n), tangential_capacity=None),
             config=None, sym=None, mesh_xy=mesh, V_q=None,
         )
+
+
+def test_zeta_of_the_first_q_read_ahead(cpu_mesh_2x2, tmp_path, monkeypatch):
+    """After ``read.start()`` the first q is on its way before anybody asks, and the reader returns what it returns
+    without: for that q, for a second time and for the others; 13 centroids in the file, 16 places.  If nobody asks for
+    that q, closing the reader ends the read."""
+    from types import SimpleNamespace
+    from file_io.slab_io import SlabIO
+    from gw import band_tail
+    from tests.unit.test_unit_zeta_store import write_zeta_fixture
+
+    path = tmp_path / "zeta.h5"
+    write_zeta_fixture(path, int(cpu_mesh_2x2.size), 13)
+    meta = SimpleNamespace(fft_grid=(8, 8, 8), mu_basis=SimpleNamespace(
+        n_canonical=16, lattice=(8, 8, 8), pack_axis=lambda z, axis, *, spec, consume: z))
+    begun, start = [], SlabIO.prefetch_slab
+
+    def counted(io, *args, **kwargs):
+        begun.append(start(io, *args, **kwargs))
+        return begun[-1]
+    monkeypatch.setattr(SlabIO, "prefetch_slab", counted)
+
+    def values(ahead):
+        read, g_all, ngk, close = band_tail._zeta_reader(str(path), meta, cpu_mesh_2x2)
+        assert not begun
+        try:
+            if ahead:
+                read.start()
+            assert len(begun) == int(ahead)                         # before anybody asks
+            made = [read(iq) for iq in (0, 2, 0)]
+            assert all(z.sharding.shard_shape(z.shape)[1] == 4 for z in made)
+            return np.asarray(g_all), np.asarray(ngk), *(np.asarray(z) for z in made)
+        finally:
+            close()
+            close()                                                 # twice is allowed
+    want, got = values(False), values(True)
+    assert len(begun) == 1 and np.abs(want[2]).max() > 1.0 and not want[2][:, 13:].any()
+    for a, b in zip(got, want):
+        np.testing.assert_array_equal(a, b)
+
+    read, *_, close = band_tail._zeta_reader(str(path), meta, cpu_mesh_2x2)
+    read.start()
+    ended, end = [], type(begun[-1]).close
+    monkeypatch.setattr(type(begun[-1]), "close", lambda token: (ended.append(token), end(token))[1])
+    close()
+    assert ended == [begun[-1]]
+    with pytest.raises(RuntimeError, match="already consumed"):
+        begun[-1].get()
 
 
 def test_b2_cross_lane_b1_seams_atom_positions_and_empty_pull(cpu_mesh_1x1, monkeypatch):

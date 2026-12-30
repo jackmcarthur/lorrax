@@ -1,17 +1,12 @@
-"""Unit parity, edge-case, and CUDA HLO structural tests for ``gw.band_tail_fields``.
+"""Tests of ``gw.band_tail_fields``: fields of one q against the orbital tables and the atoms.
 
-Covers:
-1. Exact reference parity (``< 1e-13``) of zero-transpose, zero-concat stride-1 ``n_r``
-   ``right_factors`` and ``pull_block`` across ``paired``, ``with_atoms``, ``n_sets in (1, 2)``,
-   Gamma ``phase=None`` vs complex ``phase``, and divisible vs prime grids.
-2. ``P=1`` and ``P=4`` parity for Arch P-G ``moment_program`` (``n_super == 1`` and
-   ``n_super > 1``), ``pull_program``, and fused ``finish_and_fold_pull_g_program``.
-3. CUDA HLO structural checks confirming zero ``while(`` scan loops, zero
-   ``dynamic-update-slice(``, zero ``opt-barrier(`` / ``optimization-barrier(``, zero
-   batched ``dot(`` on ``n_r``, zero ``transpose(`` on ``n_r``-sized (or ``r_c``-chunk)
-   tensors, zero ``(4, b, n_r)`` atom gather, and zero ``y3``/``e1`` full-tensor copies.
-4. Arch P-G ``theta_G`` 42/65-ch compression, plane-block streaming (``n_blk == 1`` and
-   ``n_blk >= 3``), and balanced ``all_to_all`` ``AtomSlabs`` packing parity.
+1. ``right_factors`` and ``pull_block`` on one device against an independent 15-channel reference.
+2. The distributed programs against the same references: ``moment_program`` and ``pull_program`` for the tables, with the
+   planes of the grid at once and in blocks and with the fields in several parts, and the atoms on top of them
+   (``atom_projection_program``, ``atom_moments_program``, ``atom_pulls_program``).
+3. The same atom programs and ``half_pull_program`` against sums written out from their definition.
+4. CUDA HLO structure of the single-device helpers: no loop, no transpose and no batched product on the grid.
+5. ``theta_G`` in 42 and 65 channels against the tables on the grid.
 """
 from __future__ import annotations
 
@@ -22,13 +17,14 @@ import pytest
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.sharding import PartitionSpec as P
 
 jax.config.update("jax_enable_x64", True)
 
 from common.fft_helpers import SphereBoxPlan                     # noqa: E402
 from gw import band_tail_fields as btf                           # noqa: E402
 from gw import band_tail_moments as btm                          # noqa: E402
+from tests._closure_tools import by_atom, hermitian, moments, pulls, put  # noqa: E402
 
 
 CART = np.array([[0.78, 0.04, 0.0], [0.02, 0.74, -0.05], [0.0, 0.03, 0.81]], dtype=np.float64)
@@ -173,6 +169,16 @@ def _make_problem(grid, *, n_sets: int = 2, with_atoms: bool = True, seed: int =
     return rng, g, live, plan, atoms, pos, tuple(sets)
 
 
+def _fields(rng, n_mu: int, live, waves_np, paired: bool):
+    """Random fields ``(nu, n_G)``, real functions of r where two of them may share a transform."""
+    f = (rng.standard_normal((n_mu, len(live))) + 1j * rng.standard_normal((n_mu, len(live)))) * live
+    return 0.5 * (f + np.conj(f[:, waves_np.partner])) if paired else f
+
+
+def _crystal(g_grid, g_tables, atoms, grid):
+    return type("Stub", (), {"g_grid": g_grid, "g_tables": g_tables, "atoms": atoms, "grid": grid})()
+
+
 @pytest.mark.parametrize("grid", [(7, 7, 10), (1, 1, 503)])
 @pytest.mark.parametrize("n_sets", [1, 2])
 @pytest.mark.parametrize("with_atoms", [True, False])
@@ -211,15 +217,14 @@ def test_right_factors_and_pull_block_exact_reference_parity(grid, n_sets, with_
 
 
 @pytest.mark.parametrize("mesh_name", ["cpu_mesh_1x1", "cpu_mesh_2x2"])
-@pytest.mark.parametrize("with_atoms", [True, False])
 @pytest.mark.parametrize("q_crys", [(0.0, 0.0, 0.0), (0.25, -0.1, 0.3)])
-def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_name, with_atoms, q_crys):
-    """P=1 and P=4 parity (<1e-12) for Arch P-G ``moment_program`` (n_super=1 and >1),
-    ``pull_program``, and fused ``finish_and_fold_pull_g_program``."""
+def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_name, q_crys):
+    """Moments and pulls of all ranks, atoms included, equal the single-device references (<1e-12): moments with the rows
+    in one block and in many, pulls with the fields at once and in parts that do not divide them."""
     mesh = request.getfixturevalue(mesh_name)
     grid = (7, 7, 10)
     rng, g, live, plan, atoms, pos, raw_sets = _make_problem(
-        grid, n_sets=2, with_atoms=with_atoms, seed=77 + int(with_atoms))
+        grid, n_sets=2, seed=78)
     g_cart_np = btm.box_momenta(grid, CART)
     g_cart_j = jnp.asarray(g_cart_np)
     long_waves = 2.4
@@ -228,15 +233,15 @@ def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_nam
     thetas_np[:, :btm.N_LEFT, :btm.N_LEFT] = 0.5 * (
         thetas_np[:, :btm.N_LEFT, :btm.N_LEFT] + np.swapaxes(thetas_np[:, :btm.N_LEFT, :btm.N_LEFT], 1, 2)
     )
-    ker_np = None if not with_atoms else np.stack([np.asarray(s.kernel) for s in raw_sets], axis=0)
+    ker_np = np.stack([np.asarray(s.kernel) for s in raw_sets], axis=0)
     sets = tuple(
         btf.OrbitalSet(
             jnp.asarray(thetas_np[s_i]),
             btf.constant_field_rows(
-                jnp.asarray(thetas_np[s_i]), None if not with_atoms else jnp.asarray(ker_np[s_i]),
+                jnp.asarray(thetas_np[s_i]), jnp.asarray(ker_np[s_i]),
                 atoms, g_cart_j, grid=grid, long_waves=long_waves,
             ),
-            None if not with_atoms else jnp.asarray(ker_np[s_i]),
+            jnp.asarray(ker_np[s_i]),
         )
         for s_i in range(2)
     )
@@ -244,41 +249,26 @@ def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_nam
     waves_np, paired = btf.make_waves(
         np.asarray(q_crys), g, live, cart=CART, plan=plan, position=pos)
     waves_j = jax.tree.map(lambda a: None if a is None else jnp.asarray(a), waves_np)
-    n_mu = 8
+    n_mu = 12
     block = 2
-    f = (rng.standard_normal((n_mu, len(g))) + 1j * rng.standard_normal((n_mu, len(g)))) * live
-    if paired:
-        f = 0.5 * (f + np.conj(f[:, waves_np.partner]))
-    s_mat = rng.standard_normal((4, n_mu, n_mu)) + (
-        0.0 if paired else 1j * rng.standard_normal((4, n_mu, n_mu)))
-    s_mat = 0.5 * (s_mat + np.conj(np.swapaxes(s_mat, -1, -2)))
-
-    def put(x, spec=P()):
-        return jax.tree.map(
-            lambda a: None if a is None else jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec)),
-            x,
-        )
-
-    w_on = put(waves_np)
-    f_dev = put((btf.real_rows(f) if paired else f)[None], P(None, ("x", "y"), None))
-    s_dev = put(s_mat, P(None, "x", "y"))
+    f = _fields(rng, n_mu, live, waves_np, paired)
+    s_mat = hermitian(rng, (4, n_mu, n_mu), paired)
+    w_on = put(mesh, waves_np)
+    f_dev = put(mesh, (btf.real_rows(f) if paired else f)[None], P(None, ("x", "y"), None))
+    s_dev = put(mesh, s_mat, P(None, "x", "y"))
 
     g_grid = btf.S2ZetaGrid.from_cutoff(grid, CART, 1.0, int(mesh.size), force_full_box=True)
     g_tables = g_grid.device_tables(mesh)
-    n_at = 0 if not with_atoms else int(atoms.basis.shape[0])
-    atoms_sh = (
-        None if not with_atoms else btf.build_sharded_atoms(
-            np.asarray(atoms.index), np.asarray(atoms.basis),
-            np.full(n_at, int(atoms.index.shape[1]), dtype=np.int32),
-            mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
-        )
-    )
+    n_at = int(atoms.basis.shape[0])
+    atoms_sh = btf.build_sharded_atoms(
+        np.asarray(atoms.index), np.asarray(atoms.basis), np.full(n_at, int(atoms.index.shape[1]), dtype=np.int32),
+        mesh, grid=grid, n_atoms=n_at)
     sets_g = tuple(btf.build_orbital_sets_g(
         thetas_np, ker_np, atoms_sh, g_grid, g_tables,
         mesh=mesh, long_waves=long_waves, alias_free=False,
     ))
 
-    # moment_program: both n_super == 1 fast path and n_super > 1 multi-super-tile path.
+    # Rows of all fields in one block, and one block of rows after the other.
     rf_ref = np.asarray(_reference_right_factors(jnp.asarray(f), waves_j, sets, atoms, plan))
     want_m = np.conj(np.swapaxes(
         np.einsum("mx,sknx->skmn", np.conj(f), rf_ref), 2, 3)).reshape(-1, n_mu, n_mu)
@@ -288,8 +278,7 @@ def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_nam
         btf.moment_program.cache_clear()
         with monkeypatch.context() as mp:
             mp.setattr(btf, "_R_SUPER_TILE_BYTES", super_cap)
-            got_m = btf.moment_program(mesh, plan, block, paired, 2, with_atoms)(
-                f_dev, w_on, sets_g, atoms_sh)
+            got_m = moments(mesh, plan, block, paired, f_dev, w_on, sets_g, atoms_sh)
         np.testing.assert_allclose(
             np.asarray(got_m), want_m, rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(want_m).max())))
     btf.moment_program.cache_clear()
@@ -303,25 +292,20 @@ def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_nam
     btf.pull_program.cache_clear()
     btf.finish_and_fold_pull_g_program.cache_clear()
     btf._finish_and_fold_pull_g_jit.cache_clear()
-    crys_stub = type("Stub", (), {"g_grid": g_grid, "g_tables": g_tables, "atoms": atoms_sh, "grid": grid})()
-    # Test with Python float long_waves AND replicated jax.Array long_waves (1 cache entry!).
-    for lw in (long_waves, put(np.float64(long_waves), P())):
-        acc_got = btf.empty_pull_for_crystal(mesh, crys_stub, plan=plan)
-        acc_got = btf.pull_program(mesh, plan, block, paired, with_atoms)(
-            acc_got, f_dev, s_dev, w_on, atoms_sh)
-        tab_g_sh, ker_g_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, with_atoms)(
+    crystal = _crystal(g_grid, g_tables, atoms_sh, grid)
+    n_rank = n_mu // int(mesh.size)
+    # All fields at once, then parts that do not divide them; ``long_waves`` as a number and as an array (one program).
+    for lw, n_rows in ((long_waves, n_rank), (put(mesh, np.float64(long_waves)), n_rank - 1)):
+        acc_got = pulls(mesh, plan, block, paired, f_dev, s_dev, w_on, crystal, n_rows)
+        tab_g_sh, ker_g_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, True)(
             acc_got, atoms_sh, lw)
         assert acc_got.table.is_deleted() and not g_tables.g_int.is_deleted()
         tab_g = np.asarray(btf.expand_table_g_to_rbox_program(mesh, g_grid)(tab_g_sh, g_tables))
         np.testing.assert_allclose(
             tab_g, tab_r, rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(tab_r).max())))
-        if with_atoms:
-            assert acc_got.kernel.is_deleted()
-            ker_g = np.transpose(np.asarray(ker_g_sh)[:n_at], (1, 2, 0, 3, 4))
-            np.testing.assert_allclose(
-                ker_g, ker_r, rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(ker_r).max())))
-        else:
-            assert ker_g_sh is None
+        assert acc_got.kernel.is_deleted()
+        ker_g = np.transpose(np.asarray(ker_g_sh)[:n_at], (1, 2, 0, 3, 4))
+        np.testing.assert_allclose(ker_g, ker_r, rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(ker_r).max())))
     assert btf._finish_and_fold_pull_g_jit.cache_info().currsize == 1
     btf.pull_program.cache_clear()
 
@@ -508,8 +492,7 @@ def test_theta_g_compression_65_and_42_spectral_derivative_parity(
         g_grid = btf.S2ZetaGrid.from_cutoff(grid, cart, 0.25 * e_full, p_sz, long_waves=long_waves)
         g_tables = g_grid.device_tables(mesh)
         atoms_sh = btf.build_sharded_atoms(
-            at_idx, basis_np, np.full(n_at, n_s, dtype=np.int32), mesh,
-            grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+            at_idx, basis_np, np.full(n_at, n_s, dtype=np.int32), mesh, grid=grid, n_atoms=n_at,
         )
         for alias_free, want_ch in ((False, btf.THETA_COMPRESSED_65), (True, btf.THETA_COMPRESSED_42)):
             sets_g = btf.build_orbital_sets_g(
@@ -545,425 +528,242 @@ def test_theta_g_compression_65_and_42_spectral_derivative_parity(
                     btf.compress_theta_g_local(raw_comp, co_rand, alias_free=(not alias_free))
 
 
-@pytest.mark.parametrize("mesh_name", ["cpu_mesh_1x1", "cpu_mesh_2x2"])
-@pytest.mark.parametrize("with_atoms", [True, False])
-@pytest.mark.parametrize("q_crys", [(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.25, -0.15, 0.3)])
-def test_arch_pg_plane_block_moment_and_pull_parity(
-    request, monkeypatch, mesh_name, with_atoms, q_crys,
-):
-    """Exact <1e-12 parity between legacy R-space, Arch P-G n_blk==1, and Arch P-G n_blk>1
-    (ISDF route_g plane-block streaming + ch-4 atom pre-pass + boundary-straddling spheres)
-    for BOTH moment_program and pull_program + finish_and_fold_pull_g_program on P=1 & P=4."""
+@pytest.mark.parametrize("mesh_name,q_crys,cases", [
+    ("cpu_mesh_2x2", (0.0, 0.0, 0.0), [2]), ("cpu_mesh_2x2", (0.5, 0.0, 0.0), [0, 2]),
+    ("cpu_mesh_2x2", (0.25, -0.15, 0.3), [0, 1, 2]), ("cpu_mesh_1x1", (0.5, 0.0, 0.0), [2])])
+def test_tables_with_the_planes_of_the_grid_in_blocks(request, monkeypatch, mesh_name, q_crys, cases):
+    """``moment_program`` and ``pull_program`` with the whole grid at once and with a few planes at a time equal the
+    single-device references (<1e-12), for tables of 42 and of 65 channels, for the boxes of all fields at once and one
+    after the other, and for the fields in one part and in parts that do not divide them."""
     mesh = request.getfixturevalue(mesh_name)
     p_sz = int(mesh.size)
-    grid = (10, 8, 9)                                                   # axis=0 -> n_a=10 -> n_blk=3/4
+    grid = (10, 8, 9)
     n_r = int(np.prod(grid))
-    rng = np.random.default_rng(4200 + int(with_atoms) * 10 + (0 if q_crys[0] == 0 else 1))
-
-    # G-sphere for F_nu strictly inside grid (|g| <= 2 -> |g2 - g1| <= 4 < min(grid)/2? Wait: box is 8..10).
-    g_raw = np.array(
-        [(i, j, k) for i in range(-1, 2) for j in range(-1, 2) for k in range(-1, 2)],
-        dtype=np.int32,
-    )
-    n_g, pad = len(g_raw), 2
-    g = np.concatenate([g_raw, np.zeros((pad, 3), dtype=np.int32)], axis=0)
-    live = np.concatenate([np.ones(n_g, dtype=bool), np.zeros(pad, dtype=bool)])
+    rng = np.random.default_rng(4200 + (0 if q_crys[0] == 0 else 1))
+    g_raw, g_wfn = _waves_around(q_crys), _waves_around(np.zeros(3))
+    g = np.concatenate([g_raw, np.zeros((2, 3), dtype=np.int32)], axis=0)
+    live = np.concatenate([np.ones(len(g_raw), dtype=bool), np.zeros(2, dtype=bool)])
     plan = SphereBoxPlan.from_gvecs(g_raw[:, 0], g_raw[:, 1], g_raw[:, 2], grid)
 
-    # Atoms with spheres explicitly straddling x=2/3, x=5/6, x=9/0 plane-block boundaries!
-    n_at, n_s, rank = 5, 16, 3
-    atoms_leg = None
-    at_idx = at_pos = basis_np = counts_np = None
-    if with_atoms:
-        at_idx_list = []
-        for a in range(n_at):
-            x_vals = np.array([(2 * a + dx) % grid[0] for dx in range(4)], dtype=np.int32)
-            pts_a = []
-            for xv in x_vals:
-                for yv in range(2):
-                    for zv in range(2):
-                        pts_a.append(xv * (grid[1] * grid[2]) + ((yv + a) % grid[1]) * grid[2] + ((zv + a) % grid[2]))
-            at_idx_list.append(np.asarray(pts_a[:n_s], dtype=np.int32))
-        at_idx = np.stack(at_idx_list, axis=0)
-        at_pos = rng.uniform(-0.4, 0.4, size=(n_at, n_s, 3))
-        basis_np = rng.standard_normal((n_at, n_s, rank))
-        counts_np = np.full(n_at, n_s, dtype=np.int32)
-        atoms_leg = btf.Atoms(
-            jnp.asarray(at_idx), jnp.asarray(at_pos), jnp.asarray(basis_np),
-            jnp.asarray(btm.cover_table(at_idx, counts_np, n_r)),
-        )
-
-    # Build genuine orbital-derived theta_r (so 42-ch spectral derivative identities hold!).
-    g_wfn = np.array(
-        [(i, j, k) for i in range(-1, 2) for j in range(-1, 2) for k in range(-1, 2)],
-        dtype=np.int32,
-    )
+    # Tables of orbitals, so that 42 channels hold everything.
     box_wfn = np.ravel_multi_index(tuple((g_wfn % np.asarray(grid)).T), grid).astype(np.int32)
     assert btf.is_alias_free_wfn_grid(box_wfn[None], grid) is True
     g_cart = btm.box_momenta_device(grid, CART)
     ham_loc = btm.Hamiltonian(g_cart, jnp.asarray(CART), jnp.asarray(rng.standard_normal(grid)), None)
     coeff = rng.standard_normal((3, 1, len(g_wfn))) + 1j * rng.standard_normal((3, 1, len(g_wfn)))
     gf = btm.orbital_functions(
-        jnp.asarray(coeff), jnp.asarray(box_wfn), jnp.asarray([0.1, -0.2, 0.15]),
-        jnp.asarray([0.1, 0.3, 0.6]), ham_loc,
-    )
+        jnp.asarray(coeff), jnp.asarray(box_wfn), jnp.asarray([0.1, -0.2, 0.15]), jnp.asarray([0.1, 0.3, 0.6]), ham_loc)
     theta_r, _ = btm.add_tables(
-        jnp.zeros((2, btm.N_LEFT, btm.N_ORB, n_r)), jnp.zeros(2),
-        gf, jnp.asarray(rng.uniform(0.2, 1.0, size=(2, 3))),
-    )
-    ker_np = None
-    if with_atoms:
-        kr = rng.standard_normal((2, 3, n_at, rank, rank))
-        ker_np = 0.5 * (kr + np.swapaxes(kr, -1, -2))
+        jnp.zeros((2, btm.N_LEFT, btm.N_ORB, n_r)), jnp.zeros(2), gf, jnp.asarray(rng.uniform(0.2, 1.0, size=(2, 3))))
     long_waves = 1.5
-    const_leg = [
-        btf.constant_field_rows(
-            theta_r[s_i], None if not with_atoms else jnp.asarray(ker_np[s_i]),
-            atoms_leg, g_cart, grid=grid, long_waves=long_waves)
-        for s_i in range(2)
-    ]
-    sets_leg = tuple(
-        btf.OrbitalSet(theta_r[s_i], const_leg[s_i], None if not with_atoms else jnp.asarray(ker_np[s_i]))
-        for s_i in range(2)
-    )
+    sets_ref = tuple(btf.OrbitalSet(theta_r[i], btf.constant_field_rows(
+        theta_r[i], None, None, g_cart, grid=grid, long_waves=long_waves), None) for i in range(2))
 
-    waves_np, paired = btf.make_waves(
-        np.asarray(q_crys), g, live, cart=CART, plan=plan, position=at_pos, skip_zero_phase=True,
-    )
+    waves_np, paired = btf.make_waves(np.asarray(q_crys), g, live, cart=CART, plan=plan)
+    assert paired == (q_crys[0] != 0.25)
     waves_j = jax.tree.map(lambda a: None if a is None else jnp.asarray(a), waves_np)
-    n_mu = 8
-    block = 2
-    f = (rng.standard_normal((n_mu, len(g))) + 1j * rng.standard_normal((n_mu, len(g)))) * live
-    if paired:
-        f = 0.5 * (f + np.conj(f[:, waves_np.partner]))
-    s_mat = rng.standard_normal((4, n_mu, n_mu)) + (
-        0.0 if paired else 1j * rng.standard_normal((4, n_mu, n_mu)))
-    s_mat = 0.5 * (s_mat + np.conj(np.swapaxes(s_mat, -1, -2)))
+    n_mu, block = 12, 2
+    f = _fields(rng, n_mu, live, waves_np, paired)
+    s_mat = hermitian(rng, (4, n_mu, n_mu), paired)
+    w_on = put(mesh, waves_np)
+    f_dev = put(mesh, (btf.real_rows(f) if paired else f)[None], P(None, ("x", "y"), None))
+    s_dev = put(mesh, s_mat, P(None, "x", "y"))
 
-    def put(x, spec=P()):
-        return jax.tree.map(
-            lambda a: None if a is None else jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec)),
-            x,
-        )
+    rf_ref = np.asarray(_reference_right_factors(jnp.asarray(f), waves_j, sets_ref, None, plan))
+    want_m = np.conj(np.swapaxes(np.einsum("mx,sknx->skmn", np.conj(f), rf_ref), 2, 3)).reshape(-1, n_mu, n_mu)
+    want_m = want_m.real if paired else want_m
+    pb_ref = _reference_pull_block(
+        jnp.asarray(np.einsum("kmn,ng->kmg", np.conj(s_mat), f)), jnp.asarray(f), waves_j, None, plan)
+    table, _ = _reference_fold_constant(*btf.pulled_tables(pb_ref), None, g_cart, grid=grid, long_waves=long_waves)
 
-    w_on = put(waves_np)
-    f_dev = put((btf.real_rows(f) if paired else f)[None], P(None, ("x", "y"), None))
-    s_dev = put(s_mat, P(None, "x", "y"))
-
-    # ---- Independent single-device R-space reference ----
-    rf_ref = np.asarray(_reference_right_factors(jnp.asarray(f), waves_j, sets_leg, atoms_leg, plan))
-    ref_m = np.conj(np.swapaxes(
-        np.einsum("mx,sknx->skmn", np.conj(f), rf_ref), 2, 3)).reshape(-1, n_mu, n_mu)
-    if paired:
-        ref_m = ref_m.real
-    y_ref = np.einsum("kmn,ng->kmg", np.conj(s_mat), f)
-    pb_ref = _reference_pull_block(jnp.asarray(y_ref), jnp.asarray(f), waves_j, atoms_leg, plan)
-    tab_leg_np, ker_leg_np = _reference_fold_constant(
-        *btf.pulled_tables(pb_ref), atoms_leg, g_cart, grid=grid, long_waves=long_waves)
-
-    # ---- Arch P-G grid covering all G_2 - G_1 of zeta (and long_waves) ----
+    # The accumulated table holds the plane waves of a product of two fields only.
     e_zeta_max = float(np.max(np.sum((g_raw.astype(np.float64) @ CART) ** 2, axis=1))) + 1.0e-6
     g_grid = btf.S2ZetaGrid.from_cutoff(grid, CART, e_zeta_max, p_sz, long_waves=long_waves)
     g_tables = g_grid.device_tables(mesh)
-    atoms_sh = (
-        None if not with_atoms else btf.build_sharded_atoms(
-            at_idx, basis_np, counts_np, mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
-        )
-    )
-    if with_atoms:
-        # Assert O(N_at / P) sharding of ShardedAtoms.basis!
-        assert atoms_sh.basis.sharding.shard_shape(atoms_sh.basis.shape)[0] == (
-            atoms_sh.basis.shape[0] // p_sz
-        )
-
-    # Project legacy tab_leg onto S_{2 zeta} for exact comparison (since PulledG only stores S_{2 zeta}!).
-    tab_leg_g = np.fft.fftn(tab_leg_np.reshape(2, btm.N_LEFT, btm.N_ORB, *grid), axes=(-3, -2, -1), norm="forward")
-    mask_2z = np.zeros(grid, dtype=bool)
+    held = np.zeros(grid, dtype=bool)
     gi = g_grid.g_int_all[:g_grid.n_2z]
-    mask_2z[gi[:, 0] % grid[0], gi[:, 1] % grid[1], gi[:, 2] % grid[2]] = True
-    tab_leg_2z_np = np.fft.ifftn(tab_leg_g * mask_2z[None, None, None], axes=(-3, -2, -1), norm="forward").real.reshape(
-        2, btm.N_LEFT, btm.N_ORB, n_r,
-    )
+    held[gi[:, 0] % grid[0], gi[:, 1] % grid[1], gi[:, 2] % grid[2]] = True
+    want_t = np.fft.ifftn(held * np.fft.fftn(
+        table.reshape(2, btm.N_LEFT, btm.N_ORB, *grid), axes=(-3, -2, -1)), axes=(-3, -2, -1)).real.reshape(
+        2, btm.N_LEFT, btm.N_ORB, n_r)
+    sets = {channels: tuple(btf.build_orbital_sets_g(
+        np.asarray(theta_r), None, None, g_grid, g_tables, mesh=mesh, long_waves=long_waves,
+        alias_free=(channels == 42))) for channels in (42, 65)}
+    crystal, n_rank = _crystal(g_grid, g_tables, None, grid), n_mu // p_sz
 
-    sets_g_42 = btf.build_orbital_sets_g(
-        np.asarray(theta_r), ker_np, atoms_sh, g_grid, g_tables,
-        mesh=mesh, long_waves=long_waves, alias_free=True,
-    )
-    sets_g_65 = btf.build_orbital_sets_g(
-        np.asarray(theta_r), ker_np, atoms_sh, g_grid, g_tables,
-        mesh=mesh, long_waves=long_waves, alias_free=False,
-    )
-
-    # Test n_blk == 1 (large cap) AND n_blk == 4 (small cap forcing plane-block streaming), the latter with
-    # the boxes of all fields at once and of one block of fields at a time.
-    for slab_cap, expect_multi_blk, boxes in ((256 << 20, False, 1 << 30), (200_000, True, 1 << 30), (200_000, True, 1)):
-        _, n_pg_chk, n_blk_chk = btf.choose_plane_blocks(grid, 2, axis=g_grid.axis, cap_bytes=slab_cap)
-        if expect_multi_blk:
-            assert n_blk_chk >= 3, f"expected n_blk >= 3, got {n_blk_chk} (n_pg={n_pg_chk})"
-        else:
-            assert n_blk_chk == 1
-
+    # Memory for the planes, more than one block of them, for the boxes of the fields, fields at a time.
+    every = ((256 << 20, False, 1 << 30, n_rank), (200_000, True, 1 << 30, n_rank), (200_000, True, 1, n_rank - 1))
+    for slab_cap, blocks, boxes, n_rows in (every[i] for i in cases):
+        _, _, n_blk = btf.choose_plane_blocks(grid, 2, axis=g_grid.axis, cap_bytes=slab_cap)
+        assert n_blk >= 3 if blocks else n_blk == 1
         with monkeypatch.context() as mp:
             mp.setattr(btf, "_PLANE_SLAB_BYTES", slab_cap)
             mp.setattr(btf, "_FIELD_BOXES_MIN_BYTES", boxes)
-            btf.moment_program.cache_clear()
-            btf.pull_program.cache_clear()
-            btf._pull_program_pg_jit.cache_clear()
-
-            # Check BOTH 42-ch and 65-ch sets in moment_program!
-            for tag, sets_g in (("42ch", sets_g_42), ("65ch", sets_g_65)):
-                got_m = np.asarray(btf.moment_program(mesh, plan, block, paired, 2, with_atoms)(
-                    f_dev, w_on, tuple(sets_g), atoms_sh))
+            for program in (btf.moment_program, btf.pull_program, btf._pull_program_pg_jit):
+                program.cache_clear()
+            for channels in (42, 65) if len(cases) == 3 and n_rows == n_rank else (42,):
+                got_m = np.asarray(moments(mesh, plan, block, paired, f_dev, w_on, sets[channels], None))
                 np.testing.assert_allclose(
-                    got_m, ref_m, rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(ref_m).max())),
-                    err_msg=f"moment mismatch mesh={mesh_name} atoms={with_atoms} q={q_crys} n_blk={n_blk_chk} {tag}",
-                )
-
-            # Check empty_pull_for_crystal -> pull_program -> finish_and_fold_pull_g_program!
-            crys_stub = type("Stub", (), {"g_grid": g_grid, "g_tables": g_tables, "atoms": atoms_sh, "grid": grid})()
-            acc_g = btf.empty_pull_for_crystal(mesh, crys_stub, plan=plan)
-            assert isinstance(acc_g, btf.PulledG)
-            assert acc_g.table.sharding.shard_shape(acc_g.table.shape) == (g_grid.n_2z_loc, btf.ACC_G_ROWS)
-            acc_g = btf.pull_program(mesh, plan, block, paired, with_atoms)(
-                acc_g, f_dev, s_dev, w_on, atoms_sh)
-            # Shared g_tables must NOT be deleted by pull_program donation!
-            assert not g_tables.g_int.is_deleted()
-
-            tab_g_sh, ker_g_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, with_atoms)(
-                acc_g, atoms_sh, long_waves)
-            assert acc_g.table.is_deleted() and not g_tables.g_int.is_deleted()
-            tab_g_r = np.asarray(btf.expand_table_g_to_rbox_program(mesh, g_grid)(tab_g_sh, g_tables))
+                    got_m, want_m, rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(want_m).max())),
+                    err_msg=f"moments, {n_blk} blocks of planes, {channels} channels")
+            acc = pulls(mesh, plan, block, paired, f_dev, s_dev, w_on, crystal, n_rows)
+            assert acc.kernel is None and not g_tables.g_int.is_deleted()
+            got_t, no_kernel = btf.finish_and_fold_pull_g_program(mesh, g_grid, False)(acc, None, long_waves)
+            assert no_kernel is None and acc.table.is_deleted()
             np.testing.assert_allclose(
-                tab_g_r, tab_leg_2z_np,
-                rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(tab_leg_2z_np).max())),
-                err_msg=f"pull table mismatch mesh={mesh_name} atoms={with_atoms} q={q_crys} n_blk={n_blk_chk}",
-            )
-            if with_atoms:
-                assert acc_g.kernel.is_deleted()
-                assert ker_g_sh.sharding.shard_shape(ker_g_sh.shape)[0] == (ker_g_sh.shape[0] // p_sz)
-                ker_g_np = np.transpose(np.asarray(ker_g_sh)[:n_at], (1, 2, 0, 3, 4))
-                np.testing.assert_allclose(
-                    ker_g_np, ker_leg_np,
-                    rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(ker_leg_np).max())),
-                    err_msg=f"pull kernel mismatch mesh={mesh_name} q={q_crys} n_blk={n_blk_chk}",
-                )
-            else:
-                assert ker_g_sh is None
-    btf.moment_program.cache_clear()
-    btf.pull_program.cache_clear()
+                np.asarray(btf.expand_table_g_to_rbox_program(mesh, g_grid)(got_t, g_tables)), want_t,
+                rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(want_t).max())),
+                err_msg=f"pull, {n_blk} blocks of planes, {n_rows} fields at a time")
+    for program in (btf.moment_program, btf.pull_program, btf._pull_program_pg_jit):
+        program.cache_clear()
 
 
-def test_sharded_atoms_balanced_a2a_slab_packing_parity(cpu_mesh_2x2, monkeypatch):
-    """Force imbalanced atom counts so ``ensure_atom_slabs`` runs the ``all_to_all`` balancing
-    branch (``use_local=False``) on 4-device ``cpu_mesh_2x2`` and verify <1e-12 parity."""
-    mesh = cpu_mesh_2x2
-    grid = (10, 8, 8)
-    n_r = int(np.prod(grid))
-    rng = np.random.default_rng(7711)
-    g_raw = np.array(
-        [(i, j, k) for i in range(-1, 2) for j in range(-1, 2) for k in range(-1, 2)],
-        dtype=np.int32,
-    )
-    live = np.ones(len(g_raw), dtype=bool)
+# ---------------------------------------------------------------------------
+# The atoms, from the definition
+# ---------------------------------------------------------------------------
+
+def _waves_around(q_crys) -> np.ndarray:
+    """``G`` with ``G -> -G - 2q`` inside the set, so that fields of ``q = -q`` are real functions (times a phase)."""
+    first = [-1 - int(round(2 * x)) if abs(2 * x - round(2 * x)) < 1e-9 else -1 for x in q_crys]
+    return np.array([(i, j, k) for i in range(first[0], 2) for j in range(first[1], 2) for k in range(first[2], 2)],
+                    dtype=np.int32)
+
+
+def _spheres(rng, grid, n_at: int = 5, n_s: int = 9, rank: int = 3):
+    """Grid points, their positions (in any cell) and random bases of ``n_at`` spheres; the second has two points less."""
+    index = np.stack([rng.choice(int(np.prod(grid)), size=n_s, replace=False) for _ in range(n_at)]).astype(np.int32)
+    position = np.stack(np.unravel_index(index, grid), axis=-1) / np.asarray(grid) + rng.integers(-1, 2, (n_at, n_s, 3))
+    basis = rng.standard_normal((n_at, n_s, rank))
+    basis[1, -2:] = 0.0
+    return index, position, basis
+
+
+def _on_spheres(f, g, waves_np, index, grid):
+    """``F_nu`` at the points of every sphere, ``(nu, atom, s)``, plane wave by plane wave, times the phase of q."""
+    points = np.stack(np.unravel_index(index, grid), axis=-1) / np.asarray(grid)
+    values = np.einsum("ng,asg->nas", f, np.exp(2j * np.pi * np.einsum("gd,asd->asg", g, points)))
+    return values if waves_np.phase is None else values * waves_np.phase[None]
+
+
+def _three_rows_at_a_time(monkeypatch) -> list:
+    """The products with a face take three of its rows at a time; returns the ``(rows, width)`` they were made for."""
+    from runtime.tiles import static_cap_bytes
+    whole, seen = btf._row_tiles, []
+
+    def cut(n_face, p, _):
+        width, tiles = whole(n_face, p, static_cap_bytes(0.03) / (3.5 * p))
+        seen.append((n_face, width))
+        return width, tiles
+    monkeypatch.setattr(btf, "_row_tiles", cut)
+    return seen
+
+
+@pytest.mark.parametrize("mesh_name,tiled", [("cpu_mesh_1x1", False), ("cpu_mesh_2x2", False), ("cpu_mesh_2x2", True)])
+@pytest.mark.parametrize("q_crys", [(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.25, -0.1, 0.3)])
+def test_atoms_in_moments_and_pulls_from_the_definition(request, monkeypatch, mesh_name, tiled, q_crys):
+    """``c = sum_s F(s) basis(s)``, ``M_kappa += conj(c) k_kappa c^T`` and ``P_kappa += Re sum s_kappa conj(c) c``.
+
+    Real fields that share a transform and complex ones with a phase; five atoms on one and on four ranks; faces at once
+    and three rows at a time, the last three partly done before.  What is there already stays, and the pull is the
+    transpose of the moments: ``Re Tr[s M(k)] = sum k P(s)``."""
+    mesh = request.getfixturevalue(mesh_name)
+    grid, n_mu, block, p_sz = (6, 7, 8), 20, 3, int(mesh.size)
+    rng = np.random.default_rng(515)
+    g_raw = _waves_around(q_crys)
+    g, live = np.concatenate([g_raw, np.zeros((2, 3), np.int32)]), np.arange(len(g_raw) + 2) < len(g_raw)
     plan = SphereBoxPlan.from_gvecs(g_raw[:, 0], g_raw[:, 1], g_raw[:, 2], grid)
+    index, position, basis = _spheres(rng, grid)
+    n_at, rank = len(index), basis.shape[2]
+    waves_np, paired = btf.make_waves(np.asarray(q_crys), g, live, cart=CART, plan=plan, position=position)
+    assert paired == (q_crys[0] != 0.25) and (waves_np.phase is None) == (q_crys[0] == 0.0)
+    f = _fields(rng, n_mu, live, waves_np, paired)
+    c = np.einsum("nas,asr->nar", _on_spheres(f, g, waves_np, index, grid), basis)
+    f_dev = put(mesh, (btf.real_rows(f) if paired else f)[None], P(None, ("x", "y"), None))
+    on_atoms = btf.atom_projection_program(mesh, plan, block, paired)(
+        f_dev, put(mesh, waves_np), by_atom(mesh, index), by_atom(mesh, basis))
+    assert jnp.iscomplexobj(on_atoms) != paired
+    assert on_atoms.sharding.shard_shape(on_atoms.shape) == (n_mu, -(-n_at // p_sz), rank)      # own atoms, all fields
+    got = np.asarray(on_atoms)
+    np.testing.assert_allclose(got[:, :n_at], c, rtol=0.0, atol=1e-12 * np.abs(c).max())
+    assert not got[:, n_at:].any()
 
-    # 8 atoms (2 per rank on P=4), but ONLY rank 0's atoms (0 and 1) have nonzero sphere points!
-    # That makes k_local_max >> 2 * k_balanced, triggering the balanced all_to_all redistribution path!
-    n_at, n_s, rank = 8, 200, 3
-    at_idx = np.zeros((n_at, n_s), dtype=np.int32)
-    counts = np.zeros(n_at, dtype=np.int32)
-    for a in (0, 1):
-        at_idx[a] = rng.choice(n_r, size=n_s, replace=False).astype(np.int32)
-        counts[a] = n_s
-    at_pos = rng.uniform(-0.3, 0.3, size=(n_at, n_s, 3))
-    basis_np = rng.standard_normal((n_at, n_s, rank))
-    basis_np[2:] = 0.0
-    ker_raw = rng.standard_normal((1, 3, n_at, rank, rank))
-    ker_np = 0.5 * (ker_raw + np.swapaxes(ker_raw, -1, -2))
-    ker_np[:, :, 2:] = 0.0
-
-    theta_r = rng.standard_normal((1, btm.N_LEFT, btm.N_ORB, n_r))
-    # Physical orbital tables are symmetric on the leading 5x5 block (Theta_{IJ} == Theta_{JI}).
-    theta_r[:, :btm.N_LEFT, :btm.N_LEFT] = 0.5 * (
-        theta_r[:, :btm.N_LEFT, :btm.N_LEFT] + np.swapaxes(theta_r[:, :btm.N_LEFT, :btm.N_LEFT], 1, 2)
-    )
-    g_cart = btm.box_momenta_device(grid, CART)
-    atoms_leg = btf.Atoms(
-        jnp.asarray(at_idx), jnp.asarray(at_pos), jnp.asarray(basis_np),
-        jnp.asarray(btm.cover_table(at_idx, counts, n_r)),
-    )
-    const_leg = btf.constant_field_rows(
-        jnp.asarray(theta_r[0]), jnp.asarray(ker_np[0]), atoms_leg, g_cart, grid=grid, long_waves=1.5)
-    sets_leg = (btf.OrbitalSet(jnp.asarray(theta_r[0]), const_leg, jnp.asarray(ker_np[0])),)
-
-    waves_np, paired = btf.make_waves(
-        np.array([0.2, -0.1, 0.05]), g_raw, live, cart=CART, plan=plan, position=at_pos)
-    waves_j = jax.tree.map(lambda a: None if a is None else jnp.asarray(a), waves_np)
-    n_mu = 8
-    f = rng.standard_normal((n_mu, len(g_raw))) + 1j * rng.standard_normal((n_mu, len(g_raw)))
-    s_raw = rng.standard_normal((4, n_mu, n_mu)) + 1j * rng.standard_normal((4, n_mu, n_mu))
-    s_mat = 0.5 * (s_raw + np.conj(np.swapaxes(s_raw, -1, -2)))
-
-    def put(x, spec=P()):
-        return jax.tree.map(
-            lambda a: None if a is None else jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec)), x)
-
-    w_on, f_dev, s_dev = put(waves_np), put(f[None], P(None, ("x", "y"), None)), put(s_mat, P(None, "x", "y"))
-    rf_ref = np.asarray(_reference_right_factors(jnp.asarray(f), waves_j, sets_leg, atoms_leg, plan))
-    ref_m = np.conj(np.swapaxes(
-        np.einsum("mx,sknx->skmn", np.conj(f), rf_ref), 2, 3)).reshape(-1, n_mu, n_mu)
-    y_ref = np.einsum("kmn,ng->kmg", np.conj(s_mat), f)
-    pb_ref = _reference_pull_block(jnp.asarray(y_ref), jnp.asarray(f), waves_j, atoms_leg, plan)
-    _, ker_leg = _reference_fold_constant(
-        *btf.pulled_tables(pb_ref), atoms_leg, g_cart, grid=grid, long_waves=1.5)
-
-    e_zeta = float(np.max(np.sum((g_raw.astype(np.float64) @ CART) ** 2, axis=1))) + 1.0e-6
-    g_grid = btf.S2ZetaGrid.from_cutoff(grid, CART, e_zeta, int(mesh.size), long_waves=1.5)
-    g_tables = g_grid.device_tables(mesh)
-    atoms_sh = btf.build_sharded_atoms(
-        at_idx, basis_np, counts, mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=3, n_pg=4)
-    assert atoms_sh.slabs is not None and atoms_sh.slabs.n_blk == 3
-    sets_g = btf.build_orbital_sets_g(
-        theta_r, ker_np, atoms_sh, g_grid, g_tables,
-        mesh=mesh, long_waves=1.5, alias_free=False,
-    )
-    with monkeypatch.context() as mp:
-        mp.setattr(btf, "_PLANE_SLAB_BYTES", 150_000)
-        btf.moment_program.cache_clear()
-        btf.pull_program.cache_clear()
-        got_m = np.asarray(btf.moment_program(mesh, plan, 2, paired, 1, True)(
-            f_dev, w_on, tuple(sets_g), atoms_sh))
-        crys_stub = type("Stub", (), {"g_grid": g_grid, "g_tables": g_tables, "atoms": atoms_sh, "grid": grid})()
-        acc_g = btf.empty_pull_for_crystal(mesh, crys_stub, plan=plan)
-        acc_g = btf.pull_program(mesh, plan, 2, paired, True)(acc_g, f_dev, s_dev, w_on, atoms_sh)
-        _, ker_g_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, True)(acc_g, atoms_sh, 1.5)
-    np.testing.assert_allclose(got_m, ref_m, rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(ref_m).max())))
-    ker_g_np = np.transpose(np.asarray(ker_g_sh)[:n_at], (1, 2, 0, 3, 4))
+    kernels = np.moveaxis(hermitian(rng, (2, 3, n_at, rank, rank), True), 1, 2)                # (set, atom, 3, r, r)
+    s_mat, before = hermitian(rng, (3, n_mu, n_mu), paired), hermitian(rng, (8, n_mu, n_mu), paired)
+    added = np.einsum("nar,takrq,maq->tknm", np.conj(c), kernels, c)
+    pulled = np.einsum("knm,mar,naq->akrq", s_mat, np.conj(c), c).real
+    held = rng.standard_normal((n_at, 3, rank, rank))
+    seen = _three_rows_at_a_time(monkeypatch) if tiled else []
+    try:
+        for program in (btf.atom_moments_program, btf.atom_pulls_program):
+            program.cache_clear()
+        with_atoms = np.asarray(btf.atom_moments_program(mesh, 2)(
+            put(mesh, before, P(None, "x", "y")), on_atoms, tuple(by_atom(mesh, k) for k in kernels))).reshape(
+            2, 4, n_mu, n_mu)
+        kernel = np.asarray(btf.atom_pulls_program(mesh)(
+            by_atom(mesh, held), on_atoms, put(mesh, s_mat, P(None, "x", "y"))))
+    finally:
+        for program in (btf.atom_moments_program, btf.atom_pulls_program):
+            program.cache_clear()
+    if tiled:
+        assert seen and all(width == 3 and n_face % 3 for n_face, width in seen)               # the last tile overlaps
+    before = before.reshape(2, 4, n_mu, n_mu)
+    np.testing.assert_array_equal(with_atoms[:, 0], before[:, 0])                                  # no atoms in M_0
+    np.testing.assert_allclose(with_atoms[:, 1:] - before[:, 1:], added, rtol=0.0, atol=1e-12 * np.abs(added).max())
+    np.testing.assert_allclose(kernel[:n_at] - held, pulled, rtol=0.0, atol=1e-12 * np.abs(pulled).max())
+    assert not kernel[n_at:].any()
+    made = with_atoms[0, 1:] - before[0, 1:]
     np.testing.assert_allclose(
-        ker_g_np, np.asarray(ker_leg),
-        rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(np.asarray(ker_leg)).max())),
-    )
-    btf.moment_program.cache_clear()
-    btf.pull_program.cache_clear()
+        np.einsum("knm,kmn->", s_mat, made).real, np.sum(kernels[0] * (kernel[:n_at] - held)), rtol=1e-11)
 
 
 @pytest.mark.parametrize("mesh_name", ["cpu_mesh_1x1", "cpu_mesh_2x2"])
 @pytest.mark.parametrize("q_crys", [(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.25, -0.1, 0.3)])
-def test_half_pull_projection_equals_pull_program_kernel_and_handoff(request, mesh_name, q_crys):
-    """Pair test (docs/architecture/forces.md:52):
-    1. Projecting ``summed_half_pull_program`` onto ``atoms.basis`` on the first leg equals the
-       atomic ``kernel`` (value slice) of ``pull_program(..., with_atoms=True)`` +
-       ``finish_and_fold_pull_g_program`` for both ``paired=False`` and ``paired=True``.
-    2. ``pull_program(..., return_turned=True)`` hands back ``[F, y_1, y_2, y_3]`` matching
-       ``turn_fields_program`` to < 1e-13.
-    3. Real-at-Gamma/TRIM 2-for-1 packing (``paired=True``) matches unpacked (``paired=False``)
-       to < 1e-13 on both ``real_rows`` and complex even fields, and halves the IFFT batch count.
-    """
+def test_half_pull_from_the_definition(request, mesh_name, q_crys):
+    """``half_kappa(s, r) = Re sum_nu conj(y_kappa nu(s)) c_nu r`` with ``y_kappa = conj(s_kappa) F`` on every live point.
+
+    For the fields at once and in parts, one or two blocks per product, and for all own atoms and a few of them at a time;
+    with the products ``y_1 .. y_3`` alone and behind the ``y_0`` that the grid needs.  Projected on the basis its open leg
+    gives :func:`atom_pulls_program`'s kernel."""
     mesh = request.getfixturevalue(mesh_name)
-    grid = (7, 7, 10)
-    rng, g, live, plan, atoms, pos, _ = _make_problem(grid, n_sets=1, with_atoms=True, seed=314)
-    n_at, n_s, rank = (int(d) for d in atoms.basis.shape)
-    assert btf.half_pull_bytes(n_at, n_s, rank) == 2 * 8 * 3 * n_at * n_s * rank
+    grid, n_mu, block, p_sz = (6, 7, 8), 12, 2, int(mesh.size)
+    rng = np.random.default_rng(616)
+    g = _waves_around(q_crys)
+    live = np.ones(len(g), dtype=bool)
+    plan = SphereBoxPlan.from_gvecs(g[:, 0], g[:, 1], g[:, 2], grid)
+    index, position, basis = _spheres(rng, grid)
+    n_at, n_s, rank = basis.shape
+    waves_np, paired = btf.make_waves(np.asarray(q_crys), g, live, cart=CART, plan=plan, position=position)
+    assert paired == (q_crys[0] != 0.25) and (waves_np.phase is None) == (q_crys[0] == 0.0)
+    f = _fields(rng, n_mu, live, waves_np, paired)
+    s_all = hermitian(rng, (4, n_mu, n_mu), paired)
+    s_mat = s_all[1:]
+    values = _on_spheres(f, g, waves_np, index, grid) * np.any(basis != 0.0, axis=2)
+    c = np.einsum("nas,asr->nar", values, basis)
+    want = np.einsum("knm,mas,nar->askr", s_mat, np.conj(values), c).real
+    f_dev = put(mesh, (btf.real_rows(f) if paired else f)[None], P(None, ("x", "y"), None))
+    s_dev, waves = put(mesh, s_all, P(None, "x", "y")), put(mesh, waves_np)
+    index_dev, basis_dev = by_atom(mesh, index), by_atom(mesh, basis)
+    n_own, n_rank = -(-n_at // p_sz), n_mu // p_sz
 
-    waves_np, paired = btf.make_waves(
-        np.asarray(q_crys), g, live, cart=CART, plan=plan, position=pos, skip_zero_phase=True)
-    n_mu, block, long_waves = 8, 2, 2.2
-    f = (rng.standard_normal((n_mu, len(g))) + 1j * rng.standard_normal((n_mu, len(g)))) * live
-    if paired:
-        f = 0.5 * (f + np.conj(f[:, waves_np.partner]))
-    s_mat = rng.standard_normal((4, n_mu, n_mu)) + (
-        0.0 if paired else 1j * rng.standard_normal((4, n_mu, n_mu)))
-    s_mat = 0.5 * (s_mat + np.conj(np.swapaxes(s_mat, -1, -2)))
-
-    def put(x, spec=P()):
-        return jax.tree.map(
-            lambda a: None if a is None else jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec)), x)
-
-    w_on = put(waves_np)
-    f_dev = put((btf.real_rows(f) if paired else f)[None], P(None, ("x", "y"), None))
-    s_dev = put(s_mat, P(None, "x", "y"))
-
-    g_grid = btf.S2ZetaGrid.from_cutoff(grid, CART, 1.0, int(mesh.size), force_full_box=True)
-    g_tables = g_grid.device_tables(mesh)
-    atoms_sh = btf.build_sharded_atoms(
-        np.asarray(atoms.index), np.asarray(atoms.basis),
-        np.full(n_at, n_s, dtype=np.int32),
-        mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
-    )
-    atoms_rep = put(atoms)
-
-    # 1. Reference atomic kernel from pull_program(..., with_atoms=True)
-    crys_with = type("Stub", (), {"g_grid": g_grid, "g_tables": g_tables, "atoms": atoms_sh, "grid": grid})()
-    acc_ref = btf.empty_pull_for_crystal(mesh, crys_with, plan=plan)
-    acc_ref = btf.pull_program(mesh, plan, block, paired, True)(acc_ref, f_dev, s_dev, w_on, atoms_sh)
-    tab_ref_g, ker_ref_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, True)(
-        acc_ref, atoms_sh, long_waves)
-    ker_ref = np.asarray(ker_ref_sh)[:n_at, 0]                       # (n_at, 3, r, r) value slice
-
-    # 2. Handoff path: pull_program(..., with_atoms=False, return_turned=True) -> half_pull_program
-    crys_no = type("Stub", (), {"g_grid": g_grid, "g_tables": g_tables, "atoms": None, "grid": grid})()
-    acc_open = btf.empty_pull_for_crystal(mesh, crys_no, plan=plan)
-    acc_open, turned_handoff = btf.pull_program(mesh, plan, block, paired, False, return_turned=True)(
-        acc_open, f_dev, s_dev, w_on, None)
-    turned_direct = btf.turn_fields_program(mesh, paired)(f_dev, s_dev[1:])
+    for count, n_rows, many, lowest in ((n_own, n_rank, 1, 1), (max(1, n_own - 1), n_rank - 1, 2, 0)):
+        got = np.zeros((p_sz, n_own, n_s, 3, rank))
+        for start_atom in range(0, n_own, count):
+            first = min(start_atom, n_own - count)
+            half = put(mesh, np.zeros((p_sz * count, n_s, 3, rank)), P(("x", "y"), None, None, None))
+            for start in range(0, n_rank, n_rows):
+                turned = btf.turned_rows_program(mesh, paired, n_rows)(f_dev, s_dev[lowest:], put(mesh, np.int32(start)))
+                assert turned.shape[0] == 5 - lowest and jnp.iscomplexobj(turned) != paired
+                half = btf.half_pull_program(mesh, plan, block, many, paired, count)(
+                    half, turned, waves, index_dev, basis_dev, put(mesh, np.int32(first)))
+            got[:, first:first + count] = np.asarray(half).reshape(p_sz, count, n_s, 3, rank)
+        got = got.reshape(-1, n_s, 3, rank)
+        np.testing.assert_allclose(got[:n_at], want, rtol=0.0, atol=1e-12 * np.abs(want).max(),
+                                   err_msg=f"{count} atoms, {n_rows} fields, {many} blocks at a time")
+        assert not got[n_at:].any()
+    on_atoms = btf.atom_projection_program(mesh, plan, block, paired)(f_dev, waves, index_dev, basis_dev)
+    kernel = btf.atom_pulls_program(mesh)(by_atom(mesh, np.zeros((n_at, 3, rank, rank))), on_atoms, s_dev[1:])
     np.testing.assert_allclose(
-        np.asarray(turned_handoff), np.asarray(turned_direct),
-        rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(turned_direct)).max())),
-    )
-
-    tab_open_g, constant = btf.finish_and_fold_pull_g_program(
-        mesh, g_grid, False, with_constant=True)(acc_open, None, long_waves)
-    np.testing.assert_allclose(
-        np.asarray(tab_open_g), np.asarray(tab_ref_g),
-        rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(tab_ref_g)).max())),
-    )
-
-    for many in (1, 2):
-        half = jnp.zeros((int(mesh.size), n_at, n_s, 3, rank), device=NamedSharding(mesh, P(("x", "y"))))
-        half = btf.half_pull_program(mesh, plan, block, many, paired)(half, turned_handoff, w_on, atoms_rep)
-        summed = btf.summed_half_pull_program(mesh, grid)(half, constant, atoms_rep)
-        ker_proj = np.einsum("asr,askq->akrq", np.asarray(atoms.basis), np.asarray(summed))
-        np.testing.assert_allclose(
-            ker_proj, ker_ref,
-            rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(ker_ref).max())),
-            err_msg=f"half_pull projection mismatch mesh={mesh_name} q={q_crys} paired={paired} many={many}",
-        )
-
-    # 3. Direct bit-exact parity (< 1e-13) of paired=True (2-for-1 packed) vs paired=False (unpacked)
-    if paired:
-        f_cplx_dev = put(f[None], P(None, ("x", "y"), None))
-        s_cplx_dev = put(s_mat.astype(np.complex128), P(None, "x", "y"))
-        acc_unpacked = btf.empty_pull_for_crystal(mesh, crys_with, plan=plan)
-        acc_unpacked = btf.pull_program(mesh, plan, block, False, True)(
-            acc_unpacked, f_cplx_dev, s_cplx_dev, w_on, atoms_sh)
-        tab_unp_g, ker_unp_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, True)(
-            acc_unpacked, atoms_sh, long_waves)
-        np.testing.assert_allclose(
-            np.asarray(tab_ref_g), np.asarray(tab_unp_g),
-            rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(tab_unp_g)).max())),
-        )
-        np.testing.assert_allclose(
-            np.asarray(ker_ref_sh)[:n_at], np.asarray(ker_unp_sh)[:n_at],
-            rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(ker_unp_sh)[:n_at]).max())),
-        )
-        # Also test paired=True with complex128 input field & complex128 real-valued s_mat.
-        acc_p_cplx = btf.empty_pull_for_crystal(mesh, crys_with, plan=plan)
-        acc_p_cplx, turned_p_cplx = btf.pull_program(mesh, plan, block, True, True, return_turned=True)(
-            acc_p_cplx, f_cplx_dev, s_cplx_dev, w_on, atoms_sh)
-        np.testing.assert_allclose(
-            np.asarray(turned_p_cplx), np.asarray(turned_handoff),
-            rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(turned_handoff)).max())),
-        )
-        tab_pc_g, ker_pc_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, True)(
-            acc_p_cplx, atoms_sh, long_waves)
-        np.testing.assert_allclose(
-            np.asarray(tab_pc_g), np.asarray(tab_unp_g),
-            rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(tab_unp_g)).max())),
-        )
-        np.testing.assert_allclose(
-            np.asarray(ker_pc_sh)[:n_at], np.asarray(ker_unp_sh)[:n_at],
-            rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(ker_unp_sh)[:n_at]).max())),
-        )
+        np.einsum("asq,askr->akqr", basis, got[:n_at]), np.asarray(kernel)[:n_at], rtol=0.0, atol=1e-12 * np.abs(want).max())
 
 
 def test_hexagonal_s2z_orbit_closure_and_alias_free_use_exact_rinv():

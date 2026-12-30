@@ -140,6 +140,7 @@ def test_internal_bands_and_following_pre_mirror_once_and_release_cleanly(cpu_me
     field = NS(
         short_waves=pw.everywhere((1.0 / h_diag)[None, None, :], mesh),
         shifted=lambda x, orb: x * pw.everywhere(h_diag[None, None, :] - orb.energy[..., None], mesh),
+        as_complex=lambda x: x,
     )
     sb = NS(mesh=mesh, bands=orb_b, occupied=orb_o)
     prep = NS(mesh=mesh, n_occ=n_occ, device_budget=1e9, receipt={})

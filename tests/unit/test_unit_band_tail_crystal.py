@@ -4,6 +4,7 @@ Atoms and orbitals are cut into equal shares.  The shares must add up to the who
 all of them must have one shape: ranks that ran different programs would wait for each
 other forever (GaAs on four GPUs did, when the shapes followed the species).
 """
+import functools
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -496,7 +497,7 @@ def test_orbital_blocks_and_share_on_2x2_mesh_and_crystal_spill(cpu_mesh_1x1, cp
     # Arch P-G Crystal.to_host / to_device / release lifecycle + host byte accounting.
     atoms = build_sharded_atoms(
         index, rng.standard_normal((n_at, n_s, 4)), np.full(n_at, n_s, dtype=np.int32),
-        cpu_mesh_2x2, grid=wfn.grid, n_atoms=n_at, axis=0, n_blk=1,
+        cpu_mesh_2x2, grid=wfn.grid, n_atoms=n_at,
     )
     atom_states = btm.AtomStates(
         (0, 1), [np.zeros((2, 4, 2, 3), np.complex128)], [np.zeros((3, 3, 4))],
@@ -843,7 +844,7 @@ def test_r3_lane3_table_single_compile_crystal_shared_buf_and_fused_scf(
                             jnp.asarray(rng.standard_normal(grid)), proj_c)
     atoms_sh = build_sharded_atoms(
         idx_h, rng.standard_normal((n_at, n_s, 4)), cnt_h,
-        cpu_mesh_1x1, grid=grid, n_atoms=n_at, axis=0, n_blk=1,
+        cpu_mesh_1x1, grid=grid, n_atoms=n_at,
     )
     g_grid_c = S2ZetaGrid.from_cutoff(grid, cart, 4.0, 1, long_waves=1.5)
     g_tab_c = g_grid_c.device_tables(cpu_mesh_1x1)
@@ -1112,6 +1113,34 @@ def test_build_crystal_ibz_k_star_vs_full_bz_parity_on_sodium(sodium, cpu_mesh_1
         c_ibz.release()
 
 
+def test_too_few_local_functions_are_refused(sodium, cpu_mesh_1x1, monkeypatch):
+    """``build_crystal`` records how much of the orbitals' weight the local functions of an atom leave out, and refuses to
+    go on where that is more than ten times ``orbital_tol``."""
+    from gw import band_tail_moments as btm
+    from gw.band_tail_crystal import Levels, build_crystal
+
+    wfn, energy, scf = sodium
+    meta = SimpleNamespace(sys_dim=3, fft_grid=tuple(int(n) for n in wfn.fft_grid))
+    config = SimpleNamespace(input_dir=str(FIXTURES / "fixture_na"), _pseudo_dir=str(FIXTURES / "fixture_na"))
+    n, win = scf.shape[1], np.full(scf.shape, 1.0 / scf.shape[1])
+    levels = Levels(energy, energy[:, :n], scf, scf, win, float(energy[scf > 1e-3].max()), 3.0,
+                    energy.shape[1], energy.shape[1], 3.0)
+
+    def left_out_after(refused: bool) -> float:
+        receipt = dict(seconds={})
+        build = functools.partial(build_crystal, wfn, meta, config, levels, mesh_xy=cpu_mesh_1x1, receipt=receipt, sym=None,
+                                  orbital_tol=1e-5)
+        if refused:
+            with pytest.raises(ValueError, match=r"GATE w_band_tail_orbitals: got: .* of the orbital weight .*\._SUMS"):
+                build()
+        else:
+            build().release()
+        return receipt["orbital_weight_left_out"]
+    assert left_out_after(refused=False) <= 1e-5
+    monkeypatch.setattr(btm, "_SUMS", 4)
+    assert left_out_after(refused=True) > 1e-4
+
+
 def test_arch_pg_sharded_projectors_k_streaming_and_slim_crystal_lifecycle(
     sodium, cpu_mesh_1x1, cpu_mesh_2x2, monkeypatch,
 ):
@@ -1341,7 +1370,7 @@ def test_two_regime_compressed_tables_streaming_and_reference_parity(cpu_mesh_1x
         g_grid = btf.S2ZetaGrid.from_cutoff(grid, cart, 0.25 * e_full, p_sz, long_waves=long_waves)
         g_tables = g_grid.device_tables(mesh)
         atoms_sh = btf.build_sharded_atoms(
-            at_idx, basis_np, counts_np, mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+            at_idx, basis_np, counts_np, mesh, grid=grid, n_atoms=n_at,
         )
 
         # Reference full (5, 16) R-space tables + explicit local_res.
