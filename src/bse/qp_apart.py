@@ -43,14 +43,21 @@ def write(source: str, target: str, occupied: int) -> tuple:
                          "why: nothing is to be separated; fix: --occupied counts from band 1.")
     states, levels, between = apart(u, energy, filled)
     shutil.copyfile(source, staging)
-    with open_h5_settled(staging, "a") as f:
-        group = f[GROUP]
-        if group["U_mnk"].shape != u.shape:
-            raise ValueError(f"GATE qp_apart: got: {source} with irreducible k points only; want: every k point; why: the "
-                             "forces do not unfold the block between filled and empty bands; fix: nosym, noinv in the WFN.")
-        group["U_mnk"][...], group["E_qp_nk_rydberg"][...], group["E_qp_nk_hartree"][...] = states, levels, 0.5 * levels
-        group["between"] = between
-    os.replace(staging, target)
+    try:
+        with open_h5_settled(staging, "a") as f:
+            group = f[GROUP]
+            if group["U_mnk"].shape != u.shape:
+                raise ValueError(f"GATE qp_apart: got: {source} with irreducible k points only; want: every k point; why: the "
+                                 "forces do not unfold the block between filled and empty bands; fix: nosym, noinv in the WFN.")
+            group["U_mnk"][...], group["E_qp_nk_rydberg"][...], group["E_qp_nk_hartree"][...] = states, levels, 0.5 * levels
+            if "between" in group:
+                del group["between"]
+            group["between"] = between
+        os.replace(staging, target)
+    except BaseException:
+        if os.path.exists(staging):
+            os.unlink(staging)
+        raise
     return float(levels[:, filled:].min() - levels[:, :filled].max()), float((np.abs(u[:, :filled, filled:]) ** 2).sum(1).max())
 
 

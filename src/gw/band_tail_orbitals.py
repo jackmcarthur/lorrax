@@ -266,7 +266,7 @@ def _apply_vnl_gathered(psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g, *
 
         def _add_r(buf, a_i):
             idx_a = jnp.where(s_arange < cnt_g[a_i], idx_g[a_i], jnp.int32(n_r))
-            return buf.at[:, :, idx_a].add(val[:, :, a_i, :], mode="drop", unique_indices=True), None
+            return buf.at[:, :, idx_a].add(val[:, :, a_i, :], mode="drop"), None
 
         return lax.scan(_add_r, jnp.zeros((nb, ns, n_r), dtype=jnp.float64), a_sched)[0]
 
@@ -281,8 +281,8 @@ def _apply_vnl_gathered(psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g, *
         idx_a = jnp.where(s_arange < cnt_g[a_i], idx_g[a_i], jnp.int32(n_r))
         v_a = val[:, :, a_i, :]
         return (
-            buf[0].at[:, :, idx_a].add(v_a.real, mode="drop", unique_indices=True),
-            buf[1].at[:, :, idx_a].add(v_a.imag, mode="drop", unique_indices=True),
+            buf[0].at[:, :, idx_a].add(v_a.real, mode="drop"),
+            buf[1].at[:, :, idx_a].add(v_a.imag, mode="drop"),
         ), None
 
     z0 = jnp.zeros((nb, ns, n_r), dtype=jnp.float64)
@@ -369,6 +369,7 @@ def orbital_phi_sharded(
     a_chunk: int = 1,
     hoisted_proj=None,
     beta_own=None,
+    scan_ffts: bool = False,
 ):
     """Compute ``[psi, (H - eps) psi]`` (shape ``(2, nb, ns, n_r)``) with only 2 pruned IFFTs."""
     apply_vnl = _sharded_vnl_fn(
@@ -377,7 +378,7 @@ def orbital_phi_sharded(
     )
     return btm._orbital_functions_core(
         coeff, index, k_crys, eps, g_cart, cart, v_scf, apply_vnl,
-        plan=plan, real_gamma=real_gamma, phi_only=True,
+        plan=plan, real_gamma=real_gamma, phi_only=True, scan_ffts=scan_ffts,
     )
 
 
@@ -396,6 +397,7 @@ def orbital_functions_sharded(
     a_chunk: int = 1,
     hoisted_proj=None,
     beta_own=None,
+    scan_ffts: bool = False,
 ):
     """:func:`btm.orbital_functions` backed by :class:`ShardedProjectors` (0 replicated ``beta``)."""
     apply_vnl = _sharded_vnl_fn(
@@ -404,7 +406,7 @@ def orbital_functions_sharded(
     )
     return btm._orbital_functions_core(
         coeff, index, k_crys, eps, g_cart, cart, v_scf, apply_vnl,
-        plan=plan, real_gamma=real_gamma,
+        plan=plan, real_gamma=real_gamma, scan_ffts=scan_ffts,
     )
 
 

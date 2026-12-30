@@ -55,6 +55,24 @@ def _rows(arr: np.ndarray, mesh: Mesh) -> jax.Array:
     return device_put_process_local(np.asarray(arr), NamedSharding(mesh, pw.ROWS))
 
 
+def _dense_vnl_grad_ref(left, right, z_left, z_right, momentum, coupling, atom, n_atoms: int) -> np.ndarray:
+    """Host-gathered dense projector-gradient reference via ``_vnl_grad_dense_chunk``."""
+    ns = vnl_ops.coupling_nspinor(coupling)
+    left_np, right_np = np.asarray(left), np.asarray(right)
+    zl_np, zr_np, mom_np = np.asarray(z_left), np.asarray(z_right), np.asarray(momentum)
+    coup_local = jax.tree_util.tree_map(lambda a: jnp.asarray(np.asarray(a)), coupling)
+    atom_local = jnp.asarray(np.asarray(atom), dtype=jnp.int32)
+    total = np.zeros((int(n_atoms), 3), dtype=np.float64)
+    for ik in range(int(left_np.shape[0])):
+        n_g = int(mom_np.shape[1])
+        pL = jnp.asarray(left_np[ik]).reshape(-1, ns, n_g)
+        pR = jnp.asarray(right_np[ik]).reshape(-1, ns, n_g)
+        per_row = vnl_ops._vnl_grad_dense_chunk(
+            pL, pR, jnp.asarray(zl_np[ik]), jnp.asarray(zr_np[ik]), jnp.asarray(mom_np[ik]), coup_local)
+        total += np.asarray(jax.ops.segment_sum(per_row, atom_local, int(n_atoms)))
+    return total
+
+
 def _make_vnl_setup(
     *,
     variant: str = "scalar_diag",
@@ -442,16 +460,15 @@ def test_meanfield_hamiltonian_and_force_streamed_parity(
 
     got_force = mf.force(slope, symmetrize=False)
 
-    # Compute dense reference via legacy vnl_projector_gradient_program + identical species scatter.
+    # Compute dense reference via _vnl_grad_dense_chunk + identical species scatter.
     n_atoms = int(setup.atom_tau.shape[0])
     z_dev = pw.everywhere(z_dense, mesh)
     mom_dev = pw.everywhere((spheres.g + spheres.k_crys[:, None]) @ np.asarray(setup.B), mesh)
     coup_dev = jax.tree.map(lambda a: pw.everywhere(a, mesh), coupling)
     atom_dev = pw.everywhere(np.asarray(setup.row_atom_idx), mesh)
-    prog_dense = vnl_ops.vnl_projector_gradient_program(mesh, n_atoms)
     nl_ref = (
-        np.asarray(pw.here(prog_dense(test_rows, chi_rows, z_dev, z_dev, mom_dev, coup_dev, atom_dev)))
-        + np.asarray(pw.here(prog_dense(occ_rows, z_resp_rows, z_dev, z_dev, mom_dev, coup_dev, atom_dev)))
+        _dense_vnl_grad_ref(test_rows, chi_rows, z_dev, z_dev, mom_dev, coup_dev, atom_dev, n_atoms)
+        + _dense_vnl_grad_ref(occ_rows, z_resp_rows, z_dev, z_dev, mom_dev, coup_dev, atom_dev, n_atoms)
     )
     ref_force = np.zeros((n_atoms, 3), dtype=np.float64)
     kinds, types = np.asarray(setup.atom_z), np.asarray(mf.prep.wfn.atom_types, int)
@@ -637,6 +654,9 @@ def _dense_cell_reference(work, nu, share, potentials, slopes):
         return pw.project_out_rows(x, bands.rows, mesh)
 
     energy_dev = pw.everywhere(bands.energy, mesh)
+    occ_energy_dev = pw.everywhere(occupied.energy, mesh)
+    empty_mask_dev = pw.everywhere(np.asarray(bands.live & (bands.band_indices >= prep.n_occ), dtype=bool), mesh)
+    occ_mask_dev = pw.everywhere(np.asarray(occupied.live & (occupied.band_indices < prep.n_occ), dtype=bool), mesh)
     moved = dense_vel(occupied.rows)
     v_full = tuple(pw.overlaps(bands.rows, x, mesh) for x in moved)
     far = tuple(outside(x) for x in moved)
@@ -655,7 +675,9 @@ def _dense_cell_reference(work, nu, share, potentials, slopes):
     occ_conj = jnp.conj(o_pts)
     at_each = head._point_sum_program(mesh, spheres.spins)
     for i, x in enumerate(nu):
-        d_i, f_i = head._forward_program(mesh, prep.n_occ)(v_full, energy_dev, pw.everywhere(x, mesh))
+        d_i, f_i = head._forward_masked_program(mesh)(
+            v_full, energy_dev, occ_energy_dev, empty_mask_dev, occ_mask_dev, pw.everywhere(x, mesh),
+        )
         f_1, f_2 = head._weights(mean, x)[:2]
         f_2_dev = pw.everywhere(f_2[..., None], mesh)
         direct[i] = scale / volume * (np.asarray(pw.here(d_i)).real + np.einsum("abki,ki->ab", shape_m, f_1))
@@ -675,8 +697,10 @@ def _dense_cell_reference(work, nu, share, potentials, slopes):
         u = [pw.everywhere(potentials[i][:, b] / root, mesh) for b in range(3)]
         r = tuple(prod(b_pts_conj, times(o_pts, u[b]), transb="T") for b in range(3))
         b_ab = slopes[i] * (2.0 * prep.g_s * prep.q_weight[row] / n_k / volume * share[i])
-        v, r_bar, e = head._backward_program(mesh, prep.n_occ)(
-            v_full, r, energy_dev, pw.everywhere(x, mesh), pw.everywhere(b_ab, mesh))
+        v, r_bar, e = head._backward_masked_program(mesh)(
+            v_full, r, energy_dev, occ_energy_dev, empty_mask_dev, occ_mask_dev,
+            pw.everywhere(x, mesh), pw.everywhere(b_ab, mesh),
+        )
         v_bar, e_bar = [a + b for a, b in zip(v_bar, v)], e_bar + e
         for b in range(3):
             at_empty = at_empty + times(prod(jnp.conj(r_bar[b]), o_pts), u[b])
@@ -704,7 +728,6 @@ def _dense_cell_reference(work, nu, share, potentials, slopes):
     mean_dev = pw.everywhere(mean[..., None], mesh)
     per_norm_dev = pw.everywhere(per_norm[..., None], mesh)
     half_per_norm_dev = pw.everywhere((0.5 * per_norm)[..., None], mesh)
-    prog_grad = vnl_ops.vnl_projector_gradient_program(mesh, n_atoms)
     pairs = []
     for a in range(3):
         opened = opened + pw.combine(v_bar[a], moved[a], mesh, conj=True)
@@ -716,15 +739,16 @@ def _dense_cell_reference(work, nu, share, potentials, slopes):
         g = far_a + pw.combine(head.collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
         of_occupied = of_occupied + dense_vel(g)[a]
         for left, right in ((1 + a, 0), (0, 1 + a)):
-            projector = projector + np.asarray(pw.here(prog_grad(
-                occupied.rows, g, z_dev[:, left], z_dev[:, right], mom_dev, coup_dev, atom_dev)))
+            projector = projector + _dense_vnl_grad_ref(
+                occupied.rows, g, z_dev[:, left], z_dev[:, right], mom_dev, coup_dev, atom_dev, n_atoms)
     back_open = opened
     back_final = of_occupied
     opened = opened + pw.combine(head._select_program(
         mesh, (n_k, bands.rows.shape[1], occupied.rows.shape[1]))(), of_occupied, mesh)
     r = pw.overlaps(bands.rows, opened, mesh)
-    own = np.array(pw.here(head._band_slopes_program(mesh)(e_bar)))
-    own[:, :energy_far.shape[1]] -= energy_far
+    row_s, col_s = (np.array(pw.here(a)) for a in head._band_slopes_parts_program(mesh)(e_bar))
+    own = row_s
+    own[:, :energy_far.shape[1]] -= (col_s + energy_far)
     back_mixing = head._energy_diff_program(mesh, "diagonal")(
         r, adjoint_face(r, mesh=mesh), energy_dev, pw.everywhere(own, mesh))
     return NS(

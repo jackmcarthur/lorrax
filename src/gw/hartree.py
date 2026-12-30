@@ -485,24 +485,40 @@ def density_for_core_xc(wfn, sym, meta, *, mesh) -> jax.Array:
     The density of :func:`direct_field_matrices` from the WFN's own occupations, one star-wedge k at a
     time, bands shared out over the mesh.
     """
+    from common.host_spill import safe_delete
     from common.sphere_fft import SphereBoxPlan
     from common.wfn_layout import band_sphere_spec
     from gw.qsgw_density import rho_from_wfns
     from symmetry_maps import symmetrize_scalar_fft_field
     k_spec, _, n_k = star_wedge_kspec(wfn, sym)
+    grid = tuple(int(n) for n in meta.fft_grid)
+    if int(n_k) <= 0:
+        return jnp.zeros(grid, dtype=jnp.float64)
     stop = int(wfn.physical_density_band_stop)
     occ, weights = wedge_density_occupations(wfn, sym, k_spec, stop, stop)
-    grid = tuple(int(n) for n in meta.fft_grid)
-    index, rho = wfn.box_index(k=k_spec), 0.0
+    index, rho = wfn.box_index(k=k_spec), None
     sphere = SphereBoxPlan.from_box_index(index, grid)
-    for i in range(n_k):
-        psi = wfn.load(bands=(0, stop), k=k_sub_spec(k_spec, i, i + 1), sharding=band_sphere_spec())
-        rho = rho + rho_from_wfns(
-            psi, occ[i:i + 1], weights[i:i + 1], mesh=mesh, box_index=index[i:i + 1],
-            fft_grid=grid, cell_volume=float(wfn.cell_volume),
-            spin_degeneracy=float(wfn.occupation_state_capacity), sphere_tx=sphere)
-        jax.block_until_ready(rho)
-        psi.delete()
+    try:
+        for i in range(int(n_k)):
+            psi = wfn.load(bands=(0, stop), k=k_sub_spec(k_spec, i, i + 1), sharding=band_sphere_spec())
+            try:
+                part = rho_from_wfns(
+                    psi, occ[i:i + 1], weights[i:i + 1], mesh=mesh, box_index=index[i:i + 1],
+                    fft_grid=grid, cell_volume=float(wfn.cell_volume),
+                    spin_degeneracy=float(wfn.occupation_state_capacity), sphere_tx=sphere)
+                if rho is None:
+                    rho = part
+                else:
+                    prev = rho
+                    rho = prev + part
+                    safe_delete(prev, part)
+                jax.block_until_ready(rho)
+            finally:
+                safe_delete(psi)
+    finally:
+        rel_fn = getattr(wfn, "release_read_staging", None)
+        if callable(rel_fn):
+            rel_fn()
     return symmetrize_scalar_fft_field(rho, sym)
 
 

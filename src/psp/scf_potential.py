@@ -56,16 +56,16 @@ log = get_logger(__name__)
 @functools.partial(
     jax.jit,
     static_argnames=(
-        "max_atoms", "nx", "ny", "nz", "truncation_2d", "compute_core", "has_mag",
+        "max_atoms", "nx", "ny", "nz", "truncation_2d", "compute_core", "has_mag", "return_core",
     ),
 )
 def _build_v_scf_and_v_loc_jit(
     r_pad, vloc_r_pad, rho_c_pad, w0_pad, z_e2, q_grid,
     species_tau, species_natoms, vloc_q0_in, species_meta,
     B_cart, bdot, bvec, blat, scalars, rho_val, mag, ecutrho, G_cart_in,
-    *, max_atoms, nx, ny, nz, truncation_2d, compute_core, has_mag,
+    *, max_atoms, nx, ny, nz, truncation_2d, compute_core, has_mag, return_core=False,
 ):
-    """Single-JIT fused ``l=0`` Hankel tables + ``V_loc`` + ``V_H`` + ``V_xc`` -> ``(V_scf, V_loc)``.
+    """Single-JIT fused ``l=0`` Hankel tables + ``V_loc`` + ``V_H`` + ``V_xc`` -> ``(V_scf, V_loc[, core, core_g])``.
 
     Handles BOTH scalar (``has_mag=False``) and noncollinear magnetic
     (``has_mag=True``) paths in one compiled executable sharing ``G_cart`` and ``G^2``.
@@ -88,12 +88,18 @@ def _build_v_scf_and_v_loc_jit(
             truncation_2d=truncation_2d, mag=mag, ecutrho=ecutrho,
             _geometry=geometry,
         )
-        return build_V_scf(V_loc_r, V_H_r, v_xc_r, B_xc_r), V_loc_r
+        V_scf = build_V_scf(V_loc_r, V_H_r, v_xc_r, B_xc_r)
+        if return_core:
+            return V_scf, V_loc_r, rho_core_r, rho_core_G_scaled
+        return V_scf, V_loc_r
     V_H_r, V_xc_r = _compute_V_H_and_V_xc_core(
         rho_val, rho_core_r, rho_core_G_scaled, G_cart_use, bdot, bvec, blat,
         truncation_2d=truncation_2d, _geometry=geometry,
     )
-    return build_V_scf(V_loc_r, V_H_r, V_xc_r), V_loc_r
+    V_scf = build_V_scf(V_loc_r, V_H_r, V_xc_r)
+    if return_core:
+        return V_scf, V_loc_r, rho_core_r, rho_core_G_scaled
+    return V_scf, V_loc_r
 
 
 def _build_v_scf_fused(
@@ -104,8 +110,9 @@ def _build_v_scf_fused(
     truncation_2d: bool,
     magnetization: jax.Array | None = None,
     G_cart: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array]:
-    """Run the fused 1-JIT scalar or noncollinear magnetic ``(V_scf, V_loc)`` path."""
+    return_core: bool = False,
+):
+    """Run the fused 1-JIT scalar or noncollinear magnetic ``(V_scf, V_loc[, core, core_g])`` path."""
     nx, ny, nz = (int(v) for v in mf.fft_grid)
     has_mag = magnetization is not None
     rho_dev = jnp.asarray(rho_val, dtype=jnp.float64)
@@ -133,6 +140,8 @@ def _build_v_scf_fused(
             V_scf = compute_V_scf_from_V_loc(
                 V_loc, rho_dev, None, None, G_cart_dev,
                 bdot_dev, bvec_dev, blat_dev, truncation_2d=bool(truncation_2d))
+        if return_core:
+            return V_scf, V_loc, None, None
         return V_scf, V_loc
 
     return _build_v_scf_and_v_loc_jit(
@@ -146,6 +155,7 @@ def _build_v_scf_fused(
         truncation_2d=bool(truncation_2d),
         compute_core=prep["compute_core"],
         has_mag=has_mag,
+        return_core=bool(return_core),
     )
 
 
@@ -161,8 +171,9 @@ def build_dft_potentials(
     verbose: bool = True,
     species_list=None,
     G_cart: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array, vnl_ops.VNLSetup | None]:
-    """Build (V_scf, V_loc, vnl_setup) on the FFT grid.
+    return_core: bool = False,
+):
+    """Build (V_scf, V_loc, vnl_setup) — or (V_scf, V_loc, vnl_setup, core, core_g) — on the FFT grid.
 
     Parameters
     ----------
@@ -194,6 +205,11 @@ def build_dft_potentials(
     G_cart : (nx, ny, nz, 3) float64, optional
         Precomputed Cartesian G-vectors on device; constructed inside the fused
         V_scf JIT when ``None``.
+    return_core : bool
+        When True, also return ``(rho_core_r, rho_core_G_scaled)`` (both ``None``
+        when no live species has NLCC) as a 5-tuple ``(V_scf, V_loc, vnl_setup,
+        core, core_g)`` so downstream consumers (e.g. ``MeanField``) avoid a
+        redundant ``build_ionic_and_core`` pass.
 
     Returns
     -------
@@ -204,6 +220,10 @@ def build_dft_potentials(
     vnl_setup : vnl_ops.VNLSetup or None
         Nonlocal-projector setup (radial tables + channel data), or ``None``
         when ``build_vnl=False``.
+    core, core_g : jax.Array or None (only when ``return_core=True``)
+        NLCC real-space core density ``(nx, ny, nz)`` float64 and scaled
+        reciprocal-space core density ``(nx, ny, nz)`` complex128, or ``None``
+        when no live species has NLCC.
     """
     nspinor = int(mf.nspinor)
     t0 = time.perf_counter()
@@ -211,12 +231,18 @@ def build_dft_potentials(
     from psp.species import extract_species
     if species_list is None:
         species_list = extract_species(pseudos)
-    V_scf, V_loc = _build_v_scf_fused(
+    fused_res = _build_v_scf_fused(
         mf, list(species_list), rho_val,
         truncation_2d=bool(truncation_2d),
         magnetization=magnetization,
         G_cart=G_cart,
+        return_core=bool(return_core),
     )
+    if return_core:
+        V_scf, V_loc, core, core_g = fused_res
+    else:
+        V_scf, V_loc = fused_res
+        core = core_g = None
     # j-resolved vs j-averaged V_NL is read inside build_vnl_setup from
     # ``mf.spinorbit`` (QE <spinorbit>, from the .save or the schema that
     # authenticates the WFN).
@@ -232,6 +258,8 @@ def build_dft_potentials(
     if verbose:
         log.debug(f"  Potentials: {time.perf_counter()-t0:.2f}s")
 
+    if return_core:
+        return V_scf, V_loc, vnl_setup, core, core_g
     return V_scf, V_loc, vnl_setup
 
 
@@ -389,11 +417,22 @@ def ionic_potential(mf, pseudos: dict, fft_grid, *, truncation_2d: bool, species
     v_loc, core, core_g = build_ionic_and_core(
         mf, pseudos, fft_grid, truncation_2d=bool(truncation_2d), need_core=rho_val is not None,
         species_list=species_list)
-    if rho_val is None:
+    if rho_val is None or core is None or not bool(jnp.any(core)):
         return v_loc
+    if isinstance(rho_val, jax.Array):
+        if not getattr(rho_val.sharding, "is_fully_replicated", True):
+            raise ValueError(
+                f"GATE scf_potential_sharding: got: non-replicated rho_val with sharding {rho_val.sharding!r}; "
+                "want: a fully replicated jax.Array or host numpy.ndarray; "
+                "why: ionic_potential reads shard 0 to compute V_xc[rho_val + rho_core] - V_xc[rho_val]; "
+                "fix: pass a fully replicated rho_val array."
+            )
+        rho_local = jnp.asarray(np.asarray(rho_val.addressable_data(0)), dtype=jnp.float64)
+    else:
+        rho_local = jnp.asarray(rho_val, dtype=jnp.float64)
     cell = [jnp.asarray(np.asarray(x, dtype=np.float64)) for x in (mf.bdot, mf.bvec, mf.blat)]
     with_core, without = (
-        compute_V_H_and_V_xc(rho_val, *charge, None, *cell, truncation_2d=bool(truncation_2d))[1]
+        compute_V_H_and_V_xc(rho_local, *charge, None, *cell, truncation_2d=bool(truncation_2d))[1]
         for charge in ((core, core_g), (None, None)))
     return v_loc + with_core - without
 

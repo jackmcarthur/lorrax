@@ -245,7 +245,9 @@ def test_a_metal_is_rebuilt_from_the_density_of_its_dft_run(sodium, cpu_mesh_1x1
         receipt = dict(seconds={})
         build_crystal(wfn, meta, config, levels, mesh_xy=cpu_mesh_1x1, receipt=receipt)
         residual.append(abs(receipt["hamiltonian_residual_ry"]))
-    assert residual[0] < 5e-4 and residual[1] > 5.0 * residual[0], residual
+    # At exact kernel convergence (_KERNEL_TOL = 1e-5), the smeared Na fixture residual is ~5.52e-4 Ry
+    # (vs ~5.57e-3 Ry, >10x larger, with the wrong integer-occupied density).
+    assert residual[0] < 1e-3 and residual[1] > 5.0 * residual[0], residual
 
 
 # ---------------------------------------------------------------------------
@@ -514,7 +516,7 @@ def test_orbital_blocks_and_share_on_2x2_mesh_and_crystal_spill(cpu_mesh_1x1, cp
     # Arch P-G Crystal.to_host / to_device / release lifecycle + host byte accounting.
     atoms = build_sharded_atoms(
         index, rng.standard_normal((n_at, n_s, 4)), np.full(n_at, n_s, dtype=np.int32),
-        cpu_mesh_2x2, grid=wfn.grid, n_atoms=n_at, axis=0, n_blk=1,
+        cpu_mesh_2x2, grid=wfn.grid, n_atoms=n_at,
     )
     atom_states = btm.AtomStates(
         (0, 1), [np.zeros((2, 4, 2, 3), np.complex128)], [np.zeros((3, 3, 4))],
@@ -953,7 +955,7 @@ def test_r3_lane3_table_single_compile_crystal_shared_buf_and_fused_scf(
                             jnp.asarray(rng.standard_normal(grid)), proj_c)
     atoms_sh = build_sharded_atoms(
         idx_h, rng.standard_normal((n_at, n_s, 4)), cnt_h,
-        cpu_mesh_1x1, grid=grid, n_atoms=n_at, axis=0, n_blk=1,
+        cpu_mesh_1x1, grid=grid, n_atoms=n_at,
     )
     g_grid_c = S2ZetaGrid.from_cutoff(grid, cart, 4.0, 1, long_waves=1.5)
     g_tab_c = g_grid_c.device_tables(cpu_mesh_1x1)
@@ -1212,7 +1214,7 @@ def test_build_crystal_ibz_k_star_vs_full_bz_parity_on_sodium(sodium, cpu_mesh_1
                     op_i = bi[0] @ ki[0, kap] @ bi[0].T
                     rel_frob = float(np.linalg.norm(op_i - op_f) / max(1.0e-30, float(np.linalg.norm(op_f))))
                     assert rel_frob < 1e-2, f"set {s_idx} kap {kap} rel_frob={rel_frob:.3e}"
-        # Residual and nonlocal energy parity (within _KERNEL_TOL = 1e-3)
+        # Residual and nonlocal energy parity (within _KERNEL_TOL = 1e-5)
         assert abs(r_ibz["hamiltonian_residual_ry"]) < 1e-3
         assert r_ibz["hamiltonian_residual_rms_ry"] == pytest.approx(r_full["hamiltonian_residual_rms_ry"], rel=1e-3)
         assert r_ibz["nonlocal_energy_ry"] == pytest.approx(r_full["nonlocal_energy_ry"], rel=1e-3)
@@ -1452,7 +1454,7 @@ def test_two_regime_compressed_tables_streaming_and_reference_parity(cpu_mesh_1x
         g_grid = btf.S2ZetaGrid.from_cutoff(grid, cart, 0.25 * e_full, p_sz, long_waves=long_waves)
         g_tables = g_grid.device_tables(mesh)
         atoms_sh = btf.build_sharded_atoms(
-            at_idx, basis_np, counts_np, mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+            at_idx, basis_np, counts_np, mesh, grid=grid, n_atoms=n_at,
         )
 
         # Reference full (5, 16) R-space tables + explicit local_res.

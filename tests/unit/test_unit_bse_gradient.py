@@ -80,7 +80,8 @@ def _data(m, mesh) -> dict:
         V_q0=put(pad(m["v"], 0, 1), "x", "y"), W_R=put(w_r, "x", "y", None, None, None),
         eps_c=put(pad(m["eps_c"], 1, value=PAD)), eps_v=put(pad(m["eps_v"], 1, value=-PAD)),
         n_cond=N_C, n_val=N_V, n_rmu=N_MU, nkx=KGRID[0], nky=KGRID[1], nkz=KGRID[2],
-        exchange_channel="singlet", densified=False, qp_rotation=None)
+        exchange_channel="singlet", densified=False, qp_rotation=None,
+        q0_head="diagonal", q0_head_ry=0.0)
 
 
 def _slopes(m, mesh, weights, **change) -> tuple:
@@ -288,3 +289,109 @@ def test_filled_and_empty_quasiparticle_states_apart(tmp_path, monkeypatch):
     assert gap == pytest.approx(levels[:, filled:].min() - levels[:, :filled].max()) and 0.0 < mixed <= 1.0
     with pytest.raises(ValueError, match="GATE qp_apart"):
         qp_apart.write(source, target, 3)
+
+    # P2-3: failed staging write / os.replace cleans up orphan .part file.
+    import os
+    target_fail = str(tmp_path / "apart_fail.h5")
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", lambda *_a: (_ for _ in ()).throw(OSError("injected replace failure")))
+        with pytest.raises(OSError, match="injected replace failure"):
+            qp_apart.write(source, target_fail, 3 + filled)
+    assert not os.path.exists(f"{target_fail}.part")
+    assert not os.path.exists(target_fail)
+
+
+def test_write_exciton_gradient_qp_rotation_rank0_payload_and_bounds_gate(cpu_mesh_2x2, tmp_path, monkeypatch):
+    """P1-2: write_exciton_gradient reads qp_rotations via rank0_read_payload and guards bounds."""
+    from file_io import commit_state, restart_bundle
+
+    rng = np.random.default_rng(77)
+    m = _model(rng)
+    e, x_all = _solve(m)
+    x_pad = np.pad(x_all[:2], ((0, 0), (0, N_C % 2), (0, N_V % 2), (0, 0)))[:, None]
+    x_dev = jax.device_put(jnp.asarray(x_pad), NamedSharding(cpu_mesh_2x2, P(None, None, "x", "y", None)))
+    data = _data(m, cpu_mesh_2x2)
+    out = bse_gradient.exciton_gradient(data, cpu_mesh_2x2, x_dev, e[:2], (1.0,))
+
+    n_win = N_V + N_C + 2
+    u = np.broadcast_to(np.eye(n_win, dtype=np.complex128), (N_K, n_win, n_win)).copy()
+    e_rot = np.linspace(-1.0, 1.0, n_win)[None, :].repeat(N_K, axis=0)
+    rot_path = str(tmp_path / "qp_rot.h5")
+    with h5py.File(rot_path, "w") as f:
+        f["qp_rotations/U_mnk"] = u
+        f["qp_rotations/E_qp_nk_rydberg"] = e_rot
+
+    payload_calls = []
+    real_payload = commit_state.rank0_read_payload
+
+    def _spy_payload(p, *, stage, read, mesh=None):
+        payload_calls.append((str(p), stage, mesh))
+        return real_payload(p, stage=stage, read=read, mesh=mesh)
+
+    monkeypatch.setattr(commit_state, "rank0_read_payload", _spy_payload)
+    monkeypatch.setattr(
+        restart_bundle, "read_qp_rotations_artifact",
+        lambda _p: {"U_mnk": u, "E_qp_nk_rydberg": e_rot, "band_range": np.array([1, 1 + n_win])},
+    )
+
+    # Valid window: first = n_occ - N_V = 4 - 2 = 2 inside [1, 1 + n_win)
+    data_rot = data | {"qp_rotation": {"path": rot_path, "band_range": np.array([1, 1 + n_win])}}
+    out_path = str(tmp_path / "grad_rot.h5")
+    bse_gradient.write_exciton_gradient(out_path, out, data_rot, cpu_mesh_2x2, n_occ=4)
+    assert len(payload_calls) == 1
+    assert payload_calls[0] == (rot_path, "bse.exciton_gradient.qp_rotations", cpu_mesh_2x2)
+
+    # Out-of-bounds lower edge (first < lo -> negative rel_first) MUST refuse!
+    data_bad_lo = data | {"qp_rotation": {"path": rot_path, "band_range": np.array([3, 3 + n_win])}}
+    with pytest.raises(ValueError, match="GATE exciton_gradient_qp_rotation"):
+        bse_gradient.write_exciton_gradient(str(tmp_path / "bad_lo.h5"), out, data_bad_lo, cpu_mesh_2x2, n_occ=4)
+
+    # Out-of-bounds upper edge (first + dm.shape[1] > lo + u.shape[2]) MUST refuse!
+    u_short = u[:, :N_V + N_C - 1, :N_V + N_C - 1]
+    e_short = e_rot[:, :N_V + N_C - 1]
+    monkeypatch.setattr(
+        restart_bundle, "read_qp_rotations_artifact",
+        lambda _p: {"U_mnk": u_short, "E_qp_nk_rydberg": e_short, "band_range": np.array([2, 2 + N_V + N_C - 1])},
+    )
+    data_bad_hi = data | {"qp_rotation": {"path": rot_path, "band_range": np.array([2, 2 + N_V + N_C - 1])}}
+    with pytest.raises(ValueError, match="GATE exciton_gradient_qp_rotation"):
+        bse_gradient.write_exciton_gradient(str(tmp_path / "bad_hi.h5"), out, data_bad_hi, cpu_mesh_2x2, n_occ=4)
+
+
+def test_8abd_p2_3_qp_apart_overwrites_existing_between(tmp_path, monkeypatch):
+    """8ABD P2-3: qp_apart.write cleanly overwrites an existing qp_rotations/between dataset."""
+    from bse import qp_apart
+    from file_io import restart_bundle
+
+    n_k, n_b = 2, 4
+    rng = np.random.default_rng(123)
+    h = rng.normal(size=(n_k, n_b, n_b)) + 1j * rng.normal(size=(n_k, n_b, n_b))
+    h = 0.5 * (h + np.conj(np.swapaxes(h, 1, 2)))
+    evals, evecs = np.linalg.eigh(h)
+
+    src = str(tmp_path / "sigma_src.h5")
+    out1 = str(tmp_path / "sigma_apart1.h5")
+    out2 = str(tmp_path / "sigma_apart2.h5")
+    with h5py.File(src, "w") as f:
+        g = f.create_group(qp_apart.GROUP)
+        g["U_mnk"] = evecs
+        g["E_qp_nk_rydberg"] = evals
+        g["E_qp_nk_hartree"] = 0.5 * evals
+        g["between"] = np.ones_like(evecs)
+
+    def _fake_read(path):
+        with h5py.File(path, "r") as f:
+            g = f[qp_apart.GROUP]
+            return {
+                "U_mnk": np.asarray(g["U_mnk"][()]),
+                "E_qp_nk_rydberg": np.asarray(g["E_qp_nk_rydberg"][()]),
+                "band_range": np.array([1, 1 + n_b], dtype=np.int64),
+            }
+
+    monkeypatch.setattr(restart_bundle, "read_qp_rotations_artifact", _fake_read)
+    qp_apart.write(src, out1, occupied=3)
+    # Re-running on out1 (which already has qp_rotations/between) must succeed cleanly!
+    qp_apart.write(out1, out2, occupied=3)
+    with h5py.File(out2, "r") as f:
+        assert "between" in f[qp_apart.GROUP]
+        assert f[qp_apart.GROUP]["between"].shape == (n_k, n_b, n_b)

@@ -18,7 +18,7 @@ from gw import band_tail_algebra as algebra, band_tail_fields as btf, band_tail_
 from gw.band_tail_algebra import common_pole_samples, omitted_moments, tail_kernels  # noqa: E402
 from tests._band_tail_tools import clear_programs, closure_moments, electron_pull  # noqa: E402
 from solvers.moment_tail import (                                   # noqa: E402
-    COMMON_NODES, COMMON_POLES, common_pole_residues, local_ops, shifted_sum)
+    COMMON_NODES, COMMON_POLES, common_pole_residues, local_ops, ritz_value_and_vectors)
 
 G_S = 2.0
 EDGE = 4.7                                                          # Ry
@@ -48,7 +48,7 @@ def _scheme(low, high):
     (b_l, d_l), (b_h, d_h) = low, high
     moments = [jnp.asarray((b_h * (d_h / EDGE) ** k) @ b_h.conj().T)[None] for k in range(4)]
     weak, change = tail_kernels(ops, moments, 0.0 * moments[0],
-                                FACTOR * shifted_sum(ops, moments), FACTOR)
+                                FACTOR * ritz_value_and_vectors(ops, moments)[0], FACTOR)
     c = np.asarray(weak)[0]
     ev, u = np.linalg.eigh(c)
     root = (u * np.sqrt(ev)) @ u.conj().T
@@ -155,7 +155,7 @@ def test_the_regular_part_removes_noise_and_leaves_no_bias():
     weak = np.linalg.inv(np.eye(n) + 2 * G_S / EDGE * (b / x) @ b.conj().T)
 
     def static(moments):
-        a = shifted_sum(ops, [jnp.asarray(m)[None] for m in moments])
+        a = ritz_value_and_vectors(ops, [jnp.asarray(m)[None] for m in moments])[0]
         return np.linalg.inv(np.eye(n) + FACTOR * np.asarray(a)[0])
 
     def with_regular(moments):
@@ -1483,7 +1483,6 @@ def test_r4_lane_f_finish_band_tail_seeds_cum_host_with_live_parked_bytes(
     live v_screen) so Stage-2 residue/low stores spill to DiskQStore when
     park_host + 3*QM > h_cap instead of over-committing host RAM."""
     import dataclasses
-    from types import SimpleNamespace
     import distrib_la
     from common import collectives, gpu_utils
     from common.host_spill import spill_tree_to_host

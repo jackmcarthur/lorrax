@@ -126,6 +126,63 @@ def _exchange_program(mesh):
     return _compiled(mesh, local, (P(), _X, _AT_X, _AT_Y, _C_AT_Y, _V_AT_X, _FACE), (P(), _AT_X, _AT_Y))
 
 
+@lru_cache(maxsize=2)
+def _w_r_imag_check_program(mesh):
+    """Return ``(max|Im(W_R)|, max|W_R|)`` across all ranks on ``P('x', 'y', None, None, None)``."""
+    def local(w_r):
+        max_im = jnp.max(jnp.abs(jnp.imag(w_r))) if jnp.iscomplexobj(w_r) else jnp.zeros((), dtype=jnp.float64)
+        max_abs = jnp.max(jnp.abs(w_r))
+        return lax.pmax(jnp.stack([max_im, max_abs]), ("x", "y"))
+
+    return _compiled(mesh, local, (P("x", "y", None, None, None),), P())
+
+
+def _to_host_f64(x) -> np.ndarray:
+    from common.collectives import gather_to_host
+    return np.asarray(gather_to_host(x) if isinstance(x, jax.Array) else x, dtype=np.float64)
+
+
+def _check_insulator_occupations(data: dict) -> None:
+    """Require integer insulator occupations ``f_v == 1, f_c == 0`` when occupation data is present."""
+    n_v = int(data.get("n_val", 0))
+    n_c = int(data.get("n_cond", 0))
+    fv = data.get("f_v", data.get("occ_v"))
+    fc = data.get("f_c", data.get("occ_c"))
+    if fv is None and fc is None and data.get("occ") is not None:
+        occ_all = _to_host_f64(data["occ"])
+        if occ_all.ndim >= 2:
+            n_occ_d = data.get("n_occ")
+            if n_occ_d is not None and int(n_occ_d) >= n_v and occ_all.shape[-1] >= int(n_occ_d) + n_c:
+                no = int(n_occ_d)
+                fv = occ_all[..., no - n_v:no]
+                fc = occ_all[..., no:no + n_c]
+            elif occ_all.shape[-1] >= n_v + n_c and n_v > 0 and n_c > 0:
+                fv = occ_all[..., :n_v]
+                fc = occ_all[..., n_v:n_v + n_c]
+    val_err = 0.0
+    cond_err = 0.0
+    if fv is not None:
+        fv_arr = _to_host_f64(fv)
+        if n_v > 0 and fv_arr.ndim >= 2:
+            fv_arr = fv_arr[..., :n_v]
+        if fv_arr.size:
+            val_err = float(np.max(np.abs(fv_arr - 1.0))) if np.all(np.isfinite(fv_arr)) else np.inf
+    if fc is not None:
+        fc_arr = _to_host_f64(fc)
+        if n_c > 0 and fc_arr.ndim >= 2:
+            fc_arr = fc_arr[..., :n_c]
+        if fc_arr.size:
+            cond_err = float(np.max(np.abs(fc_arr))) if np.all(np.isfinite(fc_arr)) else np.inf
+    if val_err > 1.0e-6 or cond_err > 1.0e-6:
+        raise ValueError(
+            f"GATE exciton_gradient_occupations: got: non-integer occupations "
+            f"(max|f_v - 1| = {val_err:.3e}, max|f_c| = {cond_err:.3e}); "
+            "want: integer insulator occupations (f_v == 1, f_c == 0 within 1e-6); "
+            "why: TDA exciton gradients require a gapped insulator with integer band occupations; "
+            "fix: run on an insulating WFN without fractional smearing or drop exciton_weights."
+        )
+
+
 def _refuse(data, tda: bool, include_w: bool) -> None:
     why = None
     if not tda or not include_w:
@@ -149,6 +206,36 @@ def _refuse(data, tda: bool, include_w: bool) -> None:
         fix = why[3] if len(why) > 3 else "drop one of the two keys."
         raise ValueError(f"GATE exciton_gradient: got: exciton_weights with {why[0]}; want: {why[1]}; why: {why[2]}; "
                          f"fix: {fix}")
+    q0_head = data.get("q0_head")
+    if q0_head != "diagonal":
+        raise ValueError(
+            f"GATE exciton_gradient_q0_head: got: q0_head = {q0_head!r}; want: 'diagonal'; "
+            "why: exciton_gradient differentiates W_R without a rank-1 q = 0 head baked into W so the "
+            "diagonal q = 0 head cancels identically against the GW carrier head; "
+            "fix: load BSE data with q0_head='diagonal'."
+        )
+    nspin = data.get("nspin")
+    if nspin is None and data.get("wfn") is not None:
+        nspin = getattr(data["wfn"], "nspin", None)
+    if nspin is not None and int(nspin) != 1:
+        raise ValueError(
+            f"GATE exciton_gradient_spin: got: nspin = {int(nspin)}; want: nspin == 1; "
+            "why: exciton gradients and GW forces assume a single spin channel (spin-unpolarized or "
+            "non-magnetic spinor); fix: use an nspin = 1 WFN or drop exciton_weights."
+        )
+    trs_holds = data.get("trs_holds")
+    if trs_holds is None and data.get("wfn") is not None:
+        trs_holds = getattr(data["wfn"], "trs_holds", None)
+    if trs_holds is None and data.get("sym") is not None:
+        trs_holds = getattr(data["sym"], "trs_allowed", None)
+    if trs_holds is False:
+        raise ValueError(
+            "GATE exciton_gradient_trs: got: trs_holds = False (broken time-reversal symmetry); "
+            "want: trs_holds = True; why: exciton_gradient assumes real-space W_R(mu, nu) is real "
+            "(W_{-q} = W_q^*) and matches GW forces' time-reversal-symmetric contract; "
+            "fix: use a time-reversal-symmetric calculation or drop exciton_weights."
+        )
+    _check_insulator_occupations(data)
 
 
 def exciton_gradient(data: dict, mesh, amplitudes, energies, weights, *, tda=True, include_w=True) -> dict:
@@ -178,9 +265,29 @@ def exciton_gradient(data: dict, mesh, amplitudes, energies, weights, *, tda=Tru
     p, energies = p / p.sum(), np.asarray(energies, float)
     split = (np.diff(energies) < _ONE_LEVEL) & (np.abs(np.diff(np.pad(p, (0, len(energies) - len(p))))) > 1.0e-6)
     if split.any():
-        log.warning(f"exciton_weights: states {(np.flatnonzero(split) + 1).tolist()} have the energy of the next one, "
-                    "but another weight; only the slope of the whole level is defined: give its states one weight")
+        bad_states = (np.flatnonzero(split) + 1).tolist()
+        raise ValueError(
+            f"GATE exciton_weights_degeneracy: got: unequal weights across degenerate exciton states "
+            f"{bad_states} (splitting < {_ONE_LEVEL:.1e} Ry); want: equal weights on every member of a "
+            "degenerate exciton level; why: individual eigenvectors inside a degenerate exciton manifold are "
+            "gauge-dependent, so only the gradient of the equal-weight multiplet trace is well-defined; "
+            "fix: give every state in the degenerate level the same weight in exciton_weights.")
+    max_weighted = int(np.flatnonzero(p > 0.0).max())
+    if max_weighted == len(energies) - 1:
+        log.warning(
+            f"exciton_weights: highest weighted exciton (state {max_weighted + 1}) is the last solved "
+            f"state ({len(energies)}); cannot verify that state {max_weighted + 1} is not degenerate with "
+            f"state {max_weighted + 2}. Consider raising number_eigenvalues by at least 1.")
     psi_c, psi_v, w_r = data["psi_c_X"], data["psi_v_Y"], data["W_R"]
+    if jnp.iscomplexobj(w_r):
+        max_im, max_abs = (float(v) for v in np.asarray(gather_to_host(_w_r_imag_check_program(mesh)(w_r))))
+        if not (np.isfinite(max_im) and np.isfinite(max_abs)) or max_im > 1.0e-8 * max(max_abs, 1.0e-30):
+            raise ValueError(
+                f"GATE exciton_gradient_complex_w: got: max|Im(W_R)| = {max_im:.3e} "
+                f"(max|W_R| = {max_abs:.3e}, ratio = {max_im / max(max_abs, 1.0e-30):.3e} > 1.0e-08); "
+                "want: real-valued W_R(mu, nu) (W_{-q} = W_q^*); "
+                "why: exciton_gradient takes W_R.real and writes real float64 pair_distribution; "
+                "fix: ensure time-reversal-symmetric / charge-reciprocal static W(0) with W_{-q} = W_q^*.")
     n_s, n_mu, n_nu = psi_c.shape[2], psi_c.shape[3] // mesh.shape["x"], psi_v.shape[3] // mesh.shape["y"]
     room = _TILE_SHARE * float(device_budget_bytes()) / (16.0 * 5 * nk * n_s**2 * n_nu)
     spin = exchange_spin_weight(n_s, data["exchange_channel"]) / nk
@@ -293,14 +400,33 @@ def write_exciton_gradient(path: str, found: dict, data: dict, mesh, *, n_occ: i
     density[:, first:] = np.einsum("knn->kn", dm).real
     turned = {}
     if data.get("qp_rotation") is not None:                          # the window holds quasiparticle states
+        from file_io.commit_state import rank0_read_payload
         from file_io.restart_bundle import read_qp_rotations_artifact
-        made = read_qp_rotations_artifact(data["qp_rotation"]["path"])
-        lo, u = int(data["qp_rotation"]["band_range"][0]), made["U_mnk"]
-        turned = dict(rotation=u, rotation_energy=np.asarray(made["E_qp_nk_rydberg"], float))
-        between = read_between(data["qp_rotation"]["path"], len(u))
+        rot_path = data["qp_rotation"]["path"]
+
+        def _read_rot():
+            made = read_qp_rotations_artifact(rot_path)
+            u_loc = made["U_mnk"]
+            e_loc = np.asarray(made["E_qp_nk_rydberg"], float)
+            between_loc = read_between(rot_path, len(u_loc))
+            return u_loc, e_loc, between_loc
+
+        u, rot_energy, between = rank0_read_payload(
+            rot_path, stage="bse.exciton_gradient.qp_rotations", read=_read_rot, mesh=mesh,
+        )
+        lo = int(data["qp_rotation"]["band_range"][0])
+        rel_first = first - lo
+        if not (0 <= rel_first and rel_first + dm.shape[1] <= u.shape[2]):
+            raise ValueError(
+                f"GATE exciton_gradient_qp_rotation: got: BSE window [{first}, {first + dm.shape[1]}) outside "
+                f"qp_rotations band range [{lo}, {lo + u.shape[2]}); want: BSE window contained in qp_rotations; "
+                "why: negative or out-of-bounds slicing into U_mnk silently maps wrong states; "
+                "fix: align qp_rotations_file band window to cover the BSE nval/ncond window."
+            )
+        turned = dict(rotation=u, rotation_energy=rot_energy)
         if between is not None:
             turned["rotation_between"] = between
-        own, density = u[:, :, first - lo:first - lo + dm.shape[1]], np.zeros((shape[0], lo + u.shape[1]))
+        own, density = u[:, :, rel_first:rel_first + dm.shape[1]], np.zeros((shape[0], lo + u.shape[1]))
         density[:, lo:] = np.einsum("kim,kmn,kin->ki", own, dm, own.conj()).real
     small = dict(density=density, density_matrix=dm, virial=found["virial"], exciton_weights=found["weights"], **turned,
                  kpts=_generate_kpts_grid(*found["kgrid"], (0.0, 0.0, 0.0)))
@@ -349,6 +475,7 @@ class ExcitonGradient:
     rotation_first: int = 0
     #: ``H_QP`` between filled and empty bands, where the states come from either kind alone.
     rotation_between: np.ndarray | None = None
+    exciton_weights: np.ndarray | None = None
 
     @property
     def stop(self) -> int:
@@ -419,13 +546,22 @@ def read_exciton_gradient(
             turned = (np.asarray(f["rotation"][()]), np.asarray(f["rotation_energy"][()]),
                       int(of["rotation_first"]), np.asarray(f["rotation_between"][()]) if "rotation_between" in f else None
                       ) if "rotation" in f else None
-            return numbers, first_b, kgrid_t, kpts_h, dm_h, vir_h, slope_h, slope_shape, slope_is_dataset, turned
+            ew_h = (
+                np.asarray(f["exciton_weights"][()], dtype=np.float64)
+                if "exciton_weights" in f
+                else (
+                    np.asarray(f.attrs["exciton_weights"], dtype=np.float64)
+                    if "exciton_weights" in f.attrs
+                    else None
+                )
+            )
+            return numbers, first_b, kgrid_t, kpts_h, dm_h, vir_h, slope_h, slope_shape, slope_is_dataset, turned, ew_h
 
     found = (_read() if mesh is None
              else rank0_read_payload(path, stage="bse.exciton_gradient.read", read=_read, mesh=mesh))
     if found is None:
         return None
-    numbers, first, kgrid, k, p, virial, slope, slope_shape, slope_is_dataset, turned = found
+    numbers, first, kgrid, k, p, virial, slope, slope_shape, slope_is_dataset, turned, ew_h = found
     k_order = None
     if k_crys is not None:
         try:
@@ -459,6 +595,7 @@ def read_exciton_gradient(
         path=path, first=first, **numbers, kgrid=kgrid,
         kpts=k, density_matrix=p, psi_slope=slope, virial=virial,
         k_order=k_order, psi_slope_shape=slope_shape, psi_slope_is_dataset=slope_is_dataset,
+        exciton_weights=ew_h,
         **({} if turned is None else dict(zip(("rotation", "rotation_energy", "rotation_first", "rotation_between"), turned))),
     )
 

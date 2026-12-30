@@ -9,9 +9,17 @@ jax.config.update("jax_enable_x64", True)
 
 from solvers.moment_tail import (          # noqa: E402
     COMMON_NODES, COMMON_POLES, TRIAL_NODES, cap_psd, common_pole_residues,
-    confine_zeroth, consistent_third, dynamic_sum, dynamic_value_and_vectors,
-    functional, local_ops, positive_part, pull, pull_low_rank, ritz_vectors,
-    shifted_sum, stationary_moments)
+    confine_zeroth, consistent_third, dynamic_value_and_vectors,
+    functional, local_ops, positive_part, pull, pull_low_rank,
+    ritz_value_and_vectors, ritz_vectors, stationary_moments)
+
+
+def _shifted_sum(ops, moments, shift=0.0):
+    return ritz_value_and_vectors(ops, moments, shift)[0]
+
+
+def _dynamic_sum(ops, moments, static, nu):
+    return dynamic_value_and_vectors(ops, moments, static, nu)[0]
 
 
 def _measure(n=12, lines=400, seed=0, top=6.0):
@@ -34,7 +42,7 @@ def _exact(x, b, shift):
 @pytest.mark.parametrize("shift", [0.0, 0.35, 1.1])
 def test_shifted_sum_is_close_and_below(shift):
     x, b = _measure()
-    a = np.asarray(shifted_sum(local_ops(), _moments(x, b), shift))[0]
+    a = np.asarray(_shifted_sum(local_ops(), _moments(x, b), shift))[0]
     ref = _exact(x, b, shift)
     assert np.linalg.norm(a - ref) < 0.03 * np.linalg.norm(ref)
     assert np.linalg.eigvalsh(ref - a).min() > -1e-9 * np.linalg.norm(ref)   # variational
@@ -50,7 +58,7 @@ def _two_lines(n=5):
 
 def test_shifted_sum_is_exact_for_two_lines_per_direction():
     x, b = _two_lines()
-    a = np.asarray(shifted_sum(local_ops(), _moments(x, b), 0.2))[0]
+    a = np.asarray(_shifted_sum(local_ops(), _moments(x, b), 0.2))[0]
     np.testing.assert_allclose(a, _exact(x, b, 0.2), atol=1e-5)
 
 
@@ -60,7 +68,7 @@ def test_dynamic_sum_is_the_sum_at_an_imaginary_frequency(nu):
     the same number as the complex 2n x 2n Ritz problem."""
     for (x, b), bound in ((_two_lines(), 1e-5), (_measure(), 0.03)):
         ops, m = local_ops(), _moments(x, b)
-        a = np.asarray(dynamic_sum(ops, m, shifted_sum(ops, m), nu))[0]
+        a = np.asarray(_dynamic_sum(ops, m, _shifted_sum(ops, m), nu))[0]
         ref = (b.conj().T * (x / (x**2 + nu**2))) @ b
         assert np.linalg.norm(a - ref) < bound * np.linalg.norm(ref)
         m0, m1, m2, m3 = (np.asarray(k)[0] for k in m)
@@ -76,7 +84,7 @@ def test_real_moments_stay_real():
     x, b = _measure()
     ops, m = local_ops(), _moments(x, b.real)
     m = [k.real for k in m]
-    out = [confine_zeroth(ops, m), shifted_sum(ops, m, 0.3), dynamic_sum(ops, m, m[0], 0.6),
+    out = [confine_zeroth(ops, m), _shifted_sum(ops, m, 0.3), _dynamic_sum(ops, m, m[0], 0.6),
            *ritz_vectors(ops, m, 1.09)]
     assert {a.dtype for a in out} == {jnp.dtype(jnp.float64)}
 
@@ -85,7 +93,7 @@ def test_empty_directions_stay_empty():
     """Padding rows and truncated Coulomb roots enter as zero rows and columns."""
     x, b = _measure(n=8)
     b = np.hstack([b, np.zeros((len(b), 3))])
-    a = np.asarray(shifted_sum(local_ops(), _moments(x, b)))[0]
+    a = np.asarray(_shifted_sum(local_ops(), _moments(x, b)))[0]
     assert np.isfinite(a).all()
     assert np.abs(a[8:]).max() == 0.0 and np.abs(a[:, 8:]).max() == 0.0
 
@@ -99,7 +107,7 @@ def test_confine_zeroth_leaves_exact_data_and_repairs_contamination(top, bound):
     ref = _exact(x, b, 0.0)
 
     def error(m0):
-        got = np.asarray(shifted_sum(ops, [jnp.asarray(m0), *m[1:]]))[0]
+        got = np.asarray(_shifted_sum(ops, [jnp.asarray(m0), *m[1:]]))[0]
         return np.linalg.norm(got - ref) / np.linalg.norm(ref)
     same = confine_zeroth(ops, m)
     width = np.linalg.norm(np.asarray(m[1]) - np.asarray(m[0]))
@@ -172,8 +180,8 @@ def test_consistent_third_repairs_single_directions():
     m3 = np.asarray(consistent_third(ops, moments))[0]
     exact = np.asarray(moments[3])[0]
     assert np.linalg.norm(m3 - exact, 2) < 2e-3 * np.linalg.norm(exact, 2)
-    a = np.asarray(shifted_sum(ops, moments))[0]
-    repaired = np.asarray(shifted_sum(ops, [*moments[:3], jnp.asarray(m3)[None]]))[0]
+    a = np.asarray(_shifted_sum(ops, moments))[0]
+    repaired = np.asarray(_shifted_sum(ops, [*moments[:3], jnp.asarray(m3)[None]]))[0]
     assert np.linalg.norm(repaired - a, 2) < 1e-3 * np.linalg.norm(a, 2)
 
     m0, m1, m2 = (np.asarray(m)[0] for m in moments[:3])
@@ -186,7 +194,7 @@ def test_consistent_third_repairs_single_directions():
         assert np.linalg.eigvalsh(bad - floor)[0] < 0.0
         fixed = np.asarray(consistent_third(ops, [*moments[:3], jnp.asarray(bad)[None]]))[0]
         assert np.linalg.eigvalsh(fixed - floor)[0] > -1e-9 * size
-        got = np.asarray(shifted_sum(ops, [*moments[:3], jnp.asarray(fixed)[None]]))[0]
+        got = np.asarray(_shifted_sum(ops, [*moments[:3], jnp.asarray(fixed)[None]]))[0]
         least = m0 @ np.linalg.inv(m1) @ m0
         assert np.linalg.eigvalsh(got - least)[0] > -1e-5 * np.linalg.norm(a, 2)
         assert np.linalg.eigvalsh(got - a)[-1] < 0.06 * np.linalg.norm(a, 2), violation
@@ -426,17 +434,6 @@ def test_local_cholesky_fast_paths_skip_eigh_and_preserve_nan_and_1sided_qdwh():
         assert np.linalg.eigvalsh(got).min() >= -1e-12
         assert np.linalg.eigvalsh(np.asarray(b_pos)[0] - got).min() >= -1e-12
 
-    # 4. Backwards compatibility: minimal custom DenseOps with all optional fields None.
-    minimal_ops = dataclasses.replace(
-        base_ops,
-        eigh=None, cho_factor=None, tri_solve=None, cho_solve=None, hpd_check=None, adj=None,
-    )
-    np.testing.assert_allclose(
-        np.asarray(shifted_sum(minimal_ops, moms, 0.25)),
-        np.asarray(shifted_sum(base_ops, moms, 0.25)),
-        atol=1e-9,
-    )
-
 
 def test_polar_sign_4cho_2ns_schedule_early_exit_and_adversarial_spectra():
     """Bounded-c QDWH uses 4 cho_solve + 2 NS steps, exits early before NS #2 on converged
@@ -473,8 +470,9 @@ def test_polar_sign_4cho_2ns_schedule_early_exit_and_adversarial_spectra():
         return base_ops.mm(*args, **kwargs)
 
     def _cnt_cho(*args, **kwargs):
+        res = base_ops.cho_solve(*args, **kwargs)
         cho_calls[0] += 1
-        return base_ops.cho_solve(*args, **kwargs)
+        return res
 
     cnt_ops = dataclasses.replace(base_ops, eigh=None, mm=_cnt_mm, cho_solve=_cnt_cho)
     # Exact rank-1 projector: ||A||_F == ||A||_2 == 1.0, so X_0 has exact fixed-point
@@ -580,9 +578,9 @@ def test_unitary_frame_gauge_and_zero_pad_invariance():
                 assert float(np.max(np.abs(p_np[:, n:]))) < 1e-12 * scale
 
     _assert_covariant(lambda ms: consistent_third(base_ops, ms), m_adv)
-    _assert_covariant(lambda ms: shifted_sum(base_ops, ms, 0.0), m_post)
-    a0_post = np.asarray(shifted_sum(base_ops, [jnp.asarray(a)[None] for a in m_post], 0.0))[0]
-    _assert_covariant(lambda ms: dynamic_sum(base_ops, ms[:4], ms[4], 0.62), [*m_post, a0_post])
+    _assert_covariant(lambda ms: _shifted_sum(base_ops, ms, 0.0), m_post)
+    a0_post = np.asarray(_shifted_sum(base_ops, [jnp.asarray(a)[None] for a in m_post], 0.0))[0]
+    _assert_covariant(lambda ms: _dynamic_sum(base_ops, ms[:4], ms[4], 0.62), [*m_post, a0_post])
 
     # confine_zeroth (noisy outlier), positive_part (indefinite), and cap_psd (non-commuting)
     # on BOTH eigh_local (base_ops) and QDWH (qdwh_ops).
@@ -611,8 +609,8 @@ def test_unitary_frame_gauge_and_zero_pad_invariance():
         top=_old_top,
         lift=lambda a, s: a + s * _old_top(a)[:, None, None] * jnp.eye(a.shape[-1], dtype=a.dtype),
     )
-    a0_old_ref = np.asarray(shifted_sum(old_ops, [jnp.asarray(a)[None] for a in m_post], 0.0))[0]
-    a0_old_rot = unrot(np.asarray(shifted_sum(old_ops, [jnp.asarray(rot(a))[None] for a in m_post], 0.0))[0])
+    a0_old_ref = np.asarray(_shifted_sum(old_ops, [jnp.asarray(a)[None] for a in m_post], 0.0))[0]
+    a0_old_rot = unrot(np.asarray(_shifted_sum(old_ops, [jnp.asarray(rot(a))[None] for a in m_post], 0.0))[0])
     assert float(np.max(np.abs(a0_old_rot - a0_old_ref))) > 1.0e-3
 
 
@@ -684,19 +682,11 @@ def test_polar_sign_l4_scaling_unitary_pad_invariance_and_cho_solve_fwd_wiring()
     m0_rep = confine_zeroth(traced_ops, [moms[0] + 5.0 * jnp.eye(8)[None], *moms[1:3], m3_rep])
     a0, _ = mt.ritz_value_and_vectors(traced_ops, [m0_rep, *moms[1:3], m3_rep], 0.0)
     _ = mt.dynamic_value_and_vectors(traced_ops, [m0_rep, *moms[1:3], m3_rep], a0, 0.62)
-    _ = shifted_sum(traced_ops, [m0_rep, *moms[1:3], m3_rep], 0.5)
+    _ = _shifted_sum(traced_ops, [m0_rep, *moms[1:3], m3_rep], 0.5)
     _ = ritz_vectors(traced_ops, [m0_rep, *moms[1:3], m3_rep], 1.09)
     _ = cap_psd(traced_ops, moms[0], 2.0 * moms[0])
     assert counts["cho_factor"] == 0, counts
     assert counts["cho_solve_fwd"] >= 10, counts
-
-    # Legacy DenseOps with cho_solve_fwd=None still matches local_ops identically.
-    legacy_ops = dataclasses.replace(base_ops, cho_solve_fwd=None)
-    np.testing.assert_allclose(
-        np.asarray(shifted_sum(legacy_ops, moms, 0.3)),
-        np.asarray(shifted_sum(base_ops, moms, 0.3)),
-        atol=1e-12,
-    )
 
 
 def test_hpd_bypass_absorbs_1e_13_nullspace_noise_without_weakening_passivity():
@@ -760,8 +750,8 @@ def test_functional_linearity_and_dynamic_pull(nu):
     x1, b1 = _measure(n=6, seed=11)
     x2, b2 = _measure(n=6, seed=12)
     m1, m2 = _moments(x1, b1), _moments(x2, b2)
-    s1 = shifted_sum(ops, m1, 0.0)
-    s2 = shifted_sum(ops, m2, 0.0)
+    s1 = _shifted_sum(ops, m1, 0.0)
+    s2 = _shifted_sum(ops, m2, 0.0)
     val, t = dynamic_value_and_vectors(ops, m1, s1, nu)
     f1 = functional(ops, m1, t, nu * nu, s1 if nu > 0 else None)
     # _schur_cholesky adds an internal ~1e-7 ridge; functional evaluates the unridged form at t.

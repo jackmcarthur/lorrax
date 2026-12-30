@@ -155,17 +155,12 @@ def _max_atom_projector_overlap_device(
     return float(np.linalg.svd(np.add.reduceat(bm_total, pair_blk_starts, axis=0), compute_uv=False).max())
 
 
-def max_atom_projector_overlap(projectors: Projectors, *, beta_host=None, cover_host=None) -> float:
-    """Max normalized inter-atomic projector overlap ``max_{a != b} ||<beta_a|beta_b>||_2``."""
-    cover = np.asarray(projectors.cover if cover_host is None else cover_host)
-    n_at, n_beta, n_s = (int(d) for d in projectors.beta.shape[:3])
-    if n_at < 2 or n_beta == 0 or cover.ndim != 2 or cover.shape[1] < 2:
-        return 0.0
-    sentinel = n_at * n_s
-    rows = cover[cover[:, 1] < sentinel]
-    if rows.shape[0] == 0:
-        return 0.0
-    ncols = rows.shape[1]
+def _pairs_from_slot_rows(rows: np.ndarray, n_at: int, n_s: int, sentinel: int):
+    """Extract sorted inter-atomic ``(pair_a, pair_b, lo_s, hi_s, starts, ends)`` from ``(m, ncols)`` slot rows."""
+    empty = (np.empty(0, dtype=np.int32),) * 6
+    if rows.size == 0 or rows.shape[1] < 2:
+        return empty
+    ncols = int(rows.shape[1])
     key_dtype = np.int32 if n_at * n_at < (1 << 31) else np.int64
     valid_cols = [rows[:, c] < sentinel for c in range(ncols)]
     lo_ss, hi_ss, keys_list = [], [], []
@@ -181,16 +176,69 @@ def max_atom_projector_overlap(projectors: Projectors, *, beta_host=None, cover_
                 continue
             s1, s2, a1, a2 = s1[diff], s2[diff], a1[diff], a2[diff]
             swap = a1 > a2
-            lo_ss.append(np.where(swap, s2, s1))
-            hi_ss.append(np.where(swap, s1, s2))
-            keys_list.append(np.minimum(a1, a2).astype(key_dtype) * n_at + np.maximum(a1, a2).astype(key_dtype))
+            lo_ss.append(np.where(swap, s2, s1).astype(np.int32))
+            hi_ss.append(np.where(swap, s1, s2).astype(np.int32))
+            keys_list.append(
+                np.minimum(a1, a2).astype(key_dtype) * n_at + np.maximum(a1, a2).astype(key_dtype))
     if not lo_ss:
-        return 0.0
+        return empty
     pair_keys = np.concatenate(keys_list)
     order = np.argsort(pair_keys, kind="quicksort")
     keys_s, lo_s_s, hi_s_s = pair_keys[order], np.concatenate(lo_ss)[order], np.concatenate(hi_ss)[order]
     breaks = np.flatnonzero(keys_s[1:] != keys_s[:-1]) + 1
-    starts, ends = np.concatenate(([0], breaks)), np.concatenate((breaks, [keys_s.size]))
+    starts = np.concatenate(([0], breaks)).astype(np.int32)
+    ends = np.concatenate((breaks, [keys_s.size])).astype(np.int32)
+    uniq_keys = keys_s[starts]
+    return (uniq_keys // n_at).astype(np.int32), (uniq_keys % n_at).astype(np.int32), lo_s_s, hi_s_s, starts, ends
+
+
+def overlapping_atom_pairs(index_host, counts_all):
+    """Vectorized overlapping atom-sphere pairs ``(pair_a, pair_b, lo_s, hi_s, starts, ends)`` (no ``O(N_r)`` cover).
+
+    Returns sorted unique atom pairs ``a < b`` and grouped flat ``atom * n_s + s`` slot lists sliced by
+    ``[starts[p]:ends[p]]`` for each pair ``p`` (empty int32 arrays when all spheres are disjoint).
+    """
+    empty = (np.empty(0, dtype=np.int32),) * 6
+    idx = np.asarray(index_host, dtype=np.int32)
+    cnt = np.asarray(counts_all, dtype=np.int32)
+    if idx.ndim != 2 or idx.shape[0] < 2 or idx.shape[1] == 0:
+        return empty
+    n_at, n_s = int(idx.shape[0]), int(idx.shape[1])
+    sentinel = n_at * n_s
+    live = np.arange(n_s, dtype=np.int32)[None, :] < cnt[:n_at, None]
+    slot = np.flatnonzero(live.ravel()).astype(np.int32)
+    if slot.size < 2:
+        return empty
+    pts = idx[:n_at].ravel()[slot]
+    order = np.argsort(pts, kind="stable")
+    pts_s, slot_s = pts[order], slot[order]
+    run_breaks = np.flatnonzero(pts_s[1:] != pts_s[:-1]) + 1
+    run_starts = np.concatenate(([0], run_breaks))
+    run_ends = np.concatenate((run_breaks, [pts_s.size]))
+    run_lens = run_ends - run_starts
+    multi = run_lens >= 2
+    if not bool(multi.any()):
+        return empty
+    m_starts, m_lens = run_starts[multi], run_lens[multi]
+    n_multi, max_k = int(m_starts.size), int(m_lens.max())
+    row_id = np.repeat(np.arange(n_multi, dtype=np.int32), m_lens)
+    col_id = np.arange(int(m_lens.sum()), dtype=np.int32) - np.repeat(np.cumsum(m_lens) - m_lens, m_lens)
+    rows = np.full((n_multi, max_k), sentinel, dtype=np.int32)
+    rows[row_id, col_id] = slot_s[np.repeat(m_starts, m_lens) + col_id]
+    return _pairs_from_slot_rows(rows, n_at, n_s, sentinel)
+
+
+def max_atom_projector_overlap(projectors: Projectors, *, beta_host=None, cover_host=None) -> float:
+    """Max normalized inter-atomic projector overlap ``max_{a != b} ||<beta_a|beta_b>||_2``."""
+    cover = np.asarray(projectors.cover if cover_host is None else cover_host)
+    n_at, n_beta, n_s = (int(d) for d in projectors.beta.shape[:3])
+    if n_at < 2 or n_beta == 0 or cover.ndim != 2 or cover.shape[1] < 2:
+        return 0.0
+    sentinel = n_at * n_s
+    rows = cover[cover[:, 1] < sentinel]
+    _, _, lo_s_s, hi_s_s, starts, ends = _pairs_from_slot_rows(rows, n_at, n_s, sentinel)
+    if starts.size == 0:
+        return 0.0
 
     if beta_host is None and isinstance(projectors.beta, jax.Array):
         from lxkit import device_vendor
@@ -279,6 +327,7 @@ def _apply_vnl_replicated(psi_flat, k_crys, proj, *, n_r: int, real_gamma: bool)
 def _orbital_functions_core(
     coeff, index, k_crys, eps, g_cart, cart, v_scf, apply_vnl, *,
     plan: SphereBoxPlan | None = None, real_gamma: bool = False, phi_only: bool = False,
+    scan_ffts: bool = False,
 ):
     """Shared FFT/kinetic/potential/remainder core for :data:`ORBITAL_FUNCTIONS` (or ``[psi, (H-e)psi]``)."""
     from psp.dft_operators import local_potential
@@ -304,6 +353,11 @@ def _orbital_functions_core(
         return local_potential(field, v_scf) - eps_bc * field
 
     def _to_rbox(spec_stack):
+        if scan_ffts:
+            def _one_r(s):
+                r = wfn_plan.compact_to_rbox(s, norm="forward")
+                return _unpack_real_pairs(r, nb, axis=0) if real_gamma else r
+            return jax.lax.map(_one_r, spec_stack)
         r = wfn_plan.compact_to_rbox(spec_stack, norm="forward")
         return _unpack_real_pairs(r, nb, axis=1) if real_gamma else r
 
@@ -343,20 +397,29 @@ def _orbital_functions_core(
             p_g = full.rbox_to_compact(p, norm="forward")
             t_full, ik_full = jnp.sum(k_cart * k_cart, axis=0), 1j * k_cart
         c_full = wfn_plan.embed_compact_to_box(c_box)
-        r4 = full.compact_to_rbox(jnp.stack([
-            t_full * p_g, *(ik_full[a] * p_g + t_full * ik_full[a] * c_full for a in range(3)),
-        ], axis=0), norm="forward")
-        if real_gamma:
-            r4 = _unpack_real_pairs(r4, nb, axis=1)
-        hp = r4[0] + _apply_v(p)
-        h_grads = [r4[1 + a] + _apply_v(grads[a]) for a in range(3)]
+        if scan_ffts:
+            def _one_full(s):
+                r = full.compact_to_rbox(s, norm="forward")
+                return _unpack_real_pairs(r, nb, axis=0) if real_gamma else r
+            hp = _one_full(t_full * p_g) + _apply_v(p)
+            r3 = jax.lax.map(lambda ik_a: _one_full(ik_a * p_g + t_full * ik_a * c_full), ik_full)
+            h_grads = [r3[a] + _apply_v(grads[a]) for a in range(3)]
+        else:
+            r4 = full.compact_to_rbox(jnp.stack([
+                t_full * p_g, *(ik_full[a] * p_g + t_full * ik_full[a] * c_full for a in range(3)),
+            ], axis=0), norm="forward")
+            if real_gamma:
+                r4 = _unpack_real_pairs(r4, nb, axis=1)
+            hp = r4[0] + _apply_v(p)
+            h_grads = [r4[1 + a] + _apply_v(grads[a]) for a in range(3)]
     out = [psi, p, *grads, hp, *h_grads, *(r_base[4 + i] for i in range(6)),
            0.5 * (t_psi + _apply_v(psi) + (0.0 if apply_vnl is None else p))]
     return jnp.stack([x.reshape(nb, ns, n_r) for x in out])
 
 
 def orbital_functions(coeff, index, k_crys, eps, ham: Hamiltonian, *,
-                      plan: SphereBoxPlan | None = None, real_gamma: bool = False, phi_only: bool = False):
+                      plan: SphereBoxPlan | None = None, real_gamma: bool = False, phi_only: bool = False,
+                      scan_ffts: bool = False):
     """:data:`ORBITAL_FUNCTIONS` of a block of orbitals: ``(N_ORB, nb, ns, n_r)``.
 
     Batches the 11 ``ecutwfc``-sphere IFFTs into one pruned transform and the 4 ``p_g``-dependent
@@ -372,7 +435,7 @@ def orbital_functions(coeff, index, k_crys, eps, ham: Hamiltonian, *,
     )
     return _orbital_functions_core(
         coeff, index, k_crys, eps, ham.g_cart, ham.cart, ham.v_scf, apply_vnl,
-        plan=plan, real_gamma=real_gamma, phi_only=phi_only,
+        plan=plan, real_gamma=real_gamma, phi_only=phi_only, scan_ffts=scan_ffts,
     )
 
 
@@ -977,7 +1040,7 @@ def nonlocal_powers(z, cells, coupling, v_loc, *, cart, index, t=None, z_is_real
 
 # Sizes of the per-atom program: (local functions, probes, max basis rank).  First tier
 # reaching tolerance on every rank wins.
-_SIZES = ((40, 64, 192), (80, 128, 384), (160, 256, 768))
+_SIZES = ((40, 64, 192), (80, 128, 384), (160, 256, 768), (320, 512, 1536))
 #: Oversampling probes added per operator for range-finder stability.
 _PROBE_OVERSAMPLE = 16
 #: Independent test probes used to verify the kernel range residual.
@@ -2080,7 +2143,9 @@ def _orthonormal_range(y):
 
 @lru_cache(maxsize=8)
 def _atom_kernels_program(n_columns: int):
-    """``K_kappa`` of one atom in a basis of its own: a dict of what :func:`sphere_kernels` returns.
+    """``K_kappa`` of one atom in a basis of its own: a dict of what :func:`sphere_kernels` returns, at ``place`` of ``held``.
+
+    ``(held, place, i, tilde, g, b, c, w, shift, n_r) -> held`` for the own atom ``i``; ``held`` None gives its shapes.
 
     ``K = f^T core f`` with the products ``f`` of local functions and projector powers.  All kernels applied to random
     functions span their range, ``n_columns`` functions in all; the eigenvectors of the sum of their squares, each kernel
@@ -2117,7 +2182,12 @@ def _atom_kernels_program(n_columns: int):
             basis=basis, weight=ev, fold=(fold @ u).reshape(n_l, n_x, -1),
             kernel=jnp.einsum("ra,krq,qb->kab", u, small, u).reshape(n_sets, 3, u.shape[0], u.shape[0]) / n_r ** 2,
             error=jnp.sqrt(jnp.max(jnp.where(norm > 0.0, jnp.sum(lost ** 2, axis=(1, 2)) / jnp.where(norm > 0.0, norm, 1.0), 0.0))))
-    return jax.jit(one)
+
+    # Written in place: results that stay between the work space of one atom and the next leave the memory in pieces.
+    def into(held, place, i, tilde, g, b, c, w, shift, n_r):
+        made = one(tilde[i], g[i], b[i], c[i], w, shift, n_r)
+        return made if held is None else jax.tree.map(lambda a, x: a.at[place].set(x), held, made)
+    return jax.jit(into, donate_argnums=(0,))
 
 
 def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
@@ -2147,20 +2217,17 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
             _raise_nonfinite_kernel()
         return [x[:2] for x in made], agree(float(lost.max(initial=0.0)))
 
-    def kernels(atoms, n_columns: int):
-        """``(the kernels of these own atoms, columns that count, largest error)``, the last two of all ranks."""
-        made = [_atom_kernels_program(n_columns)(*on_atoms[i], ctx.b_all_dev[i], ctx.c_all_dev[i], *kernel_args) for i in atoms]
-        weight, error = (np.stack([np.asarray(x[k]) for x in made])[live[atoms]] for k in ("weight", "error"))
-        if agree(float(not (np.isfinite(weight).all() and np.isfinite(error).all()))) > 0.5:
-            _raise_nonfinite_kernel()
-        return made, agree(int((weight > ctx.tol ** 2 * weight[:, :1]).sum(axis=1).max(initial=1))), agree(float(error.max(initial=0.0)))
-
     def settle(sizes, attempt, enough):
         """``attempt`` with the first of ``sizes`` that is ``enough`` for one atom of every kind and then for all."""
         kinds = ctx.kind if len(ctx.kind) else range(ctx.n_own)
         some = np.sort(np.unique(np.asarray(list(kinds))[:ctx.values.n_group], return_index=True)[1])
         i = 0
-        while i < len(sizes) - 1 and not enough(attempt(some, sizes[i]), sizes[i]):
+        while i < len(sizes) - 1:
+            probe = attempt(some, sizes[i])
+            if enough(probe, sizes[i]):
+                probe = None
+                break
+            probe = None
             i += 1
         found = attempt(every, sizes[i])
         while i < len(sizes) - 1 and not enough(found, sizes[i]):
@@ -2170,15 +2237,29 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
 
     (on_atoms, left_out), _ = settle(_LOCAL_FUNCTIONS, local_functions, lambda made, _: made[1] <= ctx.orbital_tol)
     ctx.values.close()                                      # the kernels need only the local functions
+    tilde, g = (jnp.stack([x[i] for x in on_atoms]) for i in range(2))
+    del on_atoms
+
+    def kernels(atoms, n_columns: int):
+        """``(the kernels of these own atoms, columns that count, largest error)``, the last two of all ranks."""
+        program, operands = _atom_kernels_program(n_columns), (tilde, g, ctx.b_all_dev, ctx.c_all_dev, *kernel_args)
+        made = jax.tree.map(lambda a: jnp.zeros((ctx.n_own, *a.shape), a.dtype), jax.eval_shape(program, None, 0, 0, *operands))
+        for place, i in enumerate(atoms):
+            made = program(made, jnp.int32(place), jnp.int32(i), *operands)
+        weight, error = (np.asarray(made[k])[:len(atoms)][live[atoms]] for k in ("weight", "error"))
+        if agree(float(not (np.isfinite(weight).all() and np.isfinite(error).all()))) > 0.5:
+            _raise_nonfinite_kernel()
+        return made, agree(int((weight > ctx.tol ** 2 * weight[:, :1]).sum(axis=1).max(initial=1))), agree(float(error.max(initial=0.0)))
+
     (made, need, error), n_columns = settle(
         _COLUMNS, kernels, lambda made, n: made[1] < n - n // 8 and made[2] <= 10.0 * ctx.tol)
     _check_tier_saturation(need < n_columns and error <= 10.0 * ctx.tol, need, n_columns, error, left_out, ctx.tol)
-    r = min(-(-max(need, 1) // 8) * 8, int(made[0]["basis"].shape[1]))
-    basis_dev = jnp.stack([x.pop("basis")[:, :r] * float(on) for x, on in zip(made, live)])
-    kernel_dev = jnp.stack([x.pop("kernel")[:, :, :r, :r] * float(on) for x, on in zip(made, live)])
-    fold_dev = jnp.stack([x.pop("fold")[:, :, :r] for x in made])
-    tilde, g = (jnp.stack([x[i] for x in on_atoms]) for i in range(2))
-    del made, on_atoms
+    r = min(-(-max(need, 1) // 8) * 8, int(made["basis"].shape[2]))
+    live_dev = jnp.asarray(live, dtype=jnp.float64)
+    basis_dev = made.pop("basis")[:, :, :r] * live_dev[:, None, None]
+    kernel_dev = made.pop("kernel")[:, :, :, :r, :r] * live_dev[:, None, None, None, None]
+    fold_dev = made.pop("fold")[:, :, :, :r]
+    del made
     if ctx.gathered_index_pos is not None:
         idx_g, pos_g = ctx.gathered_index_pos
     else:
