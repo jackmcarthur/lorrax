@@ -612,6 +612,7 @@ def _evaluate_gw_stage_model(
     build_inventory: bool = False,
     host_budget_bytes: float | None = None,
     vacate_host_cap_bytes: float | None = None,
+    sweep_samples: int = 0,
 ) -> _GWStageModel:
     """Single-source-of-truth GW stage memory, route, inventory, and host-bytes evaluator.
 
@@ -628,6 +629,7 @@ def _evaluate_gw_stage_model(
         should_vacate_psi_faces_for_class2,
         tangential_resident_peak_bytes,
         tangential_stage4_ritz_1q_ws,
+        tangential_sweep_peak_bytes,
     )
     from gw.subtile_stream import face_pole_k_slabs
     from gw.w_dyson import dyson_a_build_q_block, dyson_panel_cap_bytes
@@ -1556,6 +1558,17 @@ def _evaluate_gw_stage_model(
             w_dyson_b = dyson_dist_total
             w_dyson_scale = "O(1)"
             w_dyson_lbl = f"dist Dyson qc={qc}/{nq} + LU+ctx"
+            if is_scalar_tangential and not scr_host_staged and int(sweep_samples) > 0 and ranks > 1:
+                # What the sweep holds with a group of its samples; the routes above are decided without them.
+                # Beside the samples the LU has no room for its one-tile layout.
+                with inv._quiet():
+                    lu_beside = float(dyson_lu_workspace(mu, px, py, platform=plat_u, room=0.0).at(ranks))
+                w_dyson_b, group = tangential_sweep_peak_bytes(
+                    n_mu=mu, n_q=n_q_scr, ranks=ranks, F_bytes=beside_b, n_samples=int(sweep_samples),
+                    fit_bytes=tangential_stage4_ritz_1q_ws(mu, px, py)[1] + QM + F, budget_bytes=budget,
+                    lu_ws_bytes=lu_beside, contexts_bytes=dyson_contexts,
+                )
+                w_dyson_lbl = f"{group} of {int(sweep_samples)} samples + dist Dyson"
             dyson_route = "distributed-face"
             dyson_reason = (f"ws {fmt_gb(dyson_local_ws)} > room"
                             if dyson_local_ws > room else "nq < P, ws > 3 GiB")
@@ -2312,6 +2325,7 @@ def build_gw_memory_plan(
     sys_dim: int = 3,
     n_parent: int | None = None,
     streamed_bank_samples: int = 0,
+    sweep_samples: int = 0,
     fft_grid: tuple[int, int, int] | None = None,
     kgrid: tuple[int, int, int] | None = None,
     trs_allowed: bool = True,
@@ -2407,6 +2421,7 @@ def build_gw_memory_plan(
         fft_ok=fft_ok, kgrid_ok=kgrid_ok, build_inventory=False,
         host_budget_bytes=eval_host_budget,
         vacate_host_cap_bytes=host_budget_eff,
+        sweep_samples=int(sweep_samples),
     )
     model = _evaluate_gw_stage_model(mesh_shape=mesh_shape, **eval_kw)
     bank_scratch = 0.0

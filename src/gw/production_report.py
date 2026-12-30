@@ -2747,8 +2747,10 @@ class GWProductionReport(ProductionReport):
         bispinor_flag = bool(getattr(config, "bispinor", False))
         rec_raw = getattr(meta, "tangential_recipe", None)
         rec = rec_raw if isinstance(rec_raw, dict) else {}
-        stream_samples = 0
+        stream_samples = sweep_samples = 0
         if str(mode_val) == "tangential":
+            # The fitted frequencies; the count before the recipe is resolved is that of the default ladders.
+            sweep_samples = len(rec.get("fit_ids", ())) or (10 if w_acc == "relaxed" else 18)
             from common.memory_plan import tangential_bank_equiv_matrices
             n_s_est = len(rec.get("fit_ids", ())) + len(rec.get("held_ids", ()))
             if n_s_est <= 0:
@@ -2831,7 +2833,7 @@ class GWProductionReport(ProductionReport):
             force_distributed_qp=force_dist_qp, compute_mode=str(mode_val),
             bispinor=bool(getattr(config, "bispinor", False)),
             n_mu_t=n_mu_t, sys_dim=int(getattr(config, "sys_dim", 3) or 3),
-            n_parent=n_par, streamed_bank_samples=stream_samples,
+            n_parent=n_par, streamed_bank_samples=stream_samples, sweep_samples=sweep_samples,
             fft_grid=fft_grid, kgrid=kgrid, trs_allowed=trs_allowed,
             n_pole=n_pole_est, persist_w0=persist_w0,
             include_hartree=include_hartree, self_consistent=is_sc,

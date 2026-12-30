@@ -100,3 +100,15 @@ def test_directions_of_a_symmetric_w_are_good_to_the_looser_tolerance():
     np.testing.assert_allclose(got_s, s[:keep], rtol=1e-12)
     assert np.abs(w.conj().T @ (w @ v) - v * got_s ** 2).max() < 1e-7 * got_s[-1]
     assert np.abs(v.conj().T @ v - np.eye(keep)).max() < 1e-12
+
+
+def test_the_plan_counts_the_samples_and_stays_within_the_budget():
+    from gw._screening_plan import tangential_sweep_peak_bytes as peak
+    run = lambda **kw: peak(**{**dict(n_mu=20000, n_q=1, ranks=4, F_bytes=0.3e9, n_samples=17, fit_bytes=57e9,
+                                      budget_bytes=62e9, lu_ws_bytes=2.4e9), **kw})
+    total, group = run()
+    assert 9 <= group <= 13 and 45e9 < total < 60e9                     # 10 samples and 53 GB measured
+    assert run(fit_bytes=1e9)[1] == 9                                   # half of the samples at least
+    assert run(budget_bytes=30e9)[1] == 3 and run(budget_bytes=30e9)[0] <= 30e9
+    assert run(budget_bytes=5e9)[1] == 1                                # never none
+    assert run(ranks=16)[1] == 17 and run(ranks=16)[0] < 0.4 * total    # sixteen GPUs hold all of them

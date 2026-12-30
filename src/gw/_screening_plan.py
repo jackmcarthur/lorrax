@@ -209,6 +209,33 @@ def tangential_resident_peak_bytes(
     )
 
 
+def tangential_sweep_peak_bytes(
+    *,
+    n_mu: int,
+    n_q: int,
+    ranks: int,
+    F_bytes: float,
+    n_samples: int,
+    fit_bytes: float,
+    budget_bytes: float,
+    lu_ws_bytes: float = 0.0,
+    contexts_bytes: float = 0.0,
+) -> tuple[float, int]:
+    """Per-rank ``(peak, samples in a group)`` of the W sweep on the whole mesh (``gw.response_bank``).
+
+    V and its root for every q; for the q at hand value and slope of a sample, six more matrices of products
+    and factors, and the LU's buffers (without samples 18.7 GB by this count at 20,000 points on 4 GPUs, 19.2 measured);
+    and a group of samples, two matrices each, that grows to what the pole fit takes or to half of the
+    samples, as far as the budget allows.
+    """
+    _, _, M, QM = _face_m_qm(n_mu, n_q, ranks)
+    solve = 2.0 * QM + max(0.0, float(F_bytes)) + 8.0 * M + max(0.0, float(lu_ws_bytes)) + max(0.0, float(contexts_bytes))
+    pair, budget = max(2.0 * QM, 1.0), float(budget_bytes)
+    wanted = max(int(-(-int(n_samples) // 2)), int((max(float(fit_bytes), 0.25 * budget) - solve) // pair))
+    group = max(1, min(int(n_samples), wanted, int((budget - solve) // pair)))
+    return solve + group * pair, group
+
+
 def tangential_coulomb_roots_resident_peak(
     *,
     n_mu: int,
