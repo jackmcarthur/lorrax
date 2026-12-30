@@ -88,7 +88,7 @@ def _hamiltonian_dense_program(mesh, plan):
 @lru_cache(maxsize=2)
 def _real_projectors_program(mesh):
     from psp.vnl_ops import assemble_real_z_from_pack
-    return _compiled(mesh, lambda g, live, pack: assemble_real_z_from_pack(g[0], live[0], pack), ([REP] * 3), REP)
+    return _compiled(mesh, lambda g, live, pack: assemble_real_z_from_pack(g[0], live[0], pack), (REP, REP, REP), REP)
 
 
 @lru_cache(maxsize=2)

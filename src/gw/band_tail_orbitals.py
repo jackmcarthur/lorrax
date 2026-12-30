@@ -552,26 +552,35 @@ def _step_scalars_and_u(
     return sp, da_new, dq_new, lr_new, u_step
 
 
-def _reshape_u_steps(u_steps, k_c: int, n_bchunks: int, bw: int, ns: int, p_sz: int):
-    """Reorder scanned ``u_steps`` to slot order ``((r*n_k + k)*n_bchunks + c)*bw + j``."""
-    n_own_m, n_s_u = int(u_steps.shape[1]), int(u_steps.shape[5])
-    u_re = u_steps.reshape(k_c, n_bchunks, n_own_m, 2, p_sz, bw, ns, n_s_u)
-    return jnp.transpose(u_re, (2, 3, 4, 0, 1, 5, 6, 7)).reshape(
-        n_own_m, 2, p_sz, k_c * n_bchunks * bw, ns, n_s_u)
+def _reshape_u_steps(u_steps, bw: int, ns: int, p_sz: int):
+    """Scanned ``u_steps`` as ``(own atom, 2, rank, slot, spin, s)`` with the slots ``step * bw + j``."""
+    n_steps, n_own_m, n_s_u = int(u_steps.shape[0]), int(u_steps.shape[1]), int(u_steps.shape[5])
+    u_re = u_steps.reshape(n_steps, n_own_m, 2, p_sz, bw, ns, n_s_u)
+    return jnp.transpose(u_re, (1, 2, 3, 0, 4, 5, 6)).reshape(n_own_m, 2, p_sz, n_steps * bw, ns, n_s_u)
+
+
+def _some_steps(tiles, first, n_steps: int):
+    """``n_steps`` steps of a scan from ``first`` on; zeros, which add nothing, behind the last one."""
+    total = int(tiles[0].shape[0])
+    if n_steps >= total:
+        return tiles
+    behind = -total % n_steps
+    return tuple(lax.dynamic_slice_in_dim(jnp.pad(a, [(0, behind)] + [(0, 0)] * (a.ndim - 1)), first, n_steps, axis=0)
+                 for a in tiles)
 
 
 @lru_cache(maxsize=16)
 def _tables_chunk_scan_program(
     mesh: Mesh, plan, n_sets: int, n_bchunks: int, bw: int, nb_loc: int,
     has_at: bool, n_at_pad_mesh: int, proj_mode: str, a_chunk: int, pair_real: bool,
-    mode: str = "full80",
+    mode: str, n_steps: int,
 ):
     """Regime A fast-path ``shard_map`` + ``lax.scan`` carrying compressed R-space ``(1, n_sets, n_ch, n_r)``."""
     from common.wfn_layout import band_sphere_spec
 
     p_sz = int(mesh.size)
 
-    def local_wrapped(acc_in, psi_chunk, idx_chunk, k_chunk, eps_chunk, w_chunk, ham_t):
+    def local_wrapped(acc_in, psi_chunk, idx_chunk, k_chunk, eps_chunk, w_chunk, ham_t, first):
         k_c, ns = int(psi_chunk.shape[0]), int(psi_chunk.shape[2])
         hoisted_proj, psi_tiles, eps_tiles, w_tiles, k_of_step = _hoist_proj_and_tile_bands(
             ham_t, psi_chunk, eps_chunk, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc,
@@ -595,11 +604,12 @@ def _tables_chunk_scan_program(
             return (th_new, sp_new, da_new, dq_new, lr_new), u_step
 
         a0 = tuple(x[0] for x in acc_in)
-        a1, u_steps = lax.scan(_step, a0, (psi_tiles, eps_tiles, w_tiles, k_of_step))
+        a1, u_steps = lax.scan(_step, a0, _some_steps(
+            (psi_tiles, eps_tiles, w_tiles, k_of_step), first, n_steps))
         acc_out = tuple(x[None] for x in a1)
         if not has_at:
             return acc_out, None
-        return acc_out, _reshape_u_steps(u_steps, k_c, n_bchunks, bw, ns, p_sz)
+        return acc_out, _reshape_u_steps(u_steps, bw, ns, p_sz)
 
     acc_spec = (P(("x", "y"), None, None, None), _RANKS, _RANKS, _RANKS, _RANKS)
     u_out_spec = P(("x", "y"), None, None, None, None, None) if has_at else P()
@@ -607,7 +617,7 @@ def _tables_chunk_scan_program(
         shard_map(
             local_wrapped, mesh=mesh,
             in_specs=(acc_spec, band_sphere_spec(), P(), P(),
-                      P(None, ("x", "y")), P(None, None, ("x", "y")), _ham_specs_for_mode(proj_mode)),
+                      P(None, ("x", "y")), P(None, None, ("x", "y")), _ham_specs_for_mode(proj_mode), P()),
             out_specs=(acc_spec, u_out_spec), check_vma=False,
         ),
         donate_argnums=(0,),
@@ -618,7 +628,7 @@ def _tables_chunk_scan_program(
 def _tables_chunk_scan_g_program(
     mesh: Mesh, plan, g_grid, n_sets: int, n_bchunks: int, bw: int, nb_loc: int,
     has_at: bool, n_at_pad_mesh: int, proj_mode: str, a_chunk: int, pair_real: bool,
-    mode: str, ch_blk: int,
+    mode: str, n_steps: int, ch_blk: int,
 ):
     """Regime B zero-``O(N_r)`` streaming ``shard_map`` carrying sharded ``theta_G (n_ch_blk, n_2z_loc, n_sets, ch_blk)``."""
     from common.wfn_layout import band_sphere_spec
@@ -634,7 +644,7 @@ def _tables_chunk_scan_g_program(
     has_h15_mode = mode != "full80"
     i_ch_np, j_ch_np, js_ch_np, hs_ch_np, _ = btm.theta_channel_chunks(mode, blk)
 
-    def local_wrapped(acc_in, g_tables, psi_chunk, idx_chunk, k_chunk, eps_chunk, w_chunk, ham_t):
+    def local_wrapped(acc_in, g_tables, psi_chunk, idx_chunk, k_chunk, eps_chunk, w_chunk, ham_t, first):
         k_c, ns = int(psi_chunk.shape[0]), int(psi_chunk.shape[2])
         hoisted_proj, psi_tiles, eps_tiles, w_tiles, k_of_step = _hoist_proj_and_tile_bands(
             ham_t, psi_chunk, eps_chunk, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc,
@@ -678,11 +688,12 @@ def _tables_chunk_scan_g_program(
             return (th_g_new, sp_new, da_new, dq_new, lr_new), u_step
 
         a0 = (acc_in[0], acc_in[1][0], acc_in[2][0], acc_in[3][0], acc_in[4][0])
-        a1, u_steps = lax.scan(_step, a0, (psi_tiles, eps_tiles, w_tiles, k_of_step))
+        a1, u_steps = lax.scan(_step, a0, _some_steps(
+            (psi_tiles, eps_tiles, w_tiles, k_of_step), first, n_steps))
         acc_out = (a1[0], a1[1][None], a1[2][None], a1[3][None], a1[4][None])
         if not has_at:
             return acc_out, None
-        return acc_out, _reshape_u_steps(u_steps, k_c, n_bchunks, bw, ns, p_sz)
+        return acc_out, _reshape_u_steps(u_steps, bw, ns, p_sz)
 
     acc_spec = (P(None, ("x", "y"), None, None), _RANKS, _RANKS, _RANKS, _RANKS)
     u_out_spec = P(("x", "y"), None, None, None, None, None) if has_at else P()
@@ -690,7 +701,7 @@ def _tables_chunk_scan_g_program(
         shard_map(
             local_wrapped, mesh=mesh,
             in_specs=(acc_spec, _G_TABLES_SPEC, band_sphere_spec(), P(), P(),
-                      P(None, ("x", "y")), P(None, None, ("x", "y")), _ham_specs_for_mode(proj_mode)),
+                      P(None, ("x", "y")), P(None, None, ("x", "y")), _ham_specs_for_mode(proj_mode), P()),
             out_specs=(acc_spec, u_out_spec), check_vma=False,
         ),
         donate_argnums=(0,),
@@ -1310,7 +1321,7 @@ class OrbitalBlocks:
         """
         from common.collectives import device_put_process_local
         from common.host_spill import safe_delete
-        from runtime.tiles import static_cap_bytes
+        from runtime.tiles import static_cap_bytes, tile_units
         from .stage_inventory import BAND_TAIL_SLAB_CEIL, BAND_TAIL_SLAB_FLOOR, BAND_TAIL_SLAB_FRAC
 
         mesh = self.mesh
@@ -1358,48 +1369,37 @@ class OrbitalBlocks:
             for k0, k1, psi_sub in self.iter_psi_g_chunks(self.n_bands, k_chunk=k_chunk, keep_resident=False):
                 if scan_fn is None:
                     pair_real = self._can_pair_real_gamma(ham, psi_g_sample=psi_sub if n_k == 1 else None)
+                    n_steps = steps_k = (k1 - k0) * n_bchunks
+                    if has_at:
+                        per_step = (n_own_mesh * 2 * p_sz * bw * int(psi_sub.shape[2]) * int(ham.projectors.index.shape[1])
+                                    * (8 if pair_real else 16))
+                        keep_u_dev = bool(u_on_device) and per_step * n_k * n_bchunks <= min(
+                            int(static_cap_bytes(0.08, default=512 << 20)), 1 << 30)
+                        # The values on the spheres leave the device in parts, each there twice for a moment.
+                        n_steps = tile_units(2.0 * per_step, steps_k, balanced=True,
+                                             cap_bytes=static_cap_bytes(0.2, ceil=1 << 40))
+                    how = (has_at, n_at_pad_mesh, proj_mode, a_chunk, pair_real, mode, n_steps)
                     if stream_g:
                         scan_fn = _tables_chunk_scan_g_program(
-                            mesh, self.plan, g_grid, n_sets, n_bchunks, bw, nb_loc,
-                            has_at, n_at_pad_mesh, proj_mode, a_chunk, pair_real, mode, ch_blk,
-                        )
+                            mesh, self.plan, g_grid, n_sets, n_bchunks, bw, nb_loc, *how, ch_blk)
                     else:
-                        scan_fn = _tables_chunk_scan_program(
-                            mesh, self.plan, n_sets, n_bchunks, bw, nb_loc,
-                            has_at, n_at_pad_mesh, proj_mode, a_chunk, pair_real, mode,
-                        )
-                    if has_at and u_on_device:
-                        elem_b = 8 if pair_real else 16
-                        total_u = (n_own_mesh * 2 * (p_sz * n_k * n_bchunks * bw)
-                                   * int(psi_sub.shape[2]) * int(ham.projectors.index.shape[1]) * elem_b)
-                        keep_u_dev = total_u <= min(int(static_cap_bytes(0.08, default=512 << 20)), 1 << 30)
-                if stream_g:
-                    acc, u_sub = scan_fn(
-                        acc, g_tables, psi_sub, idx_2d_dev[k0:k1], k_2d_dev[k0:k1],
-                        eps_sh[k0:k1], w_sh[:, k0:k1], ham_t,
-                    )
-                else:
-                    acc, u_sub = scan_fn(
-                        acc, psi_sub, idx_2d_dev[k0:k1], k_2d_dev[k0:k1],
-                        eps_sh[k0:k1], w_sh[:, k0:k1], ham_t,
-                    )
-                if has_at:
+                        scan_fn = _tables_chunk_scan_program(mesh, self.plan, n_sets, n_bchunks, bw, nb_loc, *how)
+                here_k = (psi_sub, idx_2d_dev[k0:k1], k_2d_dev[k0:k1], eps_sh[k0:k1], w_sh[:, k0:k1], ham_t)
+                for first in range(0, (k1 - k0) * n_bchunks, n_steps):
+                    acc, u_sub = scan_fn(acc, *((g_tables,) if stream_g else ()), *here_k,
+                                         device_put_process_local(np.int32(first), NamedSharding(mesh, P())))
+                    if not has_at:
+                        continue
                     if keep_u_dev:
                         u_chunks_dev.append(u_sub)
-                    else:
-                        u_part_np = _extract_own_u_np(u_sub, mesh, int(n_at_padded))
-                        safe_delete(u_sub)
-                        if k0 == 0 and k1 == n_k:
-                            u_host = u_part_np.reshape(
-                                u_part_np.shape[0], 2, -1, u_part_np.shape[4], u_part_np.shape[5])
-                        else:
-                            if u_host is None:
-                                u_host = np.empty(
-                                    (u_part_np.shape[0], 2, p_sz, n_k * n_bchunks * bw,
-                                     u_part_np.shape[4], u_part_np.shape[5]),
-                                    dtype=u_part_np.dtype,
-                                )
-                            u_host[:, :, :, k0 * n_bchunks * bw:k1 * n_bchunks * bw] = u_part_np
+                        continue
+                    part = _extract_own_u_np(u_sub, mesh, int(n_at_padded))
+                    safe_delete(u_sub)
+                    if u_host is None:
+                        u_host = np.empty((*part.shape[:3], n_k * n_bchunks * bw, *part.shape[4:]), dtype=part.dtype)
+                    slot = (k0 * n_bchunks + first) * bw
+                    stop = min(slot + part.shape[3], k1 * n_bchunks * bw)
+                    u_host[:, :, :, slot:stop] = part[:, :, :, :stop - slot]
         finally:
             safe_delete(eps_sh, w_sh, temp_cover)
 
