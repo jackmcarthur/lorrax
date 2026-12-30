@@ -473,12 +473,19 @@ class StoredBands:
         q, g, live = potentials.q, np.moveaxis(potentials.g, 1, 2), potentials.live
         self.convolution = Convolution(spheres, q, g, live, self.mesh)
         #: Places of ``-G - 2k`` and ``-G - 2q``, if the fields are real functions.
-        self.opposite = None if jnp.iscomplexobj(prep.fields) else tuple(
+        _fields_is_store = hasattr(prep.fields, "get_device")
+        _fields_complex = (
+            bool(np.iscomplexobj(np.empty((), prep.fields.dtype)))
+            if _fields_is_store
+            else bool(jnp.iscomplexobj(prep.fields))
+        )
+        _fields_ng = int(prep.fields.global_shape[2]) if _fields_is_store else int(prep.fields.shape[2])
+        self.opposite = None if _fields_complex else tuple(
             everywhere(x, self.mesh) for x in (spheres.partner, partners(q, g, live, self.convolution.grid)))
         # Points at a time for one term, which holds five functions per point: a tenth of the memory for these.  A
         # second set overlaps with them, and the work space of the products comes on top.
         n_k, per_rank = len(spheres.k_crys), prep.n_mu // self.mesh.size
-        fields = 16.0 * prep.n_q * prep.fields.shape[2]
+        fields = 16.0 * prep.n_q * _fields_ng
         others = 16.0 * 4 * n_k * spheres.spins**2 * spheres.g.shape[1]
         self.chunk = max(1, min(per_rank, int(0.1 * prep.device_budget / (fields + others))))
         #: Points at a time for the product with the fields, which sends all of them around.
@@ -491,7 +498,7 @@ class StoredBands:
         from lxkit import memory
         p = int(self.mesh.shape["x"])
         fields = getattr(self.prep, "fields", None)
-        if p <= 1 or fields is None:
+        if p <= 1 or fields is None or hasattr(fields, "get_device"):
             return False
         cur = getattr(self, "_mirrored_fields", None)
         if cur is not None:
@@ -793,6 +800,23 @@ class StoredBands:
     def _potentials(self, halves, real: bool) -> list:
         """``sum_nu conj(half[mu, nu]) F_nu`` for every ``half``: real rows if they are real, else complex ones."""
         mesh, fields = self.mesh, self.prep.fields                      # not kept: they may have been on the host
+        if hasattr(fields, "get_device"):
+            from common.host_spill import safe_delete
+            per_half = [[] for _ in halves]
+            for iq in range(int(self.prep.n_q)):
+                f_q = self.prep.fields_for(range(iq, iq + 1))
+                try:
+                    h_q = [h[iq:iq + 1] for h in halves]
+                    if real or self.opposite is None:
+                        out_q = combine_all(h_q, f_q, mesh, conj=not real)
+                    else:
+                        out_q = [join(x, self.opposite[1][iq:iq + 1], mesh) for x in combine_all(
+                            [parts(jnp.conj(h), 1, mesh) for h in h_q], f_q, mesh)]
+                    for idx, oq in enumerate(out_q):
+                        per_half[idx].append(oq)
+                finally:
+                    safe_delete(f_q)
+            return [chunks[0] if len(chunks) == 1 else jnp.concatenate(chunks, axis=0) for chunks in per_half]
         m_fields = getattr(self, "_mirrored_fields", None)
         if m_fields is not None and (
             getattr(self, "_mirrored_fields_src", None) is not fields or m_fields.is_deleted()

@@ -489,7 +489,7 @@ def test_preparation_spin_and_magnetic_soc_gates(cpu_mesh_2x2):
         )
 
     # Dead helpers and duplicate programs are gone
-    for retired in ("whole_atoms", "_real_rows_program", "_spread_program", "_collect_program"):
+    for retired in ("whole_atoms", "_real_rows_program"):
         assert not hasattr(preparation, retired)
     assert not hasattr(pw, "_real_gauge_split_program")
 

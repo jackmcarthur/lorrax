@@ -91,7 +91,7 @@ class Workspace:
         with timing.section("forces.stored", announce=True, label="Forces: orbitals and stored bands"):
             stored = StoredBands(prep) if kernel is None else StoredBands(prep, kernel=kernel)
             field = MeanField(prep, stored)
-            closure = Closure(prep, field.setup, stored.spheres)
+            closure = Closure(prep, field.setup, stored.spheres, field=field)
             prep.lap("orbitals and mean field")
             chi_tau = prep.band_sums(list(response_terms(prep.energy, prep.n_occ, 1.0j * rule.tau)),
                                      len(rule.tau))

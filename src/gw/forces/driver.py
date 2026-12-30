@@ -204,7 +204,7 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         else:
             carriers = without_small(carriers, n_occ=n_occ_d)
         _refuse_empty_weights(carriers, path)
-        _refuse_symmetry(wfn, sym, carriers)
+        _refuse_symmetry(wfn, sym, carriers, energy=energy)
         n_stored_candidates = [int(np.asarray(energy).shape[1])]
         if census is not None and census.get("band_stop") is not None:
             n_stored_candidates.append(int(census["band_stop"]))
@@ -221,7 +221,7 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         )
         prep = Preparation(wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source, mesh_xy=mesh_xy,
                            carriers=carriers, **prep_kw)
-        work = Workspace.of(prep, group.frequencies)
+        work = Workspace.of(prep, group.frequencies, kernel=kernel)
         note = (f"{prep.levels.n_stored} stored bands and the closure above them, {prep.n_mu} interpolation "
                 f"points, {len(work.rule.nu)} frequencies, {len(work.rule.tau)} times")
 
@@ -400,12 +400,12 @@ def _refuse_unfitted(p, fitted: int) -> None:
             "ncond in the whole chain, or no weights up there.")
 
 
-def _refuse_symmetry(wfn, sym, p) -> None:
+def _refuse_symmetry(wfn, sym, p, *, energy=None) -> None:
     """The q points of the wedge stand for all: true for weights without crystal symmetry, even in time."""
     if int(sym.nk_tot) == len(np.asarray(sym.q_irr_full_idx)):
         return
     from .preparation import uneven_in_time
-    odd = uneven_in_time(wfn, p)
+    odd = uneven_in_time(wfn, p, energy=energy)
     if int(wfn.ntran) != 1 or odd > 1.0e-6:
         raise ValueError(
             f"GATE gw_density_symmetry: got: {int(wfn.ntran)} symmetry operations in the WFN, weights "
