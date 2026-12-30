@@ -114,8 +114,10 @@ a term of second order in the difference to that set's own $t$. The occupied sta
 where they have no weight, so their $t$ is arbitrary there. In a cell of 368 atoms the omitted bands raised such an electron by 0.43 eV
 with it. With its own $t$ they lower it by 0.28 eV, and that is what the GW run finds. The forces on the four Na atoms around it changed by up to
 0.18 eV/Å. The force is the slope of (RF 11) at fixed $t$, so it is off by a term of first order in what $t$ misses, the energy by one of second order.
-A path cannot tell the two choices apart: over six geometries on the way of such an electron the BSE energies fall by 3.51 eV, and the work of the
-forces is 3.57 eV with the new $t$ and 3.44 eV with the old one, with up to 5 % in single parts for either.
+What is left of that is small: with 30 times the electron's weight in the moments, so nearly its own $t$, no force on it changes by more than
+0.009 eV/Å in that cell, and by 0.005 eV/Å in one of 184 atoms with the pair side by side. A path is too coarse a test: over six geometries on the way of
+such an electron the BSE energies fall by 3.51 eV, and the work of the forces is 3.57 eV with the new $t$ and 3.44 eV with the old one, with up to 5 % in
+single parts for either.
 
 Backwards, $dJ_c$ has two parts. In ${\rm Tr}[\bar K_s\,dK_s]$ the outer states are the occupied ones, as in the RPA
 energy. In ${\rm Tr}[S_s\,dL_s]$ they are the carriers, and $\Sigma_x$ joins them as one more term. When `rpa_forces` and
