@@ -112,7 +112,8 @@ carriers, that is for the states that are occupied while the carriers are there:
 $1/N_k$ for one pair of Bloch states (`energies._carriers_in_trial`). For each of the two sets $\mathcal F$ is then below its best value by
 a term of second order in the difference to that set's own $t$. The occupied states alone are not enough. An electron in an empty cage lies
 where they have no weight, so their $t$ is arbitrary there. In a cell of 368 atoms the omitted bands raised such an electron by 0.43 eV
-with it. With its own $t$ they lower it by 0.28 eV, and that is what the GW run finds.
+with it. With its own $t$ they lower it by 0.28 eV, and that is what the GW run finds. The forces on the four Na atoms around it changed by up to
+0.18 eV/Å. Between two geometries on the way of such an electron their work is now 0.865 eV, where the BSE energies differ by 0.861 eV (0.820 eV before).
 
 Backwards, $dJ_c$ has two parts. In ${\rm Tr}[\bar K_s\,dK_s]$ the outer states are the occupied ones, as in the RPA
 energy. In ${\rm Tr}[S_s\,dL_s]$ they are the carriers, and $\Sigma_x$ joins them as one more term. When `rpa_forces` and

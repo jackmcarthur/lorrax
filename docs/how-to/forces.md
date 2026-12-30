@@ -90,7 +90,7 @@ restart         = true
 
 `gw_density_forces.dat` is then minus the gradient of the exciton energy, [exchange and attraction
 included](../theory/exciton-forces.md#kernel). Rank 0 prints that energy next to the one of the BSE run; they differ by some
-meV. Setting both `rpa_forces = true` and `gw_density_file` in one run computes $K$, $S$, and the band tail once for both
+meV in small cells and by 0.02 to 0.06 eV for defects in hackmanite with 184 and 368 atoms. Setting both `rpa_forces = true` and `gw_density_file` in one run computes $K$, $S$, and the band tail once for both
 files (`rpa_forces.dat` and `gw_density_forces.dat`). For other excitons repeat steps 2 and 3. Keep `restart`: without it
 step 3 replaces `tmp/interactions.h5` by one without $W$, and step 2 stops.
 
@@ -188,8 +188,8 @@ About 100 atoms with 28,000 interpolation points fit on four nodes with 16 A100.
 `MEMORY PLAN` prices the force pass across its four sub-stages (`forces.orbitals`, `forces.matrices`, `forces.bands`,
 `forces.closure`, omitting GW screening and $\Sigma$ when `forces_only = true`).
 Take the nodes with 80 GB per GPU and `memory_per_device_gb = 70` for the force pass: then the matrices stay on the GPUs between the
-stages. On cards with 40 GB (`memory_per_device_gb = 34`), Tier-2 host stacks combine and accumulate rows directly in host RAM
-to avoid repeated PCIe round-trips. A sheet of 108 atoms took 6 minutes for the ground state and 8 for the lowest exciton level, 13 for both in one run, and 16.5 on cards with 40 GB
+stages. With less they wait in host memory, for 368 atoms and 20,000 points on four GPUs 90 GB per process, and on disk where a node does not have
+that much. 184 atoms with 12,800 points took 312 s on four GPUs with 60 GB each and 411 s with 30 GB. A sheet of 108 atoms took 6 minutes for the ground state and 8 for the lowest exciton level, 13 for both in one run, and 16.5 on cards with 40 GB
 ([steps](../theory/rpa-forces.md#cost)). One node holds the force pass as well, but takes several times as long. Start with 16 atoms, or with `forces_only` on the final cell: it stops before W.
 
 For excitons the GW run before is the larger one, because the BSE needs its self-energies: 18 minutes for that sheet on the same GPUs, with
