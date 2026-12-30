@@ -350,10 +350,10 @@ def test_recursive_2x2_multi_level_odd_even_rect_rhs_cond1e9_and_hlo(cpu_mesh_2x
         np.testing.assert_allclose(a_hpd[good_idx] @ mix_sol[good_idx], rhs0[good_idx], atol=1e-9)
         np.testing.assert_allclose(a_hpd[good_idx] @ mix_inv[good_idx], np.eye(n_m), atol=1e-9)
 
-    # 4. Leaf x-only gather HLO & column chunking on wide rectangular RHS.
+    # 4. Leaf x-only exchange HLO & column chunking on wide rectangular RHS.
     _small(monkeypatch, 64, 5)
     n_leaf, k_wide = 8, 24
-    # Force column chunking inside _solve_x_rhs (n_leaf * k_loc * item = 8*12*8 = 768 > 320).
+    # Force column chunking inside _solve_x_rhs (n_leaf * k_loc / p * item = 8*6*8 = 384 > 320).
     monkeypatch.setattr(module, "_GATHER_CHUNK_BYTES", 320)
     a_leaf = _definite(n_leaf, np.float64, batch=1, seed=5, decades=3.0)
     b_wide = rng_hi.standard_normal((1, n_leaf, k_wide))
@@ -361,11 +361,11 @@ def test_recursive_2x2_multi_level_odd_even_rect_rhs_cond1e9_and_hlo(cpu_mesh_2x
     b_wd = jax.device_put(jnp.asarray(b_wide), face2)
     x_wide = np.asarray(block_cho_solve(a_ld, b_wd, mesh=cpu_mesh_2x2))
     np.testing.assert_allclose(a_leaf @ x_wide, b_wide, atol=1e-11)
-    # HLO check (non-chunked cap): leaf tri_solve has 2 all_gathers for L (y, x) + 1 for B (x only) = 3.
+    # HLO check (non-chunked cap): leaf tri_solve gathers L (y, x) and exchanges B over x there and back.
     prog = module._gathered_x_tri_solve_program(cpu_mesh_2x2, "N", 64 << 20)
     l_ld = block_cholesky_factor(a_ld, mesh=cpu_mesh_2x2)
     hlo = prog.lower(l_ld, b_wd).as_text()
-    assert hlo.count("stablehlo.all_gather") == 3, hlo.count("stablehlo.all_gather")
+    assert (hlo.count("stablehlo.all_gather"), hlo.count("stablehlo.all_to_all")) == (2, 2)
 
     # 5. Refusals & empty edge cases for block_cho_solve_fwd.
     with pytest.raises(ValueError, match="GATE block_inverse_rhs"):
@@ -379,7 +379,7 @@ def test_recursive_2x2_multi_level_odd_even_rect_rhs_cond1e9_and_hlo(cpu_mesh_2x
 
 
 def test_coalesced_multirhs_leaf_hlo_byte_leaf_and_force_distributed(cpu_mesh_2x2, monkeypatch):
-    """Mismatched-width multi-RHS leaf uses exactly 3 all_gathers (2 for A + 1 x-only concat);
+    """Mismatched-width multi-RHS leaf uses 2 all_gathers for A and one exchange there and back for all RHS;
     byte-driven leaf threshold tracks analytic_op_bytes vs budget and honors force_distributed_la."""
     import sys
     from lxkit import memory
@@ -388,7 +388,7 @@ def test_coalesced_multirhs_leaf_hlo_byte_leaf_and_force_distributed(cpu_mesh_2x
     module = sys.modules["distrib_la.block_inverse"]
     face2 = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
 
-    # 1. Mismatched-width n_rhs=3 leaf: 1 A-gather (2 AG) + 1 concatenated x-gather (1 AG) = 3 AG.
+    # 1. Mismatched-width n_rhs=3 leaf: 1 A-gather (2 AG) + 1 exchange of the concatenated RHS and back.
     rng = np.random.default_rng(123)
     n = 8
     a = _definite(n, np.complex128, batch=2, seed=19, decades=4.0)
@@ -397,7 +397,7 @@ def test_coalesced_multirhs_leaf_hlo_byte_leaf_and_force_distributed(cpu_mesh_2x
     bs_d = [jax.device_put(jnp.asarray(b), face2) for b in bs]
     prog3 = module._gathered_x_cho_solve_fwd_program(cpu_mesh_2x2, 3, True, 64 << 20)
     hlo3 = prog3.lower(a_d, *bs_d).as_text()
-    assert hlo3.count("stablehlo.all_gather") == 3, hlo3.count("stablehlo.all_gather")
+    assert (hlo3.count("stablehlo.all_gather"), hlo3.count("stablehlo.all_to_all")) == (2, 2)
     l_got, y0, y1, y2 = prog3(a_d, *bs_d)
     l_np = np.asarray(l_got)
     np.testing.assert_allclose(l_np @ np.conj(np.swapaxes(l_np, 1, 2)), a, atol=1e-12)
@@ -466,7 +466,7 @@ def test_block_potrs_local_exports_and_cholesky_face_routing(cpu_mesh_2x2, cpu_m
     face1 = NamedSharding(cpu_mesh_1x1, P(None, "x", "y"))
     rng = np.random.default_rng(771)
 
-    # 1. block_potrs on p == 1, leaf (single-L-gather HLO == 3 AGs), and multi-level recursion.
+    # 1. block_potrs on p == 1, leaf (single-L-gather HLO), and multi-level recursion.
     for dtype in (np.float64, np.complex128):
         n_leaf, k_rect = 8, 12
         a_l = _definite(n_leaf, dtype, batch=2, seed=31, decades=3.0)
@@ -479,12 +479,12 @@ def test_block_potrs_local_exports_and_cholesky_face_routing(cpu_mesh_2x2, cpu_m
         x1 = np.asarray(block_potrs(l1, b1, mesh=cpu_mesh_1x1))
         np.testing.assert_allclose(a_l @ x1, b_l, atol=1e-11)
 
-        # p == 2 leaf: HLO must gather L once (2 AGs for L + 1 x-only AG for B = 3 total)
+        # p == 2 leaf: HLO must gather L once (2 AGs) and exchange B once there and once back
         _small(monkeypatch, 64, 5)
         a2, b2 = jax.device_put(jnp.asarray(a_l), face2), jax.device_put(jnp.asarray(b_l), face2)
         l2 = block_cholesky_factor(a2, mesh=cpu_mesh_2x2)
         hlo = module._gathered_x_potrs_program(cpu_mesh_2x2, 64 << 20).lower(l2, b2).as_text()
-        assert hlo.count("stablehlo.all_gather") == 3, hlo.count("stablehlo.all_gather")
+        assert (hlo.count("stablehlo.all_gather"), hlo.count("stablehlo.all_to_all")) == (2, 2)
         x2_leaf = np.asarray(block_potrs(l2, b2, mesh=cpu_mesh_2x2))
         np.testing.assert_allclose(a_l @ x2_leaf, b_l, atol=1e-11)
 
@@ -583,5 +583,21 @@ def test_block_potrs_local_exports_and_cholesky_face_routing(cpu_mesh_2x2, cpu_m
     assert ws_huge < 2.0 * tile_huge
 
 
-
-
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("k", [2, 6, 10, 26])
+def test_the_ranks_of_a_mesh_column_share_the_columns_of_a_leaf(cpu_mesh_2x2, monkeypatch, k, dtype):
+    """Right-hand sides whose columns per rank do not divide by the side of the mesh, one leaf and several levels;
+    the solve keeps the whole factor of every leaf and still equals the two triangular solves with its tiles."""
+    from distrib_la import block_cho_solve, block_cho_solve_fwd, block_tri_solve
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    rng, n = np.random.default_rng(k), 20
+    a = _definite(n, dtype, batch=2, seed=k, decades=6.0)
+    b = rng.standard_normal((2, n, k)) + (1j * rng.standard_normal((2, n, k)) if dtype is np.complex128 else 0.0)
+    a_d, b_d = (jax.device_put(jnp.asarray(x), face) for x in (a, b))
+    for gather in (64, 8, 4):
+        _small(monkeypatch, gather, 5)
+        x = np.asarray(block_cho_solve(a_d, b_d, mesh=cpu_mesh_2x2))
+        assert np.linalg.norm(a @ x - b) < 1e-13 * np.linalg.norm(a) * np.linalg.norm(x)
+        low, y = block_cho_solve_fwd(a_d, b_d, mesh=cpu_mesh_2x2, return_factor=True)
+        by_tiles = np.asarray(block_tri_solve(low, y, mesh=cpu_mesh_2x2, trans="C"))
+        np.testing.assert_allclose(by_tiles, x, atol=1e-9 * np.abs(x).max())

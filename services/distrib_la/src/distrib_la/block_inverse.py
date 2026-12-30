@@ -16,10 +16,11 @@ redistribution.  Cholesky, triangular solves, and HPD checks never form an expli
 ``cond(A) ~ 1e10`` while running at Tensor Core GEMM throughput.  Multi-RHS forward steps
 concatenate ``[A12 | B1]`` and ``[A22 | B2]`` locally along axis 2 so every recursion level fuses
 the Schur complement and RHS updates into a single :func:`panel_matmul`, and every leaf gathers
-``A`` once across ``('x','y')`` and all RHS columns once across ``'x'`` (never ``'y'``) for a
-single local Cholesky + TRSM.  :func:`block_cho_solve` retains a recursive factor tree
-``(l11_tree, u12, l22_tree)`` so backward solves consume ``u12`` directly with ``transa='N'``
-(zero factor-assembly or backward-solve ``ppermute`` transposes).  Non-positive-definite inputs
+``A`` once across ``('x','y')`` for a single local Cholesky, while the ranks of a mesh column share
+the RHS columns by one exchange across ``'x'`` there and one back (never ``'y'``).
+:func:`block_cho_solve` retains a recursive factor tree ``(l11_tree, u12, l22_tree)`` so backward
+solves consume ``u12`` directly with ``transa='N'`` (zero factor-assembly or backward-solve
+``ppermute`` transposes); its leaves are whole factors on every rank, ``n n_leaf`` elements in all.  Non-positive-definite inputs
 cleanly NaN-poison every failed batch row across all outputs (never raising FFI errors).
 
 Non-Hermitian :func:`block_inverse` (``hermitian=False``) uses the same 2x2 block recursion for
@@ -36,7 +37,7 @@ import jax.numpy as jnp
 from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-from lxkit import memory, to_transpose_partner
+from lxkit import all_to_all, memory, to_transpose_partner
 
 from distrib_la._collectives import warm_mesh_cliques
 from distrib_la._panel_matmul import cuda_lhs_jit, panel_matmul
@@ -86,11 +87,6 @@ def _dagger(a):
 def _glue(x11, x12, x21, x22):
     return jnp.concatenate([jnp.concatenate([x11, x12], axis=2),
                             jnp.concatenate([x21, x22], axis=2)], axis=1)
-
-
-def _gather_x_rows(x):
-    """Gather axis-1 rows across ``'x'`` via leading-axis ``all_gather`` (Rule 5.2B)."""
-    return jnp.moveaxis(lax.all_gather(jnp.moveaxis(x, 1, 0), "x", axis=0, tiled=True), 0, 1)
 
 
 def _gather_face_full(sub):
@@ -452,48 +448,51 @@ def _gathered_op_program(mesh, op: str, chunk_bytes: int):
 
 
 def _solve_x_rhs(l_full, ok_row, rhs_local, *, is_c: bool, solve_bwd: bool, cap: int, p: int):
-    """Solve ``L X = B`` / ``L^H X = B`` / ``L L^H X = B`` gathering ``B`` ONLY across ``'x'``.
+    """Solve ``L X = B`` / ``L^H X = B`` / ``L L^H X = B`` for face tiles of ``B`` with ``L`` on every rank.
 
-    Each rank solves its own ``k / p`` columns against replicated ``l_full`` with ``p``-times
-    less leaf memory/work and zero ``'y'`` communication for ``B``.  Chunks columns in
-    ``lax.scan`` if ``bc * n * k_loc * itemsize > cap``.
+    The ``p`` ranks of a mesh column hold the same columns, each some of their rows.  One exchange over ``'x'`` gives
+    every rank whole columns, ``k / p^2`` of them, a second one brings the rows back.  Gathered, each of them would
+    solve for all ``k / p`` columns and throw ``(p - 1) / p`` of the result away: ``p`` times the work and ``p / 2``
+    times the transfers, more than the products of the recursion from 16 ranks on.  Columns go in chunks where the
+    whole ones a rank gets exceed ``cap`` bytes.
     """
     bc, rows, k_loc = int(rhs_local.shape[0]), int(rhs_local.shape[1]), int(rhs_local.shape[2])
-    n = rows * p
-    item = int(rhs_local.dtype.itemsize)
-    rx = lax.axis_index("x")
+    width = -(-k_loc // p) * p                                      # zero columns fill up the last share
     nan = jnp.asarray(jnp.nan, rhs_local.dtype)
     mask = ok_row[:, None, None]
+    if width == 0:
+        return rhs_local
+    if width > k_loc:
+        rhs_local = jnp.pad(rhs_local, ((0, 0), (0, 0), (0, width - k_loc)))
 
     def solve_strip(b_strip):
-        b_x = _gather_x_rows(b_strip)
-        if solve_bwd:
-            y_x = tri_solve_local(l_full, b_x, transpose=False, conjugate=False)
-            sol_x = tri_solve_local(l_full, y_x, transpose=True, conjugate=True)
-        else:
-            sol_x = tri_solve_local(l_full, b_x, transpose=is_c, conjugate=is_c)
-        own = lax.dynamic_slice_in_dim(sol_x, rx * rows, rows, axis=1)
+        sol = all_to_all(b_strip, "x", split_axis=2, concat_axis=1, tiled=True)
+        if solve_bwd or not is_c:
+            sol = tri_solve_local(l_full, sol, transpose=False, conjugate=False)
+        if solve_bwd or is_c:
+            sol = tri_solve_local(l_full, sol, transpose=True, conjugate=True)
+        own = all_to_all(sol, "x", split_axis=1, concat_axis=2, tiled=True)
         return jnp.where(mask, own, nan)
 
-    if bc * n * k_loc * item <= cap:
-        return solve_strip(rhs_local)
+    c_chunk = p * max(1, cap // max(1, bc * rows * p * int(rhs_local.dtype.itemsize)))
+    if width <= c_chunk:
+        out = solve_strip(rhs_local)
+    else:
+        n_chunks = -(-width // c_chunk)
+        starts = lax.optimization_barrier(
+            jnp.minimum(jnp.arange(n_chunks, dtype=jnp.int32) * c_chunk, width - c_chunk))
 
-    c_chunk = max(1, cap // max(1, bc * n * item))
-    n_chunks = -(-k_loc // c_chunk)
-    starts = lax.optimization_barrier(
-        jnp.minimum(jnp.arange(n_chunks, dtype=jnp.int32) * c_chunk, k_loc - c_chunk))
+        def step(acc, start):
+            sub = lax.dynamic_slice_in_dim(rhs_local, start, c_chunk, axis=2)
+            return lax.dynamic_update_slice_in_dim(acc, solve_strip(sub), start, axis=2), None
 
-    def step(acc, start):
-        sub = lax.dynamic_slice_in_dim(rhs_local, start, c_chunk, axis=2)
-        return lax.dynamic_update_slice_in_dim(acc, solve_strip(sub), start, axis=2), None
-
-    out, _ = lax.scan(step, jnp.zeros_like(rhs_local), starts, unroll=1)
-    return out
+        out, _ = lax.scan(step, jnp.zeros_like(rhs_local), starts, unroll=1)
+    return out[:, :, :k_loc]
 
 
 @lru_cache(maxsize=16)
 def _gathered_x_tri_solve_program(mesh, trans: str, chunk_bytes: int):
-    """Leaf ``L X = B`` (``'N'``) or ``L^H X = B`` (``'C'``): gather ``L`` full, ``B`` x-only."""
+    """Leaf ``L X = B`` (``'N'``) or ``L^H X = B`` (``'C'``): gather ``L`` full, exchange ``B`` over ``'x'``."""
     p = int(mesh.shape["x"])
     cap = max(1, int(chunk_bytes))
     is_c = (trans == "C")
@@ -518,7 +517,7 @@ def _gathered_x_tri_solve_program(mesh, trans: str, chunk_bytes: int):
 
 @lru_cache(maxsize=16)
 def _gathered_x_potrs_program(mesh, chunk_bytes: int):
-    """Leaf ``L L^H X = B``: gather ``L`` full ONCE, ``B`` x-only, fwd+bwd solve."""
+    """Leaf ``L L^H X = B``: gather ``L`` full ONCE, exchange ``B`` over ``'x'``, fwd+bwd solve."""
     p = int(mesh.shape["x"])
     cap = max(1, int(chunk_bytes))
 
@@ -542,7 +541,7 @@ def _gathered_x_potrs_program(mesh, chunk_bytes: int):
 
 @lru_cache(maxsize=16)
 def _gathered_x_cho_solve_program(mesh, chunk_bytes: int):
-    """Leaf ``A X = B``: gather ``A`` full, factor once, gather ``B`` x-only, fwd+bwd solve."""
+    """Leaf ``A X = B``: gather ``A`` full, factor once, exchange ``B`` over ``'x'``, fwd+bwd solve."""
     p = int(mesh.shape["x"])
     cap = max(1, int(chunk_bytes))
 
@@ -565,13 +564,29 @@ def _gathered_x_cho_solve_program(mesh, chunk_bytes: int):
     return _on_tiles(mesh, body, 2, 1)
 
 
+@lru_cache(maxsize=16)
+def _whole_factor_tri_solve_c_program(mesh, chunk_bytes: int):
+    """Leaf ``L^H X = B`` with the whole factor ``L`` on every rank already."""
+    p = int(mesh.shape["x"])
+    cap = max(1, int(chunk_bytes))
+
+    def body(l_full, rhs):
+        ok = jnp.all(jnp.isfinite(l_full), axis=(-2, -1))
+        return _solve_x_rhs(l_full, ok, rhs, is_c=True, solve_bwd=False, cap=cap, p=p)
+
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(P(), _FACE), out_specs=_FACE, check_vma=False),
+                   out_shardings=NamedSharding(mesh, _FACE))
+
+
 @lru_cache(maxsize=32)
-def _gathered_x_cho_solve_fwd_program(mesh, n_rhs: int, return_factor: bool, chunk_bytes: int):
-    """Leaf fused Cholesky + multi-RHS forward TRSM: gather ``A`` full once, all ``B`` x-only once.
+def _gathered_x_cho_solve_fwd_program(mesh, n_rhs: int, return_factor: bool, chunk_bytes: int, *,
+                                      whole_factor: bool = False):
+    """Leaf fused Cholesky + multi-RHS forward TRSM: gather ``A`` full once, exchange all ``B`` over ``'x'`` once.
 
     Supports any ``n_rhs >= 1`` with arbitrary (possibly mismatched) column widths by concatenating
-    all RHS local column tiles along axis 2 into a single x-AllGather + single ``tri_solve_local``
+    all RHS local column tiles along axis 2 into a single exchange + single ``tri_solve_local``
     (column-chunked automatically inside :func:`_solve_x_rhs` if total width exceeds ``chunk_bytes``).
+    With ``whole_factor`` every rank keeps all of ``L`` for the backward solve instead of its tile.
     """
     p = int(mesh.shape["x"])
     cap = max(1, int(chunk_bytes))
@@ -604,18 +619,22 @@ def _gathered_x_cho_solve_fwd_program(mesh, n_rhs: int, return_factor: bool, chu
                     off += kl
                 ys = tuple(parts)
             if return_factor:
-                l_own = _poison_rows(_slice_own_tile(l_full, rows, rows), ok)
+                l_own = _poison_rows(l_full if whole_factor else _slice_own_tile(l_full, rows, rows), ok)
                 return (l_own, *ys)
             return ys[0] if n_rhs == 1 else ys
 
         def make_init():
             y_inits = tuple(jnp.zeros_like(r) for r in rhs_list)
             if return_factor:
-                return (jnp.zeros_like(a_in), *y_inits)
+                return (jnp.zeros((a_in.shape[0], n, n), a_in.dtype) if whole_factor else jnp.zeros_like(a_in), *y_inits)
             return y_inits[0] if n_rhs == 1 else y_inits
 
         return _run_batched_chunks((a_in, *rhs_list), b_chunk, eval_chunk, make_init)
 
+    if whole_factor:
+        specs = (P(), *(_FACE,) * n_rhs)
+        return jax.jit(shard_map(body, mesh=mesh, in_specs=(_FACE,) * (1 + n_rhs), out_specs=specs, check_vma=False),
+                       out_shardings=tuple(NamedSharding(mesh, spec) for spec in specs))
     return _on_tiles(mesh, body, 1 + n_rhs, n_out)
 
 
@@ -759,13 +778,13 @@ def _rec_tri_solve(l, b, trans: str, mesh, p: int, panel_bytes: int, *, force_sp
 def _rec_tri_solve_tree_c(l_tree, b, mesh, p: int, panel_bytes: int):
     """Solve ``L^H X = B`` from a recursive factor tree ``l_leaf`` or ``(l11_tree, u12, l22_tree)``.
 
-    Uses ``u12 = L21^H`` directly with ``transa='N'``, eliminating both ``_join_lower_from_u_program``
+    A leaf is the whole factor on every rank.  Uses ``u12 = L21^H`` directly with ``transa='N'``, eliminating both ``_join_lower_from_u_program``
     and the ``ppermute`` transpose in every backward-solve GEMM.
     """
     l_tree = _take(l_tree)
     b = _take(b)
     if not isinstance(l_tree, tuple):
-        return _gathered_x_tri_solve_program(mesh, "C", _leaf_chunk_bytes(panel_bytes))(l_tree, b)
+        return _whole_factor_tri_solve_c_program(mesh, _leaf_chunk_bytes(panel_bytes))(l_tree, b)
     l11_tree, u12, l22_tree = l_tree
     del l_tree
     h = int(u12.shape[1]) // p
@@ -787,8 +806,8 @@ def _rec_cho_solve_fwd(a, b_cat, mesh, p: int, panel_bytes: int, *,
 
     ``b_cat`` is either ``None`` (Cholesky factor only, ``return_factor=True``) or a single
     axis-2-concatenated RHS face stack.  Returns ``L`` when ``b_cat is None``, ``(L, Y)`` when
-    ``return_factor=True``, else ``Y``.  With ``return_tree=True``, ``L`` is returned as a
-    recursive ``(l11_tree, u12, l22_tree)`` tree (zero assembly ``ppermute``).
+    ``return_factor=True``, else ``Y``.  With ``return_tree=True`` (and a RHS), ``L`` is returned as a
+    recursive ``(l11_tree, u12, l22_tree)`` tree (zero assembly ``ppermute``), a leaf as the whole factor on every rank.
     """
     a = _take(a)
     b_cat = _take(b_cat)
@@ -797,7 +816,8 @@ def _rec_cho_solve_fwd(a, b_cat, mesh, p: int, panel_bytes: int, *,
         chunk_bytes = _leaf_chunk_bytes(panel_bytes)
         if b_cat is None:
             return _gathered_op_program(mesh, "chol_factor", chunk_bytes)(a)
-        return _gathered_x_cho_solve_fwd_program(mesh, 1, return_factor, chunk_bytes)(a, b_cat)
+        return _gathered_x_cho_solve_fwd_program(
+            mesh, 1, return_factor, chunk_bytes, whole_factor=return_tree)(a, b_cat)
 
     h = (n // p) // 2
     mm = partial(_rec_mm, mesh=mesh, panel_bytes=panel_bytes)
@@ -806,14 +826,10 @@ def _rec_cho_solve_fwd(a, b_cat, mesh, p: int, panel_bytes: int, *,
         del a
         a11_b, a12_b = [a11], [a12]
         del a11, a12
-        l11, u12 = _rec_cho_solve_fwd(
-            a11_b, a12_b, mesh, p, panel_bytes, return_factor=True, return_tree=return_tree)
+        l11, u12 = _rec_cho_solve_fwd(a11_b, a12_b, mesh, p, panel_bytes, return_factor=True)
         schur_b = [mm(u12, u12, transa="C", c=a22, alpha=-1.0, beta=1.0)]
         del a22
-        l22 = _rec_cho_solve_fwd(
-            schur_b, None, mesh, p, panel_bytes, return_factor=True, return_tree=return_tree)
-        if return_tree:
-            return (l11, u12, l22)
+        l22 = _rec_cho_solve_fwd(schur_b, None, mesh, p, panel_bytes, return_factor=True)
         l_full = _join_lower_from_u_program(mesh)(l11, u12, l22)
         del l11, u12, l22
         return l_full
