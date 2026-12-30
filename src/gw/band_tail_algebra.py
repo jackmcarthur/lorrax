@@ -22,10 +22,10 @@ from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from solvers.moment_tail import (
-    COMMON_NODES, COMMON_POLES, TRIAL_NODES, DenseOps, cap_psd, cho_solve_fwd,
+    COMMON_NODES, FLOOR, COMMON_POLES, TRIAL_NODES, DenseOps, cap_psd, cho_solve_fwd,
     common_pole_residues, confine_zeroth, consistent_third, dynamic_value_and_vectors,
     local_ops, norm_bound, positive_part, ritz_value_and_vectors, ritz_vectors,
-    stationary_moments)
+    stationary_moments, _ops_col_scale, _schur_cholesky)
 
 _FACE = P(None, "x", "y")
 #: What :func:`omitted_moments` tries in turn, for each q the first that works: ``(share of
@@ -45,6 +45,7 @@ _REGULAR = ((1.0, 0.85), (7.0, 0.15))
 _REG_INV_SUM = sum(c / x for x, c in _REGULAR)
 _REG_S0 = sum(c for _, c in _REGULAR)
 _REG_S1 = sum(c * x for x, c in _REGULAR)
+_REG_S4 = sum(c * x**4 for x, c in _REGULAR)
 #: Quantized SUMMA panel budget floor for ``face_ops.mm`` (ceiling uses canonical ``distrib_la.ANALYTIC_TILE_BYTES``).
 _FACE_PANEL_FLOOR = 64 << 20
 #: Eigenvalues of V below this fraction of its Rayleigh spectral scale are no potentials.
@@ -514,17 +515,23 @@ def tail_kernels(ops: DenseOps, moments, regular, k0, factor: float, *,
 
 
 def trial_stage(ops: DenseOps, closure1, stored1, h_sub, *, edge: float, first: float,
-                return_trials: bool = True) -> dict:
+                return_trials: bool = True, fourth: tuple | None = None) -> dict:
     """Confined external-state moment window ``M_0..M_3``, optional trial pairs, and trial check.
 
     Consumes ``closure1`` and ``stored1`` when supplied as lists.  When ``return_trials=False``,
     evaluates only the check trial at ``TRIAL_NODES[1]`` (``COMMON_POLES[0]``) and returns the
     4 Hermitian ``window`` matrices so callers can park 4 matrices instead of 8 and synthesize
-    ``trials`` inside :func:`pole_stage`.  Note: ``check[1]`` aliases ``window[0]``.
+    ``trials`` inside :func:`pole_stage`.  Note: ``check[1]`` aliases ``window[0]``.  ``fourth``: ``M_4`` of
+    the closure and of the stored bands; then ``window`` has five.
     """
     c1 = closure1 if isinstance(closure1, list) else list(closure1)
     s1 = stored1 if isinstance(stored1, list) else list(stored1)
     window, regular1, _ = omitted_moments(ops, c1, s1, h_sub, first * edge)
+    last = None
+    if fourth is not None:
+        low = ops.herm(ops.mm(h_sub, ops.mm(fourth[1], h_sub), ta="C"))
+        last = ops.herm(ops.lin((edge**-4, fourth[0]), (-(edge**-4), low), (_REG_S4 * first**4, regular1)))
+        del low
     del regular1
     for kappa in range(1, 4):
         window[kappa] = ops.lin((first**kappa, window[kappa]))
@@ -541,7 +548,7 @@ def trial_stage(ops: DenseOps, closure1, stored1, h_sub, *, edge: float, first: 
             if cma is None else cma(window[0], t0, window[1], t1))
     if not return_trials:
         del t0, t1
-    return dict(window=window, trials=trials, check=[prod, window[0]])
+    return dict(window=window + ([] if last is None else [last]), trials=trials, check=[prod, window[0]])
 
 
 def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: float,
@@ -549,12 +556,14 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: 
     """``operands`` = closure moments, stored moments (set by set), ``h_sub`` (and optional ``v``).
 
     The second set, if there is one, is the average external state; its lowest excitation is
-    ``first`` times the edge.  When ``v`` is supplied as a trailing operand, computes
+    ``first`` times the edge; behind ``v`` its fifth moment may follow, closure and stored bands.  When
+    ``v`` is supplied as a trailing operand, computes
     ``V~ = V - h_sub (I - C) h_sub^+`` (guaranteed PSD for ``0 <= C <= I`` and exact ``V``
     when ``K_t = 0``).  Always includes ``window`` (4 Hermitian matrices when ``n_sets == 2``);
     set ``return_trials=False`` to skip materializing the 8 trial matrices until :func:`pole_stage`.
     """
-    has_v = len(operands) == 8 * n_sets + 2
+    fourth = tuple(operands[8 * n_sets + 2:]) if len(operands) == 8 * n_sets + 4 else None
+    has_v = len(operands) >= 8 * n_sets + 2
     h_sub = operands[8 * n_sets]
     v = operands[8 * n_sets + 1] if has_v else None
     factor = 2.0 * g_s / edge
@@ -578,11 +587,70 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: 
     out = dict(weak=weak, change=change, v_screen=v_screen, window=[], trials=[], check=[])
     if n_sets == 2:
         tr = trial_stage(ops, closure[1], stored[1], h_sub,
-                         edge=edge, first=first, return_trials=return_trials)
+                         edge=edge, first=first, return_trials=return_trials, fourth=fourth)
         out["window"] = tr["window"]
         out["trials"] = tr["trials"]
         out["check"] = tr["check"]
     return out
+
+
+# ---------------------------------------------------------------------------
+# The upper bound from a fifth moment
+# ---------------------------------------------------------------------------
+
+#: Lower end of the support over the lowest omitted energy: a little below, where part of the
+#: regular measure sits.  The second value is for averages that no measure above the first has.
+_LOWEST = ((0.98,), (0.5,))
+
+
+def moments_above(ops: DenseOps, m, a) -> list:
+    """Four moments ``M_(l+1) - a M_l`` of ``(x - a) dM`` from the five of ``dM``, made those of a positive measure.
+
+    ``M_4`` is raised to the bound that ``M_0 .. M_3`` set, the fourth moment of their two-point quadrature.
+    What the fitted products of the stored bands leave behind sits at low energies and spoils the low
+    moments, so these are raised to the bound ``M'_(l+1) M'_(l+2)^-1 M'_(l+1)`` that the high ones set.
+    """
+    least = _schur_cholesky(ops, m[0], m[1], m[2], m[2], m[3], need_value=True, need_vectors=False)[0]
+    last = ops.lin((1.0, least), (1.0, positive_part(ops, ops.lin((1.0, m[4]), (-1.0, least)))))
+    m = [*m[:4], ops.herm(last)]
+    del least, last
+    out = [ops.lin((1.0, m[l + 1]), (-a, m[l])) for l in range(4)]
+    for l in (1, 0):
+        y = cho_solve_fwd(ops, ops.lift(out[l + 2], FLOOR), out[l + 1], return_factor=False)
+        bound = ops.herm(ops.mm(y, y, ta="C"))
+        out[l] = ops.lin((1.0, bound), (1.0, positive_part(ops, ops.lin((1.0, out[l]), (-1.0, bound)))))
+    return out
+
+
+def upper_moments(ops: DenseOps, window, v, energies, residues, *, first) -> list:
+    """Five matrices ``S_l`` of an upper bound, from the moments ``M_0 .. M_4`` of a representative measure.
+
+    :func:`stationary_moments` is a lower bound of ``int Tr[dnu(x) B(x)]`` for every measure ``dnu``.  With
+    the lower end ``a`` of the support
+
+        1 / (x + w) = 1 / (a + w) - (x - a) / ((a + w)(x + w)),
+
+    and the lower bound for the positive measure ``(x - a) dnu``, whose moments are ``M_(l+1) - a M_l``,
+    gives an upper one.  The two errors nearly cancel, for the average and for single states.
+    """
+    live = energies > 0.0
+    w = jnp.where(live, energies, 1.0)
+
+    def bound(choice):
+        a = choice[0] * first
+        shifted = moments_above(ops, window, a)
+        pairs = [ritz_vectors(ops, shifted, g) for g in TRIAL_NODES]
+        del shifted
+        vectors = _ops_col_scale(ops, v, jnp.where(live, 1.0 / jnp.sqrt(a + w), 0.0))
+        parts = [ops.lin((1.0 / (a + g), d)) for g, d in zip(COMMON_POLES, residues)]
+        s = stationary_moments(ops, pairs, TRIAL_NODES, vectors=vectors, energies=energies, residues=parts,
+                               residue_nodes=COMMON_POLES)
+        del pairs
+        static = ops.herm(ops.mm(_ops_col_scale(ops, vectors, jnp.where(live, 0.5 / w, 0.0)), vectors, tb="C"))
+        static = ops.lin((1.0, static), *((0.5 * g, d) for g, d in zip(COMMON_POLES, parts)))
+        return (ops.lin((1.0, static), (a, s[0])), *(ops.lin((-1.0, s[l - 1]), (a, s[l])) for l in (1, 2, 3)),
+                ops.lin((-1.0, s[3])))
+    return list(ops.first_sound(bound, _LOWEST))
 
 
 # ---------------------------------------------------------------------------
@@ -643,8 +711,13 @@ def common_pole_samples(ops: DenseOps, weak, kernel_change, stored) -> list:
     return samples
 
 
-def pole_stage(ops: DenseOps, operands, poles2, *, edge: float) -> dict:
+def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float = 1.0,
+               reach: tuple | None = None) -> dict:
     """``operands`` = ``h_sub, h_inv, weak, change (2), b`` and optional ``window`` (4) or ``trials`` (8, 6).
+
+    With a window of 5 the electrons get the mean of the lower and the upper bound
+    (:func:`upper_moments`); ``pull`` and ``low`` then have five matrices.  With ``reach`` the
+    interactions of :mod:`gw.band_tail_exact` follow, ``dressed`` and ``between``.
 
     ``b`` ``(q, n, m)`` with ``poles2`` ``(q, m)`` (Ry^2) is the W model.  ``residues[k]`` belongs
     to ``W ~ 2 B g / (z^2 - g^2)``, ``pull[l]`` to the closure moments between orthonormal
@@ -680,6 +753,8 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float) -> dict:
         return res if isinstance(scale, float) and scale == 1.0 else ops.lin((scale, res))
 
     pull, low = [], []
+    window = list(tail_ops) if len(tail_ops) == 5 else None
+    tail_ops = tail_ops[:4] if window is not None else tail_ops
     if tail_ops:
         if len(tail_ops) == 4:
             pairs = [ritz_vectors(ops, tail_ops, g) for g in TRIAL_NODES]
@@ -699,7 +774,13 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float) -> dict:
             ops, pairs, trial_nodes, vectors=v_scaled,
             energies=jnp.sqrt(jnp.maximum(poles2, 0.0)) / edge,
             residues=parts, residue_nodes=COMMON_POLES)
-        del pairs, v_scaled
+        if window is not None:
+            upper = upper_moments(ops, window, v_scaled, jnp.sqrt(jnp.maximum(poles2, 0.0)) / edge, parts, first=first)
+            s = [ops.lin((0.5, x), (0.5, y)) for x, y in zip(s, upper)] + [ops.lin((0.5, upper[4]))]
+            del upper, window
+        del pairs
+        kept = (v_scaled, list(parts)) if reach is not None else None
+        del v_scaled
     else:
         del v
         s = []
@@ -718,7 +799,13 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float) -> dict:
             pull.append(x if power == 0 else ops.lin((edge**-power, x)))
         del s
         low = [between_centroids(x, 1.0) for x in pull]
-    return dict(residues=residues, pull=pull, low=low)
+    out = dict(residues=residues, pull=pull, low=low)
+    if reach is not None:
+        from .band_tail_exact import interactions
+        out["dressed"], out["between"] = interactions(
+            ops, h, kept[0], jnp.sqrt(jnp.maximum(poles2, 0.0)) / edge, kept[1], COMMON_POLES, pull,
+            edge=edge, filled=reach[0], empty=reach[1])
+    return out
 
 
 # ---------------------------------------------------------------------------

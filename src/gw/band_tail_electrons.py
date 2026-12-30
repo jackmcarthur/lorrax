@@ -302,6 +302,11 @@ def _closure_part(tail, acc, irr_idx, mesh_xy):
     val_kw = {"n_bands": n_ext} if "n_bands" in val_params else {}
 
     table_rep, kernel_rep = _finish_and_fold_pull(acc, crystal, mesh_xy)
+    if getattr(tail, "outside", None) is not None:
+        from .band_tail_outside import add_to_table
+        with_outside = add_to_table(table_rep, tail.outside, g_grid, g_tables, mesh_xy)
+        safe_delete(table_rep)
+        table_rep = with_outside
     table_eval = None
     kernel = None
     try:
@@ -1240,6 +1245,11 @@ def internal_electron_sigma(tail, acc, low, wfns, meta, mesh_xy, *, sym, lap,
     with timing.section("band_tail.electron_closure", announce=True,
                         label="band tail: internal electrons, closure"):
         full = _closure_part(tail, acc, irr_idx, mesh_xy)
+        fifth = getattr(tail.crystal, "fifth", None)
+        if fifth is not None:
+            n_ext = int(tail.n_external)
+            x = fifth.states(n_ext)
+            full = full + symmetrized(x, tail.crystal.levels.energy[:, :n_ext], irr_idx) / x.shape[1]
         lap("electron values")
     with timing.section("band_tail.electron_stored", announce=True,
                         label="band tail: internal electrons, stored bands"):

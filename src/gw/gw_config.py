@@ -1516,6 +1516,13 @@ _DEFAULTS = {
     # The same bands in the sum over G (gw.band_tail_electrons); needs w_band_tail and
     # takes the place of use_band_extrapolation.
     "sigma_band_tail": False,
+    # With sigma_band_tail: products of two omitted states outside of the interpolation space
+    # (gw.band_tail_outside).
+    "band_tail_outside": False,
+    # Closure moments of the omitted bands: 4 (a bound) or 5 (a central estimate, gw.band_tail_fifth).
+    "band_tail_moments": 4,
+    # One exact product for the stored bands in Sigma_x and Sigma_c (gw.band_tail_exact).
+    "band_tail_exact": False,
     # Forces from one backward pass (gw.forces); both need w_band_tail.
     "rpa_forces": False,
     # Weights of excited bands (HDF5 dataset 'density'), or an eigenvectors.h5 and its exciton, from 1.
@@ -2040,6 +2047,20 @@ def resolve_band_extrapolation(use_val, alias_val=None, *, print_fn=None) -> tup
     return bool(next(iter(named.values()))), True
 
 
+def _band_tail_moments(params) -> int:
+    """``band_tail_moments``: 4 or 5; five need both closures."""
+    n = int(params["band_tail_moments"])
+    if n not in (4, 5):
+        raise ValueError(
+            f"GATE band_tail_moments: got: {n}; want: 4 or 5; why: other numbers of closure moments are not "
+            "implemented; fix: set band_tail_moments = 4 or 5.")
+    if n == 5 and not (bool(params["w_band_tail"]) and bool(params["sigma_band_tail"])):
+        raise ValueError(
+            "GATE band_tail_moments: got: band_tail_moments = 5 without both closures; want: w_band_tail and "
+            "sigma_band_tail; why: the fifth moment serves both; fix: set both, or band_tail_moments = 4.")
+    return n
+
+
 def _band_tail_extrapolation(params) -> tuple:
     """``use_band_extrapolation`` as :func:`resolve_band_extrapolation` reads it.
 
@@ -2084,17 +2105,25 @@ def band_tail_identity(config, *, sigma_sum: bool = True) -> dict:
     ``coulomb_sha256`` of ``model.h5``) depends on ``sigma_band_tail``.
     """
     w, sigma = _band_tail_keys(config)
+    five = int(getattr(getattr(config, "sigma", None), "band_tail_moments", 4))
     if not sigma_sum:
-        return (dict(band_tail_scheme=BAND_TAIL_SCHEME, w_band_tail=True,
-                     sigma_band_tail=sigma) if w else {})
+        return (dict(band_tail_scheme=BAND_TAIL_SCHEME, w_band_tail=True, sigma_band_tail=sigma,
+                     **({} if five == 4 else dict(band_tail_moments=five))) if w else {})
     if not (w or sigma):
         return {}
-    return dict(
+    out = dict(
         band_tail_scheme=BAND_TAIL_SCHEME,
         w_band_tail=w,
         sigma_band_tail=sigma,
         number_bands_sigma=int(config.bands.sigma),
     )
+    if bool(getattr(getattr(config, "sigma", None), "band_tail_outside", False)):
+        out["band_tail_outside"] = True
+    if bool(getattr(getattr(config, "sigma", None), "band_tail_exact", False)):
+        out["band_tail_exact"] = True
+    if int(getattr(getattr(config, "sigma", None), "band_tail_moments", 4)) != 4:
+        out["band_tail_moments"] = int(config.sigma.band_tail_moments)
+    return out
 
 
 def band_tail_stamp(config) -> str | None:
@@ -2665,6 +2694,9 @@ def _input_response(
         band_extrapolation_checkpoints=parse_band_checkpoints(
             params["band_extrapolation_checkpoints"]),
         band_tail=bool(params["sigma_band_tail"]),
+        band_tail_outside=bool(params["band_tail_outside"]) and bool(params["sigma_band_tail"]),
+        band_tail_moments=_band_tail_moments(params),
+        band_tail_exact=bool(params["band_tail_exact"]) and bool(params["sigma_band_tail"]),
         **dict(zip(
             ("band_extrapolation", "band_extrapolation_explicit"),
             resolve_band_extrapolation(
@@ -4251,6 +4283,13 @@ class DynamicSigmaConfig:
     #: Close the band sum of G with moments instead (``sigma_band_tail``,
     #: gw.band_tail_electrons); turns the extrapolation off.
     band_tail: bool = False
+    #: With it, the products of two omitted states outside of the interpolation space
+    #: (``band_tail_outside``, gw.band_tail_outside).
+    band_tail_outside: bool = False
+    #: Closure moments of the omitted bands, 4 or 5 (``band_tail_moments``).
+    band_tail_moments: int = 4
+    #: One exact product for the stored bands (``band_tail_exact``).
+    band_tail_exact: bool = False
     #: Did a deck NAME either spelling?  Selects between auto-disabling and
     #: refusing on a non-PPM mode; see :func:`resolve_band_extrapolation`.
     band_extrapolation_explicit: bool = False

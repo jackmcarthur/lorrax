@@ -312,6 +312,8 @@ class Crystal:
     _atom_positions_host: np.ndarray | None = field(default=None, repr=False)
     #: Compact Wyckoff representative basis ``(n_reps, n_s, r)`` parked instead of full ``atoms.basis``.
     _wyckoff_basis_reps: np.ndarray | None = field(default=None, repr=False)
+    #: Tables and atoms of the fifth moment (:mod:`gw.band_tail_fifth`), if asked for.
+    fifth: object | None = field(default=None, repr=False)
     #: Cached host reciprocal lattice ``(3, 3)`` for regenerating dropped ``hamiltonian.g_cart`` on ``to_device``.
     _cart_host: np.ndarray | None = field(default=None, repr=False)
 
@@ -780,7 +782,8 @@ def _resolve_band_tail_k_star(
 
 
 def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
-                      g_cart_dev, mesh, species_list=None, k_star: BandTailKStar | None = None):
+                      g_cart_dev, mesh, species_list=None, k_star: BandTailKStar | None = None,
+                      fourth: dict | None = None):
     """Build sharded ``O(N_at/P)`` projectors on spheres and this rank's atoms for ``sphere_kernels``."""
     from common.collectives import all_gather_processes
     n_r, avec = int(np.prod(grid)), _lattice_bohr_for(wfn, cart)
@@ -847,6 +850,10 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
         indices=indices_own_arr, counts=counts_own_arr, t=t_dev, z_is_real=(inv_err <= 1.0e-10),
     )
     own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev)
+    if fourth is not None:
+        from . import band_tail_fifth
+        fourth["powers"] = band_tail_fifth.nonlocal_powers(
+            z_batch, cells, couplings, v0, t=t_dev, indices=indices_own_arr, counts=counts_own_arr)
 
     if index_host is None:
         # Pack (index, pos, counts) into ONE rank-ordered all-gather instead of 4 separate collectives.
@@ -1153,7 +1160,7 @@ def shard_atoms_and_sphere_kernels(
 
 
 def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None,
-                  kernel_tol: float = _KERNEL_TOL) -> Crystal:
+                  kernel_tol: float = _KERNEL_TOL, five: bool = False) -> Crystal:
     """Potential of the WFN's own density, projectors, G-sharded tables; and the test of all three.
 
     ``kernel_tol``: relative orbital weight the atomic bases may drop.  Moments are off by about as
@@ -1200,7 +1207,9 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         n_at_pad_est, n_s_est = 0, 0
     per_orbital_bytes = 16.0 * (_FUNCTIONS_PER_ORBITAL * n_r + 2 * n_at_pad_est * n_s_est) * ns
 
-    k_star, k_spec, k_star_reason = _resolve_band_tail_k_star(wfn, levels, grid, sym)
+    # The tables of the fifth moment know no crystal symmetry: all k points of the mesh.
+    k_star, k_spec, k_star_reason = _resolve_band_tail_k_star(wfn, levels, grid, None if five else sym)
+    fourth = {} if five else None
     receipt.update(
         k_star_used=bool(k_star is not None),
         nk_star=(int(k_star.wfn_rows.size) if k_star is not None else n_k),
@@ -1250,7 +1259,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         (projectors, own, found, orbits, sym_spheres,
          index_host, pos_host, counts_all) = _build_projectors(
             wfn, pseudos, setup, share, v_scf - levels.top_ry, grid=grid, cart=cart,
-            g_cart_dev=g_cart_dev, mesh=mesh_xy, species_list=species_list, k_star=k_star)
+            g_cart_dev=g_cart_dev, mesh=mesh_xy, species_list=species_list, k_star=k_star, fourth=fourth)
         if k_star is not None and orbits is not None:
             k_star = replace(k_star, orbits=orbits, sym_spheres=sym_spheres)
         receipt.update(found)
@@ -1285,6 +1294,14 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         if table_sym is not table:
             safe_delete(table)
         table = table_sym
+    theta4 = parts4 = None
+    if five:
+        from . import band_tail_fifth
+        theta4 = band_tail_fifth.orbital_tables(blocks, sets_use[-1:], ham, n_k=nk_norm, k_chunk=k_chunk)
+        timing.stage_wait(theta4)
+        laps.append(time.monotonic())
+        receipt["seconds"]["  tables of the fifth moment"] = laps[-1] - laps[-2]
+        laps.pop()
     # Release resident psi_G right after tables() finishes so HBM is freed for sphere_kernels & W!
     blocks.release_device_cache()
     timing.stage_wait(table)
@@ -1301,6 +1318,12 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
             grid=grid, n_sets=len(levels.sets), g_axis=g_grid.axis,
             mesh_xy=mesh_xy, k_star=k_star, gather_wyckoff_reps=True,
         )
+        if five:
+            parts4 = band_tail_fifth.atom_parts(
+                orbitals, own, *fourth["powers"], weights=blocks.per_slot(np.stack(sets_use[-1:])) / nk_norm,
+                e_ref=levels.top_ry, unit=levels.edge_ry, n_r=n_r, share=share, index_host=index_host,
+                counts=counts_all, mesh=mesh_xy)
+            receipt["fifth_atom_error"] = parts4.error
         del u, orbitals
         receipt.update(sphere_rank=int(atoms_sh.rank), orbital_weight_left_out=left_out)
         if not left_out <= 10.0 * kernel_tol:
@@ -1355,9 +1378,12 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         theta_g_channels=(btf.THETA_COMPRESSED_42 if alias_free else btf.THETA_COMPRESSED_65),
         theta_g_n_modes=int(g_grid.n_2z), theta_g_alias_free=bool(alias_free),
     )
-    return Crystal(
+    crystal = Crystal(
         grid=grid, levels=levels, blocks=blocks, hamiltonian=ham, atoms=atoms_sh, sets=sets,
         atom_states=atom_states, long_waves=long_waves, k_star=k_star, g_grid=g_grid,
         g_tables=g_tables, _atom_positions_host=pos_host, _wyckoff_basis_reps=wyckoff_basis_reps,
         _cart_host=cart.copy(),
     )
+    if five:
+        crystal.fifth = band_tail_fifth.FifthMoment(theta4, parts4, crystal, mesh_xy)
+    return crystal
