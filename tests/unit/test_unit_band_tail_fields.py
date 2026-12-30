@@ -24,6 +24,7 @@ jax.config.update("jax_enable_x64", True)
 from common.fft_helpers import SphereBoxPlan                     # noqa: E402
 from gw import band_tail_fields as btf                           # noqa: E402
 from gw import band_tail_moments as btm                          # noqa: E402
+from tests._band_tail_tools import clear_programs  # noqa: E402
 from tests._closure_tools import by_atom, hermitian, moments, pulls, put  # noqa: E402
 
 
@@ -275,13 +276,13 @@ def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_nam
     if paired:
         want_m = want_m.real
     for super_cap in (512 << 20, 1):
-        btf.moment_program.cache_clear()
+        clear_programs()
         with monkeypatch.context() as mp:
             mp.setattr(btf, "_R_SUPER_TILE_BYTES", super_cap)
             got_m = moments(mesh, plan, block, paired, f_dev, w_on, sets_g, atoms_sh)
         np.testing.assert_allclose(
             np.asarray(got_m), want_m, rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(want_m).max())))
-    btf.moment_program.cache_clear()
+    clear_programs()
 
     # pull_program + finish_and_fold_pull_g_program vs single-device reference.
     y_ref = np.einsum("kmn,ng->kmg", np.conj(s_mat), f)
@@ -289,7 +290,6 @@ def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_nam
     tab_r, ker_r = _reference_fold_constant(
         *btf.pulled_tables(pb_ref), atoms, g_cart_j, grid=grid, long_waves=long_waves)
 
-    btf.pull_program.cache_clear()
     btf.finish_and_fold_pull_g_program.cache_clear()
     btf._finish_and_fold_pull_g_jit.cache_clear()
     crystal = _crystal(g_grid, g_tables, atoms_sh, grid)
@@ -307,7 +307,7 @@ def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_nam
         ker_g = np.transpose(np.asarray(ker_g_sh)[:n_at], (1, 2, 0, 3, 4))
         np.testing.assert_allclose(ker_g, ker_r, rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(ker_r).max())))
     assert btf._finish_and_fold_pull_g_jit.cache_info().currsize == 1
-    btf.pull_program.cache_clear()
+    clear_programs()
 
 
 def _assert_zero_nr_transposes_and_barriers(hlo: str, n_r: int, grid: tuple[int, int, int]):
@@ -591,16 +591,14 @@ def test_tables_with_the_planes_of_the_grid_in_blocks(request, monkeypatch, mesh
         alias_free=(channels == 42))) for channels in (42, 65)}
     crystal, n_rank = _crystal(g_grid, g_tables, None, grid), n_mu // p_sz
 
-    # Memory for the planes, more than one block of them, for the boxes of the fields, fields at a time.
-    every = ((256 << 20, False, 1 << 30, n_rank), (200_000, True, 1 << 30, n_rank), (200_000, True, 1, n_rank - 1))
-    for slab_cap, blocks, boxes, n_rows in (every[i] for i in cases):
+    # Memory for the planes, more than one block of them, fields at a time.
+    every = ((256 << 20, False, n_rank), (200_000, True, n_rank), (200_000, True, n_rank - 1))
+    for slab_cap, blocks, n_rows in (every[i] for i in cases):
         _, _, n_blk = btf.choose_plane_blocks(grid, 2, axis=g_grid.axis, cap_bytes=slab_cap)
         assert n_blk >= 3 if blocks else n_blk == 1
         with monkeypatch.context() as mp:
             mp.setattr(btf, "_PLANE_SLAB_BYTES", slab_cap)
-            mp.setattr(btf, "_FIELD_BOXES_MIN_BYTES", boxes)
-            for program in (btf.moment_program, btf.pull_program, btf._pull_program_pg_jit):
-                program.cache_clear()
+            clear_programs()
             for channels in (42, 65) if len(cases) == 3 and n_rows == n_rank else (42,):
                 got_m = np.asarray(moments(mesh, plan, block, paired, f_dev, w_on, sets[channels], None))
                 np.testing.assert_allclose(
@@ -614,8 +612,7 @@ def test_tables_with_the_planes_of_the_grid_in_blocks(request, monkeypatch, mesh
                 np.asarray(btf.expand_table_g_to_rbox_program(mesh, g_grid)(got_t, g_tables)), want_t,
                 rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(want_t).max())),
                 err_msg=f"pull, {n_blk} blocks of planes, {n_rows} fields at a time")
-    for program in (btf.moment_program, btf.pull_program, btf._pull_program_pg_jit):
-        program.cache_clear()
+    clear_programs()
 
 
 # ---------------------------------------------------------------------------

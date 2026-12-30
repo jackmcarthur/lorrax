@@ -76,6 +76,14 @@ on square $P = P_x P_y$.
   per parent and caches it off-GPU (`host` or `disk` per `_DysonVPlusCache`'s
   host-budget and matrix-size policy), eliminating $(N_{\rm samples}-1)/N_{\rm samples}$
   of `H @ H` GEMMs while keeping donated 1-$q$ Dyson at `<= 3M + lu_ws`.
+- **Real $V$:** with one $q$ whose $V$ on the devices is real to rounding
+  (`_bank_coulomb.coulomb_is_real`: $\Gamma$ alone), $H$ comes from a real `eigh`
+  and every product with it has a real operand: 26.7 instead of 42.7 $N^3$ flops
+  for $W_c$ at one frequency. $H$ stays stored as `complex128`.
+- **No pivots under time reversal:** $1-H\chi(z)H$ is then inverted by products
+  alone (`distrib_la.complement_solve`, the reason in `w_dyson.dyson_sym_wc`),
+  checked on probes, with the pivoted LU where the check fails. Without time
+  reversal and for photons the LU solves.
 - **Shared-node rule & 2-D sub-tile $\chi_0$:** `minimax.response_group_rules`
   fits shared complex times $t_j$ across samples so one Green-pair evaluation
   $A(t) = G_u(t)\,\overline{G_f(\bar t)}$ serves every member's value and
@@ -84,7 +92,7 @@ on square $P = P_x P_y$.
   ([fractional $\chi_0$](fractional_chi0_response_face.md)) inside Class I's 2-D
   $(\mu_b, \nu_c)$ sub-tile `"axis"` driver (`run_chi_subtile_2d_axis` over
   `1× psi_parent`, `"face"` SUMMA fallback only on indivisible orbits/CPU),
-  streaming into `StreamedBank` when all samples exceed one carry
+  in groups of samples on the devices or streaming into `StreamedBank` when all samples exceed one carry
   ([memory model](memory-model.md#streamed-chi-bank),
   [the compiled check](memory-model.md#the-compiled-check)). Shift pencils run
   on GPU via `gw.response_pencil.DEVICE_PENCILS` (`batched_chol_qr2` + dilation
@@ -126,6 +134,14 @@ on square $P = P_x P_y$.
   `_COMPACT_EVEN_MAX_RUNGS = 2` in `tangential_constructor._select_bounded_compact_width`)
   compacts `eigh_ritz` + Stage 2/3 whenever the carrier size reduction satisfies
   `compact_ritz_carrier`'s minimum-size and contraction gates.
+  An even face round (`_face_reduce_even_compact`) holds at most two $R\times R$
+  matrices: `face_even_members` writes $G$ strip by strip into the tile of its
+  second product, $Q^\dagger\partial_sWQ$, with the pencil axes tile-interleaved
+  ([finite | infinity] on every rank, so blocks join and split without exchange).
+  `face_kept_subspace` then takes the kept directions from products with $G$
+  ([theory](../theory/tangential-w-model.md)) and falls back to the eigensolver,
+  in $G$'s own tile, when it is not accepted. The second state
+  of a conjugate line pair is not stored. `even_reduction_entries` prices all of it.
   Inert padding uses **distinct** negative sentinels (preventing rocSOLVER
   `zheevd` NaN eigenvectors). Matrix-free 24-step DGKS Lanczos certifies
   passivity without materializing $n \times n$.

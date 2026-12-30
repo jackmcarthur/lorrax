@@ -356,12 +356,13 @@ def _orbital_functions_core(
 
 
 def orbital_functions(coeff, index, k_crys, eps, ham: Hamiltonian, *,
-                      plan: SphereBoxPlan | None = None, real_gamma: bool = False):
+                      plan: SphereBoxPlan | None = None, real_gamma: bool = False, phi_only: bool = False):
     """:data:`ORBITAL_FUNCTIONS` of a block of orbitals: ``(N_ORB, nb, ns, n_r)``.
 
     Batches the 11 ``ecutwfc``-sphere IFFTs into one pruned transform and the 4 ``p_g``-dependent
     IFFTs into one full-box transform.  With ``real_gamma=True`` (``k = 0``, ``ns = 1``, real
-    orbitals & couplings), packs pairs 2-for-1 and returns ``float64``.
+    orbitals & couplings), packs pairs 2-for-1 and returns ``float64``.  ``phi_only``: just ``psi``
+    and ``(H - eps) psi`` ``(2, nb, ns, n_r)``, with two transforms.
     """
     n_r = int(np.prod(ham.v_scf.shape))
     apply_vnl = (
@@ -371,7 +372,7 @@ def orbital_functions(coeff, index, k_crys, eps, ham: Hamiltonian, *,
     )
     return _orbital_functions_core(
         coeff, index, k_crys, eps, ham.g_cart, ham.cart, ham.v_scf, apply_vnl,
-        plan=plan, real_gamma=real_gamma,
+        plan=plan, real_gamma=real_gamma, phi_only=phi_only,
     )
 
 
@@ -1180,62 +1181,39 @@ def _local_functions_batched_program(n_local: int, real_gamma: bool = False):
     return jax.jit(_run)
 
 
-def _stream_local_functions(u_atom, phase_dev, k_of_np, w_basis_np, orb_ids_np, b_dev, unit: float,
-                            key, *, n_local: int, block: int, n_s: int):
-    """Stream ``u_atom (2, n_i, ns, n_s_in)`` in ``<= 256 MiB`` chunks."""
-    n_orig, ns, n_s_in = int(u_atom.shape[1]), int(u_atom.shape[2]), int(u_atom.shape[3])
-    pad_s, u_is_dev = n_s - n_s_in, isinstance(u_atom, jax.Array)
+def _stream_local_functions(values, slots, n_slots: int, phase_dev, k_of_np, w_basis_np, orb_ids_np, b_dev,
+                            unit: float, key, *, n_local: int, block: int, n_s: int):
+    """The same for one atom, ``block`` orbitals at a time: ``values(slots) (1, 2, block, ns, n_s)``, on the device."""
     w_env, unit_dev = _envelope_weights(b_dev), jnp.asarray(float(unit), dtype=jnp.float64)
     sketch_fn, orth_fn = _local_sketch_program(n_local), _local_orth_program(n_local)
     power_fn, proj_fn = _local_power_program(), _local_project_program()
 
-    def _pad1(arr, lo: int, hi: int, dtype):
-        if hi - lo == block:
-            return jnp.asarray(np.ascontiguousarray(arr[lo:hi], dtype=dtype))
-        buf = np.zeros(block, dtype=dtype)
-        buf[:hi - lo] = arr[lo:hi]
+    def _block(arr, lo: int, dtype, fill=0):
+        buf, part = np.full(block, fill, dtype=dtype), arr[lo:lo + block]
+        buf[:len(part)] = part
         return jnp.asarray(buf)
 
-    def _iter_chunks():
-        for lo in range(0, n_orig, block):
-            hi = min(lo + block, n_orig)
-            m = hi - lo
-            u_sl = u_atom[:, lo:hi]
-            if u_is_dev:
-                u_d = u_sl if (m == block and pad_s == 0) else jnp.pad(
-                    u_sl, ((0, 0), (0, block - m), (0, 0), (0, pad_s)))
-            else:
-                u_c = np.zeros((2, block, ns, n_s), dtype=u_atom.dtype)
-                u_c[:, :m, :, :n_s_in] = u_sl
-                u_d = jnp.asarray(u_c)
-            pkg = (u_d, _pad1(k_of_np, lo, hi, np.int32),
-                   _pad1(w_basis_np, lo, hi, np.float64), _pad1(orb_ids_np, lo, hi, np.int32), m)
-            try:
-                yield pkg
-            finally:
-                for idx_a, arr in enumerate(pkg[:4]):
-                    if not (idx_a == 0 and u_is_dev and m == block and pad_s == 0):
-                        if isinstance(arr, jax.Array) and not arr.is_deleted():
-                            arr.delete()
+    def _iter_blocks():
+        for lo in range(0, len(slots), block):
+            yield (values(_block(slots, lo, np.int32, n_slots))[0], _block(k_of_np, lo, np.int32),
+                   _block(w_basis_np, lo, np.float64), _block(orb_ids_np, lo, np.int32))
 
     tilde_phi = jnp.zeros((n_local, n_s), dtype=jnp.float64)
-    for u_d, k_d, w_d, id_d, _ in _iter_chunks():
+    for u_d, k_d, w_d, id_d in _iter_blocks():
         tilde_phi = sketch_fn(tilde_phi, u_d, phase_dev, k_d, w_d, id_d, w_env, unit_dev, key)
     for _ in range(3):
         phi_t = orth_fn(tilde_phi).T
-        phi_next = jnp.zeros((n_local, n_s), dtype=jnp.float64)
-        for u_d, k_d, w_d, _, _ in _iter_chunks():
-            phi_next = power_fn(phi_next, phi_t, u_d, phase_dev, k_d, w_d, w_env, unit_dev)
-        tilde_phi = phi_next
+        tilde_phi = jnp.zeros((n_local, n_s), dtype=jnp.float64)
+        for u_d, k_d, w_d, _ in _iter_blocks():
+            tilde_phi = power_fn(tilde_phi, phi_t, u_d, phase_dev, k_d, w_d, w_env, unit_dev)
     tilde_phi = orth_fn(tilde_phi)
     phi_t = tilde_phi.T
-    caught, whole, g_chunks = jnp.zeros((), jnp.float64), jnp.zeros((), jnp.float64), []
-    for u_d, k_d, w_d, _, m in _iter_chunks():
-        caught, whole, g_c = proj_fn(caught, whole, phi_t, w_env, u_d, phase_dev, k_d, w_d, unit_dev)
-        g_chunks.append(g_c[:, :m])
-    g_dev = g_chunks[0] if len(g_chunks) == 1 else jnp.concatenate(g_chunks, axis=1)
-    caught_f, whole_f = float(caught), float(whole)
-    return tilde_phi, g_dev, (0.0 if whole_f <= 1.0e-30 else max(0.0, 1.0 - caught_f / whole_f))
+    caught, whole, g_blocks = jnp.zeros((), jnp.float64), jnp.zeros((), jnp.float64), []
+    for u_d, k_d, w_d, _ in _iter_blocks():
+        caught, whole, g_b = proj_fn(caught, whole, phi_t, w_env, u_d, phase_dev, k_d, w_d, unit_dev)
+        g_blocks.append(g_b)
+    left_out = jnp.where(whole <= 1.0e-30, 0.0, jnp.maximum(0.0, 1.0 - caught / jnp.maximum(whole, 1.0e-30)))
+    return tilde_phi, jnp.concatenate(g_blocks, axis=1)[:, :len(slots)], left_out
 
 
 def _density_and_factors(phi, g, w, shift, b, *, phi_is_weighted: bool = True, w_env=None):
@@ -1454,8 +1432,17 @@ def _c_real_part_program():
 
 
 @lru_cache(maxsize=4)
-def _take_slots_axis2_program():
-    return jax.jit(lambda x, idx: jnp.take(x, idx, axis=2))
+def _atom_orbitals_program(pad_s: int):
+    """``(1, 2, len(slots), ns, n_s)`` of atom ``at`` of a group, zeros for slots behind the last one."""
+    def _run(u, at, slots):
+        part = jax.vmap(lambda field: field.at[at, slots].get(mode="fill", fill_value=0), in_axes=1)(u)[None]
+        return jnp.pad(part, ((0, 0),) * 4 + ((0, pad_s),)) if pad_s else part
+    return jax.jit(_run)
+
+
+@lru_cache(maxsize=4)
+def _all_orbitals_program(pad_s: int):
+    return jax.jit(lambda u, slots: jnp.pad(jnp.take(u, slots, axis=2), ((0, 0),) * 4 + ((0, pad_s),)))
 
 
 @lru_cache(maxsize=8)
@@ -1769,30 +1756,84 @@ def _check_tier_saturation(converged: bool, need: int, max_rank: int, k_err: flo
             "band_tail_moments._SIZES (_COLUMNS without symmetry) or set w_band_tail = false.")
 
 
-def _stage_u_slice(u, lo: int, hi: int, pad_s: int, u_is_dev: bool):
-    """Return ``(u_batch_dev, temp_host_copy)`` for own-atom slice ``[lo:hi]`` padded by ``pad_s``."""
-    pad_spec = ((0, 0), (0, 0), (0, 0), (0, 0), (0, pad_s))
-    if u_is_dev:
-        u_sl = u if (lo == 0 and hi == int(u.shape[0])) else u[lo:hi]
-        return (u_sl if pad_s == 0 else jnp.pad(u_sl, pad_spec)), False
-    u_sl = np.stack([u[i] for i in range(lo, hi)], axis=0)
-    if pad_s > 0:
-        u_sl = np.pad(u_sl, pad_spec)
-    return jnp.asarray(u_sl), True
+class _OwnValues:
+    """The values of the orbitals on the own atoms, on the device for one group of atoms at a time.
+
+    ``u (n_own, 2, slots, ns, n_s)`` is an array, or a :class:`gw.band_tail_orbitals.AtomValues`, which evaluates a
+    group when it is asked for.  ``slots``: the places of the orbitals in canonical order.
+    """
+
+    def __init__(self, u, slots, n_s: int):
+        self.u, self.slots, self.pad_s = u, slots, int(n_s) - int(u.shape[4])
+        self.n_own = self.n_group = int(u.shape[0])
+        self._held = None
+
+    def group(self, lo: int, hi: int) -> jax.Array:
+        """The values of the own atoms ``lo .. hi``; kept until another group or nothing is wanted.  Collective."""
+        if self._held is None or self._held[0] != (lo, hi):
+            self._held = None                           # this group leaves before the next one comes
+            read = getattr(self.u, "read", None)
+            self._held = (lo, hi), (read(lo, hi) if read is not None else
+                                    jnp.asarray(self.u if (lo, hi) == (0, self.n_own) else self.u[lo:hi]))
+        return self._held[1]
+
+    def atoms(self, which):
+        """``(own atom, values(slots))`` for ascending own atoms.  All ranks must want atoms of the same groups."""
+        for lo, hi, skip in _equal_chunks(self.n_own, self.n_group):
+            for a in (int(i) for i in which if lo + skip <= i < hi):
+                yield a, partial(self._orbitals, lo, hi, jnp.asarray(a - lo, dtype=jnp.int32))
+        if self._held is not None and self._held[0][0] > 0:
+            self._held = None                           # the next pass starts with the first group again
+
+    def _orbitals(self, lo: int, hi: int, at, slots) -> jax.Array:
+        return _atom_orbitals_program(self.pad_s)(self.group(lo, hi), at, slots)
+
+    def whole(self) -> jax.Array:
+        """All of them in canonical order, for cells where they are small."""
+        u = self.group(0, self.n_own)
+        in_order = self.pad_s == 0 and np.array_equal(self.slots, np.arange(int(u.shape[2])))
+        return u if in_order else _all_orbitals_program(self.pad_s)(u, jnp.asarray(self.slots))
+
+    def close(self) -> None:
+        """Free the group, and what its reader keeps for further ones."""
+        self._held = None
+        if hasattr(self.u, "close"):
+            self.u.close()
 
 
-def _stream_local_own_atoms(u, pos_d, k_crys_d, k_of_np, w_basis, orb_ids, b_loc_d, unit: float,
-                            local_key, *, n_local: int, block: int, n_s: int, n_own: int):
-    tp_list, g_list, lo_list = [], [], []
-    for a_i in range(n_own):
-        phase_dev = jnp.exp(2j * jnp.pi * (k_crys_d @ pos_d[a_i].T))
-        tp_i, g_i, lo_i = _stream_local_functions(
-            u[a_i], phase_dev, k_of_np, w_basis, orb_ids, b_loc_d[a_i], unit,
-            local_key, n_local=n_local, block=block, n_s=n_s)
-        tp_list.append(tp_i)
-        g_list.append(g_i)
-        lo_list.append(jnp.asarray(lo_i, dtype=jnp.float64))
-    return tp_list, g_list, lo_list
+def _atoms_per_group(ctx, n_local: int) -> int:
+    """How many own atoms have their orbital values on the device at once, alike on all ranks.
+
+    The free memory before the first group (agreed between the ranks, in whole GiB) holds a group, ``n_local`` local
+    functions of all own atoms and the work on one atom.  Groups of equal size keep the compiled shapes the same, and
+    a slightly different room gives the same groups.
+    """
+    from runtime.tiles import tile_units
+    if ctx.room is None:
+        return ctx.n_own
+    kept = ctx.n_own * n_local * (8.0 * ctx.n_s + ctx.elem_bytes * 2 * ctx.n_i * ctx.ns)
+    return tile_units(ctx.elem_bytes * 2 * ctx.n_slots * ctx.ns * ctx.n_s, ctx.n_own,
+                      cap_bytes=int(0.9 * ctx.room - kept - 1.5 * ctx.dev_cap), balanced=True)
+
+
+def _local_functions_of(ctx, atoms, n_local: int) -> list:
+    """``[(local functions, g, weight left out)]`` of these own atoms, one after the other."""
+    key, unit = jax.random.split(jax.random.key(7), 2)[0], jnp.asarray(float(ctx.unit), jnp.float64)
+    b = ctx.b_all_dev.real if jnp.iscomplexobj(ctx.b_all_dev) else ctx.b_all_dev
+    pos, k_crys = jnp.asarray(ctx.pos_padded_np), jnp.asarray(ctx.k_crys_np, jnp.float64)
+    slots, k_of = jnp.asarray(ctx.slots), jnp.asarray(ctx.k_of_np, jnp.int32)
+    w_basis, orb_ids = jnp.asarray(ctx.w_basis, jnp.float64), jnp.asarray(ctx.orb_ids, jnp.int32)
+    made = []
+    for a, values in ctx.values.atoms(atoms):
+        if ctx.single_chunk:
+            made.append(tuple(x[0] for x in _local_functions_batched_program(n_local, ctx.real_gamma)(
+                values(slots), pos[a:a + 1], k_crys, k_of, w_basis, orb_ids, b[a:a + 1], unit, key)))
+        else:
+            made.append(_stream_local_functions(
+                values, ctx.slots, ctx.n_slots, jnp.exp(2j * jnp.pi * (k_crys @ pos[a].T)), ctx.k_of_np, ctx.w_basis,
+                ctx.orb_ids, b[a], float(ctx.unit), key, n_local=n_local, block=ctx.block, n_s=ctx.n_s))
+        jax.block_until_ready(made[-1])                 # nothing pending may hold a group when the next one comes
+    return made
 
 
 def _build_wyckoff_op_tables(orbits, sym_spheres, numbers, n_atoms: int, n_s: int):
@@ -1835,15 +1876,6 @@ def _build_wyckoff_op_tables(orbits, sym_spheres, numbers, n_atoms: int, n_s: in
             own_rep_idx, own_from_rep_perm, rep_counts)
 
 
-def _choose_a_batch(work_per_atom: float, ctx) -> int:
-    from runtime.tiles import PJRT_DOUBLE_BUF_BYTES, tile_units
-    a_batch = tile_units(work_per_atom, ctx.n_own, cap_bytes=ctx.dev_cap, balanced=True)
-    if not ctx.u_is_dev:
-        u_bytes = ctx.elem_bytes * 2 * ctx.n_i * ctx.ns * ctx.n_s
-        a_batch = min(a_batch, tile_units(u_bytes, ctx.n_own, cap_bytes=PJRT_DOUBLE_BUF_BYTES, balanced=True))
-    return max(1, a_batch)
-
-
 def _run_sphere_tiers(step_fn, tol: float):
     """Run ``_SIZES`` tiers until convergence; enforce non-finite & rank-saturation gates."""
     converged, need, left_out, k_err, payload, chosen_rank = False, 1, 0.0, 0.0, None, int(_SIZES[-1][2])
@@ -1868,49 +1900,14 @@ def _sphere_kernels_wyckoff(ctx, sym_spheres, orbits):
         orbits, sym_spheres, ctx.numbers, ctx.n_atoms, ctx.n_s)
     ranks_w = (max(1, int(ctx.mesh.size) // max(1, len(list(ctx.mesh.local_devices))))
                if ctx.mesh is not None else 1)
-    a_batch = _choose_a_batch(16.0 * 6 * ctx.n_i * ctx.ns * ctx.n_s, ctx)
-    fuse_local = bool(ctx.single_chunk and a_batch >= ctx.n_own)
-
-    def _compute_local_own(n_local: int):
-        local_key = jax.random.split(jax.random.key(7), 2)[0]
-        k_crys_d, pos_d = jnp.asarray(ctx.k_crys_np, jnp.float64), jnp.asarray(ctx.pos_padded_np)
-        b_loc_d = ctx.b_all_dev if isinstance(ctx.b_all_dev, jax.Array) else jnp.asarray(ctx.b_all_dev)
-        if jnp.iscomplexobj(b_loc_d):
-            b_loc_d = b_loc_d.real
-        if not ctx.single_chunk:
-            tp_l, g_l, lo_l = _stream_local_own_atoms(
-                ctx.u, pos_d, k_crys_d, ctx.k_of_np, ctx.w_basis, ctx.orb_ids, b_loc_d, float(ctx.unit),
-                local_key, n_local=n_local, block=ctx.block, n_s=ctx.n_s, n_own=ctx.n_own)
-            return jnp.stack(tp_l, axis=0), jnp.stack(g_l, axis=0), jnp.stack(lo_l, axis=0)
-        loc_fn = _local_functions_batched_program(n_local, ctx.real_gamma)
-        k_of_d, w_b_d = jnp.asarray(ctx.k_of_np, jnp.int32), jnp.asarray(ctx.w_basis, jnp.float64)
-        orb_d, unit_d = jnp.asarray(ctx.orb_ids, jnp.int32), jnp.asarray(float(ctx.unit), jnp.float64)
-        acc = [[], [], []]
-        for lo_i, hi_i, skip in _equal_chunks(ctx.n_own, a_batch):
-            u_b, drop_u = _stage_u_slice(ctx.u, lo_i, hi_i, ctx.pad_s, ctx.u_is_dev)
-            parts = loc_fn(u_b, pos_d[lo_i:hi_i], k_crys_d, k_of_d, w_b_d, orb_d,
-                           b_loc_d[lo_i:hi_i], unit_d, local_key)
-            if drop_u and isinstance(u_b, jax.Array) and not u_b.is_deleted():
-                u_b.delete()
-            for lst, part in zip(acc, parts):
-                lst.append(part if skip == 0 else part[skip:])
-        return tuple(jnp.concatenate(x, axis=0) for x in acc)
+    fuse_local = ctx.n_own * 16.0 * 6 * ctx.n_i * ctx.ns * ctx.n_s <= ctx.dev_cap
 
     shard = (lambda x, fill="zero": _wyckoff_shard_arg(x, ctx.mesh, dummy_fill=fill)) if ranks_w > 1 else (
         lambda x, fill="zero": x)
     rep = (lambda x: _wyckoff_rep_arg(x, ctx.mesh)) if ranks_w > 1 else (
         lambda x: np.ascontiguousarray(x) if np.ndim(x) > 0 else np.asarray(x))
 
-    temp_u_batch = u_arg = None
-    if fuse_local:
-        if ctx.u_is_dev:
-            u_arg = shard(ctx.u)
-        else:
-            u_host = np.stack([ctx.u[i] for i in range(ctx.n_own)], axis=0)
-            if ctx.pad_s > 0:
-                u_host = np.pad(u_host, ((0, 0), (0, 0), (0, 0), (0, 0), (0, ctx.pad_s)))
-            u_arg = _wyckoff_shard_arg(u_host, ctx.mesh) if ranks_w > 1 else np.ascontiguousarray(u_host)
-            temp_u_batch = u_arg if ranks_w > 1 else None
+    u_arg = shard(ctx.values.whole()) if fuse_local else None
 
     shared_own_args = (
         shard(ctx.b_all_dev), shard(ctx.c_all_dev), shard(np.ascontiguousarray(ctx.live_own, bool)),
@@ -1948,7 +1945,8 @@ def _sphere_kernels_wyckoff(ctx, sym_spheres, orbits):
         if fuse_local:
             outs = tier_fn(u_arg, pos_arg, *shared_own_args, *local_rep_args)
         else:
-            tp_d, g_pre_d, lo_d = _compute_local_own(n_local)
+            ctx.values.n_group = _atoms_per_group(ctx, n_local)
+            tp_d, g_pre_d, lo_d = (jnp.stack(x) for x in zip(*_local_functions_of(ctx, range(ctx.n_own), n_local)))
             outs = tier_fn(shard(tp_d), shard(g_pre_d), shard(lo_d), *shared_own_args, *tail_rep_args)
         locs = tuple(x.addressable_data(0) for x in outs) if ranks_w > 1 else outs
         b_loc, k_loc, st_loc, f_loc, g_loc, cr_loc = locs
@@ -1958,12 +1956,8 @@ def _sphere_kernels_wyckoff(ctx, sym_spheres, orbits):
         return ((b_loc, k_loc, f_loc, g_loc, outs[4], cr_loc, float(st[5]), float(st[6])),
                 bool(st[1] > 0.5), int(round(float(st[3]))), float(st[2]), float(st[4]))
 
-    try:
-        (b_reps_loc, k_reps_loc, fold_own_loc, g_own_loc, g_owner, c_real_loc, c_im_max, c_re_max), r, max_rank, left_out = (
-            _run_sphere_tiers(_step, ctx.tol))
-    finally:
-        if temp_u_batch is not None and isinstance(temp_u_batch, jax.Array) and not temp_u_batch.is_deleted():
-            temp_u_batch.delete()
+    (b_reps_loc, k_reps_loc, fold_own_loc, g_own_loc, g_owner, c_real_loc, c_im_max, c_re_max), r, max_rank, left_out = (
+        _run_sphere_tiers(_step, ctx.tol))
 
     b_reps_np, k_reps_np = jax.device_get((b_reps_loc, k_reps_loc))
     b_cut = np.asarray(b_reps_np[:, :, :r], np.float64)
@@ -2224,9 +2218,11 @@ def sphere_kernels(orbitals, atoms: OwnAtoms, *, n_atoms: int, n_r: int, e_ref: 
                    sym_spheres=None, orbits=None, orbital_tol=None):
     """``K_kappa`` of every atom for each orbital set, and what single states need.
 
+    ``orbitals``: ``(k_crys, k_of, eps, u)``, ``u`` the :class:`LocalOrbitals`, or the values as in :class:`_OwnValues`.
     ``orbital_tol``: weight that the local functions of an atom may leave out, ``tol`` if None.
     """
-    from runtime.tiles import PJRT_DOUBLE_BUF_BYTES, TILE_BYTES, static_cap_bytes, tile_units
+    from lxkit import memory
+    from runtime.tiles import static_cap_bytes, tile_units
 
     if not isinstance(atoms, OwnAtoms):
         raise TypeError(f"sphere_kernels requires OwnAtoms, got {type(atoms).__name__}")
@@ -2261,9 +2257,8 @@ def sphere_kernels(orbitals, atoms: OwnAtoms, *, n_atoms: int, n_r: int, e_ref: 
         b_all_dev = b_raw if isinstance(b_raw, jax.Array) else jnp.asarray(b_raw, dtype=jnp.float64)
     c_all_dev = atoms.c if isinstance(atoms.c, jax.Array) else jnp.asarray(atoms.c)
 
-    made, u_is_dev = isinstance(u, LocalOrbitals), isinstance(u, jax.Array)
     # Canonicalize orbital slot order to (k, band) and drop padded band_of < 0 slots for bit-exact P-invariance.
-    n_i_orig, shift_orig, slot_perm, temp_u_can = n_i, shift, None, None
+    n_i_orig, shift_orig, slot_perm = n_i, shift, None
     if band_of is not None:
         band_raw = np.asarray(band_of, dtype=np.int64)
         live_idx = np.flatnonzero(band_raw >= 0)
@@ -2275,63 +2270,53 @@ def sphere_kernels(orbitals, atoms: OwnAtoms, *, n_atoms: int, n_r: int, e_ref: 
                 weights = np.ascontiguousarray(weights[:, slot_perm], dtype=np.float64)
                 shift = np.ascontiguousarray(shift[slot_perm], dtype=np.float64)
                 band_of, n_i = band_raw[slot_perm], int(slot_perm.size)
-                if made:
-                    u = u._replace(g=_take_slots_axis2_program()(u.g, jnp.asarray(slot_perm, dtype=jnp.int32)))
-                elif u_is_dev:
-                    u = _take_slots_axis2_program()(u, jnp.asarray(slot_perm, dtype=jnp.int32))
-                    temp_u_can = u
-                else:
-                    u = [np.ascontiguousarray(np.take(np.asarray(u[a]), slot_perm, axis=1))
-                         for a in range(n_own)]
+    slots = np.arange(n_i, dtype=np.int32) if slot_perm is None else slot_perm
+    made = isinstance(u, LocalOrbitals)
+    if made and slot_perm is not None:
+        u = u._replace(g=jnp.take(u.g, jnp.asarray(slot_perm), axis=2))
+    values = None if made else _OwnValues(u, slots, n_s)
 
-    if made:
-        ns, n_s_in, u_is_real = int(u.g.shape[3]), n_s, not jnp.iscomplexobj(u.g)
-    elif u_is_dev:
-        ns, n_s_in, u_is_real = int(u.shape[3]), int(u.shape[4]), not jnp.iscomplexobj(u)
-    else:
-        u0 = u[0]
-        ns, n_s_in = int(u0.shape[2]), int(u0.shape[3])
-        u_is_real = not (jnp.iscomplexobj(u0) if isinstance(u0, jax.Array) else np.iscomplexobj(u0))
+    ns, u_is_real = (int(u.g.shape[3]), not jnp.iscomplexobj(u.g)) if made else (int(u.shape[3]), u.dtype.kind != "c")
     elem_bytes = 8.0 if u_is_real else 16.0
-    dev_cap = min(int(static_cap_bytes(0.08, default=512 << 20)), 1 << 30)
-    block = tile_units(16.0 * 8 * ns * n_s, n_i, cap_bytes=dev_cap if u_is_dev else TILE_BYTES, balanced=True)
-    if not u_is_dev:
-        block = min(block, tile_units(elem_bytes * 2 * ns * n_s, n_i,
-                                      cap_bytes=PJRT_DOUBLE_BUF_BYTES, balanced=True))
+    dev_cap = int(static_cap_bytes(0.08, default=512 << 20))
+    # Per orbital: its values, weighted, as real rows in both orders.
+    block = tile_units(elem_bytes * 8 * ns * n_s, n_i, cap_bytes=dev_cap, balanced=True)
 
     w_basis, orb_ids = _basis_weights(weights, k_of_np, band_of)
 
     def local_orbitals(agree):
         """The two passes over orbitals that are there as arrays."""
-        local, pad_s = LocalFunctions(atoms, k_crys_np, k_of_np, weights, band_of, unit=unit), n_s - n_s_in
+        local, whole = LocalFunctions(atoms, k_crys_np, k_of_np, weights, band_of, unit=unit), values.whole()
         for step in (local.sketch, local.project):
             for lo in range(0, n_i, block):
-                hi = min(lo + block, n_i)
-                part = u[:, :, lo:hi] if u_is_dev else np.stack([np.asarray(u[a][:, lo:hi]) for a in range(n_own)])
-                step(jnp.pad(jnp.asarray(part), ((0, 0), (0, 0), (0, block - (hi - lo)), (0, 0), (0, pad_s))),
-                     np.where(np.arange(block) < hi - lo, lo + np.arange(block), -1))
+                part = whole[:, :, lo:lo + block]
+                behind = block - int(part.shape[2])
+                step(jnp.pad(part, ((0, 0), (0, 0), (0, behind), (0, 0), (0, 0))) if behind else part,
+                     np.where(np.arange(block) < block - behind, lo + np.arange(block), -1))
         return local.finish(float(tol if orbital_tol is None else orbital_tol), agree)
 
     ctx = SimpleNamespace(
-        u=u, u_is_dev=u_is_dev, idx_padded_np=np.asarray(atoms.index, np.int32),
+        u=u, values=values, slots=slots, n_slots=n_i if made else int(u.shape[2]),
+        idx_padded_np=np.asarray(atoms.index, np.int32),
         pos_padded_np=np.asarray(atoms.position, np.float64), b_all_dev=b_all_dev, c_all_dev=c_all_dev,
         live_own=np.array([a is not None for a in numbers], dtype=bool), numbers=numbers,
         k_crys_np=k_crys_np, k_of_np=k_of_np, w_basis=w_basis, orb_ids=orb_ids, weights=weights, shift=shift,
-        n_atoms=n_atoms, n_own=n_own, n_i=n_i, ns=ns, n_s=n_s, pad_s=n_s - n_s_in,
+        n_atoms=n_atoms, n_own=n_own, n_i=n_i, ns=ns, n_s=n_s,
         n_b_tot=int(b_all_dev.shape[1]), n_r=n_r, unit=unit, tol=tol,
         real_gamma=bool(u_is_real and float(np.max(np.abs(k_crys_np))) == 0.0),
         single_chunk=(block >= n_i), block=block, elem_bytes=elem_bytes, dev_cap=dev_cap,
         mesh=mesh, gather_device=gather_device, gathered_index_pos=gathered_index_pos,
         kind=tuple(atoms.kind), local_orbitals=local_orbitals,
     )
+    ctx.room = memory.room_or_none(bucketed=True)
     try:
         basis_out, kernels_out, idx_g, pos_g, fold_dev, g_loc, g_owner, c_states_dev, left_out, local_dev = (
             _sphere_kernels_wyckoff(ctx, sym_spheres, orbits) if use_wyckoff else
             _sphere_kernels_per_atom(ctx, use_mesh_reduce=use_mesh_reduce, reduce_fn=reduce_fn, gather=gather)
         )
     finally:
-        if temp_u_can is not None and isinstance(temp_u_can, jax.Array) and not temp_u_can.is_deleted():
-            temp_u_can.delete()
+        if values is not None:
+            values.close()
 
     if slot_perm is not None:
         g_out_states = _scatter_slots_back_program(n_i_orig)(g_loc, jnp.asarray(slot_perm, dtype=jnp.int32))

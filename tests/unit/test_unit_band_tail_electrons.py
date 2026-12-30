@@ -410,7 +410,7 @@ def test_end_to_end_ibz_k_star_vs_full_bz_parity_and_closure(
         k_star=None, k_chunk=k_star.nk_full,
     ))
     th_full, sp_full, u_full, da_full, dq_full = b_full.tables(
-        levels.sets, ham, n_at_padded=prob.n_at, return_diag=True, u_on_device=True,
+        levels.sets, ham, n_at_padded=prob.n_at, return_diag=True,
     )
     th_full_np = np.asarray(th_full)
     bas_full, ker_full, st_full, lo_full = btm.sphere_kernels(
@@ -437,7 +437,7 @@ def test_end_to_end_ibz_k_star_vs_full_bz_parity_and_closure(
         spin_deg=2.0, k_star=k_star, k_chunk=len(en_star),
     ))
     th_ibz_raw, sp_ibz, u_ibz, da_ibz, dq_ibz = b_ibz.tables(
-        sets_star, ham, n_at_padded=prob.n_at, return_diag=True, u_on_device=True,
+        sets_star, ham, n_at_padded=prob.n_at, return_diag=True,
         nk_norm=k_star.nk_full,
     )
     th_ibz_dev = (
@@ -695,7 +695,7 @@ def test_arch_pg_pulled_g_and_values_from_g_closure_parity(
     blocks = load_orbital_blocks(
         prob.wfn, en_use, mesh=mesh, grid=prob.grid, per_orbital_bytes=1.0, k_spec=k_spec,
     )
-    _, _, u_dev = blocks.tables(sets_use, ham_sh, n_at_padded=prob.n_at, u_on_device=True, nk_norm=nk_norm)
+    _, _, u_dev = blocks.tables(sets_use, ham_sh, n_at_padded=prob.n_at, nk_norm=nk_norm)
     bas, _, states, _ = btm.sphere_kernels(
         (blocks.k_crys, blocks.k_of, blocks.per_slot(en_use), u_dev),
         own_atoms, n_atoms=prob.n_at, n_r=prob.n_r, e_ref=levels.top_ry, n_s=prob.n_s,
@@ -810,7 +810,7 @@ def test_backward_pass_starts_from_the_value_of_the_states(cpu_mesh_2x2, nspinor
     np.testing.assert_allclose(
         np.sum(pb.weight * on_grid), table_slopes(pb, put(mesh, pb.table))["value"], rtol=1e-12)
 
-    _, _, on_spheres = blocks.tables(pb.weight[None], ham, n_at_padded=pb.n_at, u_on_device=True, nk_norm=1)
+    on_spheres = blocks.tables(pb.weight[None], ham, n_at_padded=pb.n_at, nk_norm=1)[2].read(0, pb.n_at)
     phase = np.exp(2j * np.pi * np.einsum("kc,asc->aks", pb.k_crys, pb.position))[:, blocks.k_of]
     states = btm.AtomStates(                                        # local functions: the points themselves
         tuple(range(pb.n_at)), jnp.asarray(np.asarray(on_spheres) * phase[:, None, :, None]),
@@ -823,35 +823,27 @@ def test_backward_pass_starts_from_the_value_of_the_states(cpu_mesh_2x2, nspinor
 
 @pytest.mark.parametrize("real_gamma,nspinor", [(False, 1), (False, 2), (True, 1)])
 def test_orbitals_on_the_spheres_in_parts(cpu_mesh_2x2, monkeypatch, real_gamma, nspinor):
-    """``OrbitalBlocks.on_spheres`` and ``tables(take=..)`` hand over in parts, each with its places, what ``tables``
-    returns at once: every orbital once and -1 for the steps behind the last one.  The tables stay the same.
+    """``AtomValues.sweep`` hands over in parts, each with its places, what ``AtomValues.read`` returns at once: every
+    orbital once and -1 for the steps behind the last one.
 
     Ten bands on four ranks, two of a rank per step, three steps per part; all k at once and one after the other."""
     pb = closure_problem(cpu_mesh_2x2, n_b=10, nspinor=nspinor, real_gamma=real_gamma, table=False, seed=42)
-    blocks, ham, how = orbital_blocks(pb, width=2), hamiltonian(pb), dict(n_at_padded=pb.n_at, nk_norm=1)
-    table, spill, want = (np.asarray(x) for x in blocks.tables(pb.weight[None], ham, u_on_device=True, **how))
+    blocks, ham = orbital_blocks(pb, width=2), hamiltonian(pb)
     live = blocks.band_of >= 0
-    assert want.shape[2] == len(live) and live.sum() == pb.n_k * pb.n_b < len(live)
-    monkeypatch.setattr(bto.OrbitalBlocks, "_sphere_steps", staticmethod(lambda per_step, steps: min(3, steps)))
-
-    def collected(run) -> tuple:
-        got, times, sizes = np.zeros_like(want), np.zeros(len(live), int), []
+    monkeypatch.setattr(bto.AtomValues, "_steps", staticmethod(lambda size, steps: min(3, steps)))
+    for k_chunk in (None, 1):
+        values = blocks.tables(pb.weight[None], ham, n_at_padded=pb.n_at, nk_norm=1, k_chunk=k_chunk)[2]
+        want = np.asarray(values.read(0, pb.n_at))
+        assert want.shape[2] == len(live) and live.sum() == pb.n_k * pb.n_b < len(live)
+        got, times, empty = np.zeros_like(want), np.zeros(len(live), int), []
 
         def take(u, slots):
-            at = np.asarray(slots).reshape(-1)
-            assert u.shape == (*want.shape[:2], len(at), *want.shape[3:])
-            got[:, :, at[at >= 0]] = np.asarray(u)[:, :, at >= 0]
-            np.add.at(times, at[at >= 0], 1)
-            sizes.append((at < 0).sum())
-        out = run(take)
+            assert u.shape == (*want.shape[:2], len(slots), *want.shape[3:])
+            got[:, :, slots[slots >= 0]] = np.asarray(u)[:, :, slots >= 0]
+            np.add.at(times, slots[slots >= 0], 1)
+            empty.append((slots < 0).sum())
+        values.sweep(take)
+        values.close()
         np.testing.assert_array_equal(times, 1)
         np.testing.assert_allclose(got[:, :, live], want[:, :, live], atol=1e-13 * np.abs(want).max())
-        return out, sizes
-    for k_chunk in (None, 1):
-        _, empty = collected(lambda take: blocks.on_spheres(ham, take, n_at_padded=pb.n_at, k_chunk=k_chunk))
         assert len(empty) >= pb.n_k and (real_gamma or k_chunk == 1 or max(empty) > 0)
-        (table_2, spill_2, nothing), _ = collected(
-            lambda take: blocks.tables(pb.weight[None], ham, take=take, k_chunk=k_chunk, **how))
-        assert nothing is None
-        np.testing.assert_allclose(np.asarray(table_2), table, atol=1e-13 * np.abs(table).max())
-        np.testing.assert_allclose(np.asarray(spill_2), spill, rtol=1e-12)

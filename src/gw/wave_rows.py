@@ -31,7 +31,7 @@ __all__ = [
     "pad_leading_to_mesh",
     "compiled",
     "apply_face_to_wave_rows",
-    "scan_ahead",
+    "wave_rows_product",
 ]
 
 
@@ -143,49 +143,94 @@ def real_rows_sharded_program(mesh, spec=P(None, ("x", "y"), None)):
     return compiled(mesh, real_rows, (spec,), spec)
 
 
-def scan_ahead(fetch, use, total, starts):
-    """``total = use(total, fetch(start))`` for all ``starts``; the next chunk comes while one is used.
+def _panels(n_g: int, bytes_per_wave: float) -> tuple:
+    """``(width, n)``: ``n`` equal panels of plane waves of at most 256 MiB; the last one starts early."""
+    import runtime.tiles as _tiles
+    cap = min(int(_tiles.TILE_BYTES), int(_tiles.PJRT_DOUBLE_BUF_BYTES))
+    width = _tiles.tile_units(bytes_per_wave, n_g, cap_bytes=cap, balanced=True)
+    return width, -(-n_g // width)
 
-    What ``fetch`` sends between the ranks then runs behind the products in ``use`` (:func:`compiled`).
+
+def _over_panels(rows, p: int, width: int, n_panel: int, multiply, out, left=None):
+    """``out = multiply(out, j, c, a)`` for every panel ``j`` of plane waves.
+
+    ``c``: its waves of the rows ``(n, n_G)`` of a mesh column; ``a``: those of the rows ``left (m, n_G)`` of a mesh row,
+    zero where the last panel repeats waves of the one before; None without ``left``.
+
+    A panel is multiplied while the next one changes sides and the one after it is gathered.  Both factors are gathered
+    at once: the scheduler hides two transfers behind a product, and between nodes the exchange takes as long as one.
     """
-    if int(starts.shape[0]) > 1:
-        def step(carry, following):
-            return (use(*carry), fetch(following)), None
-        (total, chunk), _ = lax.scan(step, (total, fetch(starts[0])), starts[1:], unroll=1)
-    else:
-        chunk = fetch(starts[0])
-    return use(total, chunk)
+    from common.collectives import to_transpose_partner
+    n_g, m = int(rows.shape[-1]), 0 if left is None else int(left.shape[0])
+
+    def gathered(j):
+        at = jnp.minimum(j * width, n_g - width)
+        mine = lax.dynamic_slice_in_dim(rows, at, width, axis=-1)
+        if left is None:
+            return lax.all_gather(mine, "y", axis=0, tiled=True), None
+        a = lax.dynamic_slice_in_dim(left, at, width, axis=-1)
+        if n_panel * width > n_g:
+            a = jnp.where(jnp.arange(width) + at >= j * width, a, 0)
+        both = lax.all_gather(jnp.concatenate([a, mine]), "y", axis=0)
+        return both[:, m:].reshape(-1, width), both[:, :m].reshape(-1, width)
+
+    def after(coming):
+        return to_transpose_partner(coming[0], p), coming[1]
+
+    now = after(gathered(0))
+    if n_panel > 1:
+        coming = gathered(1)
+
+        def step(carry, j):
+            out, now, coming = carry
+            ahead = after(coming), gathered(j + 2)
+            return (multiply(out, j, *now), *ahead), None
+
+        if n_panel > 2:
+            steps = lax.optimization_barrier(jnp.arange(n_panel - 2, dtype=jnp.int32))
+            (out, now, coming), _ = lax.scan(step, (out, now, coming), steps, unroll=1)
+        ahead = after(coming)
+        out, now = multiply(out, n_panel - 2, *now), ahead
+    return multiply(out, n_panel - 1, *now)
 
 
-def apply_face_to_wave_rows(mat, rows, starts, width: int, p: int, *, already_mirrored: bool = False):
-    """Apply face matrix ``mat (p*m, p*n)`` to ``rows`` (``n`` or pre-mirrored ``p*n``), a chunk of waves at a time."""
+def apply_face_to_wave_rows(mat, rows, p: int, *, already_mirrored: bool = False):
+    """The rows ``(m, n_G)`` of this rank of the face ``mat (p m, p n)`` times the rows ``(n, n_G)`` of all ranks.
+
+    ``already_mirrored``: ``rows (p n, n_G)`` are those of the mesh column.
+    """
     from lxkit import ordered_psum_scatter
+    n_g, dtype = int(rows.shape[-1]), jnp.result_type(mat, rows)
     real_mat_cplx_rows = (not jnp.iscomplexobj(mat)) and jnp.iscomplexobj(rows)
-    n_g = int(rows.shape[-1])
+    width, n_panel = _panels(n_g, float(dtype.itemsize) * float(mat.shape[0] + mat.shape[1]))
 
-    def fetch(start):
-        start = jnp.minimum(start, n_g - width)                     # the last one starts early: rows padded to whole chunks
-        blk = lax.dynamic_slice_in_dim(rows, start, width, axis=-1)     # would be a second copy, here and in the result
-        return (blk if already_mirrored else mirrored(blk, p)), start
-
-    def times(c):
+    def multiply(out, j, c, _a=None):
         if real_mat_cplx_rows:
-            both = mat @ jnp.concatenate([c.real, c.imag], axis=1)
-            return lax.complex(*jnp.split(both, 2, axis=1))
-        return mat @ c
+            prod = lax.complex(*jnp.split(mat @ jnp.concatenate([c.real, c.imag], axis=1), 2, axis=1))
+        else:
+            prod = mat @ c
+        part = ordered_psum_scatter(prod, "y", scatter_dimension=0, tiled=True)
+        return lax.dynamic_update_slice_in_dim(out, part, jnp.minimum(j * width, n_g - width), axis=1)
 
-    def write(out, prod, start):
-        return lax.dynamic_update_slice_in_dim(
-            out, ordered_psum_scatter(prod, "y", scatter_dimension=0, tiled=True), start, axis=1)
+    # Written in place: stacked panels, turned afterwards, would hold the product twice.
+    out = jnp.zeros((int(mat.shape[0]) // p, n_g), dtype=dtype)
+    if not already_mirrored:
+        return _over_panels(rows, p, width, n_panel, multiply, out)
 
-    # Written in place: stacked chunks, turned afterwards, would hold the product twice.  While a chunk is multiplied, the
-    # next one comes and the product before it leaves.
-    out = jnp.zeros((int(mat.shape[0]) // p, n_g), dtype=jnp.result_type(mat, rows))
-    chunk, first = fetch(starts[0])
-    if int(starts.shape[0]) == 1:
-        return write(out, times(chunk), first)
+    def one(out, j):
+        at = jnp.minimum(j * width, n_g - width)
+        return multiply(out, j, lax.dynamic_slice_in_dim(rows, at, width, axis=-1)), None
+    return lax.scan(one, out, lax.optimization_barrier(jnp.arange(n_panel, dtype=jnp.int32)), unroll=1)[0]
 
-    def use(carry, fetched):
-        (out, before, at), (chunk, start) = carry, fetched
-        return write(out, before, at), times(chunk), start
-    return write(*scan_ahead(fetch, use, (out, times(chunk), first), starts[1:]))
+
+def wave_rows_product(left, right, p: int, *, conj: bool = False):
+    """``left right^T`` as the face ``(p m, p n)``: the rows ``left (m, n_G)`` of a mesh row, ``right (n, n_G)`` of a mesh column.
+
+    ``conj``: with the conjugate of ``left``, taken panel by panel.
+    """
+    (m, n_g), n = left.shape, int(right.shape[0])
+    dtype = jnp.result_type(left, right)
+    width, n_panel = _panels(n_g, float(dtype.itemsize) * float(p * (m + n)))
+
+    return _over_panels(right.astype(dtype), p, width, n_panel, lambda out, j, c, a: out + (jnp.conj(a) if conj else a) @ c.T,
+                        jnp.zeros((p * m, p * n), dtype=dtype), left.astype(dtype))

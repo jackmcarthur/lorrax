@@ -47,7 +47,9 @@ from ._screening_plan import (
     should_vacate_psi_faces_for_class2,
     tangential_coulomb_roots_resident_peak,
     tangential_resident_peak_bytes,
+    tangential_fit_bytes,
     tangential_stage4_ritz_1q_ws,
+    tangential_sweep_peak_bytes,
     vacate_psi_faces_for_class2,
 )
 from ._screening_io import (
@@ -2415,7 +2417,9 @@ __all__ = [
     "ScreeningRequest",
     "ScreeningHostStagingPlan",
     "tangential_resident_peak_bytes",
+    "tangential_sweep_peak_bytes",
     "tangential_coulomb_roots_resident_peak",
+    "tangential_fit_bytes",
     "tangential_stage4_ritz_1q_ws",
     "screening_host_staging_plan",
     "screening_host_staging_plan_for_run",

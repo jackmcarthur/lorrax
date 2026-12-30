@@ -13,16 +13,19 @@ there is no local vendor or alternative eigensolver in this physics owner.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from functools import lru_cache
+from functools import lru_cache, partial
 import time
 import weakref
 
 import jax
 from common import timing
+from common.log import get_logger
 from gw.tangential_capacity import ConstructorCapacity
 from gw.tangential_directions import (_round_kernels, _sample_point, line_panel_states, one_round_extent, port_extent,
                                        select_round_states, infinity_directions)
 from gw.tangential_reduction import ORIENTATION_PAIR_REFUSAL
+
+log = get_logger(__name__)
 
 
 _FACE_AHEAD_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -159,15 +162,12 @@ def _precompile_face_reduce_ahead(
     density_gram=False,
     real_paired: bool = False,
 ):
-    """Overlap face-reduction Stage-1, ``pack_panels``, and ``_hermitian_stack`` compiles with ``staged_eigh``."""
+    """Overlap the face reduction's Stage-1 and ``pack_panels`` compiles with ``staged_eigh``."""
     import math
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from gw.tangential_execution import (
-        _even_stage_programs,
-        _hermitian_stack,
-        _stage_programs,
-    )
+    from gw.tangential_execution import _even_stage_programs, _hermitian_stack, _stage_programs
+    from gw.tangential_pencil import gram_tiles_program
     from gw.tangential_local import (
         _pack_face_bucket_width,
         _pack_finish,
@@ -202,34 +202,32 @@ def _precompile_face_reduce_ahead(
     pairs = 1 if use_real_paired else 2
     futs = []
 
-    # Launch Stage-1 SUMMA GEMM compile first (heaviest executable).
-    if ordered:
-        (stage1, _, _, _), _ = _stage_programs(
-            mesh, True, bool(odd_moments), kb, False, None, carr,
-            density_gram=density_gram,
-        )
-        coord_abs = S((w_eff, F), jnp.complex128)
-    elif side >= _COMPACT_EVEN_MIN_SIDE:
-        stage1 = _even_no_h_stage1_program(
-            mesh, density_gram=density_gram, real_paired=use_real_paired,
-        )
-        coord_abs = (
-            (S((w_eff, F), jnp.float64), S((w_eff, F), jnp.float64), S((w_eff, F), jnp.bool_))
-            if use_real_paired
-            else S((w_eff, F), jnp.complex128)
-        )
+    # Stage 1 first (the heaviest executable): the ordered or materialized stage program, or the
+    # division program of ``face_even_members``, whose products are small panel kernels.
+    if not ordered and side >= _COMPACT_EVEN_MIN_SIDE:
+        table = lambda dt: S((w_eff, F), dt)
+        nodes = (table(jnp.float64), table(jnp.float64), table(jnp.bool_)) if use_real_paired else (
+            table(jnp.complex128),)
+        tile = S((w_eff, side, side), panel_dtype, sharding=face_sh)
+        s1_prog = gram_tiles_program(mesh, F, use_real_paired, bool(density_gram))
+        s1_args = (tile, tile, (S((w_eff, F), jnp.float64, sharding=NamedSharding(mesh, P())),)
+                   if density_gram else (), nodes, nodes)
     else:
-        stage1, _, _ = _even_stage_programs(mesh, kb, carr, density_gram=density_gram)
-        coord_abs = S((w_eff, F), jnp.complex128)
-    active_abs = S((w_eff, side), jnp.bool_)
-    qod_abs = S((w_eff, n_i, F), panel_dtype, sharding=face_sh)
-    n_inf = int(n_infinity_panels) if (odd_moments or not ordered) else 0
-    inf_abs = tuple(
-        S((w_eff, n_i, int(infinity_width)), panel_dtype, sharding=face_sh)
-        for _ in range(n_inf)
-    )
-    s1_args = (coord_abs, active_abs, qod_abs, qod_abs, qod_abs, inf_abs)
-    s1_prog = stage1.checked(*s1_args)
+        if ordered:
+            (stage1, _, _, _), _ = _stage_programs(
+                mesh, True, bool(odd_moments), kb, False, None, carr,
+                density_gram=density_gram,
+            )
+        else:
+            stage1, _, _ = _even_stage_programs(mesh, kb, carr, density_gram=density_gram)
+        qod_abs = S((w_eff, n_i, F), panel_dtype, sharding=face_sh)
+        n_inf = int(n_infinity_panels) if (odd_moments or not ordered) else 0
+        inf_abs = tuple(
+            S((w_eff, n_i, int(infinity_width)), panel_dtype, sharding=face_sh)
+            for _ in range(n_inf)
+        )
+        s1_args = (S((w_eff, F), jnp.complex128), S((w_eff, side), jnp.bool_), qod_abs, qod_abs, qod_abs, inf_abs)
+        s1_prog = stage1.checked(*s1_args)
     if hasattr(s1_prog, "lower"):
         fut = _face_compile_ahead_once(s1_prog, *s1_args)
         if fut is not None:
@@ -269,7 +267,7 @@ def _precompile_face_reduce_ahead(
     if fut is not None:
         futs.append(fut)
 
-    if not ordered:
+    if not ordered and side < _COMPACT_EVEN_MIN_SIDE:
         fut = _face_compile_ahead_once(
             _hermitian_stack(mesh),
             S((width_r_i, side, side), panel_dtype, sharding=face_sh),
@@ -600,70 +598,6 @@ def _even_max_kept_upper_bound(gamma, *, cut: float, keep_budget: int | None) ->
     return max(1, max_raw)
 
 
-@lru_cache(maxsize=32)
-def _even_no_h_stage1_program(mesh, density_gram: bool = False, real_paired: bool = False):
-    """Cached zero-``H``-materialization Stage-1 face program (complex or real-paired float64)."""
-    import jax.numpy as jnp
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from gw.tangential_execution import face_matmul, face_program
-    from gw.tangential_pencil import (
-        assemble_tangential_pencil,
-        assemble_tangential_pencil_real_paired,
-        col_norm2,
-    )
-    from gw.tangential_reduction import (
-        even_density_gram_weights,
-        even_density_gram_weights_real_paired,
-        even_members,
-    )
-
-    mm = face_matmul(mesh)
-    ms = NamedSharding(mesh, P(None, "x", "y"))
-
-    def stage1(coord, active, q, o, d, infinity):
-        q_norm2 = col_norm2(q, matrix_sharding=ms) if density_gram else None
-        if real_paired:
-            sigma, omega, pair = coord
-            phase_w = (
-                even_density_gram_weights_real_paired(
-                    sigma, omega, pair, (o, infinity[1]), active,
-                    q_r=q, q_norm2=q_norm2, matrix_sharding=ms,
-                )
-                if density_gram else None
-            )
-            pencil = assemble_tangential_pencil_real_paired(
-                q, o, d, infinity,
-                sigma=sigma, omega=omega, pair=pair,
-                matmul=mm, need_h=False, phase_weights=phase_w, matrix_sharding=ms,
-                q_norm2=q_norm2,
-            )
-            pts = sigma
-        else:
-            phase_w = (
-                even_density_gram_weights(
-                    coord, (o, infinity[1]), active, q_norm2=q_norm2,
-                )
-                if density_gram else None
-            )
-            pencil = assemble_tangential_pencil(
-                [(coord, q, o, d)], infinity, matmul=mm,
-                need_h=False, phase_weights=phase_w, matrix_sharding=ms,
-                q_norm2=q_norm2,
-            )
-            pts = coord
-        rounding = dict(
-            points=pts,
-            derivative_norm=jnp.linalg.norm(d, axis=-2),
-            rows=int(q.shape[-2]),
-        )
-        return even_members(
-            pencil, active, rounding=rounding, matrix_sharding=ms,
-            density_gram=density_gram, r_inf=int(infinity[0].shape[-1]),
-        )
-
-    return face_program(stage1, mesh, outputs="mixed")
-
-
 @lru_cache(maxsize=8)
 def _face_real_nd_program(mesh, ndim: int, check_only: bool):
     """Cached ``shard_map`` for ``ndim``-D ``P(..., 'x', 'y')`` real extraction or ``(max|Im|, max|a|)``."""
@@ -725,6 +659,7 @@ def prepare_real_paired_face_round(
     mesh,
     column_extent,
     min_extent: int | None = 0,
+    consume: bool = False,
 ):
     """Convert TRS-even TRIM complex round panels into strictly ``float64`` real-paired face tables.
 
@@ -732,7 +667,8 @@ def prepare_real_paired_face_round(
     single interleaved ``float64`` states of width ``2 * w`` with adjacent ``(sqrt(2) Re, sqrt(2) Im)``
     columns placed FIRST (starting at index 0), followed by real-axis ``float64`` states.
     The finite extent is aligned to a multiple of ``2 * lcm(px, py)`` so every ``2x2`` micro-pair
-    remains strictly rank-local on the 2D face.
+    remains strictly rank-local on the 2D face. The second state of a pair is read for its node only;
+    ``consume`` deletes each complex panel once its real pair is formed.
     """
     import math
     import numpy as np
@@ -747,7 +683,7 @@ def prepare_real_paired_face_round(
     to_real3 = lambda a: in_field(a, mesh, real=True)
 
     blocks = pair_real_state_blocks(
-        states, matrix_sharding=face_sh, counts=counts_np, widths=widths, to_real=to_real3,
+        states, matrix_sharding=face_sh, counts=counts_np, widths=widths, to_real=to_real3, consume=consume,
     )
     ordered_entries = []
     for orig_idx, sig_a, omg_a, is_p, st_r, _, w_r in blocks:
@@ -827,30 +763,109 @@ def prepare_real_paired_face_round(
     return states_r, infinity_r, tables_r
 
 
+@lru_cache(maxsize=8)
+def _conjugate_program(sharding):
+    import jax.numpy as jnp
+    return jax.jit(jnp.conj, out_shardings=sharding)
+
+
+def _complex_states(states, mesh_xy):
+    """A real round's states for the complex reduction: c128 panels, and for the second state of a line
+    pair, which holds its first state's panels (``_select_face_round``), their conjugates."""
+    from gw.band_tail_algebra import in_field
+    out = []
+    for i, (s, *panels) in enumerate(states):
+        if i and panels[0] is states[i - 1][1]:
+            out.append((s, *(_conjugate_program(a.sharding)(a) for a in panels)))
+        else:
+            out.append((s, *(in_field(a, mesh_xy, real=False) for a in panels)))
+    return out
+
+
+class _NotReal(Exception):
+    """A round taken for real holds a complex sample or a line pair that is not conjugate."""
+
+
+def _select_face_round(bank_rounds, ids, *, phase, real, real_trim, meta, header, recipe, mesh_xy,
+                       partition_spec, eigh_plan, column_extent, logical_n, conjugate_direction, conj_q_mask):
+    """States, retained counts and roles of one even face round, one support at a time.
+
+    Each support is read, reduced to its narrow panels and released before the next is read: the
+    dense samples W and dW/ds are n x n and there is no moment at which two supports' are needed.
+    The result is ``select_round_states``' (states in fit order). With ``real_trim`` a dense sample
+    is taken to real arithmetic as soon as it is read, and a line pair keeps the panels of its first
+    state only: the second is their conjugate (``certify_trim_line_pair``) and stands for its node.
+    Raises :class:`_NotReal` where that does not hold; the caller selects again without it.
+    """
+    import numpy as np
+    from file_io.tangential_store import read_line_panels, read_round_samples
+    from gw.tangential_directions import _role_entries, _roles, certify_trim_line_pair
+    line_lo, line_hi = (int(v) for v in header["line_panels"]["sample_span"])
+    entries, slots = _role_entries(recipe), len(ids)
+    where = dict(meta=meta, header=header, q_ids=ids, partition_spec=partition_spec)
+    states, counts, roles = [], [], [[] for _ in range(slots)]
+
+    def dense_field(sid, name):
+        with bank_rounds.phase() as io:
+            a = read_round_samples(io, sample_ids=[sid], fields=(name,), **where)[0][name]
+        if real_trim and not _is_real_face_array(a, mesh_xy=mesh_xy):
+            raise _NotReal(f"{name} of sample {sid}")
+        return _to_real_face(a, mesh_xy) if real_trim else a
+
+    def line_part(sid):
+        with phase("sample_batch_read"), bank_rounds.phase() as io:
+            panels, kept = read_line_panels(io, family="charge", sample=sid, **where)
+        with phase("direction_selection"):
+            pair, _, kept = line_panel_states(
+                panels, np.where(np.arange(slots) < real, kept, 0), recipe, sid=sid, ordered=False,
+                mesh_xy=mesh_xy, conjugate_direction=conjugate_direction, conj_q_mask=conj_q_mask)
+            if real_trim:
+                if not certify_trim_line_pair(pair[0], pair[1], mesh_xy=mesh_xy)[0]:
+                    raise _NotReal(f"line sample {sid}")
+                pair = [pair[0], (pair[1][0], *pair[0][1:])]
+        records = [(sid, label, i == 1) for s, label in entries if s == sid for i in range(len(pair))]
+        widths = [kept] * len(records)
+        return (pair * (len(records) // len(pair)), np.asarray(widths, dtype=np.int64).T,
+                _roles(records, widths, slots, column_extent))
+
+    def dense_part(sid):
+        with phase("sample_batch_read"):
+            sample = {name: dense_field(sid, name) for name in ("Wc", "dWc_ds")}
+        with phase("direction_selection"):
+            return select_round_states(
+                sample, dict(recipe, fit_ids=np.asarray([sid], dtype=np.int64)), sample_ids=[sid], real=real,
+                mesh_xy=mesh_xy, eigh_plan=eigh_plan, column_extent=column_extent, logical_n=logical_n,
+                symmetric_complex=real_trim)
+
+    for sid in (int(i) for i in recipe["fit_ids"]):
+        part = line_part(sid) if line_lo <= sid < line_hi else dense_part(sid)
+        states += part[0]
+        counts.append(part[1])
+        for row, more in zip(roles, part[2]):
+            row += more
+        del part
+    return states, np.concatenate(counts, axis=1), roles
+
+
 @lru_cache(maxsize=32)
-def _even_compact_stage2_program(mesh, keep_budget, carrier, compact_width: int, density_gram: bool = False):
-    """Cached pure-GEMM Stage-2 face program compacting active Ritz columns to ``compact_width``."""
+def _even_basis_program(mesh, keep_budget, carrier, compact_width: int):
+    """The first half of Stage 2 on the face, compacted to ``compact_width`` Ritz columns: the basis of
+    the kept directions (``even_kept_basis``). It reads the Gram eigenvectors, which are gone before the
+    second half (``face_even_project``) reads the panels."""
     from jax.sharding import NamedSharding, PartitionSpec as P
     from gw.tangential_execution import face_matmul, face_program
-    from gw.tangential_reduction import even_keep_stage, face_ritz_carrier
+    from gw.tangential_reduction import even_kept_basis, face_ritz_carrier
     from gw.tangential_recipe import shared_real_pole_gates_v1_r3b as gates
 
-    del density_gram
     mm = face_matmul(mesh)
     ms = NamedSharding(mesh, P(None, "x", "y"))
     eff_carrier = (
         face_ritz_carrier(mesh, keep_budget)
         if (keep_budget is not None and carrier is None) else carrier
     )
-    cw = int(compact_width)
-
-    def stage2(stage, gamma, u):
-        return even_keep_stage(
-            stage, gamma, u, matmul=mm, gates=gates, keep_budget=keep_budget,
-            matrix_sharding=ms, carrier=eff_carrier, compact_width=cw,
-        )
-
-    return face_program(stage2, mesh, outputs="mixed")
+    return face_program(partial(
+        even_kept_basis, matmul=mm, gates=gates, keep_budget=keep_budget, matrix_sharding=ms,
+        carrier=eff_carrier, compact_width=int(compact_width)), mesh, outputs="mixed")
 
 
 #: Maximum number of distinct compact Ritz widths cached per constructor key.
@@ -887,6 +902,21 @@ def _select_bounded_compact_width(
     return bw, tuple(rungs)
 
 
+def _over_live_room(mesh, price) -> bool:
+    """Whether ``price()`` more bytes per rank would not fit beside what is live: 95 % of the agreed live
+    room, or of the device budget where no run budget is set. Every rank calls it (``memory.room``).
+    Never on the CPU, whose arrays are in host memory already."""
+    import distrib_la
+    from lxkit import memory
+    if distrib_la.mesh_platform(mesh).upper() == "CPU":
+        return False
+    nbytes = int(price())
+    if "budget" in memory.run():
+        return nbytes > int(0.95 * memory.room(bucketed=False))
+    from common.gpu_utils import device_budget_bytes
+    return 0.0 < 0.95 * float(device_budget_bytes()) < nbytes
+
+
 def _face_reduce_even_compact(
     states,
     infinity,
@@ -908,26 +938,31 @@ def _face_reduce_even_compact(
     max_compact_rungs: int = _COMPACT_EVEN_MAX_RUNGS,
     real_paired: bool = False,
     cast_b_complex: bool = False,
+    receipt: dict | None = None,
 ):
     """Decoupled TRS-even face reduction with post-``eigh_gram`` Ritz column compaction.
 
-    Matches ``face_reduce_decoupled(..., ordered=False)`` through Stage 1 and
-    ``eigh_gram`` (sharing its exact cached Stage-1 and Stage-3 executables).
-    After ``eigh_gram`` produces the replicated Gram spectrum ``gamma``, selects
-    ``r_keep = compact_ritz_carrier(...)`` and compacts Stage 2, ``eigh_ritz``,
-    and Stage 3 whenever ``r_keep < base_width``; reuses the exact uncompacted
-    Stage-2 program and ``eigh_plans[1]`` with zero extra compiles otherwise.
-    When ``real_paired=True`` (TRS-even TRIM ``q = -q``), executes Stage 1,
-    ``eigh_gram``, Stage 2, ``eigh_ritz``, and Stage 3 strictly in real ``float64``.
+    Stage 1 is ``face_even_members``, on tile-interleaved pencil axes. A large Gram matrix whose kept
+    part is bounded by the pole budget gives it up to ``face_kept_subspace``, a few products and a
+    small eigenproblem (``kept_by_iteration``). Otherwise its eigenproblem, the largest object of the
+    construction, solves in the matrix's own tile and returns the eigenvectors the pole budget can
+    keep; the matrix waits in host memory for the one product the keep stage takes from it
+    (``even_gram_action``). The panels wait there too when the solve would not fit beside them. A plan
+    that does not solve in place (route (c), another library) keeps everything on the device as long
+    as it fits. The replicated spectrum ``gamma`` then sets ``r_keep = compact_ritz_carrier(...)``, the
+    width of Stage 2, ``eigh_ritz`` and Stage 3. When ``real_paired=True`` (TRS-even TRIM ``q = -q``)
+    every stage runs strictly in real ``float64``. ``receipt`` takes the iteration's own figures.
     """
     from contextlib import nullcontext
     from functools import partial
-    import math
     import distrib_la
     from common.host_spill import (
-        release_spill_tree, restore_tree_from_host, safe_delete, spill_tree_to_host,
+        release_spill_tree, restore_tree_from_host, safe_delete, spill_to_host, spill_tree_to_host,
     )
-    from gw.tangential_execution import _even_stage_programs, _hermitian_stack, _run_stages
+    from gw.tangential_execution import (
+        SUBSPACE_ERROR, _even_stage_programs, _mesh_eigh, _run_stages, even_gram_action_program,
+        face_even_members, face_even_project, face_kept_subspace, kept_by_iteration, kept_subspace_bytes,
+    )
     from gw.tangential_local import pack_panels
     from gw.tangential_recipe import shared_real_pole_gates_v1_r3b as gates
     from gw.tangential_reduction import compact_ritz_carrier
@@ -939,27 +974,25 @@ def _face_reduce_even_compact(
     carr = None if carrier is None else int(carrier)
     run = partial(_run_stages, mesh, nq, width)
     priced = eigh_rows or (lambda k, plan, stack: nullcontext())
-    inf_arg = tuple(infinity)
     cut = gates["normalized_gram_keep"]["threshold"]
+    base_width = compact_ritz_carrier(mesh, side, side, keep_budget=kb, carrier=carr, min_side=side + 1)
+    stage3 = _even_stage_programs(mesh, kb, carr, density_gram=density_gram)[2]
 
-    _, stage2_full, stage3 = _even_stage_programs(mesh, kb, carr, density_gram=density_gram)
-    stage1 = _even_no_h_stage1_program(mesh, density_gram=density_gram, real_paired=real_paired)
-
-    def members(coord, order, active, qs, os_, ds, inf_in):
-        q, o, d = pack_panels((qs, os_, ds), order, widths, mesh_xy=mesh, layout="face")
+    def members(nodes, order, active, qs, os_, ds, inf_in):
+        panels = list(pack_panels((qs, os_, ds), order, widths, mesh_xy=mesh, layout="face"))
         if consume_states and int(width) >= nq:
-            # The packed columns replace the panels, which take 1.5 times their memory: free them before
-            # stage 1, the largest of the fit.
-            jax.block_until_ready((q, o, d))
+            # The packed columns replace the panels, which take 1.5 times their memory.
+            jax.block_until_ready(panels)
             states.clear()
             safe_delete(*qs, *os_, *ds)
-        return stage1(coord, active, q, o, d, inf_in)
+        return face_even_members(panels, inf_in, nodes, active, mesh=mesh,
+                                 density_gram=density_gram, real_paired=real_paired)
 
-    coord_in = (tables["sigma"], tables["omega"], tables["pair"]) if real_paired else tables["points"]
     inputs = (
-        coord_in, tables["order"], tables["active"],
+        (tables["sigma"], tables["omega"], tables["pair"]) if real_paired else (tables["points"],),
+        tables["order"], tables["active"],
         tuple(s[1] for s in states), tuple(s[2] for s in states), tuple(s[3] for s in states),
-        inf_arg,
+        tuple(infinity),
     )
     with timing.section("decoupled.members"):
         stage = run(members, *inputs)
@@ -970,84 +1003,83 @@ def _face_reduce_even_compact(
         states[:] = [s[:3] for s in states]
 
     gram_plan, ritz_plan = eigh_plans
-    with timing.section("decoupled.eigh_gram"):
-        # Zero-tax Tier-1 mandate: park stage intermediates on host ONLY when
-        # keeping them resident alongside symmetrized g_eq + eigh_gram exceeds live room.
-        park_keys = tuple(
-            k for k in ("h_eq", "output_eq", "g_inf", "q_f", "qi", "m3qi") if k in stage
+    gram = stage.pop("g_eq")
+    kept = base_width if kb is None else min(kb, base_width)      # ``base_width`` is ``kb`` padded
+    iterate = kept_by_iteration(mesh, side, kept if kb is not None else side, gram_plan, nq)
+    in_place = not iterate and gram_plan.solves_in_place(gram.shape, gram.dtype)
+    parked = {}
+
+    def make_room(iterate, in_place):
+        """What waits on the host during the Gram step: G for the product after a solve in its tiles, and
+        the wide panels where the step would not fit beside them (the infinity ones are the caller's)."""
+        if in_place:
+            parked["gram"] = spill_to_host(gram, delete=False)
+        need_park = _over_live_room(mesh, lambda: (
+            kept_subspace_bytes(mesh, side, kept, parents=nq, item=gram.dtype.itemsize) if iterate
+            else distrib_la.eigh_stack_bytes(gram_plan, gram.shape, gram.dtype,
+                                             phase="in_place" if in_place else "first")))
+        if need_park and "panels" not in parked:
+            parked["panels"] = spill_tree_to_host({k: stage.pop(k) for k in ("output_eq", "g_inf", "q_f") if k in stage})
+    try:
+        with timing.section("decoupled.park"):
+            make_room(iterate, in_place)
+        if iterate:
+            small_plan = (lambda n: resolve_ritz_plan(n)[0]) if resolve_ritz_plan is not None else (
+                lambda n: _mesh_eigh(mesh, n, "auto"))
+            with timing.section("decoupled.subspace"), priced(0, gram_plan, gram):
+                gamma, u, stage["gu"], subspace = face_kept_subspace(
+                    gram, base_width, kept=kept, mesh=mesh, eigh_plan=small_plan, cut=cut)
+            if receipt is not None:
+                receipt["kept_subspace"] = subspace
+            if gamma is None:
+                # The Gram spectrum is too flat at the budget for the iteration: the eigensolver decides.
+                log.info(f"  pole fit: the iteration left the last kept eigenvalue of the Gram matrix uncertain by "
+                         f"{subspace['value_error'][-1]:.1e} of itself (accepted: {SUBSPACE_ERROR:.0e}); solving the "
+                         f"whole eigenproblem of side {side}")
+                del stage["gu"]
+                iterate, in_place = False, gram_plan.solves_in_place(gram.shape, gram.dtype)
+                make_room(iterate, in_place)
+        if not iterate:
+            with timing.section("decoupled.eigh_gram"), priced(0, gram_plan, gram):
+                gamma, u = gram_plan.batched(
+                    gram, cut=cut, **(dict(donate=True, last=base_width,
+                                           reload=partial(restore_tree_from_host, parked["gram"], consume=False))
+                                      if in_place else {}))
+
+        max_kept = _even_max_kept_upper_bound(gamma, cut=cut, keep_budget=kb)
+        r_keep = compact_ritz_carrier(
+            mesh, side, max_kept, keep_budget=kb, carrier=carr,
+            min_side=min_side, shrink_threshold=shrink_threshold,
         )
-        need_park = False
-        if park_keys and distrib_la.mesh_platform(mesh) != "CPU":
-            from lxkit import memory as _lx_mem
-
-            def _arr_shard_bytes(a) -> int:
-                sh = getattr(a, "sharding", None)
-                if sh is not None and hasattr(sh, "shard_shape"):
-                    return int(math.prod(int(d) for d in sh.shard_shape(a.shape)) * int(a.dtype.itemsize))
-                return int(math.prod(int(d) for d in a.shape) * int(a.dtype.itemsize))
-
-            g_arr = stage["g_eq"]
-            g_copy_b = _arr_shard_bytes(g_arr)
-            eigh_need_b = int(
-                distrib_la.eigh_stack_bytes(gram_plan, g_arr.shape, g_arr.dtype, phase="first")
+        if int(min_compact_width) > 0:
+            r_keep = min(base_width, max(r_keep, int(min_compact_width)))
+        if compact_rungs is not None:
+            r_keep, _ = _select_bounded_compact_width(
+                r_keep, base_width, compact_rungs, max_rungs=max_compact_rungs,
             )
-            if "budget" in _lx_mem.run():
-                live_room = int(_lx_mem.room(bucketed=False))
-                need_park = (g_copy_b + eigh_need_b) > int(0.90 * live_room)
-            else:
-                from common.gpu_utils import device_budget_bytes
-                park_b = sum(_arr_shard_bytes(stage[k]) for k in park_keys)
-                dev_budget = float(device_budget_bytes())
-                need_park = (
-                    dev_budget > 0.0
-                    and (park_b + 2 * g_copy_b + eigh_need_b) > int(0.85 * dev_budget)
-                )
-        parked = (
-            spill_tree_to_host({k: stage.pop(k) for k in park_keys})
-            if need_park else None
-        )
-        restored = False
-        try:
-            g_old = stage["g_eq"]
-            g_sym = _hermitian_stack(mesh)(g_old)
-            stage["g_eq"] = g_sym
-            if g_sym is not g_old:
-                safe_delete(g_old)
-            with priced(0, gram_plan, stage["g_eq"]):
-                gamma, u = gram_plan.batched(stage["g_eq"], cut=cut)
-            if parked is not None:
-                stage.update(restore_tree_from_host(parked))
-                restored = True
-        finally:
-            if parked is not None and not restored:
-                release_spill_tree(parked)
-
-    base_width = compact_ritz_carrier(
-        mesh, side, side, keep_budget=kb, carrier=carr, min_side=side + 1,
-    )
-    max_kept = _even_max_kept_upper_bound(gamma, cut=cut, keep_budget=kb)
-    r_keep = compact_ritz_carrier(
-        mesh, side, max_kept, keep_budget=kb, carrier=carr,
-        min_side=min_side, shrink_threshold=shrink_threshold,
-    )
-    if int(min_compact_width) > 0:
-        r_keep = min(base_width, max(r_keep, int(min_compact_width)))
-    if compact_rungs is not None:
-        r_keep, _ = _select_bounded_compact_width(
-            r_keep, base_width, compact_rungs, max_rungs=max_compact_rungs,
-        )
-    if r_keep < base_width:
-        stage2 = _even_compact_stage2_program(mesh, kb, carr, r_keep, density_gram=density_gram)
-        if resolve_ritz_plan is not None:
-            ritz_plan, ritz_priced = resolve_ritz_plan(r_keep)
-        else:
-            ritz_priced = None
-    else:
-        stage2 = stage2_full
         ritz_priced = None
+        if r_keep < base_width and resolve_ritz_plan is not None:
+            ritz_plan, ritz_priced = resolve_ritz_plan(r_keep)
 
-    with timing.section("decoupled.keep"):
-        stage = run(stage2, stage, gamma, u)
+        with timing.section("decoupled.keep"):
+            if not iterate:
+                if in_place:
+                    gram = restore_tree_from_host(parked.pop("gram"))
+                stage["gz0"] = run(even_gram_action_program(mesh, kb, r_keep), gram, gamma, u)
+                jax.block_until_ready(stage["gz0"])
+                safe_delete(gram)
+            del gram
+            vectors = {k: stage.pop(k) for k in ("gu", "gz0") if k in stage}
+            basis = run(_even_basis_program(mesh, kb, carr, r_keep),
+                        dict(vectors, rounding_bound=stage["rounding_bound"]), gamma, u)
+            jax.block_until_ready(basis)
+            safe_delete(u, *vectors.values())
+            if "panels" in parked:
+                stage.update(restore_tree_from_host(parked.pop("panels")))
+            stage = run(partial(face_even_project, mesh=mesh), stage, basis)
+            del basis, vectors
+    finally:
+        release_spill_tree(parked)
     del gamma, u
 
     _precompile_even_stage3_ahead(stage3, stage, mesh=mesh, nq=nq, width=width)
@@ -1312,6 +1344,9 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         face_carrier = None
         density_gram = recipe.get('density_gram', False)
         keep_budget = recipe.get("pole_budget")
+        # An even face round selects one support at a time (``_select_face_round``).
+        budget.one_support = execution == 'face' and not ordered
+        dense_batch = 1 if budget.one_support else len(dense_fit)
         if execution == 'face':
             import distrib_la
             from gw.tangential_capacity import face_eigh_room
@@ -1327,7 +1362,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 side=conservative_side, nq=nq, ordered=ordered,
                 carrier=face_carrier, infinity_width=infinity_cap,
                 held=retained_bound,
-                selection=dict(sample_batch=len(dense_fit), selection_faces=selection_faces),
+                selection=dict(sample_batch=dense_batch, selection_faces=selection_faces),
                 held_batch=(1 if held_omitted else len(held_ids)))
             # Keep face_room populated for any face tail-projection eigenplans (common_tail).
             selected = execution_receipt['face_batch']['selection']
@@ -1337,7 +1372,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 retained_bound - prior_bound - int(selected['workspace_bytes_per_rank']),
                 stage="tangential constructor selection")
             execution_receipt['face_eigh_room_bytes_per_rank'] = dict(selection=int(budget.face_room))
-            sel_stack = (face_batch * max(1, len(dense_fit)), n, n)
+            sel_stack = (face_batch * max(1, dense_batch), n, n)
             eig = staged_eigh(
                 mesh_xy, sel_stack, int(selected['resident_bytes_per_rank']),
                 ledger=ledger, live=upstream, label="scalar selection",
@@ -1377,7 +1412,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
     elif rounds and execution == 'face':
         _precompile_face_constructor_entry_ahead(
             mesh_xy, n=n, logical_n=logical_n, n_batch=len(rounds[0][0]),
-            n_dense_fit=len(dense_fit), recipe=recipe, eigh_plan=eig,
+            n_dense_fit=min(dense_batch, len(dense_fit)), recipe=recipe, eigh_plan=eig,
             room_bytes=budget.face_room)
     from common.progress import LoopProgress
     _n_rounds = len(rounds)
@@ -1400,7 +1435,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 budget.retained_panels = retained_models()
                 budget.plan(
                     conservative_side, phase="selection",
-                    sample_batch=len(dense_fit), selection_faces=selection_faces,
+                    sample_batch=dense_batch, selection_faces=selection_faces,
                     runs_in="spole.direction_selection")
                 budget.live(())
             with phase("scratch_read"):
@@ -1445,78 +1480,56 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     infinity = (qi, *(kernels.apply(exact[name], qi)
                                       for name in moment_fields))
                 del exact
-            with phase("sample_batch_read"):
+            conj_mask = (None if line_conj_mask_hdr is None else np.asarray(
+                [bool(line_conj_mask_hdr[q]) and i < real for i, q in enumerate(ids)], dtype=bool))
+            if execution == 'face' and not ordered:
                 budget.live(infinity)
-                # The round's dense fitted samples and line panels in one
-                # collective read (SlabIO.read_multi) on the rounds' one handle.
-                with bank_rounds.phase() as bank_io:
-                    samples, line = read_round_samples(
-                        bank_io, meta=meta, header=header, q_ids=ids, partition_spec=read_spec,
-                        sample_ids=dense_fit, fields=("Wc", "dWc_ds"),
-                        line_family="charge", line_samples=range(line_lo, line_hi))
-                # The store admits this complete bounded scratch batch before
-                # allocation. Charge it while directions/actions are selected;
-                # release it before admitting the dense pencil.
-            with phase("direction_selection"):
-                from gw.tangential_directions import certify_trim_line_pair
-                # Synthetic local slots select nothing, as a dense selection's do.
-                round_conj_mask = (
-                    np.asarray([bool(line_conj_mask_hdr[q]) if i < real else False
-                                for i, q in enumerate(ids)], dtype=bool)
-                    if line_conj_mask_hdr is not None else None
-                )
-                line_states = {sid: line_panel_states(panels, np.where(np.arange(len(counts)) < real, counts, 0),
-                                                      recipe, sid=sid, ordered=ordered, mesh_xy=mesh_xy,
-                                                      conjugate_direction=line_conj_dir,
-                                                      conj_q_mask=round_conj_mask)
-                               for sid, (panels, counts) in line.items()}
-                line.clear()          # every state has its own columns
-                if round_real_trim:
-                    # Verify dense fitted samples are real symmetric and every line pair certifies complex symmetry.
-                    round_real_trim = (
-                        (not dense_fit)
-                        or (
-                            isinstance(samples, dict)
-                            and "Wc" in samples
-                            and "dWc_ds" in samples
-                            and _is_real_face_array(samples["Wc"], mesh_xy=mesh_xy)
-                            and _is_real_face_array(samples["dWc_ds"], mesh_xy=mesh_xy)
-                        )
-                    )
-                    if round_real_trim:
-                        paired_line_states = {}
-                        for sid, (origs, mirs, w_cnts) in line_states.items():
-                            if len(origs) == 2:
-                                ok_p, st1_p = certify_trim_line_pair(origs[0], origs[1], mesh_xy=mesh_xy)
-                                if not ok_p:
-                                    round_real_trim = False
-                                    break
-                                paired_line_states[sid] = ([origs[0], st1_p], mirs, w_cnts)
-                            else:
-                                paired_line_states[sid] = (origs, mirs, w_cnts)
-                        if round_real_trim:
-                            line_states = paired_line_states
-                    if round_real_trim:
-                        samples_sel = (
-                            {
-                                "Wc": _to_real_face(samples["Wc"], mesh_xy),
-                                "dWc_ds": _to_real_face(samples["dWc_ds"], mesh_xy),
-                            }
-                            if dense_fit
-                            else samples
-                        )
-                    else:
-                        from gw.band_tail_algebra import in_field
-                        infinity = tuple(in_field(a, mesh_xy, real=False) for a in infinity)
-                        qi = infinity[0]
-                        samples_sel = samples
-                else:
-                    samples_sel = samples
-                round_states, round_counts, round_roles = select_round_states(
-                    samples_sel, recipe, sample_ids=dense_fit, real=real, mesh_xy=mesh_xy, eigh_plan=eig,
-                    column_extent=column_extent, logical_n=logical_n, ordered=ordered,
-                    line_states=line_states, symmetric_complex=round_real_trim)
-                del samples, samples_sel, line, line_states, qi
+                select = partial(
+                    _select_face_round, bank_rounds, ids, phase=phase, real=real, meta=meta, header=header,
+                    recipe=recipe, mesh_xy=mesh_xy, partition_spec=read_spec, eigh_plan=eig,
+                    column_extent=column_extent, logical_n=logical_n, conjugate_direction=line_conj_dir,
+                    conj_q_mask=conj_mask)
+                picked = None
+                try:
+                    picked = select(real_trim=round_real_trim)
+                except _NotReal:
+                    round_real_trim = False
+                if picked is None:          # outside the handler, whose traceback holds the first attempt's arrays
+                    from gw.band_tail_algebra import in_field
+                    infinity = tuple(in_field(a, mesh_xy, real=False) for a in infinity)
+                    picked = select(real_trim=False)
+                round_states, round_counts, round_roles = picked
+                del qi, select, picked
+                if lean_checks and hasattr(bank["path"], "release_slab"):
+                    # Nothing reads these parents' samples again, and the reduction parks matrices on the host.
+                    for q0_rel, q1_rel, _ in _contiguous_q_spans(ids, real):
+                        bank["path"].release_slab((q0_rel, q1_rel))
+            else:
+                with phase("sample_batch_read"):
+                    budget.live(infinity)
+                    # The round's dense fitted samples and line panels in one
+                    # collective read (SlabIO.read_multi) on the rounds' one handle.
+                    with bank_rounds.phase() as bank_io:
+                        samples, line = read_round_samples(
+                            bank_io, meta=meta, header=header, q_ids=ids, partition_spec=read_spec,
+                            sample_ids=dense_fit, fields=("Wc", "dWc_ds"),
+                            line_family="charge", line_samples=range(line_lo, line_hi))
+                    # The store admits this complete bounded scratch batch before
+                    # allocation. Charge it while directions/actions are selected;
+                    # release it before admitting the dense pencil.
+                with phase("direction_selection"):
+                    # Synthetic local slots select nothing, as a dense selection's do.
+                    line_states = {sid: line_panel_states(panels, np.where(np.arange(len(counts)) < real, counts, 0),
+                                                          recipe, sid=sid, ordered=ordered, mesh_xy=mesh_xy,
+                                                          conjugate_direction=line_conj_dir,
+                                                          conj_q_mask=conj_mask)
+                                   for sid, (panels, counts) in line.items()}
+                    line.clear()          # every state has its own columns
+                    round_states, round_counts, round_roles = select_round_states(
+                        samples, recipe, sample_ids=dense_fit, real=real, mesh_xy=mesh_xy, eigh_plan=eig,
+                        column_extent=column_extent, logical_n=logical_n, ordered=ordered,
+                        line_states=line_states)
+                    del samples, line, line_states, qi
             _tprog.step(note=f"{_r_pfx}direction selection")
             with phase("reduction_admission"):
                 infinity_counts = [int(v.shape[-1]) for v in round_infinity_values]
@@ -1602,7 +1615,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     retained_live = sum(
                         _shard_bytes(a) for a in {id(a): a for a in budget.retained_panels}.values())
                     held_inf = sum(_shard_bytes(a) for a in infinity)
-                    held_states = sum(_shard_bytes(a) for st in round_states for a in st[1:])
+                    held_states = _live_panel_bytes(*(a for st in round_states for a in st[1:]))
                     live_constructor = sum(
                         _shard_bytes(a) for a in {
                             id(a): a for a in (
@@ -1610,15 +1623,27 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                 *(a for st in round_states for a in st[1:]),
                             )
                         }.values())
+                    import math as _math
+                    _p_side = _math.lcm(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"]))
+                    _real_grain = _math.lcm(2 * _p_side, max(1, int(pencil_extent(1))))
+                    _pre_real_paired = bool(
+                        round_real_trim
+                        and not ordered
+                        and int(side) >= _COMPACT_EVEN_MIN_SIDE
+                        and int(tables["extent"]) % _real_grain == 0
+                    )
+                    round_dtype = np.dtype(np.float64 if _pre_real_paired else np.complex128)
                     stacks_bytes, boundaries = staged_scalar_bytes(
                         parents=width_r, ranks=mesh_xy.size, side=side,
                         carrier=face_carrier, packed=n, ordered=ordered,
-                        infinity_width=infinity_width)
+                        infinity_width=infinity_width, item=round_dtype.itemsize)
                     stage_prog = lambda w: face_reduction_bytes(
                         mesh_xy, int(w), rows=n, side=side,
-                        carrier=face_carrier if ordered else None,
-                        ordered=ordered,
+                        carrier=face_carrier, ordered=ordered, item=round_dtype.itemsize,
                     )
+                    # An even round that goes through at once has spent its states by the assembly's peak,
+                    # and its infinity panels are among the stacks.
+                    held_round = held_inf + held_states if ordered or width_r > 1 else 0
                     # Hold stage width constant across multi-round runs using the worst-case
                     # prior-output bound so every round shares one compiled stage shape.
                     _check_round_stationarity(
@@ -1626,7 +1651,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         stream_to_file=stream_to_file,
                         retained_live=retained_live,
                         factors_len=len(factors),
-                        priced_bytes=int(stacks_bytes + held_inf + held_states + retained_live),
+                        priced_bytes=int(stacks_bytes + held_round + retained_live),
                         shape_key=(int(side), int(width_r), tuple(int(w) for w in widths), int(infinity_width)),
                         state=_stationarity_state,
                     )
@@ -1641,18 +1666,9 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     # or freed by consume_states=True before any eigh runs. Restore them
                     # (capped at budget - baseline) so stage_width, staged_eigh, and
                     # eigh_row never double-charge live constructor panels.
-                    import math as _math
-                    _p_side = _math.lcm(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"]))
-                    _real_grain = _math.lcm(2 * _p_side, max(1, int(pencil_extent(1))))
-                    _pre_real_paired = bool(
-                        round_real_trim
-                        and not ordered
-                        and int(side) >= _COMPACT_EVEN_MIN_SIDE
-                        and int(tables["extent"]) % _real_grain == 0
-                    )
                     with _restored_ledger_room(ledger, live_constructor):
                         stage = stage_width(
-                            ledger, stacks_bytes + held_inf + held_states + stage_retained,
+                            ledger, stacks_bytes + held_round + stage_retained,
                             stage_prog, width_r, live=upstream)
                         _precompile_face_reduce_ahead(
                             mesh_xy,
@@ -1673,7 +1689,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         stack_row = ledger.reserve(
                             f"scalar.staged.stacks.{len(ledger.entries)}",
                             resident_bytes_per_rank=(
-                                stacks_bytes + held_inf + held_states + retained_live + stage_prog(stage)),
+                                stacks_bytes + held_round + retained_live + stage_prog(stage)),
                             workspace_bytes_per_rank=0, concurrent_with=upstream,
                             runs_in="spole.gram_reduction")
                         eigh_labels = ('H_vv', 'Schur', 'reduced') if ordered else ('Gram', 'Ritz')
@@ -1684,11 +1700,12 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                             staged_eigh(
                                 mesh_xy, (width_r, m, m), bound + beside_eigh,
                                 ledger=ledger, live=upstream,
-                                label=f'scalar {label}', backend="auto")
+                                label=f'scalar {label}', backend="auto", dtype=round_dtype,
+                                gram_kept=(keep_budget or int(m)) if label == 'Gram' else None)
                             for (m, bound), label in zip(boundaries, eigh_labels))
                     for (m, _), plan in zip(boundaries, eigh_plans):
                         budget.native_queries[("eigh", ((width_r, int(m), int(m)),))] = int(
-                            distrib_la.eigh_stack_bytes(plan, (width_r, int(m), int(m)), np.complex128, phase="first"))
+                            distrib_la.eigh_stack_bytes(plan, (width_r, int(m), int(m)), round_dtype, phase="first"))
             with phase("gram_reduction"):
                 if execution == 'face':
                     from gw.tangential_execution import face_reduce_decoupled, staged_eigh_context
@@ -1698,6 +1715,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         ledger, "scalar.staged", boundaries, upstream, stack_row['stage'],
                         held_extra=beside_eigh, runs_in="spole.gram_reduction",
                         restore_room_bytes=live_constructor, phase="first",
+                        gram_kept=None if ordered else (keep_budget or side),
                     )
 
                     def _resolve_compact_ritz(r_keep_w: int):
@@ -1705,7 +1723,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         _, c_bounds = staged_scalar_bytes(
                             parents=width_r, ranks=mesh_xy.size, side=side,
                             carrier=int(r_keep_w), packed=n, ordered=False,
-                            infinity_width=infinity_width,
+                            infinity_width=infinity_width, item=round_dtype.itemsize,
                         )
                         # If eigh_gram already runs whole-mesh (e.g. cuSOLVERMp), its persistent
                         # native context stays resident on GPU; charge the max of pending contexts()
@@ -1727,12 +1745,12 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                 mesh_xy, (width_r, int(r_keep_w), int(r_keep_w)),
                                 c_bounds[1][1] + beside_eigh + _live_ctx_b,
                                 ledger=ledger, live=upstream,
-                                label="scalar Ritz", backend="auto",
+                                label="scalar Ritz", backend="auto", dtype=round_dtype,
                             )
                         budget.native_queries[("eigh", ((width_r, int(r_keep_w), int(r_keep_w)),))] = int(
                             distrib_la.eigh_stack_bytes(
                                 c_plan, (width_r, int(r_keep_w), int(r_keep_w)),
-                                np.complex128, phase="first",
+                                round_dtype, phase="first",
                             )
                         )
                         c_eigh_row = staged_eigh_context(
@@ -1749,14 +1767,12 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     )
                     if round_real_trim and (not use_compact_even or int(tables["extent"]) % _real_grain != 0):
                         from gw.band_tail_algebra import in_field
-                        round_states = [
-                            (st[0], *(in_field(a, mesh_xy, real=False) for a in st[1:]))
-                            for st in round_states
-                        ]
+                        round_states = _complex_states(round_states, mesh_xy)
                         infinity = tuple(in_field(a, mesh_xy, real=False) for a in infinity)
                         round_real_trim = False
                     actual_plans = eigh_plans
                     actual_ritz_width = int(boundaries[1][0])
+                    reduction_receipt = {}
                     try:
                         if use_compact_even:
                             _compact_hist_key = None
@@ -1784,7 +1800,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                     round_states, infinity, round_counts, widths,
                                     infinity_counts, infinity_width,
                                     mesh=mesh_xy, column_extent=pencil_extent,
-                                    min_extent=int(tables["extent"]),
+                                    min_extent=int(tables["extent"]), consume=True,
                                 )
                                 tables = r_tables
                                 round_states = r_states
@@ -1805,6 +1821,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                 max_compact_rungs=_compact_max_rungs,
                                 real_paired=round_real_trim,
                                 cast_b_complex=round_real_trim,
+                                receipt=reduction_receipt,
                             )
                             if round_real_trim:
                                 from gw.band_tail_algebra import in_field
@@ -1831,8 +1848,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         parents=width_r, side=side, stage=int(stage),
                         eigh_routes=['c' if p.batched_route == distrib_la.ROUTE_BATCH_RESHARD else 'mesh'
                                      for p in actual_plans],
-                        stacks_bytes_per_rank=int(stacks_bytes + held_inf + held_states),
-                        **({} if ordered else dict(ritz_width=int(actual_ritz_width))))
+                        stacks_bytes_per_rank=int(stacks_bytes + held_round),
+                        **({} if ordered else dict(ritz_width=int(actual_ritz_width), **reduction_receipt)))
                 else:
                     round_model, round_signed, vectors, round_diagnostics = reduce_round(
                         round_states, infinity, tables, real=real, mesh_xy=mesh_xy,

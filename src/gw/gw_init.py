@@ -11,6 +11,7 @@ import hashlib
 import math
 import json
 import os
+import sys
 import time
 from functools import lru_cache
 from dataclasses import dataclass, replace
@@ -1995,6 +1996,7 @@ def _fit_charge_zeta_channel(
         mesh_xy, meta, print_fn, psi_mun_parent, psi_nmu_parent, representation, sym, wfn,
         zeta_h5_path, *, release_host_psi: bool = True, psi_faces_carrier=None):
     """Produce the charge fit peak and truncation verdict after its reuse stamp."""
+    from gw.gw_init_vcoul import zeta_read_after_v
     from gw.isdf_fitting import fit_zeta_to_h5
     if not _reuse_charge and chunks is None:
         raise AssertionError(
@@ -2036,6 +2038,7 @@ def _fit_charge_zeta_channel(
                 release_host_psi=bool(release_host_psi),
                 write_zeta_file=_write_zeta_file,
                 defer_zeta_write=True,
+                keep_zeta=zeta_read_after_v(cfg),
             )
             zeta_g = _zetas[0]
     if not _reuse_charge:
@@ -2365,6 +2368,7 @@ from .gw_init_vcoul import (
 	_vcoul_bvec_and_cutoff,
 	_vcoul_geometry_and_budget,
 	_vcoul_transverse_inputs,
+	close_live_zeta,
 	clear_screened_coulomb,
 	compute_V_q,
 	hybrid_sr_screening_parameter,
@@ -2458,7 +2462,7 @@ def _unwind_isdf_resources(
         if zs is not None and id(zs) not in seen_zs and hasattr(zs, "close"):
             seen_zs.add(id(zs))
             try:
-                zs.close()
+                close_live_zeta(zs, error=sys.exc_info()[1])
             except BaseException as _cleanup_exc:
                 log.debug("error unwind: ZStore.close()%s failed: %s", ctx_sfx, _cleanup_exc)
 
@@ -4138,6 +4142,7 @@ def _prepare_fresh_isdf(
             restart_session_out.append(restart_session)
     except BaseException:
         _unwind_isdf_resources(
+            zstores=(_vq_extra.get("hl_zeta_source"), _vq_extra.get("zeta_file_writer")),
             chunk_boxes=(chunks, preloaded_current),
             zeta_path=zeta_path,
             v_tensors=(
@@ -4164,6 +4169,7 @@ def _prepare_fresh_isdf(
         state_out["V_q_hyb_sr"] = V_q_hyb_sr
         state_out["zeta_backfilled"] = False
         state_out["hl_zeta_source"] = _vq_extra.get("hl_zeta_source")
+        state_out["zeta_file_writer"] = _vq_extra.get("zeta_file_writer")
     return (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt)
 
 def _transverse_centroid_identity(cfg, meta, sym, mesh_xy) -> dict | None:
@@ -5362,11 +5368,21 @@ def prepare_isdf_and_wavefunctions(
 	_can_defer_restart = bool(defer_restart_close) and (
 		_mu_basis is None or bool(getattr(_mu_basis, "is_identity", False))
 	)
-	_close_restart = _make_restart_session_closer(
+	_close_tensors = _make_restart_session_closer(
 		_restart_sessions,
 		tensors_filename=tensors_filename,
 		shape_box=_restart_shapes,
 	)
+
+	def _close_restart(*, error: BaseException | None = None) -> bool:
+		# The ζ file is written from host memory behind the stages after V; where no later
+		# stage reads that copy, it ends with the other files of this stage.
+		writer = _isdf_extra.pop("zeta_file_writer", None)
+		try:
+			return _close_tensors(error=error)
+		finally:
+			if writer is not None:
+				close_live_zeta(writer, error=error)
 	_session_error = None
 	_isdf_extra: dict = {}
 	V_qmunu = None
@@ -5411,7 +5427,7 @@ def prepare_isdf_and_wavefunctions(
 		# allowing the driver to overlap Lustre writes with early Sigma_x,
 		# minimax_quadrature, and gw.head_dft before closing.
 		if not _can_defer_restart:
-			_close_restart()
+			_close_tensors()
 		_v_before_select = V_qmunu
 		V_qmunu, _coulomb_q_tables = _select_coulomb_q_rows(
 		    V_qmunu, sym=sym, centroid_indices=centroid_indices, meta=meta)
@@ -5485,7 +5501,7 @@ def prepare_isdf_and_wavefunctions(
 		clear_screened_coulomb()
 		if hl_zeta_source is not None and hasattr(hl_zeta_source, "close"):
 			try:
-				hl_zeta_source.close()
+				close_live_zeta(hl_zeta_source, error=_exc)
 			except BaseException as _cleanup_exc:
 				log.debug("error unwind: hl_zeta_source.close() failed: %s", _cleanup_exc)
 		from common.collectives import is_disk_spill as _is_ds_err, release_host_spill as _rel_hs_err
@@ -5504,7 +5520,7 @@ def prepare_isdf_and_wavefunctions(
 		raise
 	finally:
 		try:
-			if _session_error is not None or not _can_defer_restart:
+			if _session_error is not None or not defer_restart_close:
 				_close_restart(error=_session_error)
 		finally:
 			for _fut in list(_COULOMB_AHEAD.values()):

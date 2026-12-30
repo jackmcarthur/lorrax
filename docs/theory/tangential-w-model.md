@@ -384,6 +384,17 @@ $b_jb_j^\dagger/(2\Omega_j)$ is positive semidefinite **with no constraint
 imposed**. Poles at $\lambda\le10^{-6}$ Ry² are dropped only within a
 factor-weight budget of $10^{-6}$, so a model never silently discards mass.
 
+Only the span of the kept directions enters (W 20), not the single eigenvectors
+of $G$. From side 16,384 on, where the budget keeps a small enough part of the
+directions, the span comes from subspace iteration: five products of $G$ with a
+block of $1.4K$ columns, orthonormalized in between, and the eigenproblem of
+$G$ projected on that block. To second order a Ritz value lies
+$\|r\|^2/(\theta-\theta_{\rm out})$ below its eigenvalue, with $r$ the residual
+of its vector and $\theta_{\rm out}$ the smallest Ritz value of the block. The
+subspace is accepted when this error is at most $10^{-7}$ of every kept value,
+so that a multiplet across the cut is still recognised; otherwise two more
+products follow, and after three checks the whole eigenproblem is solved.
+
 ### 5.4 Why this works, and what sets the sampling
 
 Rayleigh–Ritz on the rational Krylov space of the samples is a **rational Gauss
@@ -665,7 +676,8 @@ $K\propto N_\mu$ keeps the screened-interaction algebra cubic per parent. The
 pencil side is bounded by the direction widths of §5.1,
 $R\le\big[2(18-m)/16+m/4+1/8\big]N_\mu$ with conjugate line partners counted
 ($2.75N_\mu$ at $m=3$), and twice that for the ordered route; eight $[R,R]$
-complex128 blocks plus the eigensolver workspace must fit one device.
+complex128 blocks plus the eigensolver workspace must fit one device. An even
+parent on the whole mesh takes $3.6R^2/P$ entries per device, in float64 at $q=-q$.
 
 The cap is a budget, not convergence. At the cap the Si QP-energy RMS against
 a contour-deformation reference is 0.80 meV (claim 2431); the uncapped store at

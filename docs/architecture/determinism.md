@@ -68,4 +68,5 @@ contraction stages and `reduce_scatter_to_band_block`),
 - **A tangential bank resumed after an interruption:** the line selection starts each
   parent's rSVD at the rung it needed one frequency before, so the first frequency after
   the resume climbs the small rungs again and its directions agree to the certified
-  `1e-13`, not bitwise.
+  tolerance (`1e-13`; `1e-8` where $W$ is complex symmetric and the port of $\bar z$ is
+  $\bar Q$ itself, spread over the mesh), not bitwise.

@@ -113,7 +113,15 @@ class PassPlan:
     blocks: tuple = (Block(),)
 
 
-def plan_passes(tables, mesh, *, ns, row_bytes, chunk_bytes, n_nodes, blocks=(Block(),)):
+#: The tangential stream adds the rows of this many time nodes to the outputs in one product: one node at a time,
+#: reading and writing every output for it took twice as long as the node's products (34 outputs, 3,600 bands).
+NODES_PER_ACCUMULATE = 8
+#: Rows its windows keep although they take more than one tile (four at most): the products of 320 rows ran at
+#: 10.9 Tflop/s on an A100, those of 2,100 rows at 17.
+ROWS_PER_WINDOW = 1024
+
+
+def plan_passes(tables, mesh, *, ns, row_bytes, chunk_bytes, n_nodes, blocks=(Block(),), least_nodes=1, least_rows=1):
     """Row-pass windows and the node chunk from :data:`runtime.tiles.TILE_BYTES` and shapes.
 
     ``chunk_bytes`` are one node's kept rows on the whole local tile, so a
@@ -122,14 +130,16 @@ def plan_passes(tables, mesh, *, ns, row_bytes, chunk_bytes, n_nodes, blocks=(Bl
     its transform, the chunk's kept rows), so a window fits one tile.  The
     passes are equal orbit-aligned windows (:func:`plan_windows`); a rank
     whose rows are one orbit keeps one pass.  ``blocks`` (:class:`Block`)
-    place a node's planes in the carry.
+    place a node's planes in the carry.  ``least_nodes`` and ``least_rows``: a chunk
+    holds at least so many nodes, a window at least so many rows while four tiles hold them.
     """
-    from runtime.tiles import tile_units
+    from runtime.tiles import TILE_BYTES, tile_units
     side = int(mesh.shape["x"])
     local_rows = int(np.asarray(tables.lsrc).shape[1]) // (side * int(ns))
-    chunk = tile_units(chunk_bytes, n_nodes)
+    chunk = tile_units(chunk_bytes, n_nodes, floor=least_nodes)
     cuts = lambda: orbit_cuts(tables.lsrc, side, ns)
-    R, win = plan_windows(local_rows, row_bytes(chunk), cuts)
+    row = row_bytes(chunk)
+    R, win = plan_windows(local_rows, row, cuts, tile_bytes=min(4 * TILE_BYTES, max(TILE_BYTES, least_rows * row)))
     return PassPlan(passes=tuple((s + lo, hi - lo) for s, lo, hi in win), chunk=int(chunk),
                     rows=int(R), windows=win, blocks=tuple(blocks))
 

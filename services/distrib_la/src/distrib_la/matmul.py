@@ -94,7 +94,8 @@ def _validate_operands(A, B, C, transa: str, transb: str):
             f"rank 3; got A={A.shape}, B={B.shape}")
     if C is not None and C.ndim != A.ndim:
         raise ValueError(f"C rank {C.ndim} does not match A/B rank {A.ndim}")
-    if A.dtype != B.dtype or (C is not None and A.dtype != C.dtype):
+    real_partner = C is None and {str(A.dtype), str(B.dtype)} == {"float64", "complex128"}
+    if not real_partner and (A.dtype != B.dtype or (C is not None and A.dtype != C.dtype)):
         raise ValueError(
             f"matmul dtypes disagree: A={A.dtype}, B={B.dtype}, "
             f"C={None if C is None else C.dtype}")
@@ -181,6 +182,40 @@ def _panel(mesh, A, B, C, *, alpha, beta, transa, transb, out_shape=None, room=N
     return panel_matmul(
         A, B, mesh=mesh, panel_bytes=panel_cap, transa=transa, transb=transb,
         c=C if beta != 0 else None, alpha=alpha, beta=beta)
+
+
+@lru_cache(maxsize=None)
+def _tile_program(mesh, fn):
+    """``fn`` on every tile of a face stack."""
+    face = P(None, "x", "y")
+    return jax.jit(shard_map(fn, mesh=mesh, in_specs=face, out_specs=face, check_vma=False),
+                   out_shardings=NamedSharding(mesh, face))
+
+
+@lru_cache(maxsize=None)
+def _parts_of(axis: int, conj: bool):
+    return lambda t: jnp.concatenate([t.real, -t.imag if conj else t.imag], axis)
+
+
+@lru_cache(maxsize=None)
+def _whole_of(axis: int):
+    return lambda t: jax.lax.complex(*jnp.split(t, 2, axis))
+
+
+def _real_partner(A, B, *, mesh, transa, transb, **how):
+    """``op(A) @ op(B)`` with one real operand, half the flops of the complex product.
+
+    The real and the imaginary part of the complex operand lie side by side in each tile: twice the
+    columns of ``op(B)``, or twice the rows of ``op(A)``, of one real product.
+    """
+    left = A.dtype.kind == "c"
+    trans = transa if left else transb
+    free = -2 if left == (trans == "N") else -1          # the axis of the stored operand that is not contracted
+    parts = _tile_program(mesh, _parts_of(free, trans == "C"))(A if left else B)
+    real = "N" if trans == "N" else "T"
+    out = (matmul(parts, B, mesh=mesh, transa=real, transb=transb, **how) if left
+           else matmul(A, parts, mesh=mesh, transa=transa, transb=real, **how))
+    return _tile_program(mesh, _whole_of(-2 if left else -1))(out)
 
 
 def _batch_reshard(mesh, A, B, C, *, alpha, beta, transa, transb):
@@ -333,9 +368,11 @@ def matmul(
     Parameters
     ----------
     A, B
-        Both rank 2 or both rank 3, with matching dtype.  Rank-2 matrices use
-        ``P('x','y')``; rank-3 stacks use ``P(None,'x','y')`` and must have
-        the same leading batch. ``op(A)`` and ``op(B)`` must contract.
+        Both rank 2 or both rank 3, with matching dtype, or (without ``C``) one
+        float64 and one complex128: half the flops of the complex product.
+        Rank-2 matrices use ``P('x','y')``; rank-3 stacks use
+        ``P(None,'x','y')`` and must have the same leading batch. ``op(A)`` and
+        ``op(B)`` must contract.
     C
         Optional output-shaped addend in the same rank and face layout.  It
         is replaced by zero only when ``beta == 0``; otherwise it is required.
@@ -395,6 +432,12 @@ def matmul(
     if C is None and beta_c != 0:
         raise ValueError("C is required when beta is nonzero")
     out_shape = _validate_operands(A, B, C, transa, transb)
+    if A.dtype != B.dtype:
+        stack = (lambda x: x[None]) if A.ndim == 2 else (lambda x: x)
+        out = _real_partner(stack(A), stack(B), mesh=mesh, transa=transa, transb=transb, backend=backend,
+                            batched_route=batched_route, budget_bytes=budget_bytes)
+        out = out if complex(alpha) == 1 else alpha * out
+        return out[0] if A.ndim == 2 else out
     route = str(batched_route).strip().lower()
     if route == "auto" and budget_bytes is not None:
         stack = lambda x: tuple(int(v) for v in ((1, *x.shape) if x.ndim == 2 else x.shape))

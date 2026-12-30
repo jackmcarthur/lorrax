@@ -203,6 +203,7 @@ def _fit_mubatch(
     release_host_psi: bool = True,
     precomputed_zstores: dict | None = None,
     psi_nmu_parent=None,
+    keep_zeta: bool = False,
     stage_plan=None,
     room_bytes: int | None = None,
 ):
@@ -692,6 +693,8 @@ def _fit_mubatch(
                 n_rmu_solve=n_rmu_solve, n_rmu=int(meta.n_rmu), mu_basis=mu_basis,
                 ngk_per_q=ngk_per_q, gvec_components=gvec_components,
                 path=ch.output_file, print_fn=print_fn)
+        if vertices == (0,):
+            zetas[0].keep_zeta = bool(keep_zeta)
 
         def _overlap_post_mubatch_compiles():
             if vertices == (0,):
@@ -704,7 +707,8 @@ def _fit_mubatch(
                     z0.precompile_contract_v_ahead(
                         int(precompile_n_keep),
                         with_v=True,
-                        with_zeta_io=bool(ch0.write and defer_zeta_write),
+                        with_zeta_io=bool((ch0.write and defer_zeta_write)
+                                          or (z0.keep_zeta and z0.can_hold_zeta)),
                         room_hint=room,
                         consume_fit_factor=True,
                         return_host_spill=_v_spill_ahead,
@@ -1221,6 +1225,7 @@ def fit_zeta_to_h5(
     release_host_psi: bool = True,
     precomputed_zstores: dict | None = None,
     precompile_v_host_spill: bool = False,
+    keep_zeta: bool = False,
     print_fn=print,
     stage_plan=None,
     room_bytes: int | None = None,
@@ -1238,8 +1243,10 @@ def fit_zeta_to_h5(
     factor and its file.  Returns ``(peak_bytes, {μ_L: ZetaG})``.
 
     ``defer_zeta_write`` leaves an incomplete header/dataset until the first
-    ``ZetaG.contract_v`` pass writes exactly the ζ tiles it uses in V. The
+    ``ZetaG.contract_v`` pass, whose ζ tiles are the ones the file gets. The
     charge GW caller supplies its provenance before that pass completes.
+    ``keep_zeta``: later stages read ζ, so the V pass is to leave it in host
+    memory (``ZetaG.keep_zeta``); here it only decides what is compiled ahead.
     """
     if k_unfold_plan is None or psi_nmu_parent is None:
         raise ValueError("fit_zeta_to_h5 requires a typed plan and raw-parent psi_nmu face.")
@@ -1997,7 +2004,8 @@ def fit_zeta_to_h5(
                                 return_q_host_spill=_c_host_staged,
                                 use_disk_spill=_c_disk_spill,
                                 disk_spill_dir=_c_disk_dir,
-                                stage_plan=_fit_stage_plan)
+                                stage_plan=_fit_stage_plan,
+                                real_ok=(v == 0 and n_q_disk == 1 and not _c_host_staged))
                         except BaseException:
                             # Release C_q_flat BEFORE vacate_psi_faces.__exit__ restores psi_nmu to GPU.
                             _release_host_spill(C_q_flat)
@@ -2104,6 +2112,7 @@ def fit_zeta_to_h5(
             release_host_psi=release_host_psi,
             precomputed_zstores=precomputed_zstores,
             psi_nmu_parent=psi_nmu_parent,
+            keep_zeta=keep_zeta,
             stage_plan=_mubatch_stage_plan)
         _parent_psi_for_fit = None
     except BaseException:

@@ -435,7 +435,7 @@ class Preparation:
             reader = bt._zeta_reader(zeta_source, meta, mesh_xy)
             with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
                 self.crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
-                                             kernel_tol=_KERNEL_TOL, orbitals_are_read=reader[0].start)
+                                             kernel_tol=_KERNEL_TOL)
                 # What single states need later goes before the fields come: its local functions stay for the closure, the
                 # rest waits on the host for LorraX's own Sigma.
                 singles, self.crystal = self.crystal.atom_states, replace(self.crystal, atom_states=None)

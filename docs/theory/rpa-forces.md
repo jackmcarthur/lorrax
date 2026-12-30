@@ -464,7 +464,7 @@ ground state.
 $2N_\tau+18$ matrices $N_\mu^2$ per q, 14 of them for the factor of the Coulomb matrix, the moments and their pulls. Carriers
 add $2N_{\rm line}+19$ (channels of the internal line, moments, and near-axis response). `gw.stage_inventory.forces_plan`
 prices all four sub-stages (`forces.orbitals`, `forces.matrices`, `forces.bands`, `forces.closure`) in `MemoryPlan`.
-All matrices are split over the ranks. They stay on the devices if half the budget and room for 80 matrices are left there, else in
+All matrices are split over the ranks. The moments wait on the host. The others stay on the devices if 40 % of the budget and room for 60 matrices are left there, else in
 host memory, and on disk where that is full; Tier-2 host `Stack`s combine and accumulate rows directly in host RAM
 (`Stack.mixed`, `Stack.add`, and zero-copy `QHostSpill(readonly_ok=True)`) to avoid repeated PCIe round-trips. They are real,
 half the size, if every q equals its opposite under time reversal. The matrices of the frequencies are mixed from them and added

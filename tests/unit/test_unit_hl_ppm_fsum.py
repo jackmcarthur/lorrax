@@ -1132,6 +1132,11 @@ def test_hl_ppm_real_wfn_live_zeta_vs_disk_exact_parity(tmp_path):
                 tmp_dir=str(tmp_d), tensors_filename=str(tmp_d / "interactions.h5"),
                 print0=noop, bgw_v_grid_fn=None,
             )
+            # The file is written behind the V pass; closing the live source completes it.
+            held = isdf_d.hl_zeta_source
+            assert held.holds_zeta and held.writing
+            held.close()
+            isdf_d.hl_zeta_source = held.path
             assert isinstance(isdf_d.hl_zeta_source, str) and os.path.isfile(isdf_d.hl_zeta_source)
             ppm_d = build_hl_ppm_poles(
                 V_q=isdf_l.V_qmunu, W_static_q=W_by_role["static"],

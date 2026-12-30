@@ -326,6 +326,10 @@ class ZStore(CollectiveIOGuard):
     Rows are μ-owned (rank p owns batch slots ``p·c + [0, c)``, ``c = b/P``),
     as route G produces them.
 
+    After the V pass a host store holds the solved ζ in place of Z
+    (:class:`TileSink`, :meth:`hold_packed_rows`): the file is written from it
+    and later stages read it.
+
     ponytail: the store never lives on the device (owner simplification,
     2026-09-23).  A small deck whose whole store would fit beside the batch
     (CrI3 8x8 P16: 1.1 GB/rank) pays one host round trip, ~1 s; the
@@ -399,19 +403,8 @@ class ZStore(CollectiveIOGuard):
         self.placement = str(placement)
         self._is_rank_local_disk = (self.placement == 'disk')
         self._zspill = None
-        # The store's μ axis is batch-slot order (β·b + j); readers gather the
-        # packed carrier from it.  Contiguous batches make this a prefix.
-        pfs = (np.arange(self.mu_pad, dtype=np.int32) if packed_from_slot is None
-               else np.asarray(packed_from_slot, dtype=np.int32))
-        if pfs.shape != (self.mu_pad,):
-            raise ValueError(f"ZStore: packed_from_slot has shape {pfs.shape}")
-        self._pfs = pfs
-        # Rank-major source index for direct O(1/P) host->face reads without q-local funnel.
-        nc = self.n_batch * self.c
-        self._face_host_pfs = np.where(
-            pfs >= 0,
-            ((pfs // self.c) % self.P) * nc + (pfs // self.b) * self.c + (pfs % self.c),
-            -1).astype(np.int32)
+        self._set_slots(np.arange(self.mu_pad, dtype=np.int32) if packed_from_slot is None
+                        else packed_from_slot)
         self._read_layout = 'q'
         self.bytes_written = 0
         self.bytes_read = 0
@@ -472,6 +465,75 @@ class ZStore(CollectiveIOGuard):
                 self._writer_exec = self._zspill._ensure_write_exec()
         else:
             raise ValueError(f"ZStore: unknown placement {placement!r}")
+
+    def _set_slots(self, packed_from_slot) -> None:
+        """The store's μ axis is batch-slot order (β·b + j); readers gather the packed carrier
+        from it (contiguous batches make this a prefix; -1: a pad centroid, read as zero)."""
+        pfs = np.asarray(packed_from_slot, dtype=np.int32)
+        if pfs.shape != (self.mu_pad,):
+            raise ValueError(f"ZStore: packed_from_slot has shape {pfs.shape}")
+        self._pfs = pfs
+        # Rank-major source index for direct O(1/P) host->face reads without q-local funnel.
+        nc = self.n_batch * self.c
+        self._face_host_pfs = np.where(
+            pfs >= 0,
+            ((pfs // self.c) % self.P) * nc + (pfs // self.b) * self.c + (pfs % self.c),
+            -1).astype(np.int32)
+
+    # -- the solved tiles (host placement) ----------------------------------
+    def hold_packed_rows(self) -> None:
+        """The tiles now hold rows in the packed order, device p the centroids ``[p·m, (p+1)·m)``,
+        ``m = μ/P`` (:class:`TileSink` put them there); readers find them by this table."""
+        i, m = np.arange(self.mu_pad, dtype=np.int64), self.mu_pad // self.P
+        j = i % m
+        self._set_slots((j // self.c) * self.b + (i // m) * self.c + j % self.c)
+
+    def rows_copy(self, *, into_store: bool):
+        """``copy((device id, q, j), r0, r1, rows)``: whole rows ``(r1 - r0, n_g)`` against the G tiles
+        for that device's rows ``j + r0 .. j + r1``; NumPy only, safe on any thread."""
+        def copy(tag, r0, r1, rows):
+            dev_id, q, j = tag
+            for t in range(-(-int(rows.shape[1]) // self.g_tile)):
+                part = rows[:, t * self.g_tile:(t + 1) * self.g_tile]
+                tile = self._host[dev_id][t, q].reshape(-1, self.g_tile)[j + r0:j + r1, :part.shape[1]]
+                if into_store:
+                    tile[...] = part
+                else:
+                    part[...] = tile
+        return copy
+
+    def rows_fetch(self, q: int):
+        """The ``fetch`` of :func:`read_rows` for one q of the solved store."""
+        from common.host_spill import _host_copy_workers, _host_pool_map, _row_ranges
+        copy = self.rows_copy(into_store=False)
+
+        def fetch(first, m, bufs):
+            return lambda: _host_pool_map(
+                lambda it: copy((it[0], int(q), first), *it[1], bufs[it[0]][slice(*it[1])]),
+                [(dev_id, ab) for dev_id in bufs for ab in _row_ranges(m, _host_copy_workers())])
+        return fetch
+
+    def random_row(self, q: int) -> np.ndarray:
+        """One combination with random signs of the rows of ``q`` this process holds, ``(n_G,)``."""
+        from common.host_spill import _host_pool_map
+        self._wait_async(drain_zspill=False)
+        nc, out = self.n_batch * self.c, np.zeros((self.n_Gt, self.g_tile), np.complex128)
+        owner = NamedSharding(self.mesh, P(_XY)).devices_indices_map((self.P,))
+        for dev in self.mesh.local_devices:
+            tiles, p = self._host[dev.id], int(owner[dev][0].start or 0)
+            mine = self._face_host_pfs[self._face_host_pfs // nc == p] % nc     # rows a centroid has
+            signs = np.zeros(nc)
+            signs[mine] = np.random.default_rng(17 + p).choice([-1.0, 1.0], size=mine.size)
+
+            def add(t):
+                rows = tiles[t, int(q)].reshape(nc, self.g_tile)
+                out[t] += (signs @ rows.view(np.float64)).view(np.complex128)
+            _host_pool_map(add, range(self.n_Gt))
+        return out.reshape(-1)
+
+    def host_bytes(self) -> int:
+        """Host memory this process holds for the tiles."""
+        return sum(int(a.nbytes) for a in self._host.values()) if self.placement == 'host' else 0
 
     @property
     def _closed(self) -> bool:
@@ -1478,6 +1540,163 @@ class ZStore(CollectiveIOGuard):
                 f"{self.bytes_written / 1e9:.2f} GB in {self.t_write:.2f} s, "
                 f"read {self.bytes_read / 1e9:.2f} GB in {self.t_read:.2f} s "
                 f"(global volumes)")
+
+
+class TileSink:
+    """Takes ζ tiles where a file would (``zeta_io`` of :meth:`isdf.zeta_mubatch.ZetaG.contract_v`)
+    and puts them over the Z tiles of the host store they were solved from: no second copy of
+    that size exists.  One tile behind the device: a tile's bytes are fetched while the next one
+    is solved.  Strips of at most 256 MiB, two in flight (the pinned-pool rule of
+    docs/architecture/host_device_sync.md#placement-cache).
+    """
+
+    packed_rows = True                            # no conversion to the file's centroid order
+    retained_previous_write_inputs = 1            # the strips of the tile before
+
+    def __init__(self, store: ZStore):
+        self._store, self._strips = store, []
+
+    def write_device_scratch(self, _name, value) -> int:
+        return _local_bytes(value)
+
+    def write_slab(self, _name, rows: jax.Array, *, offset) -> None:
+        """``rows (q, μ, G_tile)`` at ``P(None, ('x','y'), None)``, packed order."""
+        from common.collectives import prefetch_small_shards_to_host_async
+        from common.host_spill import (_axis_slice, _double_buf_strip_cap, _dynamic_slice_dim,
+                                       _plan_d2h_strips)
+        self.sync_writes()
+        st, (q0, _, g0) = self._store, offset
+        cap = _double_buf_strip_cap()
+        for shard in rows.addressable_shards:
+            shape = tuple(int(n) for n in shard.data.shape)
+            tile = st._host[shard.device.id][int(g0) // st.g_tile].reshape(st.Q, -1, st.g_tile)
+            dst = tile[int(q0):int(q0) + shape[0], :shape[1]]
+            if int(shard.data.nbytes) <= cap:
+                self._strips.append((shard.data, dst, None))
+                continue
+            axis, width, sched = _plan_d2h_strips(shape, int(shard.data.dtype.itemsize), cap,
+                                                  min_axis=1)
+            for start, keep, to in sched:     # cut on the device now, ahead of the next tile's solve
+                self._strips.append((_dynamic_slice_dim(shard.data, axis, start, width),
+                                     dst[_axis_slice(3, axis, to, to + width - keep)],
+                                     _axis_slice(3, axis, keep, width)))
+        for sub, _, _ in self._strips[:2]:
+            prefetch_small_shards_to_host_async(sub)
+
+    def sync_writes(self) -> None:
+        """The last tile's bytes are in the store when this returns."""
+        from common.collectives import prefetch_small_shards_to_host_async
+        from common.host_spill import _parallel_copy_2d
+        strips, self._strips = self._strips, []
+        for i, (sub, dst, cut) in enumerate(strips):
+            for ahead, _, _ in strips[i + 2:i + 3]:
+                prefetch_small_shards_to_host_async(ahead)
+            raw = np.asarray(sub)
+            _parallel_copy_2d(dst, raw if cut is None else raw[cut])
+            if cut is not None:
+                _safe_delete_array(sub)
+
+
+def zeta_file_runs(mesh, mu_basis, mu_pad: int, n_rmu: int, qs, *, first: int = 0,
+                   n_rows: int | None = None) -> list:
+    """Where this process's rows ``first .. first + n_rows`` of each device are in a ζ dataset
+    ``(Q, n_rmu, n_G)``: ``[((device id, q, j), first flat file row, rows)]``, the ``runs`` of
+    :meth:`file_io.slab_io.SlabRowStream.submit`.  Files are in the centroid file's order, the
+    memory in the packed one; pad centroids are in no run.
+    """
+    if mu_basis is None or mu_basis.is_identity:
+        file_row = np.arange(int(mu_pad), dtype=np.int64)
+    else:
+        file_row = np.full(int(mu_pad), -1, dtype=np.int64)
+        file_row[np.asarray(mu_basis.layout.axis.canonical_to_packed)] = np.arange(mu_basis.n_logical)
+    where = NamedSharding(mesh, P(_XY)).devices_indices_map((int(mu_pad),))
+    runs = []
+    for dev in mesh.local_devices:
+        lo, hi, _ = where[dev][0].indices(int(mu_pad))
+        lo, hi = lo + int(first), hi if n_rows is None else min(hi, lo + int(first) + int(n_rows))
+        mine = file_row[lo:hi]
+        live = np.flatnonzero((mine >= 0) & (mine < int(n_rmu)))
+        cuts = np.flatnonzero((np.diff(live) != 1) | (np.diff(mine[live]) != 1)) + 1
+        for j in np.split(live, cuts) if live.size else ():
+            runs += [((dev.id, int(q), int(first) + int(j[0])),
+                      int(q) * int(n_rmu) + int(mine[j[0]]), int(j.size)) for q in qs]
+    return runs
+
+
+def zeta_file_fetch(stream, mesh, mu_basis, mu_pad: int, n_rmu: int, q: int):
+    """The ``fetch`` of :func:`read_rows` for one q of a ζ file (``stream`` reads ``zeta_q_G``)."""
+    def fetch(first, m, bufs):
+        runs = zeta_file_runs(mesh, mu_basis, mu_pad, n_rmu, (q,), first=first, n_rows=m)
+        if sum(n for _, _, n in runs) < m * len(bufs):
+            for buf in bufs.values():             # pad centroids are in no run
+                buf[...] = 0
+
+        def copy(tag, r0, r1, rows):
+            dev_id, _, j = tag
+            bufs[dev_id][j - first + r0:j - first + r1] = rows
+        job = stream.submit(runs, copy)
+        return lambda: stream.wait(job)
+    return fetch
+
+
+def read_rows(mesh, mu_pad: int, n_g: int, fetch, take=None, *, rows: int | None = None):
+    """One q of ζ, ``(1, μ, n_g)`` at ``P(None, ('x','y'), None)`` in the packed order.
+
+    With ``take``, in parts instead: ``take(part, first)`` gets every device's own rows
+    ``first .. first + m`` as ``(1, m·P, n_g)``, in ascending order, and owns them; no whole ζ is ever
+    on the device.  ``m`` follows from the shapes alone (``rows``, or 512 MiB per device) and
+    is the same for every part: where it does not divide the rows, the last part repeats
+    some of the one before.
+
+    ``fetch(first, m, buffers)`` starts filling ``buffers`` ``{device id: (m, n_g)}`` and returns the
+    call that waits for it, so a file is read one part ahead of the device.
+    """
+    from common.collectives import HostSpill, device_put_process_local_cached, restore_from_host
+    from runtime.tiles import tile_units
+    P_, devs = _mesh_size(mesh), list(mesh.local_devices)
+    n_loc, sharding = int(mu_pad) // P_, NamedSharding(mesh, P(None, _XY, None))
+    whole = None
+    if take is None:
+        whole = _zero_program(_shape(mesh, P(None, _XY, None), (1, int(mu_pad), int(n_g))))()
+
+        def take(part, first):
+            nonlocal whole
+            at = device_put_process_local_cached(np.int32(first), NamedSharding(mesh, P()))
+            whole = _insert_rows_program(mesh)(whole, part, at)
+            _safe_delete_array(part)
+    m = min(n_loc, int(rows)) if rows else tile_units(
+        16 * int(n_g), n_loc, cap_bytes=PJRT_H2D_CHUNK_BYTES, balanced=True)
+    firsts = [min(j, n_loc - m) for j in range(0, n_loc, m)]
+    new = lambda: {dev.id: np.empty((m, int(n_g)), np.complex128) for dev in devs}
+    # A CPU device may use the host array itself: there every part has buffers of its own.
+    reuse = all(getattr(dev, 'platform', 'cpu') != 'cpu' for dev in devs)
+    pool = [new() for _ in range(min(2, len(firsts)))] if reuse else None
+
+    def start(k):
+        bufs = pool[k % 2] if reuse else new()
+        return bufs, fetch(firsts[k], m, bufs)
+    ahead = start(0)
+    for k, first in enumerate(firsts):
+        bufs, ready = ahead
+        ahead = start(k + 1) if k + 1 < len(firsts) else None
+        ready()
+        part = restore_from_host(HostSpill(
+            shape=(1, m * P_, int(n_g)), sharding=sharding,
+            shards=[(dev, bufs[dev.id][None]) for dev in devs]))
+        jax.block_until_ready(part)               # its buffer is filled again next
+        take(part, first)
+    return whole
+
+
+@lru_cache(maxsize=16)
+def _insert_rows_program(mesh):
+    """``(ζ, part, first)`` → ζ with the part's rows in place, device by device."""
+    spec = P(None, _XY, None)
+
+    @partial(shard_map, mesh=mesh, in_specs=(spec, spec, P()), out_specs=spec, check_vma=False)
+    def insert(whole, part, first):
+        return jax.lax.dynamic_update_slice_in_dim(whole, part, first, axis=1)
+    return jax.jit(insert, donate_argnums=(0,), out_shardings=NamedSharding(mesh, spec))
 
 
 @lru_cache(maxsize=64)

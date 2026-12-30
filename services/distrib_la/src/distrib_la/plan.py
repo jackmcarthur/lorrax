@@ -1516,7 +1516,7 @@ def _eigh_errors_from_sketch(sketch, values, vectors, *, mesh=None, cut=None):
 
     ahw, norm_a = sketch
     nd = vectors.ndim
-    n = int(vectors.shape[-1])
+    n = int(vectors.shape[-2])          # the matrix's side; ``vectors`` may hold fewer columns
     x, used = used_probes(values, vectors.dtype, cut)
     vx = _face_probe_product(vectors, x, mesh=mesh)
     vwx = _face_probe_product(vectors, values[..., :, None] * x, mesh=mesh)
@@ -1663,6 +1663,16 @@ class Plan:
     def supports_donated_first(self) -> bool:
         """True when first-phase in-place donation is supported by this plan's provider (cuSOLVERMp only, never ELPA)."""
         return self.backend == "cusolvermp"
+
+    def solves_in_place(self, shape, dtype) -> bool:
+        """Whether an eager ``batched(A, donate=True)`` of the eigh stack ``shape`` consumes ``A``:
+        the whole-mesh cuSOLVERMp solve in the operand's own tiles."""
+        if self.op != "eigh" or self.backend != "cusolvermp" or self.route_for(
+                shape, dtype, False) != ROUTE_BACKEND_BATCHED:
+            return False
+        from distrib_la._cusolvermp import solves_in_place
+        return (self._whole_mesh_eigh_route(int(shape[0]), int(shape[-1]), dtype) == ROUTE_BACKEND_BATCHED
+                and solves_in_place())
 
     @property
     def supports_chunk_room(self) -> bool:
@@ -2162,15 +2172,31 @@ class Plan:
             vendor = int(3.5 * tile)
         return compiled + vendor
 
+    def _in_place_bytes(self, nb, n, dtype) -> int:
+        """Per-rank bytes an eager donated eigh (:meth:`solves_in_place`) adds beside its operand: the
+        eigenvectors and the solver's workspace. It works in the operand's own tiles, and puts the
+        vectors in order once operand and workspace are gone."""
+        from distrib_la._cusolvermp import solve_layout
+        from distrib_la.workspace import _workspace_details
+        p, item = int(self.mesh.shape["x"]), int(np.dtype(dtype).itemsize)
+        side = solve_layout(n, p)[0]
+        sized = self if self.n in (None, n) and self.budget_bytes is None else replace(self, n=n, budget_bytes=None)
+        workspace = int(_workspace_details(sized, "eigh", ((nb, n, n),), dtype)["native_device_bytes"])
+        padded = nb * ((side // p) ** 2 - (n // p) ** 2) * item
+        return nb * (side // p) ** 2 * item + padded + workspace + nb * n * 8 + (32 << 20)
+
     def mesh_bytes(self, op, nb, n, dtype, phase="all") -> int | None:
         """Analytic per-rank bytes of this plan's whole-mesh program for an ``(nb, n, n)`` stack.
 
         Pure closed-form byte arithmetic plus the provider's native workspace query
         (ZERO throwaway XLA compiles, ZERO host exchanges; CUDA, ROCm, and CPU).
+        ``phase="in_place"`` prices the eager donated eigh (:meth:`_in_place_bytes`).
         """
         px, py = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
         ranks = px * py
         nb, n = int(nb), int(n)
+        if phase == "in_place":
+            return self._in_place_bytes(nb, n, dtype)
         if self.backend == ONE_DEVICE:
             from distrib_la import _one_device as od, resolve as _resolve
             platform = _resolve.mesh_platform(self.mesh)
@@ -2347,29 +2373,55 @@ class Plan:
         )
         return jit_post(sketch, X)
 
-    def _run_eager_donated_eigh(self, raw_call, raw_post, ops, kwargs, tag):
-        """3-stage eager donated eigh: presketch -> eager deflate + backend + restore -> postcheck.
+    def _run_eager_donated_eigh(self, raw_call, raw_post, ops, kwargs, tag, site="unknown caller"):
+        """Eager donated eigh: sketch of A -> deflate, solve and restore in A's tiles -> check on the sketch.
 
-        Keeps ``A`` concrete (``is_traced=False``) across the solver boundary so
-        ``_cusolvermp`` runs ``staged_pad`` (``side != n``) and ``transpose_q_in_ffi``
-        (``side == n``) at true ``4M`` peak with zero nested ``donate_argnums``.
+        Keeps ``A`` concrete (``is_traced=False``) across the solver boundary, so ``_cusolvermp``
+        runs its in-place solve in programs of its own (``_cusolvermp._donated_eigh``) with zero
+        nested ``donate_argnums``.  ``last`` returns the eigenvectors of at least the ``last``
+        largest eigenvalues, and the check reads those.  The solve consumes ``A``: with ``reload``
+        (a callable returning the operand again) a failed check solves again as the checked chain
+        does, at the smaller block, then shifted, then both; without it the failure is returned.
         """
+        kwargs = dict(kwargs)
+        reload = kwargs.pop("reload", None)
+        (A,) = ops
+        n, dtype = int(A.shape[-1]), A.dtype
+        out = self._donated_eigh_attempt(raw_call, raw_post, A, kwargs, tag, shift=False)
+        if reload is None or not _flag(out[-1], n, dtype):
+            return out
+        from distrib_la._cusolvermp import retry_block
+        block = retry_block(n, int(self.mesh.shape["x"]))
+        for extra, shift in (() if block is None else ((dict(block=block), False),)) + (({}, True),) + (
+                () if block is None else ((dict(block=block), True),)):
+            _notices(out[-1], self.op, n, dtype, site, final=False)
+            del out
+            out = self._donated_eigh_attempt(raw_call, raw_post, reload(), {**kwargs, **extra}, tag, shift=shift)
+            if not _flag(out[-1], n, dtype):
+                break
+        return out
+
+    def _donated_eigh_attempt(self, raw_call, raw_post, A, kwargs, tag, *, shift):
+        """One attempt of :meth:`_run_eager_donated_eigh`; ``shift`` as in ``deflate_zero_rows``."""
         from lxkit import ordered_sum, permute_rows_local
         from distrib_la._result_check import (
             _add_diagonal,
             _any_rank,
             _face,
+            _live_norm,
             checked,
             eigh_layout,
         )
 
-        (A,) = ops
         mesh = self.mesh
         n_side = int(A.shape[-1])
         a_dtype = A.dtype
         ndim = A.ndim
         call_kwargs = dict(kwargs)
         cut = call_kwargs.pop("cut", None)
+        partial_vectors = call_kwargs.get("last") is not None
+        if not partial_vectors:
+            call_kwargs.pop("last", None)
         pin = eigh_layout(mesh, ndim)
         diag_sharding = NamedSharding(mesh, P(*((None,) * (ndim - 2)), "x"))
 
@@ -2399,38 +2451,45 @@ class Plan:
 
         # Stage 2a: if any exact-zero rows exist, stamp distinct diagonal sentinels in place.
         any_dead = bool(np.asarray(has_dead.addressable_data(0)))
-        bound = None
-        if any_dead:
-            def_key = scan_signature(self.op, self.backend, mesh, (A,), {}, extra=(tag, "eigh_deflate_inplace"))
+        bound = moved = None
+        if any_dead or shift:
+            def_key = scan_signature(self.op, self.backend, mesh, (A,), {},
+                                     extra=(tag, "eigh_deflate_inplace", bool(shift)))
 
             def _build_deflate():
                 def _deflate(mat, dead_rows):
                     rows = ordered_sum(jnp.abs(mat), axis=-1, mesh=mesh, spec=_face(mat.ndim))
                     bnd = jnp.max(rows, axis=-1)
                     bnd = jnp.where(bnd > 0, bnd, 1)
+                    s = _live_norm(mat, mesh) if shift else jnp.zeros_like(bnd)
                     sentinel = -2 * bnd[..., None] * (1 + jnp.arange(n_side, dtype=bnd.dtype) / n_side)
                     diagonal = jax.lax.with_sharding_constraint(
-                        jnp.where(dead_rows, sentinel, 0).astype(mat.dtype), diag_sharding,
+                        jnp.where(dead_rows, sentinel, s[..., None]).astype(mat.dtype), diag_sharding,
                     )
-                    return _add_diagonal(mat, diagonal, mesh), bnd
+                    return _add_diagonal(mat, diagonal, mesh), bnd, s
                 return jax.jit(_deflate, donate_argnums=(0,))
 
-            A, bound = cached_scan(def_key, _build_deflate)(A, dead_mask)
+            A, bound, moved = cached_scan(def_key, _build_deflate)(A, dead_mask)
 
-        # Stage 2b: eager backend call (is_traced=False) unlocking staged_pad & 4M peak.
+        # Stage 2b: eager backend call (is_traced=False), in A's tiles.
         W, Q = raw_call(A, mesh=mesh, **call_kwargs)
         if raw_post is not None:
             W, Q = raw_post(self.backend, W, Q)
 
         # Stage 2c: if deflated, restore zero eigenvalues and reorder negative live modes in place.
-        if any_dead:
-            res_key = scan_signature(self.op, self.backend, mesh, (W, Q), {}, extra=(tag, "eigh_restore_deflated"))
+        if bound is not None:
+            res_key = scan_signature(self.op, self.backend, mesh, (W, Q), {},
+                                     extra=(tag, "eigh_restore_deflated", partial_vectors))
 
             def _build_restore():
                 axes = tuple(mesh.axis_names)
 
-                def _restore(values, vectors, bnd, dead_row_flag):
-                    restored = jnp.where(values < -1.5 * bnd[..., None], 0, values)
+                def _restore(values, vectors, bnd, s, dead_row_flag):
+                    restored = jnp.where(values < -1.5 * bnd[..., None], 0, values - s[..., None])
+                    if partial_vectors:
+                        # Every positive eigenvalue keeps its place under the sort, and with it its
+                        # vector; the zeros and the negative ones have no vector to follow.
+                        return pin((jnp.sort(restored, axis=-1), vectors))
                     neg_tol = 100.0 * float(n_side) * float(np.finfo(values.dtype).eps) * bnd[..., None]
                     live_negative = _any_rank(jnp.any((restored < -neg_tol) & dead_row_flag), mesh)
 
@@ -2465,7 +2524,7 @@ class Plan:
 
                 return jax.jit(_restore, donate_argnums=(0, 1))
 
-            W, Q = cached_scan(res_key, _build_restore)(W, Q, bound, has_dead_row)
+            W, Q = cached_scan(res_key, _build_restore)(W, Q, bound, moved, has_dead_row)
 
         # Stage 3: post-solve backward-error check against the original pre-deflation sketch.
         post_key = scan_signature(
@@ -2478,7 +2537,8 @@ class Plan:
                 (w_out, q_out), failed = checked(
                     "eigh",
                     (lambda w_i, q_i: (w_i, q_i),),
-                    lambda r: _eigh_errors_from_sketch(sk, *r, mesh=mesh, cut=cut),
+                    lambda r: _eigh_errors_from_sketch(
+                        sk, r[0][..., r[0].shape[-1] - r[1].shape[-1]:], r[1], mesh=mesh, cut=cut),
                     (w, q),
                     n=n_side,
                     dtype=a_dtype,
@@ -2507,7 +2567,7 @@ class Plan:
                 return self._run_eager_donated_solve_lu(raw_call, ops, kwargs, tag)
             if self.op == "eigh" and self.backend == "cusolvermp":
                 return self._run_eager_donated_eigh(
-                    raw_call, getattr(fn, "_raw_post", None), ops, kwargs, tag,
+                    raw_call, getattr(fn, "_raw_post", None), ops, kwargs, tag, site,
                 )
 
         def program(phase, donate):
@@ -2750,7 +2810,8 @@ class Plan:
         return self(A, donate=donate, compute_evecs=compute_evecs, **kwargs)
 
     def batched(self, A, *args, _route: str | None = None, _rounds: int | None = None,
-                donate: bool = False, compute_evecs: bool = True, **kwargs):
+                donate: bool = False, compute_evecs: bool = True, last: int | None = None,
+                reload: Callable | None = None, **kwargs):
         """Run the op on a STACK ``(nb, n, n)`` — uniform across backends.
 
         The same call for every backend, whatever the library underneath
@@ -2768,6 +2829,11 @@ class Plan:
         module exists to make once — the same reason there is no
         ``backend=`` on a call and only on :func:`plan`.
 
+        ``last`` and ``reload`` concern an eager ``donate=True`` eigh that solves in its operand's
+        tiles (:meth:`solves_in_place`); every other route ignores them and returns all vectors.
+        ``last``: the caller reads the ``last`` largest eigenvalues' vectors only; at least those
+        columns come back, the last ones, beside every eigenvalue.  ``reload``: a callable that
+        returns the operand again, for the retries of a failed check.
         """
         if not compute_evecs and self.op != "eigh":
             raise TypeError(f"compute_evecs is only supported for op='eigh', got op={self.op!r}")
@@ -2837,6 +2903,8 @@ class Plan:
             or (self.backend == "scalapack" and self.op == "solve_lu")
         ):
             kwargs = {**kwargs, "donate": True}
+            if self.op == "eigh" and not traced:
+                kwargs.update({k: v for k, v in (("last", last), ("reload", reload)) if v is not None})
         if self.op == "eigh" and not compute_evecs and self.backend == "elpa":
             kwargs = {**kwargs, "compute_evecs": False}
         if route == ROUTE_BACKEND_BATCHED:

@@ -45,7 +45,7 @@ from ..wave_rows import (
     unpack_real_pairs as _unpack_real_pairs,
     unpair_rows as _unpair,
     wave_chunks as _wave_chunks,
-    scan_ahead,
+    wave_rows_product as _wave_rows_product,
 )
 
 ROWS = P(None, ("x", "y"), None)
@@ -81,13 +81,9 @@ def _combine_program(mesh, conj: bool, mirrored: bool = False):
     in_spec = MIRRORED_ROWS if mirrored else ROWS
 
     def local(matrix, rows):
-        _, n, n_g = rows.shape
-        n_rows = n if mirrored else p * n
-        width, starts = _wave_chunks(n_g, float(rows.dtype.itemsize) * float(n_rows + matrix.shape[1]))
-
         def one(args):                                              # the work space of one k at a time
             a, x = args
-            return _apply_face_to_wave_rows(jnp.conj(a) if conj else a, x, starts, width, p, already_mirrored=mirrored)
+            return _apply_face_to_wave_rows(jnp.conj(a) if conj else a, x, p, already_mirrored=mirrored)
         return lax.map(one, (matrix, rows))
     return _compiled(mesh, local, (FACE, in_spec), ROWS)
 
@@ -199,20 +195,16 @@ def _overlap_program(mesh, mirrored_right: bool = False):
     right_spec = MIRRORED_ROWS if mirrored_right else ROWS
 
     def local(left, right):
+        if not mirrored_right:
+            return lax.map(lambda both: _wave_rows_product(*both, p, conj=True), (left, right))
         _, n_l, n_g = left.shape
-        n_r_cols = int(right.shape[1]) if mirrored_right else p * int(right.shape[1])
-        r_mem = n_r_cols if mirrored_right else 2 * n_r_cols
-        width, starts = _wave_chunks(n_g, float(left.dtype.itemsize) * 3.0 * (p * n_l + r_mem))
-        out_dtype = jnp.result_type(left.dtype, right.dtype)
+        width, starts = _wave_chunks(n_g, float(left.dtype.itemsize) * 3.0 * (p * n_l + right.shape[1]))
 
         def one_k(args):
-            a, b = args
-
-            def fetch(start):
-                x, y = (lax.dynamic_slice_in_dim(t, start, width, axis=1) for t in (a, b))
-                return lax.all_gather(x, "y", axis=0, tiled=True), y if mirrored_right else _mirrored(y, p)
-            return scan_ahead(fetch, lambda total, xy: total + jnp.conj(xy[0]) @ xy[1].T,
-                              jnp.zeros((p * n_l, n_r_cols), out_dtype), starts)
+            def add(total, start):
+                x, y = (lax.dynamic_slice_in_dim(t, start, width, axis=1) for t in args)
+                return total + jnp.conj(lax.all_gather(x, "y", axis=0, tiled=True)) @ y.T, None
+            return lax.scan(add, jnp.zeros((p * n_l, right.shape[1]), jnp.result_type(left, right)), starts, unroll=1)[0]
         return lax.map(one_k, (_padded(left, width), _padded(right, width)))
     return _compiled(mesh, local, (ROWS, right_spec), FACE)
 

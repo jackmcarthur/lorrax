@@ -13,8 +13,8 @@ Covers all 4 audit findings:
   ``capacity`` when ``selected <= capacity < column_extent(selected)`` and no downward clamp
   when grow-only ``min_extent > capacity`` (with live sentinel-column packing & reduction).
 - P2-1: ``_precompile_face_reduce_ahead(..., real_paired=True)`` precompiles only the
-  matching ``float64`` ``real_paired`` Stage-1, ``pack_panels`` (paired widths, ``pairs=1``),
-  and ``_hermitian_stack`` executables with zero wasted ``complex128`` compiles.
+  matching ``float64`` ``real_paired`` Stage-1 and ``pack_panels`` (paired widths, ``pairs=1``)
+  executables with zero wasted ``complex128`` compiles.
 """
 from __future__ import annotations
 
@@ -724,7 +724,7 @@ def test_p1_3_prepare_real_paired_face_round_extent_invariants():
 
 def test_p2_1_precompile_face_reduce_ahead_real_paired(monkeypatch):
     """Verify _precompile_face_reduce_ahead(..., real_paired=True) compiles ONLY the matching
-    float64 real_paired Stage-1, pack_panels (paired widths, pairs=1), and _hermitian_stack."""
+    float64 real_paired Stage-1 and pack_panels (paired widths, pairs=1)."""
     import common.jax_compile_cache as jcc
     from gw import tangential_constructor as tc
     from gw.tangential_local import _slab_rows
@@ -756,16 +756,16 @@ def test_p2_1_precompile_face_reduce_ahead_real_paired(monkeypatch):
         ordered=False, odd_moments=False, keep_budget=16, carrier=16,
         density_gram=True, real_paired=True,
     )
-    # Stage-1 + _pack_start + 2 unique _pack_place widths (16, 8) + _pack_finish + _hermitian_stack = 6
-    assert len(futs_rp) == 6 and len(calls) == 6
+    # The assembly's division program + _pack_start + 2 unique _pack_place widths (16, 8) + _pack_finish = 5
+    assert len(futs_rp) == 5 and len(calls) == 5
 
-    # Verify Stage-1 args are strictly real_paired float64 (zero complex128 anywhere!).
-    s1_args = calls[0][1]
-    assert isinstance(s1_args[0], tuple) and len(s1_args[0]) == 3
-    assert s1_args[0][0].dtype == jnp.float64 and s1_args[0][1].dtype == jnp.float64
-    assert s1_args[0][2].dtype == jnp.bool_
-    assert s1_args[2].dtype == jnp.float64 and s1_args[2].sharding == face_sh
-    assert all(a.dtype == jnp.float64 for a in s1_args[5])
+    # Verify the division program's args are strictly real_paired float64 (zero complex128 anywhere!).
+    prod, deriv, weights, rows, cols = calls[0][1]
+    for tile in (prod, deriv):
+        assert tile.shape == (2, 40, 40) and tile.dtype == jnp.float64 and tile.sharding == face_sh
+    assert len(weights) == 1 and weights[0].shape == (2, 32) and weights[0].dtype == jnp.float64
+    for nodes in (rows, cols):
+        assert [n.dtype for n in nodes] == [jnp.float64, jnp.float64, jnp.bool_]
 
     # Verify ZERO complex128 leaf in ANY precompiled call when real_paired=True!
     for _, call_args in calls:
@@ -781,9 +781,6 @@ def test_p2_1_precompile_face_reduce_ahead_real_paired(monkeypatch):
         assert call_args[1][0].dtype == jnp.float64
         pp_widths.append(int(call_args[1][0].shape[-1]))
     assert pp_widths == [16, 8]
-
-    # Verify _hermitian_stack uses float64!
-    assert calls[-1][1][0].dtype == jnp.float64 and calls[-1][1][0].shape == (4, 40, 40)
 
     # Verify construct_tangential_poles wires real_paired into _precompile_face_reduce_ahead!
     ctor_src = inspect.getsource(tc.construct_tangential_poles)

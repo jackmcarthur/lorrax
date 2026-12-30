@@ -7,6 +7,7 @@ L1 leaf submodule extracted from :mod:`gw.gw_init` (zero back-edges to
 """
 import math
 import os
+import sys
 from functools import lru_cache
 
 import jax
@@ -903,6 +904,78 @@ def _compute_photon_vq(
     return V_q_raw, V_q_scr_raw, G0_all, head_channel, photon_g0_vectors
 
 
+def zeta_read_after_v(cfg) -> bool:
+    """Whether a stage after V reads ζ(G): the HL-PPM projection and the band tail of W do."""
+    mode = getattr(cfg, "compute_mode", None)
+    return (str(getattr(mode, "value", mode) or "").strip().lower() == "hl_ppm"
+            or bool(getattr(getattr(cfg, "screening", None), "w_band_tail", False)))
+
+
+def close_live_zeta(zeta, *, error: BaseException | None = None) -> None:
+    """Release a live ζ and complete its file; with ``error`` nothing is agreed or committed
+    (the other ranks may not get here)."""
+    if error is not None and hasattr(zeta, "finish_file"):
+        zeta.close(error=error)
+    else:
+        zeta.close()
+
+
+#: Part of a node's memory that must stay free beside a ζ copy that later stages read.  What
+#: they need themselves follows ``MemAvailable``, so they adapt; this is their floor.
+_ZETA_COPY_LEAVES = 0.25
+
+
+def _zeta_copy_may_stay(zeta) -> bool:
+    """Whether the ζ in host memory may wait there for a later reader, or for its file (agreed).
+
+    Without a file the copy is all there is, and it stays.  Otherwise what the node still has
+    free, with the copy in it, decides; where it is short, the file is finished at once and
+    the later readers use that.
+    """
+    if not zeta.in_file:
+        return True
+    from common.collectives import reduce_scalar_processes
+    from common.gpu_utils import (
+        _processes_on_this_node, get_host_memory_total_gb, host_bytes_per_process)
+    free, total = float(host_bytes_per_process(1.0)), get_host_memory_total_gb()
+    share = 0.0 if total is None else 1e9 * float(total) / _processes_on_this_node()
+    return reduce_scalar_processes(float(free >= _ZETA_COPY_LEAVES * share), op="and") > 0.0
+
+
+def _zeta_file_in_host_memory(path, meta, mesh_xy):
+    """The ζ of a reused file, read once into host memory (``ZetaG.from_file``), or None.
+
+    V then comes from the copy G tile by G tile, on any number of GPUs, and the stages that
+    read ζ later find it there.  None where the hosts cannot hold it or the file is not one
+    plain block: the collective reader takes it then, whole q's on the devices.
+    """
+    from common.gpu_utils import host_bytes_per_process
+    from isdf.zeta_mubatch import ZetaG
+    from .gflat_memory_model import _ZSTORE_HOST_FRAC, zeta_g_tile
+    if all(getattr(d, "platform", "cpu") == "cpu" for d in mesh_xy.local_devices):
+        return None                      # host and device memory are one: nothing to gain
+    with ZetaLoader(path, mesh=mesh_xy,
+                    centroid_lattice=off_box_lattice(meta.mu_basis.lattice, meta.fft_grid)) as zl:
+        if str(zl.zeta_layout) != 'G_flat':
+            return None
+        head = dict(n_rmu=int(zl.n_rmu), ngk_per_q=np.asarray(zl.ngk_per_q),
+                    gvec_components=np.asarray(zl.gvec_components))
+    n_q, _, n_g = head["gvec_components"].shape
+    mu_pad, ranks = int(meta.mu_basis.n_packed), max(1, int(mesh_xy.size))
+    here = 16.0 * n_q * mu_pad * n_g * len(mesh_xy.local_devices) / ranks
+    if here > float(host_bytes_per_process(_ZSTORE_HOST_FRAC)):
+        return None
+    with timing.section("v_q.zeta_file_read"):
+        zeta = ZetaG.from_file(
+            path, mesh=mesh_xy, mu_basis=meta.mu_basis, mu_pad=mu_pad,
+            g_tile=zeta_g_tile(n_q, mu_pad, n_g, mesh_xy), **head)
+    if zeta is not None:
+        from common.production_report import emit_milestone
+        emit_milestone("Read zeta_q,mu(G) into host memory", elapsed_s=zeta.read_seconds,
+                       details=(("size", f"{16e-9 * n_q * head['n_rmu'] * n_g:.1f} GB"),))
+    return zeta
+
+
 def _compute_scalar_vq(
         bgw_v_grid_fn, bvec, centroid_indices, cfg, mesh_xy, meta, print_fn, sym,
         vcoul_cutoff_ry, wfn, zeta_h5_path, *, write_v_file: bool = True,
@@ -919,6 +992,8 @@ def _compute_scalar_vq(
         np.asarray(wfn.adot, dtype=np.float64)
         if getattr(wfn, "adot", None) is not None else None
     )
+    if not hasattr(zeta_h5_path, 'contract_v'):
+        zeta_h5_path = _zeta_file_in_host_memory(zeta_h5_path, meta, mesh_xy) or zeta_h5_path
     # The μ-batch fit's ZetaG (Z store + C⁺) stands in for the file reader.
     _zeta_ctx = (contextlib.nullcontext(zeta_h5_path)
                  if hasattr(zeta_h5_path, 'contract_v')
@@ -934,16 +1009,19 @@ def _compute_scalar_vq(
         and _basis is not None
         and not getattr(_basis, 'is_identity', False)
     )
-    _cm_raw = getattr(cfg, "compute_mode", None)
-    _is_hl_ppm = str(getattr(_cm_raw, "value", _cm_raw) or "").strip().lower() == "hl_ppm"
-    # The HL-PPM projection and the band tail of W read zeta(G) after this stage.
-    _want_zeta_later = _is_hl_ppm or bool(
-        getattr(getattr(cfg, "screening", None), "w_band_tail", False))
+    _want_zeta_later = zeta_read_after_v(cfg)
+    # From a host store they read ζ itself, which the V pass leaves there; from a store on
+    # scratch disk they solve it once more, and the factor has to stay.
+    _holds = bool(getattr(zeta_h5_path, "can_hold_zeta", False))
+    if _holds:
+        zeta_h5_path.keep_zeta = _want_zeta_later
     _retain_hl_zeta = bool(
         _want_zeta_later
         and hasattr(zeta_h5_path, "contract_v")
+        and not _holds
         and getattr(zeta_h5_path, "pending_file", None) is None
     )
+    _zeta_goes_on = False                # its owner closes it: a later reader, or the file's writer
     V_q_scr_raw = None
     _vq_ok = False
     try:
@@ -1196,14 +1274,20 @@ def _compute_scalar_vq(
                             force=bool(return_host_spill), check_room=False,
                             stage_plan=_vq_stage_plan,
                         )
+                    _zeta_goes_on = _retain_hl_zeta or (
+                        getattr(zeta_h5_path, "holds_zeta", False)
+                        and _zeta_copy_may_stay(zeta_h5_path))
                     extra_out["hl_zeta_source"] = (
-                        zeta_h5_path if _retain_hl_zeta
+                        zeta_h5_path if _zeta_goes_on
                         else getattr(zeta_h5_path, "path", zeta_h5_path)
                     )
+                elif extra_out is not None and getattr(zeta_h5_path, "writing", False):
+                    _zeta_goes_on = _zeta_copy_may_stay(zeta_h5_path)
+                    extra_out["zeta_file_writer"] = zeta_h5_path if _zeta_goes_on else None
         _vq_ok = True
     finally:
-        if hasattr(zeta_h5_path, 'contract_v') and (not _retain_hl_zeta or not _vq_ok):
-            zeta_h5_path.close()
+        if hasattr(zeta_h5_path, 'contract_v') and not (_zeta_goes_on and _vq_ok):
+            close_live_zeta(zeta_h5_path, error=None if _vq_ok else sys.exc_info()[1])
     return V_q_raw, V_q_scr_raw, G0_all, head_channel
 
 

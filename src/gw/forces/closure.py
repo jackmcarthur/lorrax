@@ -257,7 +257,7 @@ class Closure:
             paired, f = bool(prep.real[iq]), prep.fields[iq:iq + 1]
             waves, s, block = fields.waves(iq)[0], s_of(iq, 0 if with_table else 1), fields._block_units(paired, 8.0)
             on_spheres = 8.0 * 4 * 2 * 2 * block * count * mesh.size * n_s      # there, and at the owners
-            for start, n_rows in fields.row_parts(f, paired, self.room):
+            for start, n_rows in fields.row_parts(f, paired):
                 many = max(1, min(-(-n_rows // ((2 if paired else 1) * block)),
                                   int(_SPHERE_SHARE * self.room / on_spheres)))
                 turned = btf.turned_rows_program(mesh, paired, n_rows)(f, s, start)

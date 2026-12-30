@@ -35,6 +35,7 @@ from ._slab_io_contig import (
     PrefetchToken,
     SlabContigHandle,
     SlabPrefetcher,
+    SlabRowStream,
     _ContigMultiDatasetWriter,
     _DEFAULT_STRIPE_BYTES,
     _DEFAULT_STRIP_BYTES,
@@ -74,6 +75,7 @@ __all__ = [
     "SlabContigHandle",
     "SlabIO",
     "SlabPrefetcher",
+    "SlabRowStream",
     "StreamedBank",
     "ZDiskSpill",
     "adaptive_chunk_bytes",
@@ -1066,6 +1068,40 @@ class SlabIO:
             mesh=mesh,
             group=g,
         )
+
+    @classmethod
+    def open_row_stream(
+        cls,
+        path,
+        name: str,
+        *,
+        mesh,
+        shape: Sequence[int] | None = None,
+        dtype=np.complex128,
+    ) -> SlabRowStream | None:
+        """Move this process's rows of contiguous dataset ``name`` in the background, either way.
+
+        With ``shape`` (the dataset's) the stream writes: the dataset is created, or taken as it
+        is, and the file stays uncommitted until the stream closes.  Without it the stream reads.
+        Collective; ``None`` on every rank where the dataset is not one native block, or where a
+        run of this size must not write past MPI-IO (:meth:`direct_posix_contig_write_allowed`).
+        """
+        path_s, dt, write = os.fspath(path), np.dtype(dtype), shape is not None
+        if write:
+            if not cls.direct_posix_contig_write_allowed(path_s, mesh=mesh):
+                return None
+            offset = int(_create_contig_early_alloc(
+                path_s, {name: (tuple(int(s) for s in shape), dt)}, mesh=mesh, mode="a",
+                require_committed=False, allow_non_contig=True)[name])
+            if offset < 0:
+                return None
+        else:
+            info = _probe_contig_one(path_s, name, expected_dtype=dt, mesh=mesh)
+            if info is None:
+                return None
+            offset, shape = int(info["offset"]), info["shape"]
+        return SlabRowStream(path_s, name, offset=offset, n_col=int(shape[-1]), dtype=dt,
+                             write=write)
 
     @classmethod
     def open_contig_writer(

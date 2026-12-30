@@ -27,8 +27,8 @@ from .band_tail_fields import (
     is_alias_free_wfn_grid,
 )
 from .band_tail_orbitals import (
-    OrbitalBlocks, ShardedProjectors, load_orbital_blocks, process_world,
-    sharded_projectors_from_own,
+    OrbitalBlocks, ShardedProjectors, _proj_hoist_cap_bytes, build_projector_cover, load_orbital_blocks,
+    process_world, sharded_projectors_from_own,
 )
 from .wave_rows import pad_leading_to_mesh
 
@@ -783,6 +783,33 @@ def _kinds(share: _Share, atom_z) -> tuple:
     return () if atom_z is None else tuple(-1 if a is None else int(atom_z[a]) for a in share.own)
 
 
+def own_projector_powers(rows: _ProjectorRows, own: list, v0, *, cart, cells, t, indices, counts, mesh):
+    """``(b, c)`` of :func:`btm.nonlocal_powers_batch` for this rank's atoms, a few atoms at a time.
+
+    The projectors of one atom on the density sphere are large (0.68 GB in a cell of 368 atoms at 60 Ry), those of
+    all own atoms fill a card on few ranks.  What stays, their values on the atom's own grid points, is 100 times less.
+    """
+    from common.host_spill import safe_delete
+    from runtime.tiles import static_cap_bytes, tile_units
+    partner = btm._inversion_partner(cells, tuple(int(n) for n in v0.shape))
+    # The projectors, their mirror images and one more copy; little else is on the device at this point.
+    width = tile_units(48.0 * rows.n_beta * rows.g.shape[0], len(own),
+                       cap_bytes=static_cap_bytes(0.25, default=512 << 20, ceil=16 << 30), balanced=True)
+    parts = []
+    for lo, hi, skip in btm._equal_chunks(len(own), width):
+        if partner is not None:
+            z, couplings, err = rows.atoms_batch(own[lo:hi], partner=partner)
+            real = float(btm._process_reduce_device(err, mesh, "max")) <= 1.0e-10
+        else:
+            (z, couplings), real = rows.atoms_batch(own[lo:hi]), False
+        made = btm.nonlocal_powers_batch(
+            z, cells, couplings, v0, cart=cart, indices=indices[lo:hi], counts=counts[lo:hi], t=t, z_is_real=real)
+        jax.block_until_ready(made)
+        safe_delete(z)
+        parts.append(tuple(x[skip:] for x in made) if skip else made)
+    return parts[0] if len(parts) == 1 else tuple(jnp.concatenate(x, axis=0) for x in zip(*parts))
+
+
 def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
                       g_cart_dev, mesh, species_list=None, k_star: BandTailKStar | None = None):
     """Build sharded ``O(N_at/P)`` projectors on spheres and this rank's atoms for ``sphere_kernels``."""
@@ -839,33 +866,14 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
         counts_own_arr = np.array([0 if a is None else len(idx) for a, (idx, _) in zip(share.own, points)], dtype=np.int32)
 
     t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
-    partner = btm._inversion_partner(cells, grid)
-    # In plane waves the projectors of one atom are large, 0.7 GB in a cell of 368 atoms: a few atoms at a time.
-    from runtime.tiles import static_cap_bytes, tile_units
-    n_own = len(share.own)
-    some = tile_units(16.0 * max(rows.n_beta, 1) * len(rows.g), n_own, cap_bytes=static_cap_bytes(0.1), balanced=True)
-    made = []
-    for lo in range(0, n_own, some):
-        at = [i if i < n_own else None for i in range(lo, lo + some)]
-        atoms = [None if i is None else share.own[i] for i in at]
-        here_i = [0 if i is None else i for i in at]
-        if partner is not None:
-            z_batch, couplings, inv_err_dev = rows.atoms_batch(atoms, partner=partner)
-            inv_err = float(btm._process_reduce_device(inv_err_dev, mesh, "max"))
-        else:
-            (z_batch, couplings), inv_err = rows.atoms_batch(atoms), 1.0
-        b, c = btm.nonlocal_powers_batch(
-            z_batch, cells, couplings, v0, cart=cart, indices=indices_own_arr[here_i],
-            counts=np.where([i is None for i in at], 0, counts_own_arr[here_i]), t=t_dev, z_is_real=(inv_err <= 1.0e-10))
-        made.append((b[:n_own - lo], c[:n_own - lo]))
-        del z_batch
-    b_own_dev, c_own_dev = (jnp.concatenate(x) if len(x) > 1 else x[0] for x in zip(*made))
-    del made
+    b_own_dev, c_own_dev = own_projector_powers(
+        rows, share.own, v0, cart=cart, cells=cells, t=t_dev,
+        indices=indices_own_arr, counts=counts_own_arr, mesh=mesh)
     own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev, _kinds(share, atom_z))
 
     if index_host is None:
         # Pack (index, pos, counts) into ONE rank-ordered all-gather instead of 4 separate collectives.
-        cols = 4 * n_s + 1
+        n_own, cols = len(share.own), 4 * n_s + 1
         packed_own = np.empty((n_own, cols), dtype=np.float64)
         packed_own[:, :n_s] = indices_own_arr
         packed_own[:, n_s:4 * n_s] = pos_own_arr.reshape(n_own, 3 * n_s)
@@ -896,7 +904,11 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
         indices_own_arr, pos_own_arr, beta_own_dev, coup_own, counts_own_arr,
         n_atoms=share.n_atoms, mesh=mesh, couplings_is_real=couplings_is_real,
     )
-    max_overlap = _max_atom_projector_overlap_sharded(projectors, index_host, counts_all, n_r, mesh)
+    cover = build_projector_cover(index_host, counts_all, n_r)
+    if cover is not None:                           # once, for all sweeps over the orbitals
+        projectors = replace(projectors, cover=everywhere(cover, mesh))
+    max_overlap = _max_atom_projector_overlap_sharded(
+        projectors, index_host, counts_all, n_r, mesh, cover_host=cover)
     if max_overlap > _ATOM_OVERLAP_WARN:
         log.warning(
             "nonlocal projector spheres of neighboring atoms overlap; cross-atom V_a V_b "
@@ -935,6 +947,7 @@ def _max_atom_projector_overlap_sharded(
     counts_all: np.ndarray,
     n_r: int,
     mesh,
+    cover_host: np.ndarray | None = None,
 ) -> float:
     """Exact ``max_{a < b} ||<beta_a|beta_b>||_2`` without persistent ``beta`` replication."""
     from common.collectives import all_gather_leading_device, gather_to_host
@@ -955,10 +968,10 @@ def _max_atom_projector_overlap_sharded(
     if not bool(np.any(pts_s[1:] == pts_s[:-1])):
         return 0.0
 
-    # When total beta fits <= 64 MiB, temporarily gather beta once and delegate to btm's exact routine.
-    total_beta_bytes = int(proj.beta.nbytes)
-    if total_beta_bytes <= (64 << 20):
-        cov_h = btm.cover_table(index_host[:n_at], counts_all[:n_at], n_r)
+    # A beta that the sweeps hold whole is gathered here too, for btm's exact routine.  The loop over points
+    # below runs in Python: seconds for some hundred atoms.
+    if int(proj.beta.nbytes) <= _proj_hoist_cap_bytes():
+        cov_h = btm.cover_table(index_host[:n_at], counts_all[:n_at], n_r) if cover_host is None else cover_host
         if int(mesh.size) == 1:
             beta_tmp = proj.beta[:n_at]
             owns = False
@@ -1167,6 +1180,19 @@ def orbital_tolerance(kernel_tol: float) -> float:
     return min(float(kernel_tol), _ORBITAL_TOL)
 
 
+def orbitals_by_few(values, own, blocks, weights, *, unit: float, tol: float, mesh):
+    """The orbitals on the spheres of the own atoms as sums of few functions, from two sweeps (:class:`btm.LocalFunctions`).
+
+    ``values``: the :class:`gw.band_tail_orbitals.AtomValues` of ``blocks``, closed when this is done.  Atoms with symmetric
+    partners are done by orbits, from the values themselves.
+    """
+    local = btm.LocalFunctions(own, blocks.k_crys, blocks.k_of, weights, blocks.band_of, unit=unit)
+    values.sweep(local.sketch)
+    values.sweep(local.project)
+    values.close()
+    return local.finish(tol, btm.largest_of_ranks(mesh))
+
+
 def check_orbitals(left_out: float, orbital_tol: float) -> None:
     if not left_out <= 10.0 * orbital_tol:
         raise ValueError(
@@ -1176,12 +1202,12 @@ def check_orbitals(left_out: float, orbital_tol: float) -> None:
 
 
 def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None, kernel_tol: float = _KERNEL_TOL,
-                  orbital_tol: float | None = None, orbitals_are_read=lambda: None) -> Crystal:
+                  orbital_tol: float | None = None) -> Crystal:
     """Potential of the WFN's own density, projectors, G-sharded tables; and the test of all three.
 
     ``kernel_tol``: relative size of what the atomic bases may drop of the kernels.  ``orbital_tol``: weight of the
     orbitals that the local functions behind them may leave out.  Moments are off by about as much, their derivatives by its
-    square root.  ``orbitals_are_read`` is called when the files are free for others.
+    square root.
     """
     orbital_tol = orbital_tolerance(kernel_tol) if orbital_tol is None else float(orbital_tol)
     from common.host_spill import safe_delete
@@ -1252,7 +1278,6 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         blocks, scf_occ, kweights, wfn=wfn, mesh_xy=mesh_xy, grid=grid,
         spin_deg=spin_deg, k_star=k_star, k_chunk=k_chunk,
     )
-    orbitals_are_read()
     g_cart_dev = btm.box_momenta_device(grid, cart)
     v_scf, _, _ = build_dft_potentials(
         wfn, pseudos, here(rho), truncation_2d=slab, build_vnl=False,
@@ -1300,13 +1325,9 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
     nk_norm = k_star.nk_full if k_star is not None else n_k
 
     weights_use = blocks.per_slot(np.stack(sets_use)) / nk_norm
-    # Two passes over the orbitals find functions that span them on the spheres; symmetric atoms are done by orbits.
-    local = (None if share is None or k_star is not None else
-             btm.LocalFunctions(own, blocks.k_crys, blocks.k_of, weights_use, blocks.band_of, unit=levels.edge_ry))
     table, spill, u, diag_abs, diag_sq, local_res_arr = blocks.tables(
         sets_use, ham, n_at_padded=n_padded, return_diag=True, return_local_res=True,
-        u_on_device=True, nk_norm=nk_norm, g_grid=g_grid, g_tables=g_tables,
-        alias_free=alias_free, k_chunk=k_chunk, take=None if local is None else local.sketch)
+        nk_norm=nk_norm, g_grid=g_grid, g_tables=g_tables, alias_free=alias_free, k_chunk=k_chunk)
     if need_spatial_sym:
         from symmetry_maps import symmetrize_band_tail_theta_g
         table_sym = symmetrize_band_tail_theta_g(
@@ -1315,12 +1336,10 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         if table_sym is not table:
             safe_delete(table)
         table = table_sym
-    if local is not None:
-        blocks.on_spheres(ham, local.project, n_at_padded=n_padded, k_chunk=k_chunk)
-        u = local.finish(orbital_tol, btm.largest_of_ranks(mesh_xy))
-        del local
-    # Release resident psi_G right after the passes over the orbitals so HBM is freed for sphere_kernels & W!
-    blocks.release_device_cache()
+    if share is None:
+        blocks.release_device_cache()
+    elif k_star is None or k_star.orbits is None:
+        u = orbitals_by_few(u, own, blocks, weights_use, unit=levels.edge_ry, tol=orbital_tol, mesh=mesh_xy)
     timing.stage_wait(table)
     laps.append(time.monotonic())
 

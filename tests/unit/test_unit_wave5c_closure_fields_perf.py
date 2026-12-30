@@ -59,9 +59,9 @@ def test_fix1_plane_slab_cap_hackmanite_and_mos2_n_blk_1(monkeypatch):
         assert btf.choose_plane_blocks((90, 90, 90), 1)[2] == 1
         assert btf.choose_plane_blocks((90, 90, 90), 2)[2] == 1
         assert btf.choose_plane_blocks((90, 90, 90), 2, n_channels=btf.ACC_G_ROWS)[2] == 1
-        # MoS2-108 on 40GB: moment(1)=1.10 GiB > 1 GiB -> n_blk == 2; pull(101)=1.69 GiB -> n_blk == 2
-        assert btf.choose_plane_blocks((144, 144, 108), 1)[2] == 2
-        assert btf.choose_plane_blocks((144, 144, 108), 2, n_channels=btf.ACC_G_ROWS)[2] == 2
+        # MoS2-108 on 40GB: moment(1)=1.10 GiB, pull(101)=1.69 GiB > 1 GiB -> blocks of planes of at most half of it
+        assert btf.choose_plane_blocks((144, 144, 108), 1)[1:] == (48, 3)
+        assert btf.choose_plane_blocks((144, 144, 108), 2, n_channels=btf.ACC_G_ROWS)[1:] == (36, 4)
 
     # 80GB A100 (63.4 GB budget) -> 2 GiB slab cap
     with monkeypatch.context() as mp:
@@ -70,8 +70,8 @@ def test_fix1_plane_slab_cap_hackmanite_and_mos2_n_blk_1(monkeypatch):
         # MoS2-108 on 80GB: moment(1)=1.10 GiB <= 2 GiB -> n_blk == 1, pull(101)=1.69 GiB <= 2 GiB -> n_blk == 1!
         assert btf.choose_plane_blocks((144, 144, 108), 1)[2] == 1
         assert btf.choose_plane_blocks((144, 144, 108), 2, n_channels=btf.ACC_G_ROWS)[2] == 1
-        # Contrast: old 132 channels would have been 2.20 GiB > 2 GiB (n_blk == 2)!
-        assert btf.choose_plane_blocks((144, 144, 108), 2)[2] == 2
+        # Contrast: 132 channels are 2.20 GiB > 2 GiB
+        assert btf.choose_plane_blocks((144, 144, 108), 2)[1:] == (48, 3)
 
     # stage_inventory alignment
     d_mos2 = Deck(

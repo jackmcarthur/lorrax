@@ -99,7 +99,8 @@ def tangential_byte_terms(meta, *, mesh_xy, execution="local", resolution=None, 
                            selection_faces=None, cross_original_sides=None,
                            padding_output_bytes_per_rank=0, ritz_budget=None,
                            retain_span=False, program_bytes=None,
-                           lean_checks=False, coulomb_cached=False, subspace_ell=None):
+                           lean_checks=False, coulomb_cached=False, subspace_ell=None,
+                           one_support=False):
     """Price constructor carriers; the map CapacityLedger owns admission.
 
     Selection holds samples, current narrow actions and the n x n direction
@@ -115,6 +116,8 @@ def tangential_byte_terms(meta, *, mesh_xy, execution="local", resolution=None, 
     ``program_bytes`` is a face reduction's or CT cross reduction's price per
     rank at the conservative side (``face_batch_width``: these terms tiled over
     the mesh), which replaces its dense temporaries at the actual side.
+    ``one_support`` is an even face round's selection (``_select_face_round``): one
+    sample's W and dW/ds at a time, and a direction solve its caller prices by plan.
     """
     p = int(mesh_xy.shape["x"]) * int(mesh_xy.shape["y"])
     # Constructor carriers are mu x mu charge operators on every admitted deck.
@@ -130,7 +133,9 @@ def tangential_byte_terms(meta, *, mesh_xy, execution="local", resolution=None, 
         if resolution is not None else str(execution)
     )
     dense_copies = math.ceil(b / p) if eff_exec == "local" else b / p
-    if phase == "selection":
+    if phase == "selection" and one_support:
+        dense, sample_faces = 0, 2
+    elif phase == "selection":
         sel_ell = _selection_subspace_ell(
             meta, packed, pencil_side=r, sample_batch=a, subspace_ell=subspace_ell,
             mesh_xy=mesh_xy, face_mode=(eff_exec == "face"),
@@ -256,6 +261,28 @@ def constructor_price_plan(mesh_xy, side, execution, *, backend="auto"):
 def _local_eigenplan(mesh_xy, side):
     import distrib_la
     return distrib_la.plan("eigh", mesh_xy, n=side, backend="off", batched_route="batch_reshard")
+
+
+def even_reduction_entries(*, side, packed, infinity, kept):
+    """Matrix entries, over the whole mesh, of one parent's even face reduction: ``(handed on, beside)``.
+
+    ``side`` R counts finite and ``infinity`` I columns, ``packed`` n the rows, ``kept`` K the Ritz carrier.
+    The assembly hands on the Gram matrix, O^ [n,R], Q [n,R-I], three infinity panels [n,I] and G's
+    infinity columns. Beside them live, at the peak of
+    - the assembly: its second product [R,R] and the two copies of a factor [n,R] its exchange makes;
+    - the iteration on the kept subspace: four panels of its ``SUBSPACE_OVERSAMPLING`` K columns;
+    - the keep stage, which has no G any more: seven [R,K] in all.
+    Measured on 2x2 at R 73,728, n 28,000: 3.60 R^2 in the assembly, 3.62 by this count.
+    """
+    from gw.tangential_execution import SUBSPACE_OVERSAMPLING
+    r, n, i, k = int(side), int(packed), int(infinity), min(int(side), int(kept))
+    iteration = int(4 * SUBSPACE_OVERSAMPLING * r * k) if 2 * SUBSPACE_OVERSAMPLING * k <= r else 0
+    return r * r + 2 * n * (r + i) + r * i, max(r * r + 2 * n * r, iteration, 7 * r * k - r * r)
+
+
+#: Workspace of cuSOLVERMp's syevd in tiles of the matrix (0.9.1, sides 10,752 and 52,736 on 2x2): the
+#: same at every block size in float64; block 256 in complex128, less at smaller blocks.
+SYEVD_WORKSPACE_TILES = {8: 3.01, 16: 1.3}
 
 
 def staged_sector_bytes(*, parents, ranks, side, carrier, packed):
@@ -406,6 +433,8 @@ class ConstructorCapacity:
         self.ritz_budget = None
         # A bispinor sector round also returns its coefficient map Y.
         self.retain_span = False
+        # An even face round selects one support at a time.
+        self.one_support = False
         # Face route: room per rank beside the admitted live set, which
         # distrib_la reads to run an eigh stack one whole matrix per rank.
         self.face_room = None
@@ -541,7 +570,7 @@ class ConstructorCapacity:
             ritz_budget=self.ritz_budget, retain_span=self.retain_span,
             program_bytes=self.program_bytes if phase in ("reduction", "cross_reduction") else None,
             lean_checks=lean_checks, coulomb_cached=coulomb_cached,
-            subspace_ell=subspace_ell)
+            subspace_ell=subspace_ell, one_support=self.one_support)
         # Other parents' narrow inputs survive selection and each model's
         # checks; they are additional live storage, never hidden in a limit.
         extra = sum(_shard_bytes(a)

@@ -644,6 +644,9 @@ class StoredBands:
                     t_found = []
                 found = (t_found, [spread(outer.orbitals.points, x, outer_rg) for x in y])
                 total = found if total is None else jax.tree.map(jnp.add, total, found)
+                # One part after the other: issued ahead of the devices, the arrays of many parts would be there at once.
+                jax.block_until_ready(total)
+                inner = final = final_g = f_sums = g_sums = out_grp = t = y = t_found = found = None
         finally:
             if owned_slices:
                 safe_delete(*owned_slices)

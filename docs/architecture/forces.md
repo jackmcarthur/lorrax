@@ -68,10 +68,12 @@ Duplicated helpers were removed in favour of LorraX's own routines: `load_orbita
    non-forces callers and unit tests.
 2. **Memory planning (`forces_plan`, landed).** `gw/stage_inventory.py:forces_plan` is wired into `common/memory_plan.py`
    (`MemoryPlan`) and `gw/production_report.py` (skipping GW screening and $\Sigma$ in `forces_only` runs). It models the persistent
-   device pools (`fields_dev`, `orbitals_dev`), the `Stack` pool ($(2N_\tau+18)\,QM_{\rm eff}$ for RPA or
-   $(2N_\tau+2N_{\rm line}+37)\,QM_{\rm eff}$ with carriers, spilling to host/disk and parking `fields_aside` when remaining room
-   falls below `max(0.5 * budget, 80 * group_m)`), and peak per-rank HBM across the four sub-stages:
-   `forces.orbitals`, `forces.matrices`, `forces.bands`, and `forces.closure`.
+   device pools (`fields_dev`, `orbitals_dev`), the `Stack` pool ($(2N_\tau+10)\,QM_{\rm eff}$ for RPA or
+   $(2N_\tau+2N_{\rm line}+21)\,QM_{\rm eff}$ with carriers, spilling to host/disk and parking `fields_aside` when remaining room
+   falls below `max(0.4 * budget, 60 * group_m)`), and peak per-rank HBM across the four sub-stages:
+   `forces.orbitals`, `forces.matrices`, `forces.bands`, and `forces.closure`. The closure and stored moments (8 or 16 matrices) always
+   wait on the host. Where the room is short the atoms' arrays do too while the stored bands work (`Closure.aside`), the occupied orbitals
+   stand on the grid only where they are used (`MeanField.psi`), and the closure sizes its parts by the room that is left.
 3. **Unified dual ground-state + carrier screening (landed).** When both `rpa_forces` and `gw_density_file` are active in one run,
    `energies.rpa_and_carrier_energies` calls `energies._screen_both` and `matrices.frequency_stage_both`. The tail (`tail_stage`),
    trial vectors `t`, $K$, Cholesky factor of $1+K$, and $S=(1+K)^{-1}K$ are computed once per frequency while keeping RPA and

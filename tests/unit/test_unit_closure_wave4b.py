@@ -183,7 +183,7 @@ class _Potentials:
     def _block_units(self, paired, fields_per_orb):
         return 1
 
-    def row_parts(self, f, paired, room):
+    def row_parts(self, f, paired):
         n = int(f.shape[1]) // int(self.mesh.size)
         return [(put(self.mesh, np.int32(i)), 2) for i in range(0, n, 2)]
 

@@ -6,9 +6,8 @@ docs/theory/rpa-forces.md.
 """
 from __future__ import annotations
 
-from types import SimpleNamespace as NS
-
 import contextlib
+from types import SimpleNamespace as NS
 
 import h5py
 import jax
@@ -699,6 +698,7 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
         slope = (2e-3 * s_val) * orbitals.rows * w_arr
         return opened, slope, np.full((n_g,), 1e-4 * s_val), np.full((2, 3), 5e-4 * s_val)
 
+    fake_closure.aside = contextlib.nullcontext
     # Lightweight fake Cell using real cell_nodes / cell_slope / FACE wings.
     weight_n, coulomb_n, dyads_n = cell_nodes(np.eye(3) * 1.1, (2, 2, 2), slab=False, volume=100.0)
     wing_seed = 0.08 * _random(rng, 16, n_mu, 3)

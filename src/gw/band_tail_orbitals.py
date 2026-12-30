@@ -5,7 +5,7 @@ Orbitals stay natively band-sharded ``(n_k, nb_pad, nspinor, ngkmax)`` at
 zero host repack, zero band ``all_gather``, and zero host bytes parked in ``Crystal.to_host()``.
 
 Three unified source paths feed both :func:`gw.qsgw_density.rho_from_wfns` and the sweeps
-(:meth:`OrbitalBlocks.tables`, :meth:`OrbitalBlocks.values`,
+(:meth:`OrbitalBlocks.tables`, :meth:`AtomValues.read`, :meth:`OrbitalBlocks.values`,
 :meth:`OrbitalBlocks.values_from_g`):
 
 * **Path A (zero disk read):** non-destructive reuse of Stage 1's host-retained ``psi_G`` via
@@ -33,25 +33,37 @@ _RANKS = P(("x", "y"))
 _AT_SHARD_1D = P(("x", "y"),)
 _AT_SHARD_2D = P(("x", "y"), None)
 _AT_SHARD_3D = P(("x", "y"), None, None)
-_AT_SHARD_5D = P(("x", "y"), None, None, None, None)
+_AT_SHARD_5D = _AT_SHARD_VALUES = P(("x", "y"), None, None, None, None)
 _WIDTH = 16                             # bands per scan tile at most
 #: Floor/test-hook (bytes) below which sharded projector ``beta`` is gathered once per scan instead of chunk-streamed.
+#: Streaming gathers all projectors again for every tile of bands: 1 GB each time for 368 atoms.
 _PROJ_HOIST_CAP_BYTES = 256 << 20
 _PROJ_HOIST_MAX_BYTES = 4 << 30
 #: Maximum byte size of replicated ``cover`` table ``(n_r, m_cov)`` int32 for gather-only V_NL spread.
-_COVER_MAX_BYTES = 512 << 20
+_COVER_MAX_BYTES = 256 << 20
 
 
 def _proj_hoist_cap_bytes() -> int:
-    """Budget-scaled sharded-projector hoist cap (honors monkeypatched ``_PROJ_HOIST_CAP_BYTES``).
-
-    Above it the projectors go around the ranks for every block of orbitals and are added atom by atom: ten times slower.
-    """
+    """Budget-scaled sharded-projector hoist cap (honors monkeypatched ``_PROJ_HOIST_CAP_BYTES``)."""
     raw = int(_PROJ_HOIST_CAP_BYTES)
     if raw < (256 << 20):
         return max(1, raw)
     from runtime.tiles import static_cap_bytes
-    return int(static_cap_bytes(0.05, floor=raw, ceil=int(_PROJ_HOIST_MAX_BYTES)))
+    return int(static_cap_bytes(0.04, floor=raw, ceil=int(_PROJ_HOIST_MAX_BYTES)))
+
+
+def _accumulator_cap_bytes() -> int:
+    """Largest real-space accumulator of the tables: an eighth of the free memory, the same on all ranks.
+
+    With it every orbital only adds to an array.  Without it (Regime B) every orbital's channels are
+    transformed and exchanged between all ranks.
+    """
+    from lxkit import memory
+    from runtime.tiles import static_cap_bytes
+    from .stage_inventory import BAND_TAIL_SLAB_CEIL, BAND_TAIL_SLAB_FLOOR, BAND_TAIL_SLAB_FRAC
+    cap = int(static_cap_bytes(
+        float(BAND_TAIL_SLAB_FRAC), floor=int(BAND_TAIL_SLAB_FLOOR), ceil=int(BAND_TAIL_SLAB_CEIL)))
+    return max(cap, (memory.room_or_none(bucketed=True) or 0) // 8)
 
 
 def build_projector_cover(index, counts, n_r: int, *, max_bytes: int = _COVER_MAX_BYTES) -> np.ndarray | None:
@@ -456,18 +468,19 @@ def _pack_ham_for_shard_map(ham: btm.Hamiltonian, mesh: Mesh, proj_mode: str):
 
 def _eval_orbital_functions_in_smap(
     coeff, index, k_crys, eps, ham_t, *, plan, proj_mode: str, a_chunk: int,
-    pair_real: bool, hoisted_proj,
+    pair_real: bool, hoisted_proj, phi_only: bool = False,
 ):
+    """All orbital functions of a tile of bands, or (``phi_only``) ``psi`` and ``(H - eps) psi``."""
     g_cart, cart, v_scf, proj_t = ham_t
     if proj_mode in ("sharded_hoisted", "sharded_stream"):
-        return orbital_functions_sharded(
+        return (orbital_phi_sharded if phi_only else orbital_functions_sharded)(
             coeff, index, k_crys, eps, g_cart, cart, v_scf, proj_t,
             plan=plan, real_gamma=pair_real, a_chunk=a_chunk, hoisted_proj=hoisted_proj,
         )
     proj_obj = btm.Projectors(*proj_t) if proj_mode == "replicated" else None
     return btm.orbital_functions(
         coeff, index, k_crys, eps, btm.Hamiltonian(g_cart, cart, v_scf, proj_obj),
-        plan=plan, real_gamma=pair_real,
+        plan=plan, real_gamma=pair_real, phi_only=phi_only,
     )
 
 
@@ -510,26 +523,8 @@ def _gather_band_values(out_steps, k_c: int, n_bchunks: int, bw: int, nb_loc: in
     return jnp.transpose(all_b[:int(n_req)], (1, 2, 0))
 
 
-def _gather_at_all_in_smap(has_at: bool, proj_mode: str, hoisted_proj, ham_t, n_at_pad_mesh: int):
-    """Gather replicated padded atom-sphere indices inside ``shard_map`` when ``has_at``."""
-    if not has_at:
-        return None
-    if proj_mode == "sharded_hoisted":
-        at_all = hoisted_proj[0]
-    elif proj_mode == "sharded_stream":
-        at_all = lax.all_gather(ham_t[3][0], ("x", "y"), axis=0, tiled=True)
-    else:
-        at_all = ham_t[3][0]
-    pad_at = int(n_at_pad_mesh) - int(at_all.shape[0])
-    return jnp.pad(at_all, ((0, pad_at), (0, 0))) if pad_at > 0 else at_all
-
-
-def _step_scalars_and_u(
-    g, w_step, sp, da, dq, lr, *, has_at: bool, at_all, p_sz: int, include_spill: bool,
-):
-    """Per-step ``(sp_new, da_new, dq_new, lr_new, u_step)`` from ``g (16, bw, ns, n_r)``."""
-    from lxkit import all_to_all
-
+def _step_scalars(g, w_step, sp, da, dq, lr, *, include_spill: bool):
+    """Per-step ``(sp_new, da_new, dq_new, lr_new)`` from ``g (16, bw, ns, n_r)``."""
     ns = int(g.shape[2])
     is_c = jnp.iscomplexobj(g)
     left = btm.remainder(g)
@@ -544,52 +539,22 @@ def _step_scalars_and_u(
     h_psi = 2.0 * g[15] - g[1]
     prod_loc = (g[0].real * h_psi.real + g[0].imag * h_psi.imag) if is_c else (g[0] * h_psi)
     loc_b = jnp.sum(jnp.mean(prod_loc, axis=-1), axis=-1)
-    lr_new = lr + (w_step @ loc_b)
-    if not has_at:
-        return sp, da_new, dq_new, lr_new, None
-    vals = jnp.transpose(
-        jnp.stack([jnp.take(g[0], at_all, axis=-1), jnp.take(left, at_all, axis=-1)], axis=0),
-        (3, 0, 1, 2, 4),
-    )
-    u_step = vals if p_sz == 1 else all_to_all(vals, ("x", "y"), split_axis=0, concat_axis=2, tiled=True)
-    return sp, da_new, dq_new, lr_new, u_step
-
-
-def _reshape_u_steps(u_steps, bw: int, ns: int, p_sz: int):
-    """Scanned ``u_steps`` as ``(own atom, 2, rank, slot, spin, s)`` with the slots ``step * bw + j``."""
-    n_steps, n_own_m, n_s_u = int(u_steps.shape[0]), int(u_steps.shape[1]), int(u_steps.shape[5])
-    u_re = u_steps.reshape(n_steps, n_own_m, 2, p_sz, bw, ns, n_s_u)
-    return jnp.transpose(u_re, (1, 2, 3, 0, 4, 5, 6)).reshape(n_own_m, 2, p_sz, n_steps * bw, ns, n_s_u)
-
-
-def _some_steps(tiles, first, n_steps: int):
-    """``n_steps`` steps of a scan from ``first`` on; zeros, which add nothing, behind the last one."""
-    total = int(tiles[0].shape[0])
-    if n_steps >= total:
-        return tiles
-    behind = -total % n_steps
-    return tuple(lax.dynamic_slice_in_dim(jnp.pad(a, [(0, behind)] + [(0, 0)] * (a.ndim - 1)), first, n_steps, axis=0)
-                 for a in tiles)
+    return sp, da_new, dq_new, lr + (w_step @ loc_b)
 
 
 @lru_cache(maxsize=16)
 def _tables_chunk_scan_program(
     mesh: Mesh, plan, n_sets: int, n_bchunks: int, bw: int, nb_loc: int,
-    has_at: bool, n_at_pad_mesh: int, proj_mode: str, a_chunk: int, pair_real: bool,
-    mode: str, n_steps: int,
+    proj_mode: str, a_chunk: int, pair_real: bool, mode: str = "full80",
 ):
     """Regime A fast-path ``shard_map`` + ``lax.scan`` carrying compressed R-space ``(1, n_sets, n_ch, n_r)``."""
     from common.wfn_layout import band_sphere_spec
 
-    p_sz = int(mesh.size)
-
-    def local_wrapped(acc_in, psi_chunk, idx_chunk, k_chunk, eps_chunk, w_chunk, ham_t, first):
-        k_c, ns = int(psi_chunk.shape[0]), int(psi_chunk.shape[2])
+    def local_wrapped(acc_in, psi_chunk, idx_chunk, k_chunk, eps_chunk, w_chunk, ham_t):
         hoisted_proj, psi_tiles, eps_tiles, w_tiles, k_of_step = _hoist_proj_and_tile_bands(
             ham_t, psi_chunk, eps_chunk, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc,
             proj_mode=proj_mode, pair_real=pair_real, w_chunk=w_chunk,
         )
-        at_all = _gather_at_all_in_smap(has_at, proj_mode, hoisted_proj, ham_t, n_at_pad_mesh)
 
         def _step(carry, args):
             th, sp, da, dq, lr = carry
@@ -600,28 +565,19 @@ def _tables_chunk_scan_program(
                 pair_real=pair_real, hoisted_proj=hoisted_proj,
             )
             th_new, sp_new = btm.add_tables_compressed(th, sp, g, w_step, mode=mode)
-            sp_new, da_new, dq_new, lr_new, u_step = _step_scalars_and_u(
-                g, w_step, sp_new, da, dq, lr,
-                has_at=has_at, at_all=at_all, p_sz=p_sz, include_spill=False,
-            )
-            return (th_new, sp_new, da_new, dq_new, lr_new), u_step
+            return (th_new, *_step_scalars(g, w_step, sp_new, da, dq, lr, include_spill=False)), None
 
         a0 = tuple(x[0] for x in acc_in)
-        a1, u_steps = lax.scan(_step, a0, _some_steps(
-            (psi_tiles, eps_tiles, w_tiles, k_of_step), first, n_steps))
-        acc_out = tuple(x[None] for x in a1)
-        if not has_at:
-            return acc_out, None
-        return acc_out, _reshape_u_steps(u_steps, bw, ns, p_sz)
+        a1, _ = lax.scan(_step, a0, (psi_tiles, eps_tiles, w_tiles, k_of_step))
+        return tuple(x[None] for x in a1)
 
     acc_spec = (P(("x", "y"), None, None, None), _RANKS, _RANKS, _RANKS, _RANKS)
-    u_out_spec = P(("x", "y"), None, None, None, None, None) if has_at else P()
     return jax.jit(
         shard_map(
             local_wrapped, mesh=mesh,
             in_specs=(acc_spec, band_sphere_spec(), P(), P(),
-                      P(None, ("x", "y")), P(None, None, ("x", "y")), _ham_specs_for_mode(proj_mode), P()),
-            out_specs=(acc_spec, u_out_spec), check_vma=False,
+                      P(None, ("x", "y")), P(None, None, ("x", "y")), _ham_specs_for_mode(proj_mode)),
+            out_specs=acc_spec, check_vma=False,
         ),
         donate_argnums=(0,),
     )
@@ -630,15 +586,13 @@ def _tables_chunk_scan_program(
 @lru_cache(maxsize=16)
 def _tables_chunk_scan_g_program(
     mesh: Mesh, plan, g_grid, n_sets: int, n_bchunks: int, bw: int, nb_loc: int,
-    has_at: bool, n_at_pad_mesh: int, proj_mode: str, a_chunk: int, pair_real: bool,
-    mode: str, n_steps: int, ch_blk: int,
+    proj_mode: str, a_chunk: int, pair_real: bool, mode: str, ch_blk: int,
 ):
     """Regime B zero-``O(N_r)`` streaming ``shard_map`` carrying sharded ``theta_G (n_ch_blk, n_2z_loc, n_sets, ch_blk)``."""
     from common.wfn_layout import band_sphere_spec
     from lxkit import ordered_psum_scatter
     from .band_tail_fields import _G_TABLES_SPEC, _paired_complex_to_real_rows
 
-    p_sz = int(mesh.size)
     plan_2z = g_grid.sphere_plan_2z
     grid_t = g_grid.grid
     n_2z_loc = int(g_grid.n_2z_loc)
@@ -647,13 +601,11 @@ def _tables_chunk_scan_g_program(
     has_h15_mode = mode != "full80"
     i_ch_np, j_ch_np, js_ch_np, hs_ch_np, _ = btm.theta_channel_chunks(mode, blk)
 
-    def local_wrapped(acc_in, g_tables, psi_chunk, idx_chunk, k_chunk, eps_chunk, w_chunk, ham_t, first):
-        k_c, ns = int(psi_chunk.shape[0]), int(psi_chunk.shape[2])
+    def local_wrapped(acc_in, g_tables, psi_chunk, idx_chunk, k_chunk, eps_chunk, w_chunk, ham_t):
         hoisted_proj, psi_tiles, eps_tiles, w_tiles, k_of_step = _hoist_proj_and_tile_bands(
             ham_t, psi_chunk, eps_chunk, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc,
             proj_mode=proj_mode, pair_real=pair_real, w_chunk=w_chunk,
         )
-        at_all = _gather_at_all_in_smap(has_at, proj_mode, hoisted_proj, ham_t, n_at_pad_mesh)
         cell_all = lax.all_gather(g_tables.compact_cell, ("x", "y"), axis=0, tiled=True)
         ch_sched = lax.optimization_barrier((
             jnp.asarray(i_ch_np), jnp.asarray(j_ch_np),
@@ -668,10 +620,7 @@ def _tables_chunk_scan_g_program(
                 plan=plan, proj_mode=proj_mode, a_chunk=a_chunk,
                 pair_real=pair_real, hoisted_proj=hoisted_proj,
             )
-            sp_new, da_new, dq_new, lr_new, u_step = _step_scalars_and_u(
-                g, w_step, sp, da, dq, lr,
-                has_at=has_at, at_all=at_all, p_sz=p_sz, include_spill=True,
-            )
+            scalars = _step_scalars(g, w_step, sp, da, dq, lr, include_spill=True)
 
             def _ch_step(_, ch_args):
                 th_c, i_b, j_b, js_b, hs_b = ch_args
@@ -688,59 +637,22 @@ def _tables_chunk_scan_g_program(
                 return None, th_c + rr
 
             _, th_g_new = lax.scan(_ch_step, None, (th_g, *ch_sched))
-            return (th_g_new, sp_new, da_new, dq_new, lr_new), u_step
+            return (th_g_new, *scalars), None
 
         a0 = (acc_in[0], acc_in[1][0], acc_in[2][0], acc_in[3][0], acc_in[4][0])
-        a1, u_steps = lax.scan(_step, a0, _some_steps(
-            (psi_tiles, eps_tiles, w_tiles, k_of_step), first, n_steps))
-        acc_out = (a1[0], a1[1][None], a1[2][None], a1[3][None], a1[4][None])
-        if not has_at:
-            return acc_out, None
-        return acc_out, _reshape_u_steps(u_steps, bw, ns, p_sz)
+        a1, _ = lax.scan(_step, a0, (psi_tiles, eps_tiles, w_tiles, k_of_step))
+        return (a1[0], a1[1][None], a1[2][None], a1[3][None], a1[4][None])
 
     acc_spec = (P(None, ("x", "y"), None, None), _RANKS, _RANKS, _RANKS, _RANKS)
-    u_out_spec = P(("x", "y"), None, None, None, None, None) if has_at else P()
     return jax.jit(
         shard_map(
             local_wrapped, mesh=mesh,
             in_specs=(acc_spec, _G_TABLES_SPEC, band_sphere_spec(), P(), P(),
-                      P(None, ("x", "y")), P(None, None, ("x", "y")), _ham_specs_for_mode(proj_mode), P()),
-            out_specs=(acc_spec, u_out_spec), check_vma=False,
+                      P(None, ("x", "y")), P(None, None, ("x", "y")), _ham_specs_for_mode(proj_mode)),
+            out_specs=acc_spec, check_vma=False,
         ),
         donate_argnums=(0,),
     )
-
-
-@lru_cache(maxsize=16)
-def _on_spheres_program(
-    mesh: Mesh, plan, n_bchunks: int, bw: int, nb_loc: int, n_at_pad_mesh: int, proj_mode: str, a_chunk: int,
-    pair_real: bool, n_steps: int,
-):
-    """``[psi, (H - eps) psi]`` on the spheres of each rank's atoms, as the table programs give them, without tables."""
-    from common.wfn_layout import band_sphere_spec
-    from lxkit import all_to_all
-
-    p_sz = int(mesh.size)
-
-    def local(psi_chunk, idx_chunk, k_chunk, eps_chunk, ham_t, first):
-        hoisted_proj, *tiles, k_of_step = _hoist_proj_and_tile_bands(
-            ham_t, psi_chunk, eps_chunk, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc, proj_mode=proj_mode, pair_real=pair_real)
-        at_all = _gather_at_all_in_smap(True, proj_mode, hoisted_proj, ham_t, n_at_pad_mesh)
-        g_cart, cart, v_scf, proj_t = ham_t
-
-        def step(_, args):
-            c, e, k_i = args
-            phi = orbital_phi_sharded(
-                c, idx_chunk[k_i], k_chunk[k_i], e, g_cart, cart, v_scf, proj_t, plan=plan, real_gamma=pair_real,
-                a_chunk=a_chunk, hoisted_proj=hoisted_proj)
-            u = jnp.moveaxis(phi[..., at_all], 3, 0)
-            return None, u if p_sz == 1 else all_to_all(u, ("x", "y"), split_axis=0, concat_axis=2, tiled=True)
-        _, u_steps = lax.scan(step, None, _some_steps((*tiles, k_of_step), first, n_steps))
-        return _reshape_u_steps(u_steps, bw, int(psi_chunk.shape[2]), p_sz)
-
-    return jax.jit(shard_map(
-        local, mesh=mesh, in_specs=(band_sphere_spec(), P(), P(), P(None, ("x", "y")), _ham_specs_for_mode(proj_mode), P()),
-        out_specs=P(("x", "y"), None, None, None, None, None), check_vma=False))
 
 
 @lru_cache(maxsize=8)
@@ -868,6 +780,100 @@ def _finalize_tables_g_stream_program(mesh: Mesh, n_ch: int):
         out_specs=(P(("x", "y"), None, None), P()),
         check_vma=False,
     ))
+
+
+@lru_cache(maxsize=8)
+def _empty_atom_values_program(mesh: Mesh, shape: tuple, dtype):
+    """Zeros of ``shape`` on every device, one array over the leading axis."""
+    return jax.jit(shard_map(
+        lambda: jnp.zeros(shape, dtype=dtype), mesh=mesh, in_specs=(), out_specs=_AT_SHARD_VALUES, check_vma=False))
+
+
+@lru_cache(maxsize=16)
+def _atom_values_scan_program(
+    mesh: Mesh, plan, n_bchunks: int, bw: int, nb_loc: int,
+    proj_mode: str, a_chunk: int, pair_real: bool,
+):
+    """``psi`` and ``(H - eps) psi`` of a chunk of k points on the spheres of a group of atoms, on their owners.
+
+    ``u (atoms of the group on this device, 2, slots, ns, n_s)`` is donated.  Every step of the scan writes its
+    neighbouring slots where they stay, so the values exist once, also while they are made.  (A reshape of ``u``
+    on the way costs a second copy with XLA on CPUs.)
+    """
+    from common.wfn_layout import band_sphere_spec
+    from lxkit import all_to_all
+
+    p_sz = int(mesh.size)
+
+    def local(u, at_all, step0, psi_chunk, idx_chunk, k_chunk, eps_chunk, ham_t):
+        hoisted_proj, psi_tiles, eps_tiles, k_of_step = _hoist_proj_and_tile_bands(
+            ham_t, psi_chunk, eps_chunk, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc,
+            proj_mode=proj_mode, pair_real=pair_real,
+        )
+        slot = lax.optimization_barrier(p_sz * bw * (step0 + jnp.arange(int(psi_tiles.shape[0]), dtype=jnp.int32)))
+
+        def _step(u_acc, args):
+            c_step, e_step, k_i, at = args
+            phi = _eval_orbital_functions_in_smap(
+                c_step, idx_chunk[k_i], k_chunk[k_i], e_step, ham_t,
+                plan=plan, proj_mode=proj_mode, a_chunk=a_chunk,
+                pair_real=pair_real, hoisted_proj=hoisted_proj, phi_only=True,
+            )                                                           # (2, bw, ns, n_r)
+            vals = jnp.transpose(jnp.take(phi, at_all, axis=-1), (3, 0, 1, 2, 4))
+            if p_sz > 1:
+                vals = all_to_all(vals, ("x", "y"), split_axis=0, concat_axis=2, tiled=True)
+            return lax.dynamic_update_slice_in_dim(u_acc, vals, at, axis=2), None
+
+        return lax.scan(_step, u, (psi_tiles, eps_tiles, k_of_step, slot))[0]
+
+    return jax.jit(
+        shard_map(
+            local, mesh=mesh,
+            in_specs=(_AT_SHARD_VALUES, P(), P(), band_sphere_spec(), P(), P(),
+                      P(None, ("x", "y")), _ham_specs_for_mode(proj_mode)),
+            out_specs=_AT_SHARD_VALUES, check_vma=False,
+        ),
+        donate_argnums=(0,),
+    )
+
+
+@lru_cache(maxsize=16)
+def _some_atom_values_program(
+    mesh: Mesh, plan, n_bchunks: int, bw: int, nb_loc: int,
+    proj_mode: str, a_chunk: int, pair_real: bool, n_steps: int,
+):
+    """The same for all own atoms and ``n_steps`` steps of the chunk from ``first`` on, zeros behind the last one."""
+    from common.wfn_layout import band_sphere_spec
+    from lxkit import all_to_all
+
+    p_sz = int(mesh.size)
+
+    def local(at_all, first, psi_chunk, idx_chunk, k_chunk, eps_chunk, ham_t):
+        hoisted_proj, *tiles, k_of_step = _hoist_proj_and_tile_bands(
+            ham_t, psi_chunk, eps_chunk, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc,
+            proj_mode=proj_mode, pair_real=pair_real,
+        )
+        tiles, total = (*tiles, k_of_step), int(k_of_step.shape[0])
+        if n_steps < total:
+            tiles = tuple(lax.dynamic_slice_in_dim(jnp.pad(a, [(0, -total % n_steps)] + [(0, 0)] * (a.ndim - 1)),
+                                                   first, n_steps, axis=0) for a in tiles)
+
+        def _step(_, args):
+            c_step, e_step, k_i = args
+            phi = _eval_orbital_functions_in_smap(
+                c_step, idx_chunk[k_i], k_chunk[k_i], e_step, ham_t,
+                plan=plan, proj_mode=proj_mode, a_chunk=a_chunk,
+                pair_real=pair_real, hoisted_proj=hoisted_proj, phi_only=True,
+            )
+            vals = jnp.transpose(jnp.take(phi, at_all, axis=-1), (3, 0, 1, 2, 4))
+            return None, vals if p_sz == 1 else all_to_all(vals, ("x", "y"), split_axis=0, concat_axis=2, tiled=True)
+        u = jnp.moveaxis(lax.scan(_step, None, tiles)[1], 0, 2)
+        return u.reshape(*u.shape[:2], -1, *u.shape[4:])
+
+    return jax.jit(shard_map(
+        local, mesh=mesh,
+        in_specs=(P(), P(), band_sphere_spec(), P(), P(), P(None, ("x", "y")), _ham_specs_for_mode(proj_mode)),
+        out_specs=_AT_SHARD_VALUES, check_vma=False))
 
 
 @lru_cache(maxsize=16)
@@ -1074,8 +1080,9 @@ class OrbitalBlocks:
     """Band-tail orbital metadata and direct ``band_sphere_spec()`` execution engine.
 
     Parks **0 host orbital bytes**.  ``slot`` runs over ``p_band * n_k * n_bchunks * width``
-    places in deterministic ``(r, k, c, j)`` order:
-    ``slot = ((r * n_k + k) * n_bchunks + c) * width + j``, with ``band_of[slot] = -1`` on pad.
+    places in deterministic ``(k, c, r, j)`` order, so that a step of a sweep over all ranks fills
+    neighbouring slots: ``slot = ((k * n_bchunks + c) * p_band + r) * width + j``, with
+    ``band_of[slot] = -1`` on pad.
     """
 
     mesh: object
@@ -1337,14 +1344,11 @@ class OrbitalBlocks:
 
     def tables(
         self, sets, ham: btm.Hamiltonian, *, n_at_padded: int | None = None,
-        return_diag: bool = False, return_local_res: bool = False,
-        u_on_device: bool = False, nk_norm: int | None = None,
+        return_diag: bool = False, return_local_res: bool = False, nk_norm: int | None = None,
         g_grid=None, g_tables=None, alias_free: bool = False,
-        acc_cap_bytes: int | None = None, k_chunk: int | None = None, take=None,
+        acc_cap_bytes: int | None = None, k_chunk: int | None = None,
     ):
-        """Tables of the orbital sets ``(set, n_k, n)`` and the values on the own atoms.
-
-        ``take(u, slots)`` gets the values in parts and none are returned; see :meth:`on_spheres`.
+        """Tables of the orbital sets ``(set, n_k, n)`` and, for ``n_at_padded`` atoms, :class:`AtomValues`.
 
         When ``g_grid`` and ``g_tables`` are supplied, builds compressed ``42``-ch
         (``alias_free=True``) or ``65``-ch (``alias_free=False``) sharded ``theta_G`` using a
@@ -1358,26 +1362,15 @@ class OrbitalBlocks:
         """
         from common.collectives import device_put_process_local
         from common.host_spill import safe_delete
-        from runtime.tiles import static_cap_bytes
-        from .stage_inventory import BAND_TAIL_SLAB_CEIL, BAND_TAIL_SLAB_FLOOR, BAND_TAIL_SLAB_FRAC
 
         mesh = self.mesh
-        p_sz, n_k, n_r = int(mesh.size), int(self.k_crys.shape[0]), int(np.prod(self.grid))
+        n_k, n_r = int(self.k_crys.shape[0]), int(np.prod(self.grid))
         sets_arr = np.asarray(sets, dtype=np.float64) / float(n_k if nk_norm is None else int(nk_norm))
         n_sets = int(sets_arr.shape[0])
-        has_at = n_at_padded is not None and ham.projectors is not None
         use_g = g_grid is not None and g_tables is not None
         mode = "ch42" if (use_g and alias_free) else ("ch65" if use_g else "full80")
         n_ch = btm.THETA_MODE_CHANNELS[mode]
-        acc_cap = (
-            max(1, int(acc_cap_bytes))
-            if acc_cap_bytes is not None
-            else int(static_cap_bytes(
-                float(BAND_TAIL_SLAB_FRAC),
-                floor=int(BAND_TAIL_SLAB_FLOOR),
-                ceil=int(BAND_TAIL_SLAB_CEIL),
-            ))
-        )
+        acc_cap = _accumulator_cap_bytes() if acc_cap_bytes is None else max(1, int(acc_cap_bytes))
         stream_g = bool(use_g and (8 * n_sets * n_ch * n_r > acc_cap))
         ch_blk = 2 * max(1, min(4, int(acc_cap) // max(16 * n_sets * n_r, 1))) if stream_g else 0
 
@@ -1388,69 +1381,33 @@ class OrbitalBlocks:
         w_pad[:, :, :self.n_bands] = sets_arr
         w_sh = device_put_process_local(w_pad, NamedSharding(mesh, P(None, None, ("x", "y"))))
 
-        n_at_pad_mesh = 0
-        if has_at:
-            raw_at = (int(ham.projectors.index.shape[0]) if isinstance(ham.projectors, ShardedProjectors)
-                      else max(int(n_at_padded), int(ham.projectors.index.shape[0])))
-            n_at_pad_mesh = max(p_sz, -(-raw_at // p_sz) * p_sz)
-        n_own_mesh = n_at_pad_mesh // p_sz if has_at else 0
-
         if stream_g:
             n_ch_blk = -(-n_ch // ch_blk)
             acc = _empty_tables_g_carry_program(mesh, n_ch_blk, int(g_grid.n_2z_loc), n_sets, ch_blk)()
         else:
             acc = _empty_tables_carry_program(mesh, n_sets, n_ch, n_r)()
-        u_chunks_dev: list[jax.Array] = []
-        u_host, keep_u_dev, scan_fn = None, False, None
+        has_at = n_at_padded is not None and ham.projectors is not None      # then AtomValues sweeps over psi_G again
+        scan_fn, pair_real, tables_g = None, False, ((g_tables,) if stream_g else ())
         try:
-            for k0, k1, psi_sub in self.iter_psi_g_chunks(self.n_bands, k_chunk=k_chunk, keep_resident=False):
+            for k0, k1, psi_sub in self.iter_psi_g_chunks(self.n_bands, k_chunk=k_chunk, keep_resident=has_at):
                 if scan_fn is None:
                     pair_real = self._can_pair_real_gamma(ham, psi_g_sample=psi_sub if n_k == 1 else None)
-                    n_steps = (k1 - k0) * n_bchunks
-                    if has_at:
-                        per_step = self._sphere_bytes(ham, n_own_mesh, psi_sub, pair_real)
-                        keep_u_dev = bool(u_on_device) and per_step * n_k * n_bchunks <= min(
-                            int(static_cap_bytes(0.08, default=512 << 20)), 1 << 30)
-                        n_steps = self._sphere_steps(per_step, n_steps)
-                    how = (has_at, n_at_pad_mesh, proj_mode, a_chunk, pair_real, mode, n_steps)
-                    if stream_g:
-                        scan_fn = _tables_chunk_scan_g_program(
-                            mesh, self.plan, g_grid, n_sets, n_bchunks, bw, nb_loc, *how, ch_blk)
-                    else:
-                        scan_fn = _tables_chunk_scan_program(mesh, self.plan, n_sets, n_bchunks, bw, nb_loc, *how)
-                here_k = (psi_sub, idx_2d_dev[k0:k1], k_2d_dev[k0:k1], eps_sh[k0:k1], w_sh[:, k0:k1], ham_t)
-                for first in range(0, (k1 - k0) * n_bchunks, n_steps):
-                    acc, u_sub = scan_fn(acc, *((g_tables,) if stream_g else ()), *here_k,
-                                         device_put_process_local(np.int32(first), NamedSharding(mesh, P())))
-                    if not has_at:
-                        continue
-                    if take is not None:
-                        take(_extract_own_u_dev(u_sub, mesh, int(n_at_padded)),
-                             self._slots(k0 * n_bchunks + first, min(n_steps, (k1 - k0) * n_bchunks), k1 * n_bchunks))
-                        safe_delete(u_sub)
-                        continue
-                    if keep_u_dev:
-                        u_chunks_dev.append(u_sub)
-                        continue
-                    part = _extract_own_u_np(u_sub, mesh, int(n_at_padded))
-                    safe_delete(u_sub)
-                    if u_host is None:
-                        u_host = np.empty((*part.shape[:3], n_k * n_bchunks * bw, *part.shape[4:]), dtype=part.dtype)
-                    slot = (k0 * n_bchunks + first) * bw
-                    stop = min(slot + part.shape[3], k1 * n_bchunks * bw)
-                    u_host[:, :, :, slot:stop] = part[:, :, :, :stop - slot]
+                    scan_fn = (
+                        _tables_chunk_scan_g_program(
+                            mesh, self.plan, g_grid, n_sets, n_bchunks, bw, nb_loc,
+                            proj_mode, a_chunk, pair_real, mode, ch_blk)
+                        if stream_g else
+                        _tables_chunk_scan_program(
+                            mesh, self.plan, n_sets, n_bchunks, bw, nb_loc,
+                            proj_mode, a_chunk, pair_real, mode)
+                    )
+                acc = scan_fn(acc, *tables_g, psi_sub, idx_2d_dev[k0:k1], k_2d_dev[k0:k1],
+                              eps_sh[k0:k1], w_sh[:, k0:k1], ham_t)
         finally:
             safe_delete(eps_sh, w_sh, temp_cover)
 
-        u_out = None
-        if has_at and take is None:
-            if keep_u_dev:
-                u_cat = u_chunks_dev[0] if len(u_chunks_dev) == 1 else jnp.concatenate(u_chunks_dev, axis=3)
-                if len(u_chunks_dev) > 1:
-                    safe_delete(*u_chunks_dev)
-                u_out = _extract_own_u_dev(u_cat, mesh, int(n_at_padded))
-            elif u_host is not None:
-                u_out = u_host.reshape(u_host.shape[0], 2, -1, u_host.shape[-2], u_host.shape[-1])
+        u_out = (AtomValues(self, ham, int(n_at_padded) // process_world(mesh), pair_real, k_chunk)
+                 if has_at else None)
 
         if stream_g:
             theta_out, scalars_dev = _finalize_tables_g_stream_program(mesh, n_ch)(acc, g_tables.valid)
@@ -1468,50 +1425,6 @@ class OrbitalBlocks:
         if return_local_res:
             return theta_out, scalars[0], u_out, scalars[3]
         return theta_out, scalars[0], u_out
-
-    def _sphere_bytes(self, ham, n_own: int, psi, real: bool) -> float:
-        """Bytes per rank of what one step of a scan puts on the spheres of ``n_own`` atoms."""
-        return (8.0 if real else 16.0) * n_own * 2 * int(self.mesh.size) * self.width * int(psi.shape[2]) * int(
-            ham.projectors.index.shape[1])
-
-    @staticmethod
-    def _sphere_steps(per_step: float, steps: int) -> int:
-        """Steps whose values on the spheres fit the device twice, which they need when they are put in order."""
-        from runtime.tiles import static_cap_bytes, tile_units
-        return tile_units(2.0 * per_step, steps, balanced=True, cap_bytes=static_cap_bytes(0.2, ceil=1 << 40))
-
-    def _slots(self, first: int, n_steps: int, stop: int) -> np.ndarray:
-        """``(ranks, n_steps * width)``: the slots that the steps ``first ..`` fill, -1 from the step ``stop`` on."""
-        at = first * self.width + np.arange(n_steps * self.width)
-        ranks = np.arange(int(self.mesh.size))[:, None]
-        return np.where(at < stop * self.width, ranks * self.steps * self.width + at, -1)
-
-    def on_spheres(self, ham: btm.Hamiltonian, take, *, n_at_padded: int, k_chunk: int | None = None) -> None:
-        """``take(u, slots)`` for ``u = [psi, (H - eps) psi]`` ``(own atom, 2, orbital, spin, s)`` in parts that fit the device.
-
-        ``slots`` ``(ranks, n)``, flat the orbitals of ``u``: their places in :attr:`k_of` and :attr:`band_of`, -1 for none.
-        """
-        from common.collectives import device_put_process_local
-        from common.host_spill import safe_delete
-        mesh, n_k, program = self.mesh, int(self.k_crys.shape[0]), None
-        n_at = -(-int(ham.projectors.index.shape[0]) // int(mesh.size)) * int(mesh.size)
-        _, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, index, k_dev, eps, cover = self._prepare_scan_inputs(ham, self.n_bands)
-        try:
-            for k0, k1, psi in self.iter_psi_g_chunks(self.n_bands, k_chunk=k_chunk, keep_resident=False):
-                steps = (k1 - k0) * n_bchunks
-                if program is None:
-                    real = self._can_pair_real_gamma(ham, psi_g_sample=psi if n_k == 1 else None)
-                    n_steps = self._sphere_steps(self._sphere_bytes(ham, n_at // int(mesh.size), psi, real), steps)
-                    program = _on_spheres_program(
-                        mesh, self.plan, n_bchunks, bw, nb_loc, n_at, proj_mode, a_chunk, real, n_steps)
-                for first in range(0, steps, n_steps):
-                    u = program(psi, index[k0:k1], k_dev[k0:k1], eps[k0:k1], ham_t,
-                                device_put_process_local(np.int32(first), NamedSharding(mesh, P())))
-                    take(_extract_own_u_dev(u, mesh, int(n_at_padded)),
-                         self._slots(k0 * n_bchunks + first, min(n_steps, steps), k1 * n_bchunks))
-                    safe_delete(u)
-        finally:
-            safe_delete(eps, cover)
 
     def values(self, pull, ham: btm.Hamiltonian, *, n_bands: int | None = None, k_chunk: int | None = None) -> np.ndarray:
         """:func:`band_tail_moments.table_values` of every orbital: ``(e, n_k, n_req)``."""
@@ -1553,25 +1466,96 @@ class OrbitalBlocks:
         )
 
 
-def _extract_own_u_np(u_sharded: jax.Array, mesh: Mesh, n_at_padded_proc: int) -> np.ndarray:
-    """Extract this process's ``u`` slice as NumPy ``(own_at_proc, 2, P, slots_per_rank, ns, n_s)``."""
-    if len(mesh.local_devices) == 1:
-        return np.asarray(u_sharded.addressable_data(0))
-    # Single-process multi-device (cpu_mesh_2x2): gather all local devices' atom shards and slice to process share.
-    parts = [np.asarray(s.data) for s in u_sharded.addressable_shards]
-    return np.concatenate(parts, axis=0)[:int(n_at_padded_proc)]
+class AtomValues:
+    """``psi`` and ``(H - eps) psi`` of all orbitals on the spheres of this process's atoms.
 
+    Together they are the largest object of the band tail: 137 GB for 368 atoms with 1,447 real orbitals at Gamma,
+    twice that for complex ones.  They are therefore never held together.  :meth:`read` evaluates a group of atoms
+    in one sweep over the orbitals, straight into the memory of the devices that own the atoms.  :meth:`sweep` hands out
+    all own atoms for a part of the orbitals after the other.
+    """
 
-def _extract_own_u_dev(u_sharded: jax.Array, mesh: Mesh, n_at_padded_proc: int) -> jax.Array:
-    """Extract this process's ``u`` slice on device as ``(own_at_proc, 2, n_slots, ns, n_s)``."""
-    from common.host_spill import safe_delete
-    if len(mesh.local_devices) == 1:
-        raw = u_sharded.addressable_data(0)
-        return raw.reshape(int(raw.shape[0]), 2, -1, int(raw.shape[4]), int(raw.shape[5]))
-    # Single-process multi-device (cpu_mesh_2x2): concatenate local shards cleanly (avoid subscripting .data).
-    full_np = _extract_own_u_np(u_sharded, mesh, n_at_padded_proc)
-    safe_delete(u_sharded)
-    return jnp.asarray(full_np.reshape(full_np.shape[0], 2, -1, full_np.shape[4], full_np.shape[5]))
+    def __init__(self, blocks: OrbitalBlocks, ham: btm.Hamiltonian, n_own: int, pair_real: bool,
+                 k_chunk: int | None = None):
+        self.blocks, self.ham, self.pair_real, self.k_chunk = blocks, ham, bool(pair_real), k_chunk
+        #: ``(atoms, 2, slots, ns, n_s)``, slots in the order of ``blocks.k_of`` and ``blocks.band_of``.
+        self.shape = (int(n_own), 2, int(blocks.k_of.size), int(blocks.nspinor), int(ham.projectors.index.shape[1]))
+        self.dtype = np.dtype(np.float64 if pair_real else np.complex128)
+        self._inputs = self._index = None
+
+    def read(self, lo: int, hi: int) -> jax.Array:
+        """The values of the atoms ``lo .. hi`` of every process, on its device.  Collective."""
+        from common.collectives import device_put_process_local
+
+        blocks, mesh = self.blocks, self.blocks.mesh
+        n_s, rep = self.shape[4], NamedSharding(mesh, P())
+        _, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, idx_2d_dev, k_2d_dev, eps_sh, _ = self._ready()
+        # Several devices in one process (the CPU meshes of the tests) share its atoms: read all, then cut.
+        several = len(mesh.local_devices) > 1
+        a0, a1 = (0, self._index.shape[1]) if several else (int(lo), int(hi))
+        at_all = device_put_process_local(np.ascontiguousarray(self._index[:, a0:a1].reshape(-1, n_s)), rep)
+        u = _empty_atom_values_program(mesh, (a1 - a0, *self.shape[1:]), self.dtype)()
+        sweep = _atom_values_scan_program(
+            mesh, blocks.plan, n_bchunks, bw, nb_loc, proj_mode, a_chunk, self.pair_real)
+        for k0, k1, psi_sub in blocks.iter_psi_g_chunks(blocks.n_bands, k_chunk=self.k_chunk, keep_resident=True):
+            u = sweep(u, at_all, device_put_process_local(np.int32(k0 * n_bchunks), rep), psi_sub,
+                      idx_2d_dev[k0:k1], k_2d_dev[k0:k1], eps_sh[k0:k1], ham_t)
+        if not several:
+            return u.addressable_data(0)
+        return jnp.asarray(np.concatenate([np.asarray(x.data) for x in u.addressable_shards])[int(lo):int(hi)])
+
+    def _ready(self) -> tuple:
+        """What the sweeps share, made for the first one."""
+        from common.collectives import gather_to_host
+        if self._inputs is None:
+            self._inputs = self.blocks._prepare_scan_inputs(self.ham, self.blocks.n_bands)
+            index = np.asarray(gather_to_host(self.ham.projectors.index), dtype=np.int32)
+            p_sz = int(self.blocks.mesh.size)
+            self._index = pad_leading_to_mesh(index, p_sz, 0).reshape(p_sz, -1, self.shape[4])
+        return self._inputs
+
+    @staticmethod
+    def _steps(size: float, steps: int) -> int:
+        """Steps of ``size`` bytes per rank in one part, which is there twice while it is put in order."""
+        from runtime.tiles import static_cap_bytes, tile_units
+        return tile_units(2.0 * size, steps, balanced=True, cap_bytes=static_cap_bytes(0.2, ceil=1 << 40))
+
+    def sweep(self, take) -> None:
+        """``take(u, slots)``: the values ``u (own atom, 2, n, ns, n_s)`` of as many orbitals as fit the device, part after part.
+
+        ``slots`` ``(n,)``: their places in ``blocks.k_of``, -1 for none.  Collective.
+        """
+        from common.collectives import device_put_process_local
+        from common.host_spill import safe_delete
+
+        blocks, mesh = self.blocks, self.blocks.mesh
+        p_sz, rep, program = int(mesh.size), NamedSharding(mesh, P()), None
+        _, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, idx_2d_dev, k_2d_dev, eps_sh, _ = self._ready()
+        at_all, per_step = self._index.reshape(-1, self.shape[4]), p_sz * bw
+        size = float(self.dtype.itemsize) * self._index.shape[1] * 2 * per_step * self.shape[3] * self.shape[4]
+        at_all = device_put_process_local(np.ascontiguousarray(at_all), rep)
+        for k0, k1, psi_sub in blocks.iter_psi_g_chunks(blocks.n_bands, k_chunk=self.k_chunk, keep_resident=True):
+            steps = (k1 - k0) * n_bchunks
+            if program is None:
+                n_steps = self._steps(size, steps)
+                program = _some_atom_values_program(
+                    mesh, blocks.plan, n_bchunks, bw, nb_loc, proj_mode, a_chunk, self.pair_real, n_steps)
+            for first in range(0, steps, n_steps):
+                u = program(at_all, device_put_process_local(np.int32(first), rep), psi_sub,
+                            idx_2d_dev[k0:k1], k_2d_dev[k0:k1], eps_sh[k0:k1], ham_t)
+                own = (u.addressable_data(0) if len(mesh.local_devices) == 1 else jnp.asarray(
+                    np.concatenate([np.asarray(x.data) for x in u.addressable_shards])[:self.shape[0]]))
+                at = (k0 * n_bchunks + first) * per_step + np.arange(min(n_steps, steps) * per_step)
+                take(own, np.where(at < k1 * n_bchunks * per_step, at, -1))
+                safe_delete(u, own)
+
+    def close(self) -> None:
+        """Free the orbitals and tables the sweeps kept on the devices."""
+        from common.host_spill import safe_delete
+        if self._inputs is not None:
+            safe_delete(self._inputs[9], self._inputs[10])               # energies, cover table
+        self._inputs = self._index = None
+        self.blocks.release_device_cache()
 
 
 def load_orbital_blocks(
@@ -1606,13 +1590,19 @@ def load_orbital_blocks(
         max(1, -(-(n_k * n) // p_band)),
         nb_loc,
     )
+    k_vecs = np.asarray(wfn.kvecs(k=k_spec) if k_crys is None else k_crys, dtype=np.float64)
+    nspinor = int(getattr(wfn, "nspinor", 1))
+    if n_k == 1 and nspinor == 1 and not np.any(np.abs(k_vecs) > 1.0e-12):
+        # Real orbitals share their transforms in pairs, and a pair needs the memory of one complex orbital.
+        # Without the pair a large cell computes and stores complex numbers whose imaginary part is zero.
+        width = max(width, min(2, nb_loc))
     n_bchunks = max(1, -(-nb_loc // width))
     steps = n_k * n_bchunks
 
-    r_g, k_g, c_g, j_g = np.meshgrid(
-        np.arange(p_band, dtype=np.int32),
+    k_g, c_g, r_g, j_g = np.meshgrid(
         np.arange(n_k, dtype=np.int32),
         np.arange(n_bchunks, dtype=np.int32),
+        np.arange(p_band, dtype=np.int32),
         np.arange(width, dtype=np.int32),
         indexing="ij",
     )
@@ -1622,10 +1612,9 @@ def load_orbital_blocks(
     band_of = np.where((loc_b < nb_loc) & (g_band < n), g_band, -1).ravel()
 
     index = np.asarray(wfn.box_index(k=k_spec), dtype=np.int32)
-    k_vecs = np.asarray(wfn.kvecs(k=k_spec) if k_crys is None else k_crys, dtype=np.float64)
     return OrbitalBlocks(
         mesh=mesh, grid=tuple(int(x) for x in grid), k_crys=k_vecs, energy=energy_arr,
         index=index, width=int(width), steps=int(steps), k_of=k_of, band_of=band_of,
         wfn=wfn, k_spec=k_spec, n_bands=n, nb_pad=nb_pad, nb_loc=nb_loc, n_bchunks=n_bchunks,
-        nspinor=int(getattr(wfn, "nspinor", 1)),
+        nspinor=nspinor,
     )

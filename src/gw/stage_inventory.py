@@ -276,11 +276,23 @@ BAND_TAIL_SLAB_FRAC = 0.04
 BAND_TAIL_STORED_DEV_FRAC = 0.15
 BAND_TAIL_V_DEV_FRAC = 0.06
 BAND_TAIL_R_SUPER_FLOOR = 512 << 20
-BAND_TAIL_R_SUPER_CEIL = 1 << 30
-BAND_TAIL_R_SUPER_FRAC = 0.06
+BAND_TAIL_R_SUPER_CEIL = 4 << 30
+BAND_TAIL_R_SUPER_FRAC = 0.08
+#: Rows of the fields times the four matrices of the electron pull.  Every tile of rows, here and above, sends the
+#: fields of a mesh column once.  Between nodes that hides behind the products from about 3 GB on.
+BAND_TAIL_TURNED_CEIL = 4 << 30
+BAND_TAIL_TURNED_FRAC = 0.1
+#: Share of the device budget up to which the orbital tables of all planes are kept for all tiles of rows.
+BAND_TAIL_KEPT_FRAC = 0.1
 BAND_TAIL_FFT_TILE_FRAC = 0.14
 BAND_TAIL_HOST_CAP_FRAC = 0.75
 BAND_TAIL_PARK_HOST_FRAC = 0.375
+
+
+def _kept_tables_bytes(n_sets: int, n_r: float, slab_cap: float, tiles: float, budget: float) -> float:
+    """The 66 real channels per set on the whole grid, where ``gw.band_tail_fields.moment_program`` keeps them."""
+    whole = 8.0 * 66.0 * float(n_sets) * float(n_r)
+    return whole if (tiles > 1.0 and slab_cap < whole <= BAND_TAIL_KEPT_FRAC * budget) else 0.0
 
 
 def _orbital_tables_rbox_bytes(n_sets: int, n_r: float, acc_cap: float) -> float:
@@ -434,19 +446,16 @@ def band_tail_plan(
     # - weak + change[0..1] (+ window[0..3] when n_sets >= 2) = 3 or 7 Hermitian faces,
     #   mirror-half packed on square meshes Px == Py (B >= 2) -> 1.5 or 3.5 * QM;
     # - real TRIM grids (single-q AND multi-q) park natively as float64 (real_park = 0.5);
-    # - file-backed zeta_q.h5 (write_zeta_file=True) re-streams fields in Stage 2 (0 parked).
+    # - the fields too; where they do not fit in host memory and zeta is in a file, Stage 2 makes them anew.
     real_park = 0.5 if real < 1.0 else 1.0
     herm_factor = 0.5 if (px == py and int(u["mu"]) // max(1, px) >= 2) else 1.0
     n_held = herm_factor * (3.0 + (4.0 if n_sets >= 2 else 0.0))
-    fields_park = (
-        0.0 if (n_sets < 2 or bool(d.write_zeta_file))
-        else C16 * float(d.nq) * mu * ng_z / float(P)
-    )
+    fields_park = 0.0 if n_sets < 2 else C16 * float(d.nq) * mu * ng_z / float(P)
     park_b = real_park * (float(n_held) * QM + fields_park)
-    park_to_disk = (
-        h_cap_park is not None
-        and (park_b + v_scr_host + crystal_keep) > h_cap_park
-    )
+    room_park = None if h_cap_park is None else h_cap_park - v_scr_host - crystal_keep
+    if bool(d.write_zeta_file) and room_park is not None and park_b > room_park:
+        park_b = real_park * float(n_held) * QM
+    park_to_disk = room_park is not None and park_b > room_park
     park_host = 0.0 if park_to_disk else park_b
     park_disk = park_b if park_to_disk else 0.0
 
@@ -482,7 +491,7 @@ def band_tail_plan(
 
     # Stage 1 live peaks (Wave A: FACES_PER_Q = 18 with deferred Set-1 stored fetch and
     # return_trials=False; Wave B: G-sharded theta_G + sharded Atoms + bounded slab_tile;
-    # moment_program row-super-tiles r_s using static_cap_bytes(0.06, 512 MiB..1 GiB)).
+    # moment_program takes tiles of rows of static_cap_bytes(0.08, 512 MiB..4 GiB)).
     s1_dense = max(float(FACES_PER_Q) * real, 5.0) * M
     untiled_r = C16 * real * mu * ng_z * (4.0 * n_sets) / float(P)
     r_super_cap = float(static_cap_bytes(
@@ -491,13 +500,13 @@ def band_tail_plan(
         ceil=BAND_TAIL_R_SUPER_CEIL,
         budget_bytes=eff_budget,
     ))
-    if float(tile_bytes) > 0.0:
+    if 0.0 < float(tile_bytes) < float(1 << 30):
         r_super_cap = min(r_super_cap, float(tile_bytes))
-    f_local = 3.0 * C16 * real * mu * ng_z / float(P)
+    f_local = 2.0 * C16 * real * mu * ng_z / float(P)               # rows of zeta and the fields made of them
     s1_factors = (
         (2.0 + 4.0 * n_sets) * real * M
         + min(untiled_r, r_super_cap) + f_local
-        + slab_tile
+        + slab_tile + _kept_tables_bytes(n_sets, n_r, slab_cap, untiled_r / r_super_cap, eff_budget)
         + 2.0 * float(tile_bytes)
     )
     s1_work = max(s1_dense, s1_factors)
@@ -515,8 +524,11 @@ def band_tail_plan(
     # stores plus max(pole_stage, pull) when n_sets == 2.  pole_stage frees h_inv/weak/
     # change/stored before synthesizing trial vectors from the 4 window matrices.
     s2_dense = (float(FACES_PER_Q) * real + (4.0 * real if n_sets >= 2 else 0.0)) * M
+    fields_1q = C16 * real * mu * ng_z / float(P)
+    turned = min(4.0 * fields_1q, float(static_cap_bytes(
+        BAND_TAIL_TURNED_FRAC, ceil=BAND_TAIL_TURNED_CEIL, budget_bytes=eff_budget)))
     s2_pull = (
-        4.0 * real * M + slab_tile + 2.0 * float(tile_bytes) + C16 * real * mu * ng_z / float(P)
+        4.0 * real * M + slab_tile + 2.0 * float(tile_bytes) + fields_1q + turned
         if n_sets >= 2 else 0.0
     )
     s2_hbm = crystal_keep + acc_bytes + low_dev + max(s2_dense, s2_pull)
@@ -585,6 +597,7 @@ def band_tail_plan(
         low_dev_bytes=float(low_dev),
         r_super_cap_bytes=float(r_super_cap),
         slab_tile_bytes=float(slab_tile),
+        turned_bytes=float(turned),
         park_bytes=float(park_b),
         n_held=float(n_held),
         bottleneck=bottleneck,
@@ -636,11 +649,11 @@ def forces_plan(
 ) -> dict:
     """Per-rank HBM, Host RAM, and scratch-disk estimate for ``gw.forces``.
 
-    Models persistent pools (``fields_dev``, ``orbitals_dev``, and the ``Stack`` pool of
-    ``(2*N_tau + 18) * QM_eff`` for ground-state RPA forces or
-    ``(2*N_tau + 2*N_line + 37) * QM_eff`` with carriers/excitons), peak HBM across the
-    4 sub-stages (``forces.orbitals``, ``forces.matrices``, ``forces.bands``,
-    ``forces.closure``), and host peak per rank (``spilled_stacks_host + fields_aside + _z_host``).
+    Models persistent pools (``fields_dev``, ``orbitals_dev``, the atoms, and the ``Stack`` pool of
+    ``(2*N_tau + 10) * QM_eff`` for ground-state RPA forces or
+    ``(2*N_tau + 2*N_line + 21) * QM_eff`` with carriers/excitons; the 8 or 16 moments wait on the
+    host), peak HBM across the 4 sub-stages (``forces.orbitals``, ``forces.matrices``, ``forces.bands``,
+    ``forces.closure``), and host peak per rank (stacks, moments, ``fields_aside``, ``_z_host``).
     See ``docs/architecture/forces.md``.
     """
     from common.stage_plan import choose_q_batch_width
@@ -660,7 +673,7 @@ def forces_plan(
     n_2zeta = min(n_r, 8.0 * float(ng_z))
     nb_face, nb_g = int(u["nb_face"]), int(u["nb_g"])
 
-    n_nu_eff = int(d.force_frequencies) if int(d.force_frequencies) > 0 else 16
+    n_nu_eff = int(d.force_frequencies) if int(d.force_frequencies) > 0 else 14
     n_tau_eff = (
         max(1, int(n_tau))
         if n_tau is not None
@@ -669,9 +682,10 @@ def forces_plan(
     n_line_eff = (
         max(0, int(n_line))
         if n_line is not None
-        else (20 if carriers else 0)
+        else (12 if carriers else 0)
     )
-    n_stacks = (2 * n_tau_eff + 2 * n_line_eff + 37) if carriers else (2 * n_tau_eff + 18)
+    n_stacks = (2 * n_tau_eff + 2 * n_line_eff + 21) if carriers else (2 * n_tau_eff + 10)
+    moments_host = 8.0 * n_sets * QM_eff
     stack_pool_bytes = float(n_stacks) * QM_eff
 
     # Persistent device pools: fields (q, mu, ng_zeta)/P and stored/occupied orbitals.
@@ -689,7 +703,6 @@ def forces_plan(
         split_mult * (nb_rows_b + occ_rows_b)
         + 2.0 * nb_pts_b
         + occ_rows_b
-        + occ_psi_grid_b
     )
 
     # Replicated host projector table MeanField._z_host: (n_k, total_R, ng) complex128.
@@ -742,7 +755,7 @@ def forces_plan(
     else:
         stacks_host_live = spilled_stacks_raw
         stacks_disk_per_rank = 0.0
-    host_bytes = stacks_host_live + fields_aside_host + z_host_bytes
+    host_bytes = stacks_host_live + moments_host + fields_aside_host + z_host_bytes
     disk_bytes_total = stacks_disk_per_rank * float(p_ranks)
 
     # 1. forces.orbitals: build_crystal (bounded orbital tables + sharded G-tables/atoms) + _fields.
@@ -768,10 +781,10 @@ def forces_plan(
         BAND_TAIL_R_SUPER_FRAC, floor=BAND_TAIL_R_SUPER_FLOOR, ceil=BAND_TAIL_R_SUPER_CEIL,
         budget_bytes=eff_budget,
     ))
-    if float(tile_bytes) > 0.0:
+    if 0.0 < float(tile_bytes) < float(1 << 30):
         r_super_cap = min(r_super_cap, float(tile_bytes))
     untiled_r = C16 * real * mu * ng_z * (4.0 * n_sets) / float(p_ranks)
-    f_local = 3.0 * C16 * real * mu * ng_z / float(p_ranks)
+    f_local = 2.0 * C16 * real * mu * ng_z / float(p_ranks)
     sym_g_ws = min(float(128 << 20), 16.0 * n_2zeta * 18.0) if spatial_sym else 0.0
     s_orb_tables = (
         max(orbital_tables_rbox, theta_g_bytes if spatial_sym else 0.0)
@@ -784,7 +797,8 @@ def forces_plan(
             max(float(FACES_PER_Q) * real, 5.0) * M,
             (2.0 + 4.0 * n_sets) * real * M
             + min(untiled_r, r_super_cap) + f_local
-            + slab_tile + 2.0 * float(tile_bytes),
+            + slab_tile + _kept_tables_bytes(n_sets, n_r, slab_cap, untiled_r / r_super_cap, eff_budget)
+            + 2.0 * float(tile_bytes),
         )
     )
     s_orbitals = max(s_orb_tables, s_orb_fields)
@@ -807,7 +821,7 @@ def forces_plan(
     # 3. forces.bands: StoredBands.act + Backward accumulators.
     backward_acc = (
         C16 * float(d.nk) * (float(nb_face * nb_face) + float(n_occ_pad * n_occ_pad)) / float(p_ranks)
-        + nb_rows_b + 2.0 * occ_rows_b
+        + 2.0 * nb_rows_b + 3.0 * occ_rows_b                        # sums, and the results of one block of terms
     )
     per_pt_fields = C16 * real_fields * float(d.nq) * float(ng_z)
     per_pt_others = C16 * 4.0 * float(d.nk) * float(d.ns * d.ns) * float(d.ng)
@@ -823,32 +837,27 @@ def forces_plan(
         )
     s_bands = fields_dev + orbitals_dev + QM_eff + stacks_dev + backward_acc + 2.0 * QM_eff + act_ws
 
-    # 4. forces.closure: Closure.__call__ (turned + _half + _closure_program) and MeanField CG.
-    turned_b = (
-        4.0 * fields_dev
-        if ((not for_min_p) and 4.0 * fields_dev < 0.15 * eff_budget)
-        else (4.0 * C16 * real_fields * mu * float(ng_z) / float(p_ranks))
-    )
-    atoms_whole = 8.0 * n_r * float(BAND_TAIL_BASES)
+    # 4. forces.closure: rows of some fields times the matrices, the atoms between the points of their spheres and their
+    # bases (3 powers), the table and the orbital functions, in shares of the room that is left; and MeanField CG, which
+    # has the occupied orbitals on the grid.
+    closure_base = fields_dev + orbitals_dev + QM_eff + stacks_dev + atoms_sharded
+    closure_room = min(eff_budget, max(0.0, eff_budget - closure_base) / 0.65)
+    turned_b = 1.25 * min(4.0 * fields_dev, float(static_cap_bytes(
+        BAND_TAIL_TURNED_FRAC, ceil=BAND_TAIL_TURNED_CEIL, budget_bytes=eff_budget)))
     closure_table = 8.0 * float(BAND_TAIL_RBOX_TABLES) * n_r
-    half_ws = (
-        min(atoms_whole, 0.05 * eff_budget)
-        if for_min_p
-        else (min(atoms_whole, 0.20 * eff_budget) + min(atoms_whole, 0.05 * eff_budget))
-    )
     orb_diff_1 = 16.0 * 20.0 * 16.0 * float(d.ns) * n_r
-    n_orb_loc = max(1, n_occ_pad // p_ranks)
-    orb_diff_cap = float(static_cap_bytes(0.25, budget_bytes=eff_budget))
-    orb_diff_b = (
-        orb_diff_1
-        if for_min_p
-        else min(float(n_orb_loc) * orb_diff_1, max(orb_diff_1, min(0.25 * eff_budget, orb_diff_cap)))
+    if for_min_p:
+        s_closure_eval = closure_base + closure_table + max(turned_b, orb_diff_1)
+    else:
+        orb_diff_b = min(float(max(1, n_occ_pad // p_ranks)) * orb_diff_1, max(orb_diff_1, 0.25 * eff_budget))
+        s_closure_eval = (
+            closure_base + closure_table + min(3.0 * atoms_sharded, 0.35 * closure_room)
+            + max(turned_b + 0.2 * closure_room, orb_diff_b)
+        )
+    s_meanfield = (
+        fields_dev + orbitals_dev + QM_eff + stacks_dev + z_host_bytes + 4.0 * occ_rows_b
+        + (0.5 if split_mult > 1.0 else 1.0) * occ_psi_grid_b
     )
-    s_closure_eval = (
-        fields_dev + orbitals_dev + QM_eff + stacks_dev
-        + turned_b + closure_table + half_ws + orb_diff_b
-    )
-    s_meanfield = fields_dev + orbitals_dev + QM_eff + stacks_dev + z_host_bytes + 4.0 * occ_rows_b
     s_closure = max(s_closure_eval, s_meanfield)
 
     substages = {
@@ -900,6 +909,7 @@ def forces_plan(
         stack_pool_bytes=float(stack_pool_bytes),
         stacks_dev_bytes=float(stacks_dev),
         spilled_stacks_host_bytes=float(stacks_host_live),
+        moments_host_bytes=float(moments_host),
         fields_aside_host_bytes=float(fields_aside_host),
         z_host_bytes=float(z_host_bytes),
         host_bytes=float(host_bytes),
