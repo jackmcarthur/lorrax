@@ -1132,22 +1132,24 @@ def test_w4_face_chol_qr2_local_row_fast_path_parity(dtype, batch_b):
 @pytest.mark.parametrize("dtype", [np.float64, np.complex128])
 @pytest.mark.parametrize("batch_b", [1, 2])
 def test_p0_3_face_chol_qr2_row_panel_scan_parity_and_hlo(dtype, batch_b):
-    """P0-3: O(1) row-panel face_chol_qr2 matches SUMMA (<1e-13) for BOTH n_panel=1 and n_panel=3
-    with non-divisible m_loc % h_row != 0, and emits zero (b, m_loc, ell) buffer in HLO when n_panel > 1."""
+    """P0-3: O(1/P) row-slab face_chol_qr2 matches SUMMA (<1e-13) for BOTH n_panel=1 and n_panel=3
+    with non-divisible m_loc % h_row != 0 and h_row % p != 0, and emits zero (b, m_loc, ell) buffer in
+    HLO when n_panel > 1: only one rank's (b, h_slab, ell) share of a panel."""
     from common.collectives import device_put_process_local
     import distrib_la
 
     mesh = _mesh2x2()
     face = NamedSharding(mesh, P(None, "x", "y"))
     rep = NamedSharding(mesh, P())
-    # n=50 on 2x2 -> m_loc=25; panel_bytes=2*per_row*9 -> cap_rows=9, n_panel=3, h_row=9 (25 % 9 == 7 != 0)
+    # n=50 on 2x2 -> m_loc=25; panel_bytes holds 5 slab rows per rank -> 10 rows per panel, n_panel=3,
+    # h_row=9 (25 % 9 == 7 != 0), one rank's slab ceil(9 / 2) = 5 rows.
     n, ell = 50, 12
     m_loc = n // 2
-    h_row_expect = 9
-    assert m_loc % h_row_expect != 0
+    h_row_expect, h_slab_expect = 9, 5
+    assert m_loc % h_row_expect != 0 and h_slab_expect == -(-h_row_expect // 2)
     is_cpx = np.dtype(dtype) == np.dtype(np.complex128)
     itemsize = int(np.dtype(dtype).itemsize)
-    panel_bytes_3 = 2 * itemsize * batch_b * ell * h_row_expect
+    panel_bytes_3 = 2 * itemsize * batch_b * ell * h_slab_expect
     rng = np.random.default_rng(20261224 + (100 if is_cpx else 0) + batch_b)
 
     @distrib_la.cuda_lhs_jit(mesh, out_shardings=(face, rep))
@@ -1209,8 +1211,8 @@ def test_p0_3_face_chol_qr2_row_panel_scan_parity_and_hlo(dtype, batch_b):
         assert f"{dtype_tok}[{batch_b},{m_loc},{ell}]" not in hlo, (
             f"{kern_name}: O(sqrt(P)) buffer {dtype_tok}[{batch_b},{m_loc},{ell}] leaked into XLA HLO!"
         )
-        assert f"{dtype_tok}[{batch_b},{h_row_expect},{ell}]" in hlo, (
-            f"{kern_name}: expected bounded panel {dtype_tok}[{batch_b},{h_row_expect},{ell}] in XLA HLO"
+        assert f"{dtype_tok}[{batch_b},{h_slab_expect},{ell}]" in hlo, (
+            f"{kern_name}: expected bounded slab {dtype_tok}[{batch_b},{h_slab_expect},{ell}] in XLA HLO"
         )
         assert "conditional" in hlo.lower(), f"{kern_name}: expected rank-(0,0) lax.cond guard in HLO"
 

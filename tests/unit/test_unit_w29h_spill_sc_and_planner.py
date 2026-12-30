@@ -456,7 +456,7 @@ def test_sc4_and_sc5_run_sc_driver_teardown_on_nonconvergence(tmp_path, monkeypa
     from gw.gw_config import HeadCorrection
     monkeypatch.setattr(ts_mod, "release_resident_model", lambda: released.__setitem__("resident", released["resident"] + 1))
     monkeypatch.setattr(ts_mod, "release_coulomb_cache", lambda: released.__setitem__("coulomb", released["coulomb"] + 1))
-    monkeypatch.setattr(ppm_mod, "release_cusolvermp_workspace", lambda m: released.__setitem__("cusolver", released["cusolver"] + 1))
+    monkeypatch.setattr(ppm_mod, "release_la_workspace", lambda m: released.__setitem__("cusolver", released["cusolver"] + 1))
     monkeypatch.setattr(sc_mod, "clear_psi_g_cache", lambda: None)
     monkeypatch.setattr(sc_mod, "load_head_velocity_source", lambda *a, **k: None)
     monkeypatch.setattr(sc_mod, "_record_head_sigma_summary", lambda inputs: None)

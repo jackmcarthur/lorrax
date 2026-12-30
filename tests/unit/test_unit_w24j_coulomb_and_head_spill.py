@@ -317,7 +317,7 @@ def test_persist_screening_pops_and_clears_gamma_rows_and_stage2_guard(mesh_2x2,
     monkeypatch.setattr(restart_q_storage, "take_pre_unfold", lambda *_a, **_kw: None)
     monkeypatch.setattr(restart_q_storage, "take_lr_channels", lambda: None)
     monkeypatch.setattr(restart_q_storage, "clear_bare_lr_channels", lambda: None)
-    monkeypatch.setattr(ppm_pipeline, "release_cusolvermp_workspace", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ppm_pipeline, "release_la_workspace", lambda *_a, **_kw: None)
 
     gw_jax._persist_screening(
         None, W_by_role, None, config, None, mesh, None, ComputeMode.GN_PPM,

@@ -365,7 +365,7 @@ def test_run_minimax_chi_deletes_axis_prepared_and_preserves_borrowed_faces(mesh
 
 
 def test_screening_releases_cusolvermp_workspace_between_roles_only(mesh2x2, monkeypatch):
-    """compute_screening calls release_cusolvermp_workspace after non-final roles when spilling, never after the last."""
+    """compute_screening calls release_la_workspace after non-final roles when spilling, never after the last."""
     from common import gpu_utils
     from common.collectives import device_put_process_local
     from gw import ppm_pipeline, screening
@@ -373,7 +373,7 @@ def test_screening_releases_cusolvermp_workspace_between_roles_only(mesh2x2, mon
 
     release_calls: list = []
     monkeypatch.setattr(
-        ppm_pipeline, "release_cusolvermp_workspace",
+        ppm_pipeline, "release_la_workspace",
         lambda mesh: release_calls.append(mesh),
     )
 

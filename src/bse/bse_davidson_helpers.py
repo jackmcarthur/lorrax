@@ -1203,7 +1203,8 @@ def payload_w_r(data, mesh_xy, sh, *, include_W=True):
     dropped: one (mu, nu, k) tile per rank for the whole solve, where a
     transform inside the solve's own jit kept both alive.  A payload that
     already carries ``W_R`` (a second solve, the Haydock run after the
-    eigensolve, ``exciton_bands``' per-Q payloads) is used as it is.  Without
+    eigensolve, ``exciton_bands``' per-Q payloads) keeps it, as ``float64`` when
+    it is real and room permits; the array handed in stays valid.  Without
     ``include_W`` the W term is never built and the tile is a placeholder
     operand.  Take :func:`w_q0_for_precond` first when the exact diagonal is
     wanted.  Callers that must keep ``W_q`` (the resolvent and ladder code)
@@ -1255,16 +1256,10 @@ def payload_w_r(data, mesh_xy, sh, *, include_W=True):
         local_bytes = int(w_r.nbytes) // max(int(mesh_xy.size), 1)
         room_lim = _agreed_w_room_limit(device_budget_bytes())
         if (local_bytes // 2) <= room_lim:
-            w_eff = maybe_real_w_r(w_r, mesh_xy)
-            if w_eff is not w_r:
-                data["W_R"] = w_eff
-                if w_r is not data.get("W_q"):
-                    try:
-                        if not w_r.is_deleted():
-                            w_r.delete()
-                    except Exception as exc:
-                        from common.log import get_logger as _get_logger
-                        _get_logger(__name__).debug("payload_w_r: ignored W_R delete error: %s", exc)
+            # Never ``.delete()`` this one: it came with the payload, and payloads
+            # share it (every Q of ``exciton_bands``).  Dropping the payload's
+            # reference frees the complex tile unless someone still uses it.
+            data["W_R"] = maybe_real_w_r(w_r, mesh_xy)
     return data["W_R"]
 
 

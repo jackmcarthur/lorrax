@@ -149,7 +149,7 @@ def test_mapped_paths_deduplicates_segments_before_resolving_aliases(tmp_path, m
     assert len(calls) == 12
     calls.clear()
     monkeypatch.setattr(npv, "open", lambda *a, **k: io.StringIO(maps_text[0]), raising=False)
-    monkeypatch.setattr(npv, "os", SimpleNamespace(path=SimpleNamespace(realpath=resolve)))
+    monkeypatch.setattr(npv, "os", SimpleNamespace(fspath=os.fspath, path=SimpleNamespace(realpath=resolve)))
     assert npv._mapped_paths() == previous == {first, second}
     assert sorted(calls) == sorted({str(first), str(alias), str(second)})
     # The next scan resolves again, including a symlink changed in between.

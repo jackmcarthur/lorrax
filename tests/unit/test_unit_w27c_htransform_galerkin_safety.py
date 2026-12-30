@@ -732,13 +732,13 @@ def test_linalg_distributed_forwarding_galerkin_downfold_orbital(mesh2x2, monkey
     # Small nb <= 64 routes locally (zero distributed eigh) unless LORRAX_FORCE_DISTRIBUTED_LA=1.
     galerkin._loewdin(eye_sh, mesh_xy=mesh2x2, n_bands=4)
     assert not recorded
-    # Above _LOEWDIN_LOCAL_MAX_N (64), _loewdin routes through distrib_la.plan(backend="distributed").
+    # Above _LOEWDIN_LOCAL_MAX_N (64), _loewdin routes through distrib_la.plan; one 68 x 68 matrix fits a rank.
     eye_big = np.broadcast_to(np.eye(68, dtype=np.complex128), (1, 68, 68)).copy()
     eye_big_sh = jax.make_array_from_callback(
         eye_big.shape, NamedSharding(mesh2x2, P(None, "x", "y")), lambda idx: eye_big[idx]
     )
     galerkin._loewdin(eye_big_sh, mesh_xy=mesh2x2, n_bands=68)
-    assert recorded[-1]["backend"] == "distributed"
+    assert recorded[-1]["backend"] == "auto"
     assert recorded[-1]["batched_route"] == "auto"
 
     # downfold.build_transfer auto-routes with budget_bytes

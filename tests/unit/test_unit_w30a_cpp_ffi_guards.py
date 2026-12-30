@@ -220,7 +220,7 @@ def test_active_subspace_cublas_and_active_gemm_guards():
     assert "blas::destroy" not in local_handle
 
     active_gemm = _read("active_gemm/active_gemm_device_ffi.cc")
-    assert "INT32_MAX - 64" in active_gemm or "max() - 64" in active_gemm
+    assert "k > INT32_MAX - 128" in active_gemm     # one 128-wide tile below the 32-bit edge
     assert "ModuleUnload" in active_gemm
 
 

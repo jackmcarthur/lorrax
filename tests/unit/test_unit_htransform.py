@@ -430,8 +430,9 @@ def test_fit_refuses_non_orbit_closed_nodes():
     # The same points on a doubled lattice are one orbit too.
     labels2, _ = galerkin._orbit_labels(2 * closed, (12, 12, 12), sym, "nodes")
     assert np.array_equal(labels2, labels)
+    from common.collectives import single_device_mesh
     fit = lambda **kw: galerkin.fit_galerkin_basis(
-        None, sym, meta, kw.pop("centroids"), None, (0, 2),
+        None, sym, meta, kw.pop("centroids"), single_device_mesh(), (0, 2),
         centroid_lattice=meta.fft_grid, **kw)
     with pytest.raises(ValueError, match="the nodes are not orbit-closed"):
         fit(centroids=closed[:1])

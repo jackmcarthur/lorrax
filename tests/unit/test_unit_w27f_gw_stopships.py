@@ -1094,7 +1094,9 @@ def test_w27f_audit_p2_3_advise_hugepage_non_contiguous_and_dcl_order(monkeypatc
 
     # DCL source check: _LIBC_MADVISE_INIT must be tested before reading fn = _LIBC_MADVISE.
     src = inspect.getsource(collectives._advise_hugepage)
-    assert src.index("if not _LIBC_MADVISE_INIT:") < src.index("fn = _LIBC_MADVISE")
+    use = next(ln for ln in src.splitlines() if ln.strip().startswith("fn = "))
+    assert use.rstrip().endswith("else _LIBC_MADVISE")
+    assert src.index("if not _LIBC_MADVISE_INIT:") < src.index(use)
 
 
 def test_w27f_audit_p2_4_finite_max_abs_slice_subnormal_later_tiles():

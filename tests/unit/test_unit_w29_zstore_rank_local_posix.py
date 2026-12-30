@@ -402,6 +402,7 @@ def test_w29f_pwrite_coalescing_kgt_prefetch_and_fadvise(tmp_path, monkeypatch):
 
 def test_w29f_rank_local_stripe_policy_zdiskspill_and_qdiskspill(tmp_path, monkeypatch):
     """Verify <= 256 aggregate OST objects across ranks for BOTH ZDiskSpill and QDiskSpill."""
+    from common import collectives as coll
     from file_io import _slab_io_contig as contig
     from file_io.slab_io import QDiskSpill, ZDiskSpill
 
@@ -424,6 +425,11 @@ def test_w29f_rank_local_stripe_policy_zdiskspill_and_qdiskspill(tmp_path, monke
         return False
 
     monkeypatch.setattr(contig, "prestripe_new_file", spy_prestripe)
+    # The simulated ranks have no coordination service: each reports this rank's scratch directory probe,
+    # and the open agreement is recorded.
+    monkeypatch.setattr(coll, "all_gather_processes", lambda x, **_k: np.stack([np.asarray(x)] * jax.process_count()))
+    agreed: list[tuple[object, str]] = []
+    monkeypatch.setattr(coll, "agree_io_error", lambda err, *, path, stage: agreed.append((err, stage)))
     mesh1 = _mesh((1, 1))
     devs = list(mesh1.local_devices)
     sh1 = NamedSharding(mesh1, P(None, "x", "y"))
@@ -431,6 +437,7 @@ def test_w29f_rank_local_stripe_policy_zdiskspill_and_qdiskspill(tmp_path, monke
     for nranks, (want_sc, want_ss) in ((16, (4, 4 << 20)), (128, (2, 4 << 20)), (256, (1, 4 << 20))):
         monkeypatch.setattr(jax, "process_count", lambda _n=nranks: _n)
         recorded.clear()
+        agreed.clear()
 
         zs = ZDiskSpill(
             n_batch=2, n_Gt=2, Q=2, c=2, g_tile=4, local_devices=devs,
@@ -454,6 +461,8 @@ def test_w29f_rank_local_stripe_policy_zdiskspill_and_qdiskspill(tmp_path, monke
             qs.close(agree=False)
         assert len(recorded) == 1
         assert recorded[0][1:] == (want_sc, want_ss, None)
+        # Every rank agrees once per scratch file before it is used.
+        assert [(err, stage.rsplit(".", 1)[-1]) for err, stage in agreed] == [(None, "init")] * 2
 
 
 # ===========================================================================

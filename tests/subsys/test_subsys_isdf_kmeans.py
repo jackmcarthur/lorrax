@@ -103,9 +103,11 @@ def test_batched_gram_svd_subspace_eigh_and_top_block_eigh(mesh2x2, monkeypatch)
     w_small = np.stack([wf.make_mat_with_svals(rng, 24, 24, np.concatenate([np.linspace(5., 1., 4), np.zeros(20)])) for _ in range(world)])
     w_s_dev = wf.put(w_small, mesh2x2, P(("x", "y"), None, None))
     real_s = wf.put_rep(np.int32(world - 1), mesh2x2)
-    low_rsvd = td._rsvd_batch_kernel(mesh2x2, 24, 10).lower(w_s_dev, real_s)
+    # The kernel binds (k_cert, cert_floor) as operands of one shared program: run it, read its HLO.
+    rsvd = td._rsvd_batch_kernel(mesh2x2, 24, 10)
+    low_rsvd = rsvd.lower(w_s_dev, real_s)
     exe_rsvd = low_rsvd.compile()
-    s_h, v_h = np.asarray(jax.device_get(exe_rsvd(w_s_dev, real_s)[0])), wf.gather(exe_rsvd(w_s_dev, real_s)[1])
+    s_h, v_h = (wf.gather(a) for a in rsvd(w_s_dev, real_s))
     for b in range(world - 1):
         np.testing.assert_allclose(s_h[b, :4], np.linalg.svd(w_small[b], compute_uv=False)[:4], rtol=1e-12, atol=1e-13)
     assert np.all(s_h[-1] == 0.0) and np.all(v_h[-1] == 0.0)

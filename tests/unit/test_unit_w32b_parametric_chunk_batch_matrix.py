@@ -29,10 +29,12 @@ Test groups:
 """
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass
 import inspect
 import math
 import os
+import textwrap
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1567,8 +1569,15 @@ def test_w32_1_iter_device_shard_strips_and_hash_parity(monkeypatch):
         np.testing.assert_array_equal(rh_small, rh_big)
         np.testing.assert_array_equal(ph_small, ph_big)
 
-    # 3. tangential_constructor enables stream_to_file on execution == 'local' (not face-only).
+    # 3. tangential_constructor enables stream_to_file on execution == 'local' (not face-only): the
+    #    condition that turns it on names 'face' only as one alternative beside room and disk policy.
     from gw import tangential_constructor
-    src = inspect.getsource(tangential_constructor.construct_tangential_poles)
-    assert "and execution == 'face':" not in src
+    src = textwrap.dedent(inspect.getsource(tangential_constructor.construct_tangential_poles))
+    ifs = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.If)]
+    turn_on = [n for n in ifs if any(ast.unparse(s) == "stream_to_file = True" for s in n.body)]
+    assert len(turn_on) == 1
+    assert isinstance(turn_on[0].test, ast.BoolOp) and isinstance(turn_on[0].test.op, ast.Or)
+    alternatives = [ast.unparse(v) for v in turn_on[0].test.values]
+    assert "execution == 'face'" in alternatives and "_force_disk" in alternatives and len(alternatives) >= 4
+    assert all("execution" not in ast.unparse(n.test) for n in ifs if turn_on[0] in n.body)
     assert "disk_q_spill_policy" in src

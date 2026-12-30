@@ -227,12 +227,19 @@ def test_w27_direct_w0_overlap_dyson_respects_build_over_peak(tmp_path):
 
 @pytest.mark.parametrize("p", [1, 4, 9, 16, 25, 36, 49, 64, 100, 144, 196, 256])
 def test_w27_gw_memory_plan_prime_mu_zero_phantom_context(p):
-    """Si 2-atom / prime mu=257 has ZERO phantom +3.60 GB cuSOLVERMp context across P=1..256."""
+    """Si 2-atom / prime mu=257: padding makes mu tile the mesh, so no route is forced by divisibility.
+
+    Three q rows stay a local batch with ZERO phantom +3.60 GB cuSOLVERMp context.  Only the Coulomb
+    root leaves it where they would fill less than a quarter of 64 or more ranks: the whole mesh then
+    solves it, and its context is real.  The W Dyson takes its local route wherever that fits."""
     import math
     from common.memory_plan import build_gw_memory_plan
+    from distrib_la._batch_reshard import batch_reshard_underfilled
     from gw.stage_inventory import CONTEXT
 
     side = math.isqrt(p)
+    underfilled = p >= 64       # 3 q rows < p // 4
+    assert batch_reshard_underfilled(3, p) is underfilled
     plan = build_gw_memory_plan(
         nk=8, n_parent=3, nq_irr=3, nb_sigma=16, nb_chi=32, n_mu=257, nspinor=1,
         ngkmax=2000, fft_grid=(18, 18, 18), kgrid=(2, 2, 2),
@@ -243,13 +250,16 @@ def test_w27_gw_memory_plan_prime_mu_zero_phantom_context(p):
     )
     # Prime mu=257 is padded to a multiple of P by _units(); tiles_mesh MUST be True,
     # so neither coulomb_sqrt nor sample_dyson gets forced to distributed-face with +3.6 GB!
-    for r in plan.routes:
-        assert r.reason != "mu not divisible by mesh", f"P={p}: {r}"
-        if r.op in ("coulomb_sqrt (eigh)", "sample_dyson (LU)"):
-            assert r.route == "local-batch", f"P={p}: unexpected route {r}"
-    assert plan.peak_bytes < CONTEXT, (
+    assert all(r.reason != "mu not divisible by mesh" for r in plan.routes), f"P={p}: {plan.routes}"
+    by_op = {r.op: r for r in plan.routes}
+    root, dyson = by_op["coulomb_sqrt (eigh)"], by_op["sample_dyson (LU)"]
+    assert root.route == ("distributed-face" if underfilled else "local-batch"), f"P={p}: unexpected route {root}"
+    assert ("underfilled" in root.reason) is underfilled, f"P={p}: {root}"
+    assert dyson.route == "local-batch", f"P={p}: unexpected route {dyson}"
+    # The context is priced exactly when a distributed solve opens it.
+    assert (plan.peak_bytes >= CONTEXT) is underfilled, (
         f"P={p}: tiny Si prime-mu deck peak {plan.peak_bytes / 1e9:.2f} GB "
-        f">= phantom cuSOLVERMp context {CONTEXT / 1e9:.2f} GB"
+        f"against the cuSOLVERMp context {CONTEXT / 1e9:.2f} GB"
     )
 
 

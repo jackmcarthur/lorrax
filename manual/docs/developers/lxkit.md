@@ -80,6 +80,7 @@ All library probes (`distrib_la.probe_target`, `ffi.common.ffi_loader.probe_targ
 | `device_put_process_local(host_array, sharding, *, check=None)` | places process-replicated host data without all-gather (`check=True` or `LORRAX_CHECK_REPLICA=1` restores JAX's check) |
 | `device_put_process_tiles(shape, sharding, tile)` | places shards without materializing the full host array; `tile(index)` returns each shard slice deterministically |
 | `device_put_process_local_cached(host_array, sharding)` | caches small control arrays ($\le$ 64 KiB each, 8 MiB/device cap); shared output must not be donated |
+| `device_copy(arr)` | independent copy of a placed array on its own devices with no XLA compile (`arr.copy()` compiles once per shape); the source may be deleted or donated at once |
 | `placement_cache_stats() -> dict` | returns `{hits, misses, bypass, bytes, peak_bytes}` |
 
 ## Collective helpers {: #collectives }

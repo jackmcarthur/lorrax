@@ -20,9 +20,15 @@ import numpy as np
 import pytest
 
 
+class _FakeMesh(SimpleNamespace):
+    """Mesh stand-in usable as a cache key, as ``jax.sharding.Mesh`` is."""
+
+    __hash__ = object.__hash__
+
+
 def _fake_mesh(px: int = 2, py: int = 2, *, platform: str = "cpu"):
     devs = tuple(SimpleNamespace(platform=platform, id=i) for i in range(px * py))
-    return SimpleNamespace(
+    return _FakeMesh(
         shape={"x": px, "y": py},
         size=px * py,
         axis_names=("x", "y"),

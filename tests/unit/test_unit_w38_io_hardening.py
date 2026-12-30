@@ -1057,31 +1057,36 @@ def test_r2a_p0_3_pool_retirement_refcount_safe_and_no_fd_lock_inversion(tmp_pat
         lane_a.shutdown(wait=True)
         lane_b.shutdown(wait=True)
 
-    # C) RankLocalScratchFile.stripe_pool() must acquire shared pool strictly OUTSIDE self._fd_lock.
-    sc = rls.RankLocalScratchFile(
-        scratch_dir=str(tmp_path), tag="r2a_p03_lock", total_bytes=1 << 20, stripe_workers=4,
-    )
-    lock_states: list[bool] = []
+    # C) RankLocalScratchFile.stripe_pool() must acquire shared pool strictly OUTSIDE self._fd_lock,
+    #    from the OST pool on a shared filesystem and from the NVMe pool on node-local scratch.
     orig_acquire = rls.acquire_shared_stripe_pool
     orig_acquire_nvme = rls.acquire_shared_nvme_stripe_pool
+    for fstype, expect in (("lustre", "ost"), ("ext4", "nvme")):
+        sc = rls.RankLocalScratchFile(
+            scratch_dir=str(tmp_path), tag=f"r2a_p03_lock_{fstype}", total_bytes=1 << 20, stripe_workers=4,
+            mounts=(("/", fstype),),
+        )
+        lock_states: list[tuple[str, bool]] = []
 
-    def _spy_acquire():
-        lock_states.append(sc._fd_lock.locked())
-        return orig_acquire()
+        def _spy_acquire():
+            lock_states.append(("ost", sc._fd_lock.locked()))
+            return orig_acquire()
 
-    def _spy_acquire_nvme():
-        lock_states.append(sc._fd_lock.locked())
-        return orig_acquire_nvme()
+        def _spy_acquire_nvme(path=None, *, mounts=None):
+            lock_states.append(("nvme", sc._fd_lock.locked()))
+            return orig_acquire_nvme(path=path, mounts=mounts)
 
-    try:
-        with monkeypatch.context() as mp:
-            mp.setattr(rls, "acquire_shared_stripe_pool", _spy_acquire)
-            mp.setattr(rls, "acquire_shared_nvme_stripe_pool", _spy_acquire_nvme)
-            pool = sc.stripe_pool(op_bytes=0)
-            assert pool is not None
-        assert lock_states == [False], f"stripe pool acquire called while holding _fd_lock: {lock_states}"
-    finally:
-        sc.close(agree=False)
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(rls, "_local_ranks_per_node", lambda: 1)
+                mp.setattr(rls, "acquire_shared_stripe_pool", _spy_acquire)
+                mp.setattr(rls, "acquire_shared_nvme_stripe_pool", _spy_acquire_nvme)
+                pool = sc.stripe_pool(op_bytes=0)
+                assert pool is not None
+            assert lock_states == [(expect, False)], (
+                f"stripe pool acquire called while holding _fd_lock: {lock_states}")
+        finally:
+            sc.close(agree=False)
 
 
 # ---------------------------------------------------------------------------

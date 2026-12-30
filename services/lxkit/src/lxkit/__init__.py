@@ -79,6 +79,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "user_cache_dir": ("lxkit.cache", "user_cache_dir"),
     "user_cache_root": ("lxkit.cache", "user_cache_root"),
     # placement
+    "device_copy": ("lxkit.placement", "device_copy"),
     "device_put_process_local": ("lxkit.placement", "device_put_process_local"),
     "device_put_process_local_cached": ("lxkit.placement", "device_put_process_local_cached"),
     "device_put_process_tiles": ("lxkit.placement", "device_put_process_tiles"),
@@ -150,7 +151,7 @@ __all__ = [
     "ProbeResult", "AVAILABLE", "LibraryNotBuilt", "LibraryUnusable",
     "unknown_target", "not_loadable", "missing_symbol",
     # JAX utilities
-    "device_put_process_local", "device_put_process_local_cached",
+    "device_copy", "device_put_process_local", "device_put_process_local_cached",
     "device_put_process_tiles", "placement_cache_stats", "mark_varying", "varying_axes",
     "all_to_all",
     "ordered_psum", "ordered_psum_scatter", "ordered_reduce", "ordered_sum", "ordered_norm",

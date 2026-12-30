@@ -1382,6 +1382,7 @@ def test_w24h_1_post_dyson_chunk_room_exact_cap_p4(monkeypatch):
 
     class _FakeCusolverPlan:
         backend = "cusolvermp"
+        supports_chunk_room = True
 
         def __init__(self, budget_bytes):
             self.budget_bytes = budget_bytes

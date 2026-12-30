@@ -368,12 +368,21 @@ def test_p1_1_4d_disk_put_subtile_agreed_read_and_legacy_host_spill_consume_rele
 
     k4 = q_store.allocate_q_store(ref4.shape, ref4.dtype, sh4, tier="disk", scratch_dir=str(tmp_path), tag="p11_4d_rmw")
     try:
-        # First write on unwritten slot q=1 -> starts from zeros (no read needed).
+        # First write on unwritten slot q=1 starts from zeros: no read, but the same one agreement as a
+        # written slot, so the ranks stay in step when an earlier write left the slot unwritten on some.
         sub_a = _put_sharded(ref4[1:2, :, :4, :4], sh4)
         agreed.clear()
         k4.put_subtile(1, 0, 0, sub_a, delete=True)
         k4.flush(agree=False)
-        assert agreed == []
+        assert agreed == [(None, "q_disk_spill.read")]
+
+        # That agreement carries an earlier write error of this rank on a slot nobody has written.
+        agreed.clear()
+        k4.raw._scratch.record_err(OSError(errno.EIO, "earlier_write_eio"))
+        with pytest.raises(RuntimeError, match="earlier_write_eio"):
+            k4.put_subtile(2, 0, 0, _put_sharded(ref4[2:3, :, :4, :4], sh4), delete=True)
+        assert len(agreed) == 1 and isinstance(agreed[0][0], OSError)
+        k4.raw.worker_err = None
 
         # Second overlapping put_subtile on valid slot q=1 -> RMW read MUST pass agree=True!
         sub_b = _put_sharded(ref4[1:2, :, 2:6, 4:8], sh4)

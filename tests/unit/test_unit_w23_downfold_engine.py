@@ -291,9 +291,11 @@ def test_rectangular_c_q_from_psi_sm_exact_parity(mesh2x2, fixture_dir, window):
 
 
 def test_c_q_from_psi_sm_rocm_and_cuda_equal_windows_dispatch(mesh2x2, monkeypatch):
-    """ROCm forces equal_windows=False, q_sel=None on Mode-1 so kdft engages; CUDA keeps equal_windows=True."""
+    """Mode-1 loads one window where the backend offers it: CUDA mathdx, and ROCm when its kdft target
+    takes the grid; otherwise equal_windows=False.  q_sel stays None so kdft engages."""
     import distrib_la
     import common.fft_helpers as fft_helpers
+    from ffi import fft as ffi_fft
     from isdf import core as isdf_core
 
     with WfnLoader(_FIXTURE_NA / "WFN.h5") as wfn:
@@ -308,22 +310,31 @@ def test_c_q_from_psi_sm_rocm_and_cuda_equal_windows_dispatch(mesh2x2, monkeypat
             parent_k_frac=parent_k_frac, layout=basis.layout)
 
     seen_calls = []
-    orig_make = fft_helpers.make_fused_conv_kparent
 
     def _spy_make(*args, **kwargs):
         seen_calls.append(dict(kwargs))
-        return orig_make(*args, **kwargs)
+        return lambda D_l, D_r, tables, q_rows=None: None    # built, never traced here
 
     monkeypatch.setattr(fft_helpers, "make_fused_conv_kparent", _spy_make)
+    # Simulated native backends: neither this module's xla_reference() nor a failed kdft probe applies.
+    monkeypatch.setattr(ffi_fft, "_XLA_REFERENCE", [])
+    monkeypatch.setattr(ffi_fft, "_KDFT_DOWN", [])
 
     mu_p = int(basis.n_packed)
     gplan = distrib_la.gemm_plan(
         mesh2x2, m=mu_p, k=8, n=mu_p // 2, nq=int(sym.nk_red), dtype=jnp.complex128,
     )
-    for plat, expect_eq in (("ROCM", False), ("CUDA", True), ("CPU", False)):
+    for plat, backend, kdft_target, expect_eq in (
+        ("ROCM", "xla", None, False),
+        ("ROCM", "xla", "kdft_parent", True),
+        ("CUDA", "mathdx", None, True),
+        ("CPU", "xla", None, False),
+    ):
         seen_calls.clear()
         isdf_core._pair_pipeline_sm_cache.clear()
         monkeypatch.setattr(distrib_la, "mesh_platform", lambda m, _p=plat: _p)
+        monkeypatch.setattr(ffi_fft, "kconv_backend", lambda _m, _kg=None, _b=backend: _b)
+        monkeypatch.setattr(ffi_fft, "rocm_parent_target", lambda *_a, _t=kdft_target, **_k: _t)
         isdf_core._c_q_parent_program(
             plan, kgrid, gplan, (int(sym.nk_red), 1, mu_p, 8),
             jnp.complex128, 1, False, mu_p // 2,
