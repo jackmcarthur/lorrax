@@ -2127,14 +2127,15 @@ def _orthonormal_range(y):
 def _atom_kernels_program(n_columns: int, n_kernels: int = 3, keep_long: bool = False):
     """``K_kappa`` of one atom in a basis of its own: a dict of what :func:`sphere_kernels` returns.
 
-    ``K = f^T core f`` with the products ``f`` of local functions and projector powers, which are applied one projector
-    after the other: as a matrix they would take 5 GB for 320 functions, 52 projector powers and 40,000 points.  All
+    ``K = f^T core f`` with the products ``f`` of local functions and projector powers, made for some projectors at a
+    time: all of them would take 5 GB for 320 functions, 52 projector powers and 40,000 points.  All
     kernels applied to random functions span their range, ``n_columns`` functions in all; the eigenvectors of the sum of
     their squares, each kernel with its own scale, order it.  ``weight``: the eigenvalues; ``error``: what random
     functions lose, the worst kernel.  ``n_kernels``: 3, or 4 for five moments.  ``keep_long``: the basis contains
     :func:`long_waves`.
     """
     from distrib_la import eigh_local
+    from runtime.tiles import tile_units
 
     def one(tilde, g, b, c, w, shift, n_r, position=None):
         n_l, n_s, n_x, n_sets = int(tilde.shape[0]), int(tilde.shape[1]), int(b.shape[0]), int(w.shape[0])
@@ -2142,14 +2143,20 @@ def _atom_kernels_program(n_columns: int, n_kernels: int = 3, keep_long: bool = 
             tilde[None], g[None], w, shift, b[None], w_env=_envelope_weights(b)[None], n_kernels=n_kernels, joined=False)
         (phi, b_x), n_ops = factors, n_kernels * n_sets
         n_random = -(-n_columns // n_ops)
+        some = tile_units(8.0 * n_l * n_s, n_x, cap_bytes=1 << 30, balanced=True)       # projectors at a time
+        b_x = jnp.pad(b_x, ((0, -n_x % some), (0, 0))).reshape(-1, some, n_s)
+
+        def f_some(b_some):
+            return (phi[:, None] * b_some[None]).reshape(n_l * some, n_s)
 
         def f_of(v):                                                # (n_s, m) -> (l x, m)
-            out = lax.map(lambda row: phi @ (row[:, None] * v), b_x)                    # (x, l, m)
-            return jnp.swapaxes(out, 0, 1).reshape(n_l * n_x, -1)
+            out = lax.map(lambda x: (f_some(x) @ v).reshape(n_l, some, -1), b_x)        # (step, l, some, m)
+            return jnp.swapaxes(out, 0, 1).reshape(n_l, -1, int(v.shape[1]))[:, :n_x].reshape(n_l * n_x, -1)
 
         def f_back(h):                                              # (l x, m) -> (n_s, m)
-            h = jnp.swapaxes(h.reshape(n_l, n_x, -1), 0, 1)
-            return lax.scan(lambda y, a: (y + a[0][:, None] * (phi.T @ a[1]), None),
+            h = jnp.pad(h.reshape(n_l, n_x, -1), ((0, 0), (0, -n_x % some), (0, 0)))
+            h = jnp.swapaxes(h.reshape(n_l, -1, some, int(h.shape[2])), 0, 1).reshape(int(b_x.shape[0]), n_l * some, -1)
+            return lax.scan(lambda y, a: (y + f_some(a[0]).T @ a[1], None),
                             jnp.zeros((n_s, int(h.shape[2])), jnp.float64), (b_x, h))[0]
 
         def core(v):                                                # (l x, m) -> (kernel, l x, m)
@@ -2274,7 +2281,8 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
     fold_dev = jnp.stack([x[1] for x in made])
     kernel_dev = jnp.stack([x[2] * float(on) for x, on in zip(made, live)])
     tilde, g = (jnp.stack([x[i] for x in on_atoms]) for i in range(2))
-    del made, on_atoms
+    del made
+    on_atoms = None                                         # not ``del``: ``kernels`` names it
     if ctx.gathered_index_pos is not None:
         idx_g, pos_g = ctx.gathered_index_pos
     else:

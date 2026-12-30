@@ -1068,7 +1068,7 @@ def _face_reduce_even_compact(
                 stage["gz0"] = run(even_gram_action_program(mesh, kb, r_keep), gram, gamma, u)
                 jax.block_until_ready(stage["gz0"])
                 safe_delete(gram)
-            del gram
+            gram = None                                     # not ``del``: ``make_room`` names it
             vectors = {k: stage.pop(k) for k in ("gu", "gz0") if k in stage}
             basis = run(_even_basis_program(mesh, kb, carr, r_keep),
                         dict(vectors, rounding_bound=stage["rounding_bound"]), gamma, u)
@@ -1089,7 +1089,8 @@ def _face_reduce_even_compact(
         poles, rotation = ritz_plan.batched(stage["t"])
     with timing.section("decoupled.output"):
         result = run(stage3, stage, poles, rotation)
-    del stage, poles, rotation
+    del poles, rotation
+    stage = None                                            # not ``del``: ``make_room`` names it
     model, signed, diagnostics = result[:3]
     if real_paired and cast_b_complex:
         from gw.band_tail_algebra import in_field
