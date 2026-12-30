@@ -1067,7 +1067,7 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
     face_bytes = 16 * n ** 2 // mesh_xy.size
     ordered = vertex is not None or not bool(sym.trs_allowed)
     _, _, moments, receipt["algebra"] = alg_fn(
-        meta, config, mesh_xy=mesh_xy, n=n, ordered=ordered, photon=vertex is not None)
+        meta, config, mesh_xy=mesh_xy, n=n, parents=len(qids), ordered=ordered, photon=vertex is not None)
     support_policy = (header["recipe"].get("tail_compression") or {}).get("physical_support")
     if support_policy is not None:
         from .tangential_ordered_support import POLICY, bounds, norm_program, transition_span

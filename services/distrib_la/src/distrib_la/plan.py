@@ -100,7 +100,7 @@ from distrib_la.resolve import (NATIVE, NATIVE2D, ONE_DEVICE, OPS, backend_modul
 __all__ = ["Plan", "plan", "eigh", "StackRoute", "RouteDecision", "RoutingDecision",
            "ANALYTIC_TILE_BYTES", "SINGLE_MATRIX_DISTRIBUTE_BYTES",
            "BATCH_EIGH_TILES", "BATCH_EIGH_BASE_TILES", "ONE_DEVICE_LU_TILES", "CHOLESKY_LOCAL_TILES",
-           "analytic_op_bytes", "analytic_single_matrix_bytes", "decide_route",
+           "analytic_op_bytes", "analytic_single_matrix_bytes", "decide_route", "mesh_is_faster",
            "record_routing_decision", "routing_decisions", "reset_routing_decisions",
            "ensure_sharding", "BATCHED_SCAN_UNROLL",
            "BATCHED_ROUTES", "BATCHED_ROUTE_CHOICES",
@@ -642,6 +642,17 @@ def _speed_prefers_distributed(
     L_safe = max(L, 1.0)
     eta_mp = 1.0 / (1.0 / eta0 + L_bw / L_safe + (L_lat / L_safe) ** 2)
     return u_local < eta_mp, u_local, eta_mp
+
+
+def mesh_is_faster(op: str, nb: int, n: int, mesh: Mesh, dtype=np.complex128) -> bool:
+    """Whether ``nb`` matrices of side ``n`` are done sooner one after another on the whole mesh
+    than one per rank, where the ranks beyond ``nb`` stand idle: the speed half of
+    :func:`decide_route` for a compound stage that prices its own memory. ``op`` takes its time."""
+    from distrib_la.resolve import _DISTRIBUTED_DEFAULT
+    platform = mesh_platform(mesh)
+    return _speed_prefers_distributed(
+        nb, n, int(mesh.shape["x"]) * int(mesh.shape["y"]), dtype, op=op,
+        backend=_DISTRIBUTED_DEFAULT.get((op, platform)), per_node=_effective_per_node(platform))[0]
 
 
 def decide_route(
@@ -2045,8 +2056,10 @@ class Plan:
             mesh=self.mesh,
             room=eff_room,
             workspace_bytes=int(workspace_bytes),
+            # ``one_device`` resolved from ``distributed`` still has the leg library behind it
+            # (:func:`_measured_rounds`): the utilization crossover applies to it as well.
             whole_mesh_available=(
-                self.backend not in (NATIVE, ONE_DEVICE)
+                (self.backend not in (NATIVE, ONE_DEVICE) or self._measured_applies())
                 and self.capacity_refusal is None
             ),
             requested=self.requested,

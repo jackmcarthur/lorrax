@@ -96,6 +96,34 @@ class _BasisStub:
     n_canonical: int
 
 
+def test_fewer_parents_than_ranks_take_the_whole_mesh():
+    """One large parent on four ranks is spread over them although it fits one; four are not, nor a small one."""
+    from distrib_la import mesh_is_faster
+    from gw import tangential_execution as ex
+    from gw.response_bank import dense_layout
+    from gw.tangential_recipe import CapacityLedger
+
+    mesh = _mesh2x2()
+    for op in ("matmul", "solve_lu", "eigh"):
+        assert mesh_is_faster(op, 1, 12800, mesh)
+        assert not mesh_is_faster(op, 4, 12800, mesh)
+        assert not mesh_is_faster(op, 1, 2048, mesh)
+    # Many ranks and few small matrices: spreading them is slower, however many ranks stand idle.
+    wide = NS(shape={"x": 8, "y": 8}, devices=mesh.devices)
+    assert mesh_is_faster("solve_lu", 1, 60000, wide)
+    assert not mesh_is_faster("solve_lu", 10, 3000, wide) and not mesh_is_faster("eigh", 10, 9000, wide)
+
+    ledger = CapacityLedger(NS(nk_tot=1, nspinor=1, n_rmu=12800), mesh_xy=mesh,
+                            device_budget_bytes=60 * 10**9)
+    ledger.live_stages = ()
+    meta = NS(tangential_capacity=ledger)
+    assert dense_layout(meta, None, mesh, 12800, 1) == "distributed"
+    assert dense_layout(meta, None, mesh, 12800, 4) == "local"
+    assert dense_layout(meta, None, mesh, 12800) == "local"
+    price = lambda execution: (0, 10**9 if execution == "local" else 10**12)
+    assert ex.whole_parent_execution(price, ledger=ledger, whole=12800, mesh_first=True)[0] == "local"
+
+
 # ===========================================================================
 # 1. Optimization A: Staged Coulomb V^(-1/2) cache reuse (1 eigh, 0 extra GPU)
 # ===========================================================================

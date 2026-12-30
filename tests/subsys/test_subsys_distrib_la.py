@@ -2083,6 +2083,13 @@ def test_unified_predicates_delegate_to_decide_route(mesh2x2):
     ok_under, why_under = dist_plan.admits_local_batch(10 * GIB, nb=1, n=8192, dtype=np.complex128)
     assert ok_batch is True
     assert ok_under is False and "speed crossover" in why_under
+    # ``distributed`` resolved to ``one_device`` by its size keeps its library, so the crossover holds
+    # there too; a plan asked for as ``one_device`` has none.
+    sized = replace(native, requested="distributed", backend="one_device", budget_bytes=64 * GIB)
+    assert sized.admits_local_batch(10 * GIB, nb=4, n=8192, dtype=np.complex128)[0] is True
+    assert sized.admits_local_batch(10 * GIB, nb=1, n=8192, dtype=np.complex128)[0] is False
+    named = replace(native, requested="one_device", backend="one_device", budget_bytes=64 * GIB)
+    assert named.admits_local_batch(10 * GIB, nb=1, n=8192, dtype=np.complex128)[0] is True
 
     # 3. provider_contexts skips distributed vendor context when route_decision is local_batch
     dec_local = distrib_la.decide_route("eigh", nb=4, n=512, ranks=4, room=16 * GIB)

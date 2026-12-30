@@ -285,6 +285,7 @@ Never duplicate threshold constants in docs or call sites; consult the owning fu
 | crossover / seam | owning function |
 |---|---|
 | Local-batch vs 2D distributed dense LA (`eigh`/`solve_lu`/`cholesky`) | `distrib_la.plan.{decide_route,_speed_prefers_distributed}` ([`distrib_la`](../services/distrib_la.md), [dense LA](dense_linear_algebra.md)) |
+| Whole parents per rank vs whole mesh for the bank's Dyson pair and line selection | `gw.tangential_execution.whole_parent_execution`: the faster one that fits (`distrib_la.mesh_is_faster`) |
 | Staged sweep width `B_q = k·P` vs `1-q` | `common.stage_plan.choose_q_batch_width`, `gw.w_dyson.dyson_sym_sweep_1q`, `gw._bank_coulomb._coulomb_roots_staged_1q` |
 | cuSOLVERMp LU one-tile vs relabeled `mb <= 1020` | `distrib_la._cusolvermp.{lu_one_tile,lu_layout}` |
 | Tier 1 / 2 / 3 `QStore` & disk spill | `common.stage_plan.choose_q_tier`, `common.host_spill.should_use_disk_q_spill` |
