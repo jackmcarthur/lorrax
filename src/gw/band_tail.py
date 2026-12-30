@@ -959,6 +959,16 @@ def _to_complex_sym(arr, mesh, *, real: bool, tail: BandTail, span, meta, sym):
     return out
 
 
+def _drop_local_functions(crystal) -> None:
+    """Free the atoms' local functions themselves, which only the forces need (5.7 GB per GPU for 368 atoms on four).
+
+    A function of its own, so that no name of the caller keeps them alive.
+    """
+    states = getattr(crystal, "atom_states", None)
+    if states is not None:
+        crystal.atom_states = dataclasses.replace(states, local=None)
+
+
 def _get_or_alloc_disk_store(tail: BandTail, attr: str, shape, dtype, sharding, tag: str):
     st = getattr(tail, attr)
     if st is None:
@@ -1631,9 +1641,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 with timing.section("band_tail.orbitals", announce=True, label="band tail: orbital tables"):
                     crystal = build_crystal(
                         wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=receipt, sym=sym)
-                    states = getattr(crystal, "atom_states", None)
-                    if states is not None:                      # only the forces need the local functions themselves
-                        crystal.atom_states = dataclasses.replace(states, local=None)
+                    _drop_local_functions(crystal)
                     lap("orbital tables")
             else:
                 receipt.update(prebuilt.receipt)

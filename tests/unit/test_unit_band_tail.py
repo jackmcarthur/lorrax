@@ -2002,6 +2002,21 @@ def test_b2_cross_lane_b1_seams_atom_positions_and_empty_pull(cpu_mesh_1x1, monk
         pot.close()
 
 
+def test_the_local_functions_leave_and_the_rest_of_the_states_stays():
+    """Nobody holds them afterwards; a crystal without states (tests, a prebuilt one) passes."""
+    import gc
+    import weakref
+    from types import SimpleNamespace
+    from gw import band_tail
+    crystal = SimpleNamespace(atom_states=btm.AtomStates((0,), "g", "fold", "c", np.zeros(1), 1, local=np.ones((1, 2, 3))))
+    local = weakref.ref(crystal.atom_states.local)
+    band_tail._drop_local_functions(crystal)
+    gc.collect()
+    assert local() is None and crystal.atom_states.local is None and crystal.atom_states.g == "g"
+    band_tail._drop_local_functions(SimpleNamespace())
+    band_tail._drop_local_functions(SimpleNamespace(atom_states=None))
+
+
 def test_the_fields_of_a_real_q_are_real_rows_beside_a_complex_one(cpu_mesh_2x2):
     """A group with a complex q has complex matrices for every q.  What reads the fields tells real rows from complex
     fields by their type: with complex rows at the real q, Sigma_c of silicon (4 x 4 x 4) was 0.28 eV off."""
