@@ -4494,9 +4494,11 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                             sample, pair,
                                             real_rows=nb_span if _pad_tail else None,
                                             symmetric_complex=_prev_line_mask[span[0]:span[1]],
+                                            first_parent=span[0],
                                         )
                                     else:
-                                        lines = sel.select(sample, pair, real_rows=nb_span if _pad_tail else None)
+                                        lines = sel.select(sample, pair, real_rows=nb_span if _pad_tail else None,
+                                                           first_parent=span[0])
                                 if ordered:
                                     if pair_m is not None:
                                         pair = list(pair_m)

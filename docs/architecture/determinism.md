@@ -65,3 +65,7 @@ contraction stages and `reduce_scatter_to_band_block`),
   `centroid.distribution`, `common.collectives.psum_scatter_checked`, and
   XLA-inserted internal reductions likewise follow hardware collective order to
   `~1e-11–1e-12` tolerance.
+- **A tangential bank resumed after an interruption:** the line selection starts each
+  parent's rSVD at the rung it needed one frequency before, so the first frequency after
+  the resume climbs the small rungs again and its directions agree to the certified
+  `1e-13`, not bitwise.
