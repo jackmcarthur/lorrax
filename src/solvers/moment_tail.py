@@ -47,6 +47,10 @@ COMMON_POLES = (1.09, 2.465, 6.939)
 #: extrapolating past ``COMMON_POLES[0]``.
 TRIAL_NODES = (0.0, *COMMON_POLES)
 COMMON_NODES = (0.0, 0.62, 2.675)
+#: The same with one more pole, for five moments.  With few bands both partners of an omitted pair reach
+#: 5 to 15 edges, where three poles are wrong by -11 to +5 %; four stay within 2 % up to 30 edges.
+WIDE_POLES = (1.108, 2.405, 8.637, 29.149)
+WIDE_NODES = (0.0, 1.288, 4.911, 20.214)
 
 
 @dataclass(frozen=True)

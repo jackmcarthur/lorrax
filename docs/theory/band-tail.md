@@ -362,10 +362,21 @@ $$
 errors are of the same size and nearly cancel, and the mean of the two is used. Half their distance bounds
 the error that is left.
 
-The response of section 3 gets the same treatment. Its two bounds are formed at five real shifts $z\ge0$. Half
-their difference is analytic outside of the cut and falls off like $z^{-5}$; it is carried to the three
-imaginary frequencies of the common poles by interpolation in $r=(\sqrt{z+a}-\sqrt{z+b})/(\sqrt{z+a}+\sqrt{z+b})$ and
-added to $K_t$ (`band_tail_algebra.response_change`).
+The response of section 3 gets the same treatment. Its two bounds are formed at six real shifts $z\ge0$, and
+their mean is carried to the imaginary frequencies of the common poles. With
+$r=(\sqrt{z+a}-\sqrt{z+b})/(\sqrt{z+a}+\sqrt{z+b})$ and the Chebyshev polynomials $T_k$ on $[a,b]$,
+
+$$
+\frac1{x+z}=\frac{1+2\sum_kr^k\,T_k(x)}{\sqrt{(z+a)(z+b)}} ,
+$$
+
+so $M_0\ldots M_3$ give the terms up to $r^3$, and only the rest is interpolated between the shifts
+(`band_tail_algebra.response_mean`). The error is below 0.3 % of the static contribution of a transition up to
+12 edges.
+
+With few bands both partners of an omitted pair reach 5 to 15 edges, where the three common poles of section 3
+are wrong by $-11$ to $+5$ %. Five moments therefore use four poles, at 1.108, 2.405, 8.637 and 29.149 edges, from
+the frequencies 0, 1.288, 4.911 and 20.214.
 
 Both bounds need accurate moments. For long waves $M_3$ and $M_4$ are small differences of large terms, so
 the atomic matrices of section 2 are built more carefully than for four moments: the tolerance of their basis is

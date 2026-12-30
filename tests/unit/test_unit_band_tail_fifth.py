@@ -110,9 +110,11 @@ def test_single_states_from_the_transposed_fifth_moment(ns):
         ref[1, i] = 4.0 * np.einsum("vm,mv->", s, alone.brute(fields, q, eigenstates=True)[3]).real
     f = np.broadcast_to(toy.f, (2, n))
     tail, functions = _fifth(toy, np.stack([f, np.ones_like(f)]))
-    a = tail.atoms
-    c, waves, _, on = _on_waves(g, coef, q, a, tail.crystal.hamiltonian.projectors.position)
+    c, waves, _, on = _on_waves(g, coef, q, tail.atoms, tail.crystal.hamiltonian.projectors.position)
+    tail.drop_tables()                                   # the bases wait in host memory ...
+    assert tail.theta is None and tail.atoms.kernel is None
     tail.pull(on, c[None], jnp.asarray(s)[None], waves, False)
+    a = tail.atoms                                       # ... and are back
     value, slope, at = fifth._finish_program(tail.mesh, GRID, True)(
         *tail.acc, toys.G_CART, np.float64(toys.LONG_WAVES), (a.index, a.basis))
     value, slope = np.asarray(value), np.asarray(slope)
@@ -188,33 +190,46 @@ def test_every_state_lies_between_the_two_bounds(real):
     assert np.abs(mean - exact).max() < 0.4 * max((exact - low).max(), (high - exact).max()), (low, exact, high)
 
 
+def _two_point_rule(m):
+    """``f(z) = int dmu / (x + z)`` of the two-point quadrature with the moments ``M_0 .. M_3``."""
+    root = np.linalg.cholesky(m[0])
+    to = np.linalg.inv(root).conj().T
+    m1, m2, m3 = (to.conj().T @ x @ to for x in m[1:4])
+    step = np.linalg.cholesky(m2 - m1 @ m1).conj().T
+    back = np.linalg.inv(step)
+    last = back.conj().T @ (m3 - m1 @ m2 - m2 @ m1 + m1 @ m1 @ m1) @ back
+    n, j = len(m1), np.block([[m1, step.conj().T], [step, last]])
+    return lambda z: root @ np.linalg.inv(j + z * np.eye(2 * n))[:n, :n] @ root.conj().T
+
+
 @pytest.mark.parametrize("real", [True, False])
 def test_two_bounds_of_the_response(real):
-    """Lower bound plus ``response_change`` against ``int dmu x / (x^2 + nu^2)`` at the nodes of the static stage."""
+    """``response_mean``: two bounds of the static value, and their mean at the imaginary frequencies."""
     from gw import band_tail_algebra as alg
-    from solvers.moment_tail import COMMON_NODES, dynamic_value_and_vectors, local_ops, ritz_value_and_vectors
+    from solvers.moment_tail import WIDE_NODES, local_ops
     rng, n, n_j = np.random.default_rng(8), 4, 2000
     x = 1.0 + 4.0 * rng.gamma(1.2, 1.0, n_j)
     b = rng.standard_normal((n_j, n)) + (0.0 if real else 1j * rng.standard_normal((n_j, n)))
     b = b * (np.exp(-0.2 * x)[:, None] * (1.0 + 0.3 * np.arange(n) * np.sqrt(x)[:, None]))
-    ops, m = local_ops(), [jnp.asarray(np.einsum("j,jm,jn->mn", x**p, b.conj(), b))[None] for p in range(5)]
-    zero = 0.0 * m[0]
-    change = alg.response_change(ops, m, zero)
-    static, _ = ritz_value_and_vectors(ops, m[:4], 0.0)
-    for s, nu in enumerate(COMMON_NODES):
-        low = static if nu == 0.0 else dynamic_value_and_vectors(ops, m[:4], static, nu)[0]
-        exact = np.einsum("j,jm,jn->mn", x / (x**2 + nu**2), b.conj(), b)
-        before, after = (np.linalg.norm(np.asarray(y[0]) - exact) for y in (low, low + change[s]))
-        size = np.linalg.norm(exact)
-        assert after < 0.45 * before or after < 2.0e-3 * size, (nu, before, after, size)
-        if nu == 0.0:
-            assert np.linalg.eigvalsh(exact - np.asarray(low[0])).min() > -1.0e-6
-            assert np.linalg.eigvalsh(np.asarray(low[0] + 2.0 * change[0][0]) - exact).min() > -1.0e-6
+    moments = [np.einsum("j,jm,jn->mn", x**p, b.conj(), b) for p in range(5)]
+    ops, m = local_ops(), [jnp.asarray(y)[None] for y in moments]
+    mean = [np.asarray(y[0]) for y in alg.response_mean(ops, m, 0.0 * m[0])]
+    a = alg._LOWEST[0][0]
+    low, rest = _two_point_rule(moments), _two_point_rule([moments[p + 1] - a * moments[p] for p in range(4)])
+    for y, nu in zip(mean, WIDE_NODES):
+        z = 1j * nu
+        want = 0.5 * (low(z) + (moments[0] - rest(z)) / (a + z))
+        want = 0.5 * (want + want.conj().T)
+        assert np.linalg.norm(y - want) < 2.0e-3 * np.linalg.norm(want), nu
+    exact, least = np.einsum("j,jm,jn->mn", 1.0 / x, b.conj(), b), low(0.0)
+    assert np.linalg.eigvalsh(exact - least).min() > -1.0e-6
+    assert np.linalg.eigvalsh(2.0 * mean[0] - least - exact).min() > -1.0e-6
+    assert np.linalg.norm(mean[0] - exact) < 0.45 * np.linalg.norm(least - exact)
     # The regular part drops out in first order.
-    extra = jnp.asarray(np.eye(n) * 1.0e-4 * np.abs(np.asarray(m[0])).max())[None] + zero
-    more = [a + float(sum(c * y**p for y, c in alg._REGULAR)) * extra for p, a in enumerate(m)]
-    for p, q in zip(alg.response_change(ops, more, extra), change):
-        assert np.linalg.norm(np.asarray(p - q)) < 0.05 * np.linalg.norm(np.asarray(change[0]))
+    extra = jnp.asarray(np.eye(n) * 1.0e-4 * np.abs(moments[0]).max())[None] + 0.0 * m[0]
+    more = [y + float(sum(c * e**p for e, c in alg._REGULAR)) * extra for p, y in enumerate(m)]
+    for p, q in zip(alg.response_mean(ops, more, extra), mean):
+        assert np.linalg.norm(np.asarray(p[0]) - q) < 2.0e-3 * np.linalg.norm(mean[0])
 
 
 def test_constant_field_of_a_sphere_that_holds_a_point_twice():

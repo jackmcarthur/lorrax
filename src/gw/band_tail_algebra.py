@@ -22,7 +22,7 @@ from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from solvers.moment_tail import (
-    COMMON_NODES, FLOOR, COMMON_POLES, TRIAL_NODES, DenseOps, cap_psd, cho_solve_fwd,
+    COMMON_NODES, FLOOR, COMMON_POLES, TRIAL_NODES, WIDE_NODES, WIDE_POLES, DenseOps, cap_psd, cho_solve_fwd,
     common_pole_residues, confine_zeroth, consistent_third, dynamic_value_and_vectors,
     local_ops, norm_bound, positive_part, ritz_value_and_vectors, ritz_vectors,
     stationary_moments, _ops_col_scale, _schur_cholesky)
@@ -472,46 +472,44 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
 
 
 def tail_kernels(ops: DenseOps, moments, regular, k0, factor: float, *,
-                 static_total=None, extra=None) -> tuple:
+                 static_total=None, values=None) -> tuple:
     """``C = [1 + K_t(0)]^-1`` and ``K_t(i nu_s) - K_t(0)`` from :func:`omitted_moments`.
 
     ``moments[kappa]`` is ``M_kappa / edge**kappa`` between orthonormal fields and
     ``K_t(z) = factor int dmu x / (x^2 - z^2)``, ``factor = 2 g_s / edge``; ``k0`` its static
     value.  Enforces matrix passivity and imaginary-axis monotonicity
-    ``0 <= K_t(i nu_2) <= K_t(i nu_1) <= K_t(0)`` so ``0 < C <= I`` and ``dK <= 0``.  ``extra``: added
-    at the three nodes before that, over ``factor`` (:func:`response_change`).
+    ``0 <= K_t(i nu_2) <= K_t(i nu_1) <= K_t(0)`` so ``0 < C <= I`` and ``dK <= 0``.  ``values``: ``K_t / factor`` at
+    the nodes (:func:`response_mean`), taken in place of the four-moment ones.
     """
-    if static_total is None:
-        a0_tot, t0 = ritz_value_and_vectors(ops, moments, 0.0)
-        j0 = _regular_functional(ops, regular, t0)
-        del t0
+    if values is not None:
+        k0, *k_raw = (ops.lin((factor, x)) for x in values)
     else:
-        a0_tot = static_total
-        j0 = ops.lin((1.0, a0_tot), (-1.0 / factor, k0))
-    delta0 = ops.lin((_REG_INV_SUM, regular), (-1.0, j0))
-    del j0
-    k_raw = []
-    for nu in COMMON_NODES[1:]:
-        a_nu, t_nu = dynamic_value_and_vectors(ops, moments, a0_tot, nu)
-        j_nu = _regular_functional(ops, regular, t_nu, nu=nu, delta0=delta0)
-        del t_nu
-        k_raw.append(ops.lin((factor, a_nu), (-factor, j_nu)))
-        del a_nu, j_nu
-    if isinstance(moments, list):
-        moments.clear()
-    del a0_tot, delta0, regular
-    if extra is not None:
-        k0 = ops.lin((1.0, k0), (factor, extra[0]))
-        k_raw = [ops.lin((1.0, x), (factor, y)) for x, y in zip(k_raw, extra[1:])]
+        if static_total is None:
+            a0_tot, t0 = ritz_value_and_vectors(ops, moments, 0.0)
+            j0 = _regular_functional(ops, regular, t0)
+            del t0
+        else:
+            a0_tot = static_total
+            j0 = ops.lin((1.0, a0_tot), (-1.0 / factor, k0))
+        delta0 = ops.lin((_REG_INV_SUM, regular), (-1.0, j0))
+        del j0
+        k_raw = []
+        for nu in COMMON_NODES[1:]:
+            a_nu, t_nu = dynamic_value_and_vectors(ops, moments, a0_tot, nu)
+            j_nu = _regular_functional(ops, regular, t_nu, nu=nu, delta0=delta0)
+            del t_nu
+            k_raw.append(ops.lin((factor, a_nu), (-factor, j_nu)))
+            del a_nu, j_nu
+        if isinstance(moments, list):
+            moments.clear()
+        del a0_tot, delta0, regular
     k_0 = positive_part(ops, k0)
     del k0
-    k_1 = cap_psd(ops, k_0, k_raw[0])
-    k_raw[0] = None
-    k_2 = cap_psd(ops, k_1, k_raw[1])
-    del k_raw
-    change = [ops.lin((1.0, k_1), (-1.0, k_0)),
-              ops.lin((1.0, k_2), (-1.0, k_0))]
-    del k_1, k_2
+    change, below = [], k_0
+    while k_raw:
+        below = cap_psd(ops, below, k_raw.pop(0))
+        change.append(ops.lin((1.0, below), (-1.0, k_0)))
+    del below
     k0_plus_1 = ops.lin((1.0, k_0), one=1.0)
     del k_0
     weak = ops.herm(ops.inv(k0_plus_1))
@@ -560,7 +558,8 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: 
 
     The second set, if there is one, is the average external state; its lowest excitation is
     ``first`` times the edge.  Behind ``v`` the fifth moments may follow, of the closure and of the stored
-    bands, set by set: then both ends of the calculation use two bounds.  When ``v`` is supplied as a trailing operand, computes
+    bands, set by set: then both ends of the calculation use two bounds, and ``change`` has the three
+    matrices of :data:`WIDE_NODES`.  When ``v`` is supplied as a trailing operand, computes
     ``V~ = V - h_sub (I - C) h_sub^+`` (guaranteed PSD for ``0 <= C <= I`` and exact ``V``
     when ``K_t = 0``).  Always includes ``window`` (4 Hermitian matrices when ``n_sets == 2``);
     set ``return_trials=False`` to skip materializing the 8 trial matrices until :func:`pole_stage`.
@@ -576,9 +575,9 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: 
     operands.clear()                                                # each is used once
     moments, regular, k0, a0_tot = omitted_moments(
         ops, closure[0], stored[0], h_sub, edge, factor=factor, return_static=True)
-    extra = None if fourth is None else response_change(
+    values = None if fourth is None else response_mean(
         ops, [*moments, fourth_moment(ops, moments, regular, h_sub, *fourth[0], edge)], regular)
-    weak, change = tail_kernels(ops, moments, regular, k0, factor, static_total=a0_tot, extra=extra)
+    weak, change = tail_kernels(ops, moments, regular, k0, factor, static_total=a0_tot, values=values)
     del moments, regular, k0, a0_tot
     if has_v:
         one_minus_w = ops.lin((-1.0, weak), one=1.0)
@@ -629,30 +628,44 @@ def moments_above(ops: DenseOps, m, a) -> list:
     return out
 
 
-#: Real shifts, up to this upper end of the support, that carry the difference of the two bounds of the
-#: response to imaginary frequencies.
-_SPAN, _N_SHIFT, _NEAREST = 100.0, 5, 0.3
+#: Upper end of the support, number of real shifts and place of the last one in :func:`_axis_table`.
+_SPAN, _N_SHIFT, _NEAREST = 100.0, 6, 0.25
 
 
 def _axis_table(a: float) -> tuple:
-    """Shifts ``z_i >= 0`` and ``g_si`` with ``Re D(i nu_s) = sum_i g_si D(z_i)`` for ``D`` of :func:`response_change`.
+    """Shifts ``z_i >= 0``, ``g_si`` and ``p_sl`` with ``Re f(i nu_s) = sum_i g_si f(z_i) + sum_l p_sl M_l``.
 
-    ``D`` is analytic outside of ``[-b, -a]`` and falls off like ``z^-5``.  With
-    ``r = (sqrt(z + a) - sqrt(z + b)) / (sqrt(z + a) + sqrt(z + b))`` and ``eta = ((z + a)(z + b))^-1/2`` it is
-    ``eta r^4`` times a power series in r; the series is interpolated between the shifts.
+    ``f(z) = int dmu / (x + z)`` with ``mu`` on ``[a, b]`` and its moments ``M_0 .. M_3``.  With
+    ``r = (sqrt(z + a) - sqrt(z + b)) / (sqrt(z + a) + sqrt(z + b))``, ``eta = ((z + a)(z + b))^-1/2`` and
+    ``y = (2 x - a - b) / (b - a)``
+
+        1 / (x + z) = eta [1 + 2 sum_k r^k T_k(y)] .
+
+    The moments give the terms up to ``r^3``; the rest, ``eta r^4`` times a power series in r, is
+    interpolated between the shifts.
     """
+    from numpy.polynomial import chebyshev, polynomial
     b = _SPAN
 
     def disk(z):
         u, w = np.sqrt(z + a + 0j), np.sqrt(z + b + 0j)
         return (u - w) / (u + w), 1.0 / (u * w)
+    line = np.array([-(a + b), 2.0]) / (b - a)
+    power = [np.array([1.0]), line, polynomial.polymul(line, line)]
+    power.append(polynomial.polymul(power[2], line))
+    cheb = np.stack([np.pad(sum(c * np.pad(power[i], (0, 3 - i)) for i, c in enumerate(
+        chebyshev.cheb2poly(np.eye(4)[k])[: k + 1])), (0, 0)) for k in range(4)])
+
+    def head(z):
+        r, eta = disk(z)
+        return eta * (np.array([1.0, 2.0 * r, 2.0 * r**2, 2.0 * r**3]) @ cheb)
     top = np.arctanh(-disk(0.0)[0].real)
     at = _NEAREST + (1.0 - _NEAREST) * 0.5 * (1.0 + np.cos(np.pi * np.arange(_N_SHIFT) / (_N_SHIFT - 1)))
     r = -np.tanh(top * at)
     z = 0.5 * ((b - a) * (-0.5 * (r + 1.0 / r)) - (a + b))
     z[0] = 0.0
-    table = []
-    for nu in COMMON_NODES:
+    table, rest = [], []
+    for nu in WIDE_NODES:
         x, eta = disk(1j * float(nu))
         row = []
         for i, y in enumerate(r):
@@ -660,7 +673,8 @@ def _axis_table(a: float) -> tuple:
             fit = np.prod(1.0 - r * y) / np.prod(1.0 - r * x) * np.prod((x - others) / (y - others))
             row.append(float((eta * (x / y) ** 4 * fit / disk(z[i])[1]).real))
         table.append(row)
-    return tuple(float(y) for y in z), table
+        rest.append([float(c) for c in head(1j * float(nu)).real - sum(w * head(s).real for w, s in zip(row, z))])
+    return tuple(float(y) for y in z), table, rest
 
 
 def _regular_at(ops: DenseOps, regular, trial, parts, z):
@@ -674,30 +688,33 @@ def _regular_at(ops: DenseOps, regular, trial, parts, z):
     return ops.herm(out)
 
 
-def response_change(ops: DenseOps, m, regular) -> list:
-    """Half the distance of the two bounds of ``int dmu x / (x^2 + nu^2)`` at :data:`COMMON_NODES`, omitted bands only.
+def response_mean(ops: DenseOps, m, regular) -> list:
+    """Mean of the two bounds of ``int dmu x / (x^2 + nu^2)`` at :data:`WIDE_NODES`, omitted bands only.
 
     ``m``: ``M_0 .. M_4`` with the regular part in them, energies over the lowest one.  Lower bound: the
-    two-point quadrature of :func:`tail_kernels`; upper bound: :func:`upper_moments`.  Both are formed at real
-    shifts, first order in the regular part, and their difference is carried to the imaginary axis.
+    two-point quadrature; upper bound: as in :func:`upper_moments`.  Both are formed at real shifts, first
+    order in the regular part, and the mean is carried to the imaginary axis (:func:`_axis_table`).
     """
-    shifts, table = _axis_table(_LOWEST[0][0])
+    shifts, table, rest = _axis_table(_LOWEST[0][0])
 
-    def change(choice):
+    def mean(choice):
         a = choice[0]
         shifted, parts = moments_above(ops, m, a), [(x, c * (x - a)) for x, c in _REGULAR]
-        out = [None] * len(table)
+        # The omitted bands alone: the moments without the regular part.
+        out = [ops.lin(*((c, y) for c, y in zip(row, m)),
+                       (-sum(share * c * x**p for p, c in enumerate(row) for x, share in _REGULAR), regular))
+               for row in rest]
         for i, z in enumerate(shifts):
             low, t = ritz_value_and_vectors(ops, m[:4], z)
             low = ops.lin((1.0, low), (-1.0, _regular_at(ops, regular, t, _REGULAR, z)))
             high, t = ritz_value_and_vectors(ops, shifted, z)
             high = ops.lin((1.0, high), (-1.0, _regular_at(ops, regular, t, parts, z)))
-            d = ops.lin((0.5 / (a + z), m[0]), (-0.5 * _REG_S0 / (a + z), regular), (-0.5 / (a + z), high), (-0.5, low))
-            for s, row in enumerate(table):
-                out[s] = ops.lin((row[i], d)) if out[s] is None else ops.lin((1.0, out[s]), (row[i], d))
-            del low, high, t, d
+            w = 0.5 / (a + z)
+            half = ops.lin((w, m[0]), (-w * _REG_S0, regular), (-w, high), (0.5, low))
+            out = [ops.lin((1.0, x), (row[i], half)) for x, row in zip(out, table)]
+            del low, high, t, half
         return tuple(ops.herm(x) for x in out)
-    return list(ops.first_sound(change, _LOWEST))
+    return list(ops.first_sound(mean, _LOWEST))
 
 
 def fourth_moment(ops: DenseOps, moments, regular, h_sub, closure4, stored4, unit: float):
@@ -727,15 +744,15 @@ def upper_moments(ops: DenseOps, window, v, energies, residues, *, first) -> lis
     def bound(choice):
         a = choice[0] * first
         shifted = moments_above(ops, window, a)
-        pairs = [ritz_vectors(ops, shifted, g) for g in TRIAL_NODES]
+        pairs = [ritz_vectors(ops, shifted, g) for g in (0.0, *WIDE_POLES)]
         del shifted
         vectors = _ops_col_scale(ops, v, jnp.where(live, 1.0 / jnp.sqrt(a + w), 0.0))
-        parts = [ops.lin((1.0 / (a + g), d)) for g, d in zip(COMMON_POLES, residues)]
-        s = stationary_moments(ops, pairs, TRIAL_NODES, vectors=vectors, energies=energies, residues=parts,
-                               residue_nodes=COMMON_POLES)
+        parts = [ops.lin((1.0 / (a + g), d)) for g, d in zip(WIDE_POLES, residues)]
+        s = stationary_moments(ops, pairs, (0.0, *WIDE_POLES), vectors=vectors, energies=energies, residues=parts,
+                               residue_nodes=WIDE_POLES)
         del pairs
         static = ops.herm(ops.mm(_ops_col_scale(ops, vectors, jnp.where(live, 0.5 / w, 0.0)), vectors, tb="C"))
-        static = ops.lin((1.0, static), *((0.5 * g, d) for g, d in zip(COMMON_POLES, parts)))
+        static = ops.lin((1.0, static), *((0.5 * g, d) for g, d in zip(WIDE_POLES, parts)))
         return (ops.lin((1.0, static), (a, s[0])), *(ops.lin((-1.0, s[l - 1]), (a, s[l])) for l in (1, 2, 3)),
                 ops.lin((-1.0, s[3])))
     return list(ops.first_sound(bound, _LOWEST))
@@ -803,9 +820,9 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | N
                reach: tuple | None = None) -> dict:
     """``operands`` = ``h_sub, h_inv, weak, change (2), b`` and optional ``window`` (4) or ``trials`` (8, 6).
 
-    With ``first``, the lowest energy of the omitted electrons over the edge, the window has 5 matrices and
-    the electrons get the mean of the lower and the upper bound (:func:`upper_moments`); ``pull`` and
-    ``low`` then have five matrices.  With ``reach`` the
+    With ``first``, the lowest energy of the omitted electrons over the edge, ``change`` has 3 matrices, the
+    window 5, and the electrons get the mean of the lower and the upper bound (:func:`upper_moments`);
+    ``residues`` then belong to :data:`WIDE_POLES`, and ``pull`` and ``low`` have five matrices.  With ``reach`` the
     interactions of :mod:`gw.band_tail_exact` follow, ``dressed`` and ``between``.
 
     ``b`` ``(q, n, m)`` with ``poles2`` ``(q, m)`` (Ry^2) is the W model.  ``residues[k]`` belongs
@@ -814,25 +831,27 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | N
     matrices are supplied, synthesizes ``[ritz_vectors(ops, window, g) for g in TRIAL_NODES]``
     on demand after releasing ``weak, change, stored`` to cut parked and peak face count.
     """
+    poles, nodes = (COMMON_POLES, COMMON_NODES) if first is None else (WIDE_POLES, WIDE_NODES)
+    trial_nodes = (0.0, *poles)
     h = operands[0]
     h_inv = operands[1]
     weak = operands[2]
-    change = list(operands[3:5])
-    b = operands[5]
-    tail_ops = list(operands[6:])
+    change = list(operands[3:2 + len(nodes)])
+    b = operands[2 + len(nodes)]
+    tail_ops = list(operands[3 + len(nodes):])
     if isinstance(operands, list):
         operands.clear()
     v = ops.mm(h_inv, b)
     del h_inv, b
     scale_col = ops.col_scale if ops.col_scale is not None else (lambda a, vec: a * vec[:, None, :])
     stored = []
-    for nu in COMMON_NODES[1:]:
+    for nu in nodes[1:]:
         v_sc = scale_col(v, 1.0 / (poles2 + (nu * edge) ** 2))
         stored.append(ops.mm(v_sc, v, tb="C"))
         del v_sc
     samples = common_pole_samples(ops, weak, change, stored)
     del weak, change, stored
-    parts = common_pole_residues(ops, samples)
+    parts = common_pole_residues(ops, samples, poles=poles, nodes=nodes)
     del samples
 
     def between_centroids(d, scale):
@@ -846,13 +865,12 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | N
     tail_ops = tail_ops[:4] if window is not None else tail_ops
     if tail_ops:
         if len(tail_ops) == 4:
-            pairs = [ritz_vectors(ops, tail_ops, g) for g in TRIAL_NODES]
+            pairs = [ritz_vectors(ops, tail_ops, g) for g in trial_nodes]
             tail_ops.clear()
-            trial_nodes = TRIAL_NODES
         elif len(tail_ops) in (6, 8):
             pairs = list(zip(tail_ops[0::2], tail_ops[1::2]))
             tail_ops.clear()
-            trial_nodes = TRIAL_NODES if len(pairs) == len(TRIAL_NODES) else COMMON_POLES
+            trial_nodes = trial_nodes if len(pairs) == len(trial_nodes) else poles
         else:
             raise ValueError(
                 f"pole_stage: expected 0, 4 (window), 6, or 8 (trials) trailing operands, "
@@ -862,7 +880,7 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | N
         s = stationary_moments(
             ops, pairs, trial_nodes, vectors=v_scaled,
             energies=jnp.sqrt(jnp.maximum(poles2, 0.0)) / edge,
-            residues=parts, residue_nodes=COMMON_POLES)
+            residues=parts, residue_nodes=poles)
         if window is not None:
             upper = upper_moments(ops, window, v_scaled, jnp.sqrt(jnp.maximum(poles2, 0.0)) / edge, parts, first=first)
             s = [ops.lin((0.5, x), (0.5, y)) for x, y in zip(s, upper)] + [ops.lin((0.5, upper[4]))]
@@ -875,7 +893,7 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | N
         s = []
 
     residues = []
-    for idx, g in enumerate(COMMON_POLES):
+    for idx, g in enumerate(poles):
         d = parts[idx]
         parts[idx] = None
         residues.append(between_centroids(d, 0.5 * g * edge))
@@ -892,7 +910,7 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | N
     if reach is not None:
         from .band_tail_exact import interactions
         out["dressed"], out["between"] = interactions(
-            ops, h, kept[0], jnp.sqrt(jnp.maximum(poles2, 0.0)) / edge, kept[1], COMMON_POLES, pull,
+            ops, h, kept[0], jnp.sqrt(jnp.maximum(poles2, 0.0)) / edge, kept[1], poles, pull,
             edge=edge, filled=reach[0], empty=reach[1])
     return out
 

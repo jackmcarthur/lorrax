@@ -20,7 +20,7 @@ No use of crystal symmetry in the sums over k.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from math import comb
 
@@ -603,12 +603,26 @@ class FifthMoment:
             None if a is None else (a.index, a.basis, a.kernel, a.cover))
 
     def drop_tables(self) -> None:
-        """After the first stage only the atoms are needed."""
+        """After the first stage only the bases of the atoms are needed, and those not before W is done."""
         safe_delete(self.theta, self.constant)
         self.theta = self.constant = None
+        if self.atoms is not None:
+            from common.host_spill import spill_tree_to_host
+            a = self.atoms
+            kept = spill_tree_to_host({k: getattr(a, k) for k in ("index", "basis", "g", "fold", "coupling")})
+            safe_delete(a.kernel, a.cover)
+            self.atoms = replace(a, kernel=None, cover=None, **kept)
+
+    def _atoms_back(self) -> None:
+        from common.collectives import is_host_spill
+        if self.atoms is not None and is_host_spill(self.atoms.basis):
+            from common.host_spill import restore_tree_from_host
+            kept = {k: getattr(self.atoms, k) for k in ("index", "basis", "g", "fold", "coupling")}
+            self.atoms = replace(self.atoms, **restore_tree_from_host(kept, consume=True))
 
     def pull(self, fields, f, s, waves, paired: bool) -> None:
         """Add ``Tr[S_4 M_4]`` of one q; ``s`` ``(1, nu, mu)``."""
+        self._atoms_back()
         mesh, n_r, a = self.mesh, int(np.prod(self.grid)), self.atoms
         if self.acc is None:
             n_at, r = (1, 1) if a is None else (int(a.basis.shape[0]), int(a.basis.shape[2]))

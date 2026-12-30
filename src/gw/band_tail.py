@@ -51,7 +51,7 @@ from common.host_spill import (
 )
 from common.log import get_logger, message, record
 from common.units import RYD_TO_EV
-from solvers.moment_tail import COMMON_POLES
+from solvers.moment_tail import COMMON_POLES, WIDE_POLES
 
 from . import band_tail_algebra as algebra, band_tail_fields as btf
 from .band_tail_crystal import Crystal, build_crystal, read_levels
@@ -301,8 +301,8 @@ class _Group:
     real: bool = False                  # its matrices are real
     real_frame: bool = False            # frame_stage dtype (matches Stage 1 bit-exact)
     packed_herm: bool = False           # weak/change/window parked via mirror-half Hermitian pack
-    #: ``weak`` = C = [1 + K_t(0)]^-1, ``change`` = K_t(i nu_s) - K_t(0) for s = 1, 2,
-    #: the 4 Hermitian ``window`` moments (and optional ``h_sub``, ``h_inv`` when not deferred),
+    #: ``weak`` = C = [1 + K_t(0)]^-1, ``change`` = K_t(i nu_s) - K_t(0) for s = 1, 2 (3 with five moments),
+    #: the 4 (5) Hermitian ``window`` moments (and optional ``h_sub``, ``h_inv`` when not deferred),
     #: or disk-store metadata when disk-backed.
     held: dict = field(default_factory=dict)
     fields: list = field(default_factory=list)     # (HostSpill or q-ref, paired) per q
@@ -326,6 +326,7 @@ class BandTail:
     electrons: object = None            # their Sigma_c (band_tail_electrons.ElectronTail)
     outside: object = None              # products outside of the space (gw.band_tail_outside): grids
     first: float = 1.0                  # lowest energy of the omitted electrons over the edge
+    poles: tuple = COMMON_POLES         # energies of ``residues`` over the edge
     exact_product: bool = False         # one exact product for the stored bands (gw.band_tail_exact)
     n_external: int = 0
     receipt: dict = field(default_factory=lambda: dict(seconds={}))
@@ -345,7 +346,7 @@ class BandTail:
 
     @property
     def poles_ry(self) -> np.ndarray:
-        return self.edge_ry * np.asarray(COMMON_POLES)
+        return self.edge_ry * np.asarray(self.poles)
 
     def release_v_screen(self) -> None:
         """Free ``V~`` once the W model and the static W are written."""
@@ -937,7 +938,8 @@ def _park_held(tail: BandTail, group: _Group, herm_mats: list, h_sub, h_inv, n_w
         group.held = dict(_store_count=len(herm_mats), _n_window=n_window,
                           _real_store=bool(group.real), _has_frame=not tail._defer_frame)
     else:
-        to_spill = dict(weak=herm_mats[0], change=herm_mats[1:3], window=herm_mats[3:])
+        at = len(herm_mats) - n_window
+        to_spill = dict(weak=herm_mats[0], change=herm_mats[1:at], window=herm_mats[at:])
         if not tail._defer_frame:
             to_spill["h_sub"], to_spill["h_inv"] = h_sub, h_inv
         group.held = spill_tree_to_host(to_spill)
@@ -971,7 +973,8 @@ def _restore_held(tail: BandTail, group: _Group, coulomb, n_q: int, mesh) -> dic
             m_fit = _cast_field(h_store.get_device(m_idx * n_q + q0, m_idx * n_q + q1, consume=True),
                                 mesh, real=group.real)
             mats.append(_apply_face_op(m_fit, unpack_fn) if unpack_fn is not None else m_fit)
-        held = dict(weak=mats[0], change=mats[1:3], window=mats[3:3 + int(group.held["_n_window"])])
+        at = len(mats) - int(group.held["_n_window"])
+        held = dict(weak=mats[0], change=mats[1:at], window=mats[at:])
         if group.held.get("_has_frame", False):
             f_store = tail._frame_real_store if use_real else tail._frame_store
             for f_idx, key in enumerate(("h_sub", "h_inv")):
@@ -1826,7 +1829,8 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
         cum_host, dev_left = _live_tail_parked_host_bytes(tail, mesh_xy), avail_finish
         fifth = _fifth(tail.crystal) if line else None
         n_low = 0 if not line else (4 if fifth is None else 5)
-        for count, waits, target in ((len(COMMON_POLES), True, tail.residues), (n_low, False, low)):
+        tail.poles = COMMON_POLES if fifth is None else WIDE_POLES
+        for count, waits, target in ((len(tail.poles), True, tail.residues), (n_low, False, low)):
             for _ in range(count):
                 st = matrix_store(n_q, n, mesh_xy, waits=waits, live_host_bytes=cum_host,
                                   available_device_bytes=(avail_finish if waits else dev_left))
@@ -2048,7 +2052,7 @@ def add_band_tail_sigma(body, tail: BandTail, wfns, meta, mesh_xy, *, config, op
     log.debug("band tail receipt", extra=record("band_tail.receipt", **r))
     details = [
         ("edge", f"{r.get('edge_ev', tail.edge_ry * RYD_TO_EV):.1f} eV"),
-        ("poles", f"{len(COMMON_POLES)} common"),
+        ("poles", f"{len(tail.poles)} common"),
     ]
     if "electron_term_mev" in r:
         lo_e, hi_e = r["electron_term_mev"]
