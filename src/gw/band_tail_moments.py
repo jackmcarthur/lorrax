@@ -2235,6 +2235,7 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
         return [x[:2] for x in made], agree(float(lost.max(initial=0.0)))
 
     n_kernels, position = int(ctx.c_all_dev.shape[1]), jnp.asarray(ctx.pos_padded_np) if ctx.keep_long else None
+    needed = [1]                                            # functions of the last attempt that count, of all ranks
 
     def kernels(atoms, n_columns: int):
         """``(the kernels of these own atoms, columns that count, largest error)``, the last two of all ranks.
@@ -2247,15 +2248,17 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
             weight.append(np.asarray(x["weight"]))
             error.append(np.asarray(x["error"]))
             if atoms is every:                              # cut at once: whole, the bases of many atoms fill a card
-                # All ranks cut their atom at this place alike, because they have to compile the same programs.
+                # All ranks cut their atom at this place alike, because they have to compile the same programs.  An atom
+                # with a smaller need keeps as many as the others: Ga 3d levels move by 1.3 meV without them.
                 finite = bool(np.isfinite(weight[-1]).all())
-                count = agree(int((weight[-1] > ctx.tol ** 2 * weight[-1][:1]).sum()) if finite else 1)
+                count = max(needed[0], agree(int((weight[-1] > ctx.tol ** 2 * weight[-1][:1]).sum()) if finite else 1))
                 made.append(_cut_kernels_program(min(-(-max(count, 1) // 64) * 64, len(weight[-1])))(
                     x["basis"], x["fold"], x["kernel"]))
         weight, error = np.stack(weight)[live[atoms]], np.stack(error)[live[atoms]]
         if agree(float(not (np.isfinite(weight).all() and np.isfinite(error).all()))) > 0.5:
             _raise_nonfinite_kernel()
-        return made, agree(int((weight > ctx.tol ** 2 * weight[:, :1]).sum(axis=1).max(initial=1))), agree(float(error.max(initial=0.0)))
+        needed[0] = agree(int((weight > ctx.tol ** 2 * weight[:, :1]).sum(axis=1).max(initial=1)))
+        return made, needed[0], agree(float(error.max(initial=0.0)))
 
     def settle(sizes, attempt, enough):
         """``attempt`` with the first of ``sizes`` that is ``enough`` for one atom of every kind and then for all."""
