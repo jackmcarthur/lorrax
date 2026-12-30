@@ -313,10 +313,13 @@ __all__ = (
 )
 
 
-def response_algebra(meta, config, *, mesh_xy, n, parents=None, ordered=False, photon=False, real_root=False):
+def response_algebra(meta, config, *, mesh_xy, n, parents=None, ordered=False, photon=False, real_root=False,
+                     even=False):
     """Plan physical Dyson samples and exact high-frequency moments.
 
     ``real_root``: V and its root are real (one q, ``_bank_coulomb.coulomb_is_real``), stored complex.
+    ``even``: the response of a charge under time reversal, whose Dyson matrix needs no pivots
+    (``w_dyson.dyson_sym_wc``).
     """
     from .w_isdf import _w_solve_pref_scalar
 
@@ -325,7 +328,8 @@ def response_algebra(meta, config, *, mesh_xy, n, parents=None, ordered=False, p
     backend = "off" if execution == "local" else "distributed"
     pref = _w_solve_pref_scalar(meta)
     built = _response_programs(mesh_xy, n, backend, route, pref, ordered,
-                               float(meta.cell_volume) if photon else None, bool(real_root) and not photon)
+                               float(meta.cell_volume) if photon else None, bool(real_root) and not photon,
+                               bool(even) and not photon)
     ledger = getattr(meta, "tangential_capacity", None)
     dyson, moments, lu = built.bind(ledger)
     slope = built.bind_slope(ledger)
@@ -461,7 +465,7 @@ class _Decided(_RoutedProgramMixin):
 
     def resolve(self, *args):
         """The variant program for this call signature."""
-        from distrib_la import Plan, mesh_platform
+        from distrib_la import Plan, complement_solve, mesh_platform
         if any(isinstance(a, jax.core.Tracer) for a in args):
             raise TypeError("response Dyson admission is eager: resolve concrete or abstract operands "
                             "before tracing the resolved checked program")
@@ -508,9 +512,11 @@ class _Decided(_RoutedProgramMixin):
             if use_local_batch:
                 program = _LocalDysonVariant(builder.program_for_local(self.name), lu=lu)
             else:
+                even = bool(self.builder[-1])
                 program = builder.program_for(
-                    self.name, lu.batched, q_chunk=q_chunk if q_chunk < nb else None)
-                program.lu = lu
+                    self.name, complement_solve(lu.batched, mesh=mesh) if even else lu.batched,
+                    q_chunk=q_chunk if q_chunk < nb else None)
+                program.lu = None if even else lu       # the LU's own workspace, booked beside the program
             _VARIANTS[key] = program
         program = _VARIANTS[key]
         self.resolved[signature] = program
@@ -533,14 +539,14 @@ def _dyson_plan(mesh_xy, n, backend, route, room):
 
 
 @lru_cache(maxsize=None)
-def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume, real_root=False):
+def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume, real_root=False, even=False):
     """Reuse compiled algebra across SC maps without retaining state arrays."""
     from types import SimpleNamespace
     from distrib_la import (batch_layout, checked_program, cuda_lhs_compiler_options,
                             local_batch, matmul, plan, solve_local)
 
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
-    key = (mesh_xy, n, backend, route, pref, ordered, volume, real_root)
+    key = (mesh_xy, n, backend, route, pref, ordered, volume, real_root, even)
     ranks = int(mesh_xy.size)
     root = (lambda h: h.real) if real_root else (lambda h: h)     # half the flops of every product with the root
 
@@ -2917,7 +2923,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
     from ._bank_coulomb import coulomb_is_real
     dyson, solve_slope, _, receipt["algebra"] = response_algebra(
         meta, config, mesh_xy=mesh_xy, n=n, parents=solves, photon=vertex is not None,
-        real_root=vertex is None and coulomb_is_real(bank_io.get("coulomb"), len(qids), mesh_xy))
+        real_root=vertex is None and coulomb_is_real(bank_io.get("coulomb"), len(qids), mesh_xy),
+        even=vertex is None and not ordered)
     from common import collectives as _coll_rb
 
     def _balance_span_width(nq_tot: int, width: int) -> int:

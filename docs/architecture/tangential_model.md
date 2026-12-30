@@ -80,6 +80,10 @@ on square $P = P_x P_y$.
   (`_bank_coulomb.coulomb_is_real`: $\Gamma$ alone), $H$ comes from a real `eigh`
   and every product with it has a real operand: 26.7 instead of 42.7 $N^3$ flops
   for $W_c$ at one frequency. $H$ stays stored as `complex128`.
+- **No pivots under time reversal:** $1-H\chi(z)H$ is then inverted by products
+  alone (`distrib_la.complement_solve`, the reason in `w_dyson.dyson_sym_wc`),
+  checked on probes, with the pivoted LU where the check fails. Without time
+  reversal and for photons the LU solves.
 - **Shared-node rule & 2-D sub-tile $\chi_0$:** `minimax.response_group_rules`
   fits shared complex times $t_j$ across samples so one Green-pair evaluation
   $A(t) = G_u(t)\,\overline{G_f(\bar t)}$ serves every member's value and

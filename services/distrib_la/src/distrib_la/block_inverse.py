@@ -58,6 +58,7 @@ __all__ = [
     "block_hpd_check_local",
     "block_inverse",
     "block_inverse_local",
+    "complement_solve",
     "block_potrs",
     "block_tri_solve",
     "block_tri_solve_local",
@@ -1183,3 +1184,26 @@ def block_inverse(a, *, mesh, hermitian: bool = True):
     a_in = [hermitian_part(a, mesh=mesh)] if hermitian else a
     inv_a = _block_inverse_rec(a_in, mesh, p, hermitian, panel_bytes, force_split=force_split)
     return _poison_nonfinite_rows_program(mesh, 1)(inv_a) if hermitian else inv_a
+
+
+def complement_solve(pivoted, *, mesh):
+    """``(A, 1 - A) -> A^-1 (1 - A) = A^-1 - 1`` by :func:`block_inverse`, checked as every solve is.
+
+    For face stacks whose leading blocks are all invertible, so that no pivots are needed.  In a
+    :func:`checked_program` the first program holds the products and their check alone; ``pivoted``
+    (``Plan.batched`` of a ``solve_lu``) solves in the whole-chain program, which runs where the check fails.
+    """
+    from distrib_la._result_check import (_add_diagonal, call_site, checked, in_checked_retry, matrix_sketch,
+                                          raise_if_failed, rhs_sketch, solve_errors)
+
+    def solve(a, b):
+        if in_checked_retry():
+            return pivoted(a, b)
+        how = dict(n=int(a.shape[-1]), dtype=a.dtype)
+        sketch = (*matrix_sketch(a, mesh), *rhs_sketch(b, mesh))
+        x = _add_diagonal(block_inverse(a, mesh=mesh, hermitian=False), jnp.full(a.shape[:-1], -1.0, a.dtype), mesh)
+        x, status = checked("solve_lu", (lambda y: y,), lambda y: solve_errors(sketch, y, mesh), (x,),
+                            mesh=mesh, final=False, **how)
+        raise_if_failed(status, "solve_lu", *how.values(), call_site())
+        return x
+    return solve

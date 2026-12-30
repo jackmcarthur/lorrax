@@ -90,3 +90,66 @@ def test_v_is_real_only_for_one_q_in_memory(mesh2x2, monkeypatch):
     assert real("one") and real("rounding")
     assert not real("complex") and not real("two") and not real("two", 2) and not real("gone")
     assert not real("one", path="v.h5") and not bc.coulomb_is_real(None, 1, mesh2x2)
+
+
+def _dyson_matrix(n, z, rng):
+    """``1 - h chi(z) h`` of transitions with energies around ``z`` (time reversal: poles in z^2)."""
+    m, d = rng.normal(size=(n, 3 * n)), np.linspace(0.3, 4.0, 3 * n)
+    return np.eye(n) + (m * (2 * d / (d ** 2 - z ** 2) * 0.4 / n)) @ m.T
+
+
+def _split_into_blocks(monkeypatch):
+    """Two levels of blocks already at 16 rows; whole, such a matrix is inverted with pivots on one device."""
+    import importlib
+    monkeypatch.setattr(importlib.import_module("distrib_la.block_inverse"), "_GATHER_EXTENT", 4)
+
+
+@pytest.mark.parametrize("z", (0.4j, 0.35 + 0.05j, 1.5 + 0.05j, 4.5 + 0.05j))
+def test_the_dyson_solve_by_products(mesh2x2, z, monkeypatch):
+    from distrib_la import complement_solve
+    _split_into_blocks(monkeypatch)
+    a = np.stack([_dyson_matrix(16, z, np.random.default_rng(s)) for s in (1, 2)]).astype(complex)
+    refuse = lambda a, b: pytest.fail("the pivoted solve ran")
+    x = complement_solve(refuse, mesh=mesh2x2)(_put(a, mesh2x2), _put(np.eye(16) - a, mesh2x2))
+    np.testing.assert_allclose(np.asarray(x), np.linalg.inv(a) - np.eye(16), atol=1e-11)
+
+
+def test_the_pivoted_solve_takes_over_where_the_products_fail(mesh2x2, monkeypatch):
+    from distrib_la import checked_program, complement_solve
+    _split_into_blocks(monkeypatch)
+    n, calls = 16, []
+
+    def pivoted(a, b):
+        calls.append(a.shape)
+        return jnp.linalg.solve(a, b)
+    face = NamedSharding(mesh2x2, P(None, "x", "y"))
+    solve = checked_program(complement_solve(pivoted, mesh=mesh2x2), mesh2x2, face, in_shardings=(face, face))
+    good = _dyson_matrix(n, 1.5 + 0.05j, np.random.default_rng(4))[None].astype(complex)
+    np.testing.assert_allclose(np.asarray(solve(*(_put(m, mesh2x2) for m in (good, np.eye(n) - good)))),
+                               np.linalg.inv(good) - np.eye(n), atol=1e-11)
+    assert not calls
+    bad = np.fliplr(np.eye(n, dtype=complex))[None] + 1e-3 * good      # invertible, its leading blocks are nearly zero
+    bad[0, :n // 2, :n // 2] = 0.0
+    out = np.asarray(solve(*(_put(m, mesh2x2) for m in (bad, np.eye(n) - bad))))
+    assert calls
+    np.testing.assert_allclose(out, np.linalg.inv(bad) - np.eye(n), atol=1e-9)
+
+
+def test_w_by_products_equals_w_by_lu(mesh2x2, monkeypatch):
+    from types import SimpleNamespace
+    from gw import response_bank as rb
+    lu = lambda solve: SimpleNamespace(batched=solve, decision=lambda a, b: ("test", 0, 1), backend="test")
+    n, rng = 16, np.random.default_rng(9)
+    x = rng.normal(size=(n, 2 * n))
+    lam, u = np.linalg.eigh(x @ x.T / n)
+    h = ((u * np.sqrt(lam)) @ u.T).astype(complex)[None]
+    m, d, z = rng.normal(size=(n, 3 * n)), np.linspace(0.3, 4.0, 3 * n), 1.2 + 0.07j
+    chi = (-(m * (2 * d / (d ** 2 - z ** 2) * 0.4 / n)) @ m.T)[None]
+    s = h[0] @ chi[0] @ h[0]
+    want = h[0] @ np.linalg.solve(np.eye(n) - s, s) @ h[0]
+    for real_root, even in ((False, True), (True, True), (True, False)):
+        pivoted = (lambda a, b: pytest.fail("the LU ran")) if even else jnp.linalg.solve
+        monkeypatch.setattr(rb, "_dyson_plan", lambda *a, _lu=lu(pivoted): _lu)
+        dyson, _, _ = rb._response_programs(mesh2x2, n, "distributed", "auto", 1.0, False, None, real_root, even).bind(None)
+        out = np.asarray(dyson.value(_put(h, mesh2x2), _put(chi, mesh2x2)))
+        np.testing.assert_allclose(out[0], want, atol=1e-11 * np.abs(want).max(), err_msg=f"{real_root} {even}")

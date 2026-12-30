@@ -38,6 +38,10 @@ def dyson_sym_wc(h, chi_raw, *, n: int, pref, mm, solve, eye=None):
 
     Preserves Hermiticity and low-eigenvalue accuracy on ill-conditioned PSD V
     (``cond(V) >= 1e8``, 2D slab / q=0 near-zero modes).
+
+    Under time reversal ``-X`` is a sum over transitions of positive matrices times ``2D / (D^2 - z^2)``, all with
+    the sign of ``Im z^2`` in their imaginary part. So 0 lies outside the numerical range of ``I - X`` and of all its
+    Schur complements, and ``solve`` needs no pivots (``distrib_la.complement_solve``).
     """
     x = pref * mm(mm(h, chi_raw), h)
     ident = jnp.broadcast_to(jnp.eye(n, dtype=h.dtype) if eye is None else eye, x.shape)
