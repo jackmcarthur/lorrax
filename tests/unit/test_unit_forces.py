@@ -1442,6 +1442,11 @@ def test_a_run_judges_its_own_settings(caplog):
     assert not warned(driver.check_net_force, "force", force)
     assert warned(driver.check_net_force, "force", force * [[1.0], [0.8]])
     assert not warned(driver.check_net_force, "force", 1.0e-3 * np.eye(2, 3))    # zero by symmetry
+    # Small errors of many atoms make a large sum, but no wrong force.
+    pairs = np.tile([[10.0, 0.0, 0.0], [-10.0, 0.0, 0.0]], (100, 1))
+    error = np.random.default_rng(3).normal(size=pairs.shape)
+    assert not warned(driver.check_net_force, "force", pairs + 0.1 * error)
+    assert warned(driver.check_net_force, "force", pairs + 2.0 * error)
 
 
 def test_the_states_of_an_exciton_between_quasiparticle_states():

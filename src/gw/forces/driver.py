@@ -279,14 +279,17 @@ def check_edge(edge: float) -> None:
 
 
 def check_net_force(label: str, force) -> None:
-    """Forces ``(n_at, 3)`` in meV/bohr cancel over the atoms.  Symmetry can hide an error; a large sum shows one."""
-    size, net = (float(np.sqrt(np.mean(x**2))) for x in (force, force.sum(axis=0)))
+    """Forces ``(n_at, 3)`` in meV/bohr cancel over the atoms.  Symmetry can hide an error; a large sum shows one.
+
+    Independent errors of the atoms add up to a sum that grows with the root of their number, so it is divided by it.
+    """
+    size, net = float(np.sqrt(np.mean(force**2))), float(np.sqrt(np.mean(force.sum(axis=0)**2) / len(force)))
     log.info(f"  {label}: largest component {np.abs(force).max():.2f} meV/bohr, sum over the atoms "
-             f"{np.abs(force.sum(axis=0)).max():.3f}, {100.0 * net / max(size, 1.0e-12):.1f} % of the mean size")
+             f"{np.abs(force.sum(axis=0)).max():.3f}, an error per atom of {100.0 * net / max(size, 1.0e-12):.1f} %")
     if size > 1.0 and net > _NET_FORCE * size:
         log.warning(
-            f"forces: the {label} sums to {100.0 * net / size:.0f} % of its size over the atoms, not to zero; choose "
-            "the interpolation points for the stored bands of this run, or with a smaller tolerance")
+            f"forces: the {label} does not sum to zero over the atoms, an error per atom of {100.0 * net / size:.0f} %; "
+            "choose the interpolation points for the stored bands of this run, or with a smaller tolerance")
 
 
 def _refuse_split_kernel_window(kernel, energy) -> None:
