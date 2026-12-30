@@ -1517,6 +1517,45 @@ def test_d_cross_p_parity():
     _check_d3_w_dyson_sweep_fused_vs_1q_parity()
 
 
+@pytest.mark.parametrize("make_mesh", [_mesh1x1, _mesh2x2])
+def test_iter_device_shard_strips_of_a_jitted_face_on_one_and_four_devices(make_mesh):
+    """Shards of a jitted ``P(None, None, 'x', 'y')`` array stream in several strips on any mesh.
+
+    On a one-device mesh ``shard.data`` of a jit output is the global array itself, with the
+    mesh's 4-D ``NamedSharding``; the rank-1 slice starts must not be placed with it.  (After a
+    ``device_put`` ``shard.data`` is a single-device copy there, which hides the difference.)
+    """
+    from common.collectives import device_put_process_local
+    from file_io._slab_io_contig import _dynamic_slice_strip_fn
+    from file_io.slab_io import iter_device_shard_strips
+
+    mesh = make_mesh()
+    face = NamedSharding(mesh, P(None, None, "x", "y"))
+    rng = np.random.default_rng(32102)
+    ref = rng.standard_normal((3, 5, 6, 8)) + 1j * rng.standard_normal((3, 5, 6, 8))
+    arr = jax.jit(lambda a: a + 0, out_shardings=face)(device_put_process_local(ref, face))
+    tiles = [(shard.data, ref[shard.index]) for shard in arr.addressable_shards]
+    if mesh.size == 1:
+        tiles.append((arr, ref))  # what shard.data is today, whatever a later JAX returns
+        assert arr.sharding == face
+
+    _dynamic_slice_strip_fn.cache_clear()
+    for tile, want in tiles:
+        # Rows of axis 1 come two at a time: 3 * 3 strips, the last of each three clamped.
+        cap = 2 * want[0, 0].nbytes
+        out, seen = np.zeros_like(want), 0
+        for c_idx, n_chunks, pos_t, sub_cnt, host_chunk in iter_device_shard_strips(
+            tile, strip_cap_bytes=cap, dtype=np.complex128
+        ):
+            assert (c_idx, n_chunks) == (seen, 9)
+            assert host_chunk.shape == sub_cnt and host_chunk.nbytes <= cap
+            out[tuple(slice(p, p + n) for p, n in zip(pos_t, sub_cnt))] = host_chunk
+            seen += 1
+        assert seen == 9
+        np.testing.assert_array_equal(out, want)
+    assert _dynamic_slice_strip_fn.cache_info().currsize == 1
+
+
 def test_w32_1_iter_device_shard_strips_and_hash_parity(monkeypatch):
     """Wave 32.1: rank-invariant shard strip streaming (Fe 20^3 63217209 deadlock fix).
 

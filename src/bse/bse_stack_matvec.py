@@ -316,10 +316,14 @@ def _gather_trial_block(X):
     axes, R one) and carries no ζ axis at all, so gathering IT — once per
     block, never per trial — keeps both ζ legs stationary in every encode.
     Per rank this holds ``b·c·v·nk·16`` bytes (Si 836c at P4: 49 KB per
-    trial), the one replicated operand of the W term.
+    trial), the one replicated operand of the W term.  Both collectives gather
+    along leading ``axis=0`` to avoid non-leading-axis layout temporaries.
     """
-    return lax.all_gather(lax.all_gather(X, "y", axis=2, tiled=True),
-                          "x", axis=1, tiled=True)
+    # (b, c_loc, v_loc, nk) -> (v_loc, b, c_loc, nk) -> (v, b, c_loc, nk)
+    x_v = lax.all_gather(jnp.moveaxis(X, 2, 0), "y", axis=0, tiled=True)
+    # (v, b, c_loc, nk) -> (c_loc, v, b, nk) -> (c, v, b, nk) -> (b, c, v, nk)
+    x_cv = lax.all_gather(jnp.moveaxis(x_v, 2, 0), "x", axis=0, tiled=True)
+    return jnp.transpose(x_cv, (2, 0, 1, 3))
 
 
 def _scatter_trial_block(WX, mesh_xy):
@@ -397,7 +401,8 @@ def _chunked_trial_apply(
             return (out_r, out_a), None
 
         z0 = _rank_partial(jnp.zeros_like(X))
-        (out_r, out_a), _ = lax.scan(_chunk_step_dual, (z0, z0), jnp.arange(n_chunks, dtype=jnp.int32), unroll=1)
+        chunk_sched = lax.optimization_barrier(jnp.arange(n_chunks, dtype=jnp.int32))
+        (out_r, out_a), _ = lax.scan(_chunk_step_dual, (z0, z0), chunk_sched, unroll=1)
         return out_r, out_a
 
     def _chunk_step(out_acc, c_idx):
@@ -417,7 +422,8 @@ def _chunked_trial_apply(
         return lax.dynamic_update_slice_in_dim(out_acc, out_c, b0, axis=0), None
 
     out_init = _rank_partial(jnp.zeros_like(X))
-    out, _ = lax.scan(_chunk_step, out_init, jnp.arange(n_chunks, dtype=jnp.int32), unroll=1)
+    chunk_sched = lax.optimization_barrier(jnp.arange(n_chunks, dtype=jnp.int32))
+    out, _ = lax.scan(_chunk_step, out_init, chunk_sched, unroll=1)
     return out
 
 
@@ -1035,13 +1041,15 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                         bt_cur = int(xs_batch[0].shape[0])
                         Ar0 = mark_varying(jnp.zeros((bt_cur, nk, n_c, ns, bn), out_dtype), ("x", "y"))
                         Aa0 = mark_varying(jnp.zeros((bt_cur, nk, n_v, ns, bn), out_dtype), ("x", "y"))
-                        (A_r, A_a), _ = lax.scan(mu_step_dual, (Ar0, Aa0), jnp.arange(nm), unroll=1)
+                        mu_sched = lax.optimization_barrier(jnp.arange(nm))
+                        (A_r, A_a), _ = lax.scan(mu_step_dual, (Ar0, Aa0), mu_sched, unroll=1)
                         return (WX_r + _decode_v_batch(A_r, nu_j[0], sqrt_nk),
                                 WX_a + _decode_v_batch_a(A_a, nu_j[1])), None
 
                     WX0 = mark_varying(jnp.zeros((int(xs_batch[0].shape[0]), n_c, n_v, nk), out_dtype),
                                        ("x", "y"))
-                    (WX_r, WX_a), _ = lax.scan(nu_step_dual, (WX0, WX0), jnp.arange(nn), unroll=1)
+                    nu_sched = lax.optimization_barrier(jnp.arange(nn))
+                    (WX_r, WX_a), _ = lax.scan(nu_step_dual, (WX0, WX0), nu_sched, unroll=1)
                     return WX_r, WX_a
 
                 def nu_step(WX, j):
@@ -1055,12 +1063,14 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
 
                     A0 = mark_varying(jnp.zeros((int(xs_batch[0].shape[0]), nk, n_c, ns, bn), out_dtype),
                                       ("x", "y"))
-                    A_j, _ = lax.scan(mu_step, A0, jnp.arange(nm), unroll=1)
+                    mu_sched = lax.optimization_barrier(jnp.arange(nm))
+                    A_j, _ = lax.scan(mu_step, A0, mu_sched, unroll=1)
                     return WX + _decode_v_batch(A_j, nu_j[0], sqrt_nk), None
 
                 WX0 = mark_varying(jnp.zeros((int(xs_batch[0].shape[0]), n_c, n_v, nk), out_dtype),
                                    ("x", "y"))
-                WX, _ = lax.scan(nu_step, WX0, jnp.arange(nn), unroll=1)
+                nu_sched = lax.optimization_barrier(jnp.arange(nn))
+                WX, _ = lax.scan(nu_step, WX0, nu_sched, unroll=1)
                 return WX
 
             if n_tbatches == 1:
@@ -1075,7 +1085,8 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                             lax.dynamic_update_slice_in_dim(WX_a_all, wa_tb, b0, axis=0)), None
 
                 WX_init = mark_varying(jnp.zeros((n_trials, n_c, n_v, nk), out_dtype), ("x", "y"))
-                WX_out, _ = lax.scan(tb_step_dual, (WX_init, WX_init), jnp.arange(n_tbatches), unroll=1)
+                tb_sched = lax.optimization_barrier(jnp.arange(n_tbatches))
+                WX_out, _ = lax.scan(tb_step_dual, (WX_init, WX_init), tb_sched, unroll=1)
             else:
                 def tb_step(WX_all, tb):
                     b0 = jnp.minimum(tb * bt, n_trials - bt)
@@ -1083,7 +1094,8 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                     return lax.dynamic_update_slice_in_dim(WX_all, _run_fused_batch(xs_tb), b0, axis=0), None
 
                 WX_init = mark_varying(jnp.zeros((n_trials, n_c, n_v, nk), out_dtype), ("x", "y"))
-                WX_out, _ = lax.scan(tb_step, WX_init, jnp.arange(n_tbatches), unroll=1)
+                tb_sched = lax.optimization_barrier(jnp.arange(n_tbatches))
+                WX_out, _ = lax.scan(tb_step, WX_init, tb_sched, unroll=1)
             if v_encode_ctx is None:
                 return WX_out
             # Fused route does not materialize R_j when n_v <= n_c; reuse X_full directly for S_part_y.
@@ -1207,13 +1219,15 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
 
                     Ar0 = mark_varying(jnp.zeros((nk, n_c, bt_cur, ns, bn), out_dtype), ("x", "y"))
                     Aa0 = mark_varying(jnp.zeros((nk, n_v, bt_cur, ns, bn), out_dtype), ("x", "y"))
-                    (A_r, A_a), _ = lax.scan(mu_step_dual, (Ar0, Aa0), jnp.arange(nm, dtype=jnp.int32), unroll=1)
+                    mu_sched = lax.optimization_barrier(jnp.arange(nm, dtype=jnp.int32))
+                    (A_r, A_a), _ = lax.scan(mu_step_dual, (Ar0, Aa0), mu_sched, unroll=1)
                     WX_rk = WX_rk + jnp.einsum("kcbsN,kvsN->kcbv", A_r, pv_j) / sqrt_nk
                     WX_ak = WX_ak + jnp.einsum("kvbsN,kcsN->kcbv", A_a, pcA_j) / sqrt_nk
                     return (WX_rk, WX_ak), None
 
                 WX0 = mark_varying(jnp.zeros((nk, n_c, bt_cur, n_v), out_dtype), ("x", "y"))
-                (WX_rk, WX_ak), _ = lax.scan(nu_step_dual, (WX0, WX0), jnp.arange(nn, dtype=jnp.int32), unroll=1)
+                nu_sched = lax.optimization_barrier(jnp.arange(nn, dtype=jnp.int32))
+                (WX_rk, WX_ak), _ = lax.scan(nu_step_dual, (WX0, WX0), nu_sched, unroll=1)
                 return jnp.transpose(WX_rk, (2, 1, 3, 0)), jnp.transpose(WX_ak, (2, 1, 3, 0))
 
             def nu_step(carry, j):
@@ -1253,16 +1267,18 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                     return A_j + A_ij, None
 
                 A0 = mark_varying(jnp.zeros((nk, n_c, bt_cur, ns, bn), out_dtype), ("x", "y"))
-                A_j, _ = lax.scan(mu_step, A0, jnp.arange(nm, dtype=jnp.int32), unroll=1)
+                mu_sched = lax.optimization_barrier(jnp.arange(nm, dtype=jnp.int32))
+                A_j, _ = lax.scan(mu_step, A0, mu_sched, unroll=1)
                 WX_k = WX_k + jnp.einsum("kcbsN,kvsN->kcbv", A_j, pv_j) / sqrt_nk
                 return ((WX_k, S_acc) if v_encode_ctx is not None else WX_k), None
 
             WX0 = mark_varying(jnp.zeros((nk, n_c, bt_cur, n_v), out_dtype), ("x", "y"))
+            nu_sched = lax.optimization_barrier(jnp.arange(nn, dtype=jnp.int32))
             if v_encode_ctx is not None:
                 S0 = mark_varying(jnp.zeros((bt_cur, nu_loc), out_dtype), ("x", "y"))
-                (WX_k, S_part), _ = lax.scan(nu_step, (WX0, S0), jnp.arange(nn, dtype=jnp.int32), unroll=1)
+                (WX_k, S_part), _ = lax.scan(nu_step, (WX0, S0), nu_sched, unroll=1)
                 return jnp.transpose(WX_k, (2, 1, 3, 0)), S_part
-            WX_k, _ = lax.scan(nu_step, WX0, jnp.arange(nn, dtype=jnp.int32), unroll=1)
+            WX_k, _ = lax.scan(nu_step, WX0, nu_sched, unroll=1)
             return jnp.transpose(WX_k, (2, 1, 3, 0))
 
         def _run_xla_bt1_fori(xs_batch):
@@ -1369,12 +1385,14 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
 
                     Ar0 = mark_varying(jnp.zeros((bt_cur, nk, n_c, ns, bn), out_dtype), ("x", "y"))
                     Aa0 = mark_varying(jnp.zeros((bt_cur, nk, n_v, ns, bn), out_dtype), ("x", "y"))
-                    (A_r, A_a), _ = lax.scan(mu_step_dual, (Ar0, Aa0), jnp.arange(nm, dtype=jnp.int32), unroll=1)
+                    mu_sched = lax.optimization_barrier(jnp.arange(nm, dtype=jnp.int32))
+                    (A_r, A_a), _ = lax.scan(mu_step_dual, (Ar0, Aa0), mu_sched, unroll=1)
                     return (WX_r + _decode_v_batch(A_r, pv_j, sqrt_nk),
                             WX_a + _decode_v_batch_a(A_a, pcA_j)), None
 
                 WX0 = mark_varying(jnp.zeros((bt_cur, n_c, n_v, nk), out_dtype), ("x", "y"))
-                (WX_r, WX_a), _ = lax.scan(nu_step_dual, (WX0, WX0), jnp.arange(nn, dtype=jnp.int32), unroll=1)
+                nu_sched = lax.optimization_barrier(jnp.arange(nn, dtype=jnp.int32))
+                (WX_r, WX_a), _ = lax.scan(nu_step_dual, (WX0, WX0), nu_sched, unroll=1)
                 return WX_r, WX_a
 
             def nu_step(carry, j):
@@ -1400,16 +1418,18 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                     return _apply_one_block(A_j, mu_i, W_ij, R_a, R_b), None
 
                 A0 = mark_varying(jnp.zeros((bt_cur, nk, n_c, ns, bn), out_dtype), ("x", "y"))
-                A_j, _ = lax.scan(mu_step, A0, jnp.arange(nm, dtype=jnp.int32), unroll=1)
+                mu_sched = lax.optimization_barrier(jnp.arange(nm, dtype=jnp.int32))
+                A_j, _ = lax.scan(mu_step, A0, mu_sched, unroll=1)
                 WX = WX + _decode_v_batch(A_j, pv_j, sqrt_nk)
                 return ((WX, S_acc) if v_encode_ctx is not None else WX), None
 
             WX0 = mark_varying(jnp.zeros((bt_cur, n_c, n_v, nk), out_dtype), ("x", "y"))
+            nu_sched = lax.optimization_barrier(jnp.arange(nn, dtype=jnp.int32))
             if v_encode_ctx is not None:
                 S0 = mark_varying(jnp.zeros((bt_cur, nu_loc), out_dtype), ("x", "y"))
-                (WX, S_part), _ = lax.scan(nu_step, (WX0, S0), jnp.arange(nn, dtype=jnp.int32), unroll=1)
+                (WX, S_part), _ = lax.scan(nu_step, (WX0, S0), nu_sched, unroll=1)
                 return WX, S_part
-            WX, _ = lax.scan(nu_step, WX0, jnp.arange(nn, dtype=jnp.int32), unroll=1)
+            WX, _ = lax.scan(nu_step, WX0, nu_sched, unroll=1)
             return WX
 
         run_xla = _run_xla_ktmbs if use_ktmbs else _run_xla_bt1_fori
@@ -1432,8 +1452,9 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                     WX_r_acc = lax.dynamic_update_slice_in_dim(WX_r_acc, wr_tb, b0, axis=0)
                     WX_a_acc = lax.dynamic_update_slice_in_dim(WX_a_acc, wa_tb, b0, axis=0)
                     return (WX_r_acc, WX_a_acc), None
+                tb_sched = lax.optimization_barrier(jnp.arange(n_full, dtype=jnp.int32))
                 (WX_r_all, WX_a_all), _ = lax.scan(
-                    tb_step_dual_xla, (WX_init, WX_init), jnp.arange(n_full, dtype=jnp.int32), unroll=1,
+                    tb_step_dual_xla, (WX_init, WX_init), tb_sched, unroll=1,
                 )
             if rem > 0:
                 off = n_full * bt
@@ -1457,8 +1478,9 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                     WX_acc = lax.dynamic_update_slice_in_dim(WX_acc, wx_tb, b0, axis=0)
                     S_acc = lax.dynamic_update_slice_in_dim(S_acc, s_tb, b0, axis=0)
                     return (WX_acc, S_acc), None
+                tb_sched = lax.optimization_barrier(jnp.arange(n_full, dtype=jnp.int32))
                 (WX_all, S_all), _ = lax.scan(
-                    tb_step_v, (WX_init, S_init), jnp.arange(n_full, dtype=jnp.int32), unroll=1,
+                    tb_step_v, (WX_init, S_init), tb_sched, unroll=1,
                 )
             if rem > 0:
                 off = n_full * bt
@@ -1476,8 +1498,9 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                 b0 = tb * jnp.int32(bt)
                 xs_tb = _slice_xs(xs_full, b0, bt)
                 return lax.dynamic_update_slice_in_dim(WX_acc, run_xla(xs_tb), b0, axis=0), None
+            tb_sched = lax.optimization_barrier(jnp.arange(n_full, dtype=jnp.int32))
             WX_all, _ = lax.scan(
-                tb_step_w, WX_init, jnp.arange(n_full, dtype=jnp.int32), unroll=1,
+                tb_step_w, WX_init, tb_sched, unroll=1,
             )
         if rem > 0:
             off = n_full * bt
@@ -1557,7 +1580,8 @@ def _factorized_v_encode_local(
         return lax.dynamic_update_slice_in_dim(S_acc, S_blk, n0, axis=1), None
 
     S_init = mark_varying(jnp.zeros((b, nu_loc), dtype=out_dtype), ("x", "y"))
-    S_part_y, _ = lax.scan(_enc_step, S_init, jnp.arange(n_nu_blk, dtype=jnp.int32), unroll=1)
+    nu_blk_sched = lax.optimization_barrier(jnp.arange(n_nu_blk, dtype=jnp.int32))
+    S_part_y, _ = lax.scan(_enc_step, S_init, nu_blk_sched, unroll=1)
     return S_part_y
 
 
@@ -1617,7 +1641,8 @@ def _factorized_v_decode_local(
         return out_acc + jnp.einsum("kcsM,bkvsM->bcvk", jnp.conj(pc_blk), W_v), None
 
     out_init = mark_varying(jnp.zeros((b, nc, v_loc, nk), dtype=out_dtype), ("x", "y"))
-    out_part, _ = lax.scan(_dec_step, out_init, jnp.arange(n_mu_blk, dtype=jnp.int32), unroll=1)
+    mu_blk_sched = lax.optimization_barrier(jnp.arange(n_mu_blk, dtype=jnp.int32))
+    out_part, _ = lax.scan(_dec_step, out_init, mu_blk_sched, unroll=1)
     return out_part
 
 
@@ -2204,6 +2229,8 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
     def _wrap(jitted, w_idx):
         return _BseApplier(jitted, mesh_xy, w_idx) if include_W else jitted
 
+    from distrib_la import cuda_lhs_jit
+
     if not coupling:
         def _matvec(X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, eps_c, eps_v, W_R, V_q0, *extra):
             return _apply(X, None, None, psi_c_X, None, None, psi_v_Y,
@@ -2214,7 +2241,7 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
         sh_v_xy = NamedSharding(mesh_xy, P(None, "y", None, "x"))
         in_sh = (sh.X, sh.psi_x, sh.psi_y, sh_c_yx, sh_v_xy,
                  sh.eps, sh.eps, sh.W, sh.V) + head + occ
-        return _wrap(jax.jit(_matvec, in_shardings=in_sh, out_shardings=sh.X), 7)
+        return _wrap(cuda_lhs_jit(mesh_xy, _matvec, in_shardings=in_sh, out_shardings=sh.X), 7)
 
     operands = (sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps, sh.eps, sh.W, sh.V)
     if partner:
@@ -2225,7 +2252,7 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
                           psi_c_A_Y, psi_v_A_X, psi_v_B_Y, *_tail(extra))
 
         in_sh = (sh.X, sh.X, rep) + operands + (sh.psi_y, sh.psi_x, sh.psi_y) + head + occ
-        return _wrap(jax.jit(_couple, in_shardings=in_sh, out_shardings=sh.X), 9)
+        return _wrap(cuda_lhs_jit(mesh_xy, _couple, in_shardings=in_sh, out_shardings=sh.X), 9)
 
     def _pair(X, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, *extra):
         return _apply(X, None, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y,
@@ -2233,7 +2260,7 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
                       None, None, None, *_tail(extra))
 
     in_sh = (sh.X, rep) + operands + head + occ
-    return _wrap(jax.jit(_pair, in_shardings=in_sh, out_shardings=sh.X), 8)
+    return _wrap(cuda_lhs_jit(mesh_xy, _pair, in_shardings=in_sh, out_shardings=sh.X), 8)
 
 
 def make_w_term(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *,

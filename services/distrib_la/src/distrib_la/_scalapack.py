@@ -383,7 +383,8 @@ def batched_distributed_solve_lu(
     if do_donate:
         from distrib_la._cusolvermp import _shares_buffer
         if _shares_buffer(A, B):
-            B = B.copy()
+            from lxkit import device_copy
+            B = device_copy(B)
         lu_dead = None
         try:
             X, lu_dead = jit_solve(A, B)

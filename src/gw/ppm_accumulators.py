@@ -270,7 +270,10 @@ _WINDOW_COMPILED = _WindowCompiledCache(maxsize_per_runner=16, maxsize_fallback=
 # R82 (remat cloned a counter-indexed read past the counter's in-place increment, which only
 # remat does): every counter read in the window's loops sits behind an optimization barrier,
 # and rematerialization is off for every program (runtime.disable_xla_rematerialization).
-WINDOW_OVERLAP = {"xla_gpu_enable_latency_hiding_scheduler": True}
+WINDOW_OVERLAP = {
+    "xla_gpu_enable_latency_hiding_scheduler": True,
+    "xla_gpu_experimental_parallel_collective_overlap_limit": 2,
+}
 
 
 def _is_sync_only_accelerator(mesh=None) -> bool:
@@ -303,7 +306,7 @@ def _supports_overlap(mesh=None) -> bool:
     return bool(leg is not None and leg.supports_async_collectives)
 
 
-def window_overlap_options(mesh=None) -> dict[str, bool] | None:
+def window_overlap_options(mesh=None) -> dict[str, bool | int] | None:
     """XLA compiler options for overlapped Σ windows on async-collective legs, else ``None``."""
     return dict(WINDOW_OVERLAP) if _supports_overlap(mesh) else None
 

@@ -91,17 +91,13 @@ def update_q_span(arr, slice_q, q0: int, mesh_xy=None):
     q0_i, mesh = int(q0), _resolve_mesh(getattr(arr, "sharding", None), mesh_xy)
     return jax.lax.dynamic_update_slice_in_dim(arr, slice_q, q0_i, axis=0) if mesh is None else _update_q_program(mesh, _spec_for_array(arr, mesh))(arr, slice_q, _rep_dev(mesh, np.int32(q0_i)))
 
-@lru_cache(maxsize=32)
-def _copy_q_program(mesh, spec: P):
-    def _copy_q(a):
-        return jnp.copy(a)
-
-    return _sharded_jit(_copy_q, mesh, spec, spec)
-
 def copy_q_array(arr, mesh_xy=None):
-    """Cached zero-comm sharded copy of an array along its current sharding."""
-    mesh = _resolve_mesh(getattr(arr, "sharding", None), mesh_xy)
-    return jnp.copy(arr) if mesh is None else _copy_q_program(mesh, _spec_for_array(arr, mesh))(arr)
+    """Zero-compile sharded copy of an array along its current sharding."""
+    del mesh_xy
+    if isinstance(arr, jax.core.Tracer) or not isinstance(arr, jax.Array):
+        return jnp.copy(arr)
+    from lxkit import device_copy
+    return device_copy(arr)
 
 @lru_cache(maxsize=64)
 def _pad_q_program(mesh, spec: P, pad_n: int, mode: str):

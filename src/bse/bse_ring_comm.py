@@ -544,7 +544,8 @@ def build_bse_ring_matvec_full(
             da = -_apply_D_term(Y, p["eps_c_A"], p["eps_v_A"]) + wa
             return jnp.stack((dr + vr, da - va)) if include_V else jnp.stack((dr, da))
 
-        return jax.jit(physical, out_shardings=sh.X_full)
+        from distrib_la import cuda_lhs_jit
+        return cuda_lhs_jit(mesh_xy, physical, out_shardings=sh.X_full)
 
     def _apply_V_ring_only(X, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, V_q0):
         return apply_V_ring(X, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, V_q0, nk, px, py, exchange_channel)

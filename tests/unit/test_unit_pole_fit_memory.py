@@ -264,6 +264,53 @@ def test_where_the_iteration_applies():
     assert not kept_by_iteration(grid, 10752, 3072, whole)              # solved whole in seconds
     assert not kept_by_iteration(grid, 52736, 20000, whole)             # its block would pass half the side
     assert not kept_by_iteration(NS(shape=dict(x=1, y=1), size=1), 52736, 15000, whole)
+    # P1-4: rectangular mesh and backend='off' never enter face_kept_subspace.
+    assert not kept_by_iteration(NS(shape=dict(x=2, y=4), size=8), 52736, 15000, whole)
+    assert not kept_by_iteration(grid, 52736, 15000, NS(batched_route="backend_batched", backend="off"))
+
+
+def test_p14_staged_eigh_library_guard_and_zero_gram_subspace(mesh, monkeypatch):
+    """P1-4: staged_eigh checks distributed_backend_available & catches LibraryNotBuilt;
+    face_kept_subspace guards trace==0 / dropped==0 against 0/0 NaN."""
+    import distrib_la
+    from lxkit import LibraryNotBuilt
+    from gw import tangential_execution as te
+    from gw.tangential_capacity import _local_eigenplan
+    from gw.tangential_recipe import CapacityLedger
+
+    # 1. face_kept_subspace on all-zero Gram matrix: zero 0/0 NaN in receipt.
+    zero_gram = jax.device_put(np.zeros((2, 16, 16), dtype=np.float64), NamedSharding(mesh, FACE))
+    gamma, u, gu, receipt = te.face_kept_subspace(
+        zero_gram, 4, mesh=mesh, columns=8, cut=1e-8,
+        eigh_plan=lambda m: _local_eigenplan(mesh, m),
+    )
+    assert gamma is not None and u is not None and gu is not None
+    assert all(np.isfinite(v) and v == 0.0 for v in receipt["value_error"])
+    assert all(np.isfinite(v) and v == 0.0 for v in receipt["missed_weight"])
+    assert np.isfinite(receipt["dropped_weight"]) and receipt["dropped_weight"] == 0.0
+
+    # 2. staged_eigh uses distributed_backend_available and catches LibraryNotBuilt gracefully.
+    ledger = CapacityLedger(NS(nk_tot=1, nspinor=1, n_rmu=128), mesh_xy=mesh, device_budget_bytes=4 << 30)
+    monkeypatch.setattr(distrib_la, "distributed_backend_available", lambda *_a, **_kw: False)
+    seen_avail = []
+    orig_decide = distrib_la.decide_route
+
+    def _spy_decide(*a, **kw):
+        seen_avail.append(kw.get("whole_mesh_available"))
+        return orig_decide(*a, **kw)
+
+    monkeypatch.setattr(distrib_la, "decide_route", _spy_decide)
+    plan_local = te.staged_eigh(mesh, (1, 16, 16), 0, ledger=ledger, live=(), label="p14", backend="auto")
+    assert seen_avail == [False]
+    assert plan_local.batched_route == distrib_la.ROUTE_BATCH_RESHARD
+
+    # Force prefer_mesh_speed=True and verify LibraryNotBuilt from _mesh_eigh is caught cleanly.
+    monkeypatch.setattr(distrib_la, "distributed_backend_available", lambda *_a, **_kw: True)
+    monkeypatch.setattr(distrib_la, "decide_route", lambda *_a, **_kw: NS(local_batch=False, reason="forced"))
+    monkeypatch.setattr(te, "_mesh_eigh", lambda *_a, **_kw: (_ for _ in ()).throw(LibraryNotBuilt("no lib")))
+    plan_fb = te.staged_eigh(mesh, (1, 16, 16), 0, ledger=ledger, live=(), label="p14_lib", backend="auto")
+    assert plan_fb.batched_route == distrib_la.ROUTE_BATCH_RESHARD
+
 
 
 @pytest.mark.parametrize("accepted", [1e-7, -1.0])

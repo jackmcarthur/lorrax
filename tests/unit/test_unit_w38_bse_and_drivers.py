@@ -464,7 +464,7 @@ def test_p1_2_bse_stack_matvec_no_budget_collective_and_admit_room_forwarding(mo
 # ---------------------------------------------------------------------------
 
 def test_p1_3_room_guarded_maybe_real_w_r_and_tdagw_consume_w_q(tmp_path, monkeypatch):
-    """payload_w_r & load_td_model room-guard maybe_real_w_r, delete replaced W_R, and consume W_q."""
+    """payload_w_r & load_td_model room-guard maybe_real_w_r, release the replaced W_R, and consume W_q."""
     from bse import bse_davidson_helpers as bdh
     from bse import bse_gmres as bgm
     from bse import bse_loading as bl
@@ -481,13 +481,22 @@ def test_p1_3_room_guarded_maybe_real_w_r_and_tdagw_consume_w_q(tmp_path, monkey
     rng = np.random.default_rng(3805)
     w_real = rng.standard_normal((2, 2, 1, 1, 1))
 
-    # (a) payload_w_r with generous room compresses complex128 -> float64 AND deletes old W_R!
+    # (a) payload_w_r with generous room compresses complex128 -> float64 and drops its own reference
+    #     only: the array stays valid for a caller that shares it between payloads (every Q of
+    #     exciton_bands), and is freed when the payload was its one holder.
     monkeypatch.setattr(bsm, "_agreed_w_room_limit", lambda _b: 64 << 20)
     w_old = jax.device_put((w_real + 0.0j).astype(np.complex128), sh.W)
+    for _q in range(2):
+        data = {"W_R": w_old, "W_q": None}
+        out = bdh.payload_w_r(data, mesh, sh, include_W=True)
+        assert out.dtype == jnp.float64 and data["W_R"] is out
+        np.testing.assert_array_equal(np.asarray(out), w_real)
+        assert not w_old.is_deleted()
+    freed = weakref.ref(w_old)
     data = {"W_R": w_old, "W_q": None}
-    out = bdh.payload_w_r(data, mesh, sh, include_W=True)
-    assert out.dtype == jnp.float64
-    assert w_old.is_deleted()
+    del w_old
+    bdh.payload_w_r(data, mesh, sh, include_W=True)
+    assert freed() is None
 
     # (b) payload_w_r with exhausted room (limit=0) skips maybe_real_w_r cleanly (no OOM, not deleted).
     monkeypatch.setattr(bsm, "_agreed_w_room_limit", lambda _b: 0)

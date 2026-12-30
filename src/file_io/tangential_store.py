@@ -2152,9 +2152,16 @@ def _swap_face_orientation_fn(mesh, src_axis: str):
     if px == py:
         if px == 1:
             def _copy_1x1(x):
-                return jnp.array(x, copy=True)
+                from lxkit import device_copy
+                mk = None if isinstance(x, jax.core.Tracer) else x.sharding.memory_kind
+                out_sh = (
+                    NamedSharding(mesh, out_spec)
+                    if mk is None
+                    else NamedSharding(mesh, out_spec, memory_kind=mk)
+                )
+                return device_copy(x, sharding=out_sh)
 
-            return jax.jit(_copy_1x1, out_shardings=NamedSharding(mesh, out_spec))
+            return _copy_1x1
         from common.collectives import to_transpose_partner
         from jax import shard_map
 

@@ -167,7 +167,7 @@ def test_f2_p0_2_bsemat_export_and_downfold_run_refuse_metal(monkeypatch, tmp_pa
             return False
 
     monkeypatch.setattr(wfn_loader, "WfnLoader", _MetalWfnCM)
-    with pytest.raises(ValueError, match="GATE bse_metal_unsupported"):
+    with pytest.raises(ValueError, match="GATE bse_metal_unsupported") as refused:
         bsemat_export._export_context(
             input_file=str(tmp_path / "deck.in"),
             wfn_co=str(tmp_path / "WFN_co.h5"),
@@ -178,6 +178,8 @@ def test_f2_p0_2_bsemat_export_and_downfold_run_refuse_metal(monkeypatch, tmp_pa
             use_gauge_map=False,
             mesh_xy=_mesh(1, 1),
         )
+    # The stage running at the refusal is closed by the driver (run_bsemat_exports), not by this helper.
+    bsemat_export._stage(None, error=refused.value)
 
     # Confirm _export_context_body also guards right before insulating midgap efermi.
     body_src = inspect.getsource(bsemat_export._export_context_body)

@@ -601,3 +601,34 @@ def test_the_ranks_of_a_mesh_column_share_the_columns_of_a_leaf(cpu_mesh_2x2, mo
         low, y = block_cho_solve_fwd(a_d, b_d, mesh=cpu_mesh_2x2, return_factor=True)
         by_tiles = np.asarray(block_tri_solve(low, y, mesh=cpu_mesh_2x2, trans="C"))
         np.testing.assert_allclose(by_tiles, x, atol=1e-9 * np.abs(x).max())
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("gather_extent", [64, 4])
+def test_block_cho_solve_assume_hermitian_and_return_logdet_leaf_and_recursive(
+    cpu_mesh_2x2, cpu_mesh_1x1, monkeypatch, dtype, gather_extent
+):
+    """Wave 6E + 4d130a69f merge: assume_hermitian + return_logdet across p=1, leaf, and recursive whole_factor."""
+    from distrib_la import block_cho_solve
+
+    _small(monkeypatch, gather_extent, 5)
+    n, k = 16, 6
+    rng = np.random.default_rng(910 + gather_extent)
+    a = _definite(n, dtype, batch=3, seed=911, decades=3.0)
+    a[1] = -a[1]  # non-HPD batch row
+    b = rng.standard_normal((3, n, k)) + (
+        1j * rng.standard_normal((3, n, k)) if dtype is np.complex128 else 0.0
+    )
+    b = b.astype(dtype)
+    expected_ld = np.array([np.linalg.slogdet(a[i])[1] for i in (0, 2)], dtype=np.float64)
+
+    for mesh in (cpu_mesh_1x1, cpu_mesh_2x2):
+        face = NamedSharding(mesh, P(None, "x", "y"))
+        a_d, b_d = jax.device_put(jnp.asarray(a), face), jax.device_put(jnp.asarray(b), face)
+        sol_d, ld_d = block_cho_solve(a_d, b_d, mesh=mesh, assume_hermitian=True, return_logdet=True)
+        sol, ld = np.asarray(sol_d), np.asarray(ld_d)
+        assert not np.isfinite(sol[1]).all() and np.isnan(ld[1])
+        np.testing.assert_allclose(ld[[0, 2]], expected_ld, rtol=1e-11, atol=1e-11)
+        for i in (0, 2):
+            np.testing.assert_allclose(a[i] @ sol[i], b[i], atol=1e-10)
+

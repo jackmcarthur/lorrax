@@ -107,6 +107,7 @@ from ._bank_moments import (
 from ._bank_quadrature import (
     RESPONSE_BLOCKS,
     RESPONSE_HOLD_PAD_EV,
+    _FLOP_PER_STORED_BYTE,
     _GROUP_ZERO_TILE_BYTES,
     _IDLE_SPECULATION_SPAN,
     _PREWARM_LOCK,
@@ -438,8 +439,13 @@ class _LocalOrFaceProgram(_RoutedProgramMixin):
         nb = max(int(a.shape[0]) for a in args if getattr(a, "ndim", 0) == 3)
         ws_local = _local_batch_dyson_ws(mesh, n, nb, x.dtype)
         room = _dyson_room(self.ledger, mesh, args)
-        dec = decide_route("matmul", nb=nb, n=n, dtype=x.dtype, mesh=mesh, room=room or 0, workspace_bytes=ws_local)
-        use_local, reason = bool(n % px == 0 and n % py == 0 and dec.local_batch), dec.reason
+        divisible = (n % px == 0 and n % py == 0)
+        dec = decide_route(
+            "matmul", nb=nb, n=n, dtype=x.dtype, mesh=mesh, room=room,
+            workspace_bytes=ws_local, whole_mesh_available=(px == py and divisible),
+        )
+        use_local = bool(divisible and dec.local_batch)
+        reason = "n not divisible by mesh" if (dec.local_batch and not divisible) else dec.reason
         Plan.record_routing_decision(
             stage=self.stage, op=self.name, shape=f"({nb}, {n}, {n}) {x.dtype}",
             workspace_bytes=ws_local, room_bytes=room,
@@ -476,8 +482,8 @@ class _Decided(_RoutedProgramMixin):
             raise ValueError(f"response Dyson root/value batch {args[0].shape} differs from response {x.shape}")
         mesh, _, backend, route = self.builder[:4]
         room = _dyson_room(self.ledger, mesh, args)
-        lu = _dyson_plan(mesh, n, backend, route, room)
         nb = int(x.shape[0])
+        lu = _dyson_plan(mesh, n, backend, route, room, nb=nb)
         face = jax.ShapeDtypeStruct((nb, n, n), x.dtype)
         dec = lu.decision(face, face)
         px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
@@ -512,21 +518,23 @@ class _Decided(_RoutedProgramMixin):
             if use_local_batch:
                 program = _LocalDysonVariant(builder.program_for_local(self.name), lu=lu)
             else:
-                even = bool(self.builder[-1])
+                even = bool(self.builder[8]) if len(self.builder) > 8 else False
+                use_complement = even and px == py and (int(n) % px == 0)
                 program = builder.program_for(
-                    self.name, complement_solve(lu.batched, mesh=mesh) if even else lu.batched,
+                    self.name, complement_solve(lu.batched, mesh=mesh) if use_complement else lu.batched,
                     q_chunk=q_chunk if q_chunk < nb else None)
-                program.lu = None if even else lu       # the LU's own workspace, booked beside the program
+                program.lu = None if use_complement else lu       # the LU's own workspace, booked beside the program
             _VARIANTS[key] = program
         program = _VARIANTS[key]
         self.resolved[signature] = program
         return program
 
 
-def _dyson_plan(mesh_xy, n, backend, route, room):
+def _dyson_plan(mesh_xy, n, backend, route, room, *, nb: int | None = None):
     """The single actual-room LU route and its existing native-workspace guard."""
     from distrib_la import plan
-    lu = plan("solve_lu", mesh_xy, backend=backend, n=n, batched_route=route, budget_bytes=room)
+    lu = plan("solve_lu", mesh_xy, backend=backend, n=n, nb=nb,
+              batched_route=route, budget_bytes=room)
     if room is not None and lu.backend != "one_device":
         face = 16 * int(n) * int(n) // int(mesh_xy.size)
         need = face + (lu.external_lu_workspace(n, np.complex128, room=room)
@@ -1857,7 +1865,10 @@ class _MemberPair:
         if np.array_equal(rows_arr, self._q_rows):
             if conjugate:
                 return _conj_array(arr)
-            return jnp.copy(arr) if copy else arr
+            if copy:
+                from lxkit import device_copy
+                return device_copy(arr) if isinstance(arr, jax.Array) else np.array(arr, copy=True)
+            return arr
         sharding = getattr(arr, "sharding", None)
         if isinstance(sharding, NamedSharding):
             from common.collectives import device_put_process_local_cached
@@ -3328,8 +3339,10 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 check, group_size, live, room = device_groups(require_all=streamable)
             if check is None and pass_costs is not None:
                 check, group_size, live, room = device_groups()
-                passes = -(-plan_cap // group_size)
-                if passes_beat_store(passes, pass_costs, residence_of(group_size=0)[0]):
+                store_kind = residence_of(group_size=0)[0]
+                if (group_size > 0
+                        and store_kind in _FLOP_PER_STORED_BYTE
+                        and passes_beat_store(-(-plan_cap // group_size), pass_costs, store_kind)):
                     streamable = False
                 else:
                     check, group_size = None, 0
@@ -3661,7 +3674,10 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                         if can_consume:
                             box[0] = None
                             return arr
-                        return jnp.copy(arr) if donate_eff else arr
+                        if donate_eff:
+                            from lxkit import device_copy
+                            return device_copy(arr) if isinstance(arr, jax.Array) else np.array(arr, copy=True)
+                        return arr
                     sl = _q_span_slice(arr, a, b, mesh_xy)
                     if can_consume and b >= nb_span:
                         box[0] = None

@@ -127,6 +127,7 @@ def _should_use_1q_host_v(
     with_v: bool = True,
     is_accel: bool = True,
     force_1q_host_v: bool = False,
+    solved: bool = False,
 ) -> bool:
     """Single source of truth for 1-q ``QHostSpill`` V_q routing (precompile + execute)."""
     if int(Q) <= 1:
@@ -136,6 +137,11 @@ def _should_use_1q_host_v(
     if with_v:
         if force_1q_host_v:
             return True
+        if solved:
+            # Solved store holds ζ directly (no GPU B factor), but monolithic V_q + G-tile
+            # still overflows tight device room.
+            resident_need = int(qm_bytes) + int(tile_bytes)
+            return bool(is_accel and resident_need > int(room_bytes))
         resident_need = int(qm_bytes) + int(m_bytes) + int(tile_bytes)
         return bool(is_accel and consume_fit_factor and resident_need > int(room_bytes))
     return bool(is_accel and int(tile_bytes) > int(room_bytes))
@@ -806,7 +812,7 @@ class ZetaG:
         predict_1q_host = _should_use_1q_host_v(
             bool(consume_fit_factor), qm_bytes, one_q_m, tile_bytes, agreed_raw_room,
             Q=Q, b_is_host_spill=b_is_host_spill, with_v=bool(with_v), is_accel=is_accel,
-            force_1q_host_v=bool(return_host_spill),
+            force_1q_host_v=bool(return_host_spill), solved=self.holds_zeta,
         )
         if (
             use_2gemm
@@ -825,7 +831,7 @@ class ZetaG:
         t_abs = S((), jnp.int32, sharding=rep)
         if predict_1q_host:
             room_q_1q = _face_room(
-                agreed_raw_room if (b_is_host_spill or not with_v)
+                agreed_raw_room if (self.holds_zeta or b_is_host_spill or not with_v)
                 else agreed_raw_room + qm_bytes
             )
             self._precompiled_face_step_1q_room = room_q_1q
@@ -835,9 +841,10 @@ class ZetaG:
                 if use_2gemm else _face_step_kernel(
                     mesh, 1, st.g_tile, bool(with_v),
                     inverse=(self.solver_kind == 'inverse'),
+                    solved=self.holds_zeta,
                     direct_face=direct_face, need_zt=need_zt, room_hint=room_q_1q)
             )
-            B_1q_abs = _shape(mesh, P(None, 'x', 'y'), (1, mu, mu))
+            B_1q_abs = None if self.holds_zeta else _shape(mesh, P(None, 'x', 'y'), (1, mu, mu))
             v_1q_abs = S((1, int(st.g_axis.carrier)), jnp.complex128, sharding=rep) if with_v else None
             ngk_1q_abs = S((1,), jnp.int32, sharding=rep)
             sl_1q_abs = S((1, n_keep), jnp.int32, sharding=rep)
@@ -961,11 +968,11 @@ class ZetaG:
         resident_need = qm_bytes + one_q_m + tile_bytes
         l_store = try_wrap_q_store(self.L_q, mesh_xy=mesh)
         b_is_host_spill = bool(l_store is not None and not l_store.is_resident)
-        # A solved store has no factor to stage: its V is held on the device, then handed on.
-        use_1q_host_v = (not self.holds_zeta) and _should_use_1q_host_v(
+        use_1q_host_v = _should_use_1q_host_v(
             bool(consume_fit_factor), qm_bytes, one_q_m, tile_bytes, agreed_live_room,
             Q=Q, b_is_host_spill=b_is_host_spill, with_v=bool(with_v),
             is_accel=is_accel, force_1q_host_v=bool(_force_1q_host_v or return_host_spill),
+            solved=self.holds_zeta,
         )
         # 2-GEMM finalize holds B_q + M_q + T_q + SUMMA panel temps (~3.5*M) on
         # device at once (vs ~2*M + tile for 3-GEMM).  Enforce the headroom gate
@@ -1217,14 +1224,20 @@ class ZetaG:
         rep = NamedSharding(mesh, P())
         face_sh = NamedSharding(mesh, P(None, 'x', 'y'))
         t0_dev = device_put_process_local_cached(np.int32(0), rep)
-        l_store = try_wrap_q_store(self.L_q, mesh_xy=mesh)
+        solved = self.holds_zeta
+        l_store = None if solved else try_wrap_q_store(self.L_q, mesh_xy=mesh)
         b_is_host_spill = bool(l_store is not None and not l_store.is_resident)
         B_store = None
         V_store = None
         T_q = None
         B_h = None
         owns_b_host = False
-        if b_is_host_spill:
+        if solved:
+            log.info(
+                f"  [ISDF 1-q V_q] streaming solved ζ directly into 1-q V "
+                f"({qm_bytes / 1e9:.2f} GB/rank across Q={Q} 1-q passes, with_v={bool(with_v)})"
+            )
+        elif b_is_host_spill:
             B_store = l_store
             owns_b_host = bool(consume_fit_factor)
             _b_spill_kind = "QDiskSpill" if B_store.tier == "disk" else "QHostSpill"
@@ -1257,7 +1270,7 @@ class ZetaG:
             # Derive post-spill 1-q room analytically from the stage-entry snapshot
             # (matching precompile_contract_v_ahead) without mid-stage live room probing.
             live_room_1q = int(agreed_live_room) + (
-                int(qm_bytes) if (not b_is_host_spill and consume_fit_factor) else 0
+                int(qm_bytes) if (not solved and not b_is_host_spill and consume_fit_factor) else 0
             )
             pre_room_1q = getattr(self, '_precompiled_face_step_1q_room', None)
             step_room_1q = (pre_room_1q if (pre_room_1q is not None and live_room_1q >= pre_room_1q)
@@ -1267,11 +1280,12 @@ class ZetaG:
                 if use_2gemm else _face_step_kernel(
                     mesh, 1, st.g_tile, bool(with_v),
                     inverse=(self.solver_kind == 'inverse'),
+                    solved=solved,
                     direct_face=direct_face, need_zt=need_zt, room_hint=step_room_1q)
             )
             _, _, tile_shape_1q, read_peak_1q = _read_programs(st, single_q=True)
             S_sds = jax.ShapeDtypeStruct
-            B_1q_abs = _shape(mesh, P(None, 'x', 'y'), (1, mu, mu))
+            B_1q_abs = None if solved else _shape(mesh, P(None, 'x', 'y'), (1, mu, mu))
             v_1q_abs = S_sds((1, int(st.g_axis.carrier)), jnp.complex128, sharding=rep) if with_v else None
             ngk_1q_abs = S_sds((1,), jnp.int32, sharding=rep)
             sl_1q_abs = S_sds((1, n_keep), jnp.int32, sharding=rep)
@@ -1302,7 +1316,7 @@ class ZetaG:
             # Unpack non-identity PackedCentroidBasis per-q inside the loop (1*M temp)
             # unless keep_packed_v=True keeps V directly in packed order (0 unpack + 0 wedge repack).
             e_vq_stats = None
-            b_is_disk = (B_store.tier == "disk")
+            b_is_disk = bool(B_store is not None and B_store.tier == "disk")
             if with_v:
                 if skip_unpack_v:
                     tail_1q_v = None
@@ -1319,10 +1333,14 @@ class ZetaG:
                         * float(int(v_1q_out.shape[1]) * int(v_1q_out.shape[2]) * 16)
                         / float(max(1, int(mesh.size)))
                     ),
-                    live_host_bytes=(0.0 if owns_b_host else float(B_store.host_resident_bytes())),
+                    live_host_bytes=(0.0 if (owns_b_host or B_store is None) else float(B_store.host_resident_bytes())),
                     host_fraction=0.75,
                     force_disk=(True if b_is_disk else None),
-                    source_hint=(B_store, st, self if (self.path and self.path != "unused") else None),
+                    source_hint=(
+                        *((B_store,) if B_store is not None else ()),
+                        st,
+                        self if (self.path and self.path != "unused") else None,
+                    ),
                     tag="vq",
                     as_q_store=True,
                 )
@@ -1340,12 +1358,13 @@ class ZetaG:
                     tail_1q_peak, writer_1q, zeta_io),
                 fin_1q_peak,
             )
+            admit_1q_objs = carry_1q if B_1q_abs is None else (B_1q_abs, *carry_1q)
             admitted_peak_1q = _admit_finalize(
-                mesh, (B_1q_abs, *carry_1q),
+                mesh, admit_1q_objs,
                 max(peak_1q, _new_bytes(zeros_1q) - _local_bytes(carry_1q)),
                 f"zeta face 1-q host finalize G tile {st.g_tile}")
             if admitted_peak_1q is None:
-                admitted_peak_1q = int(_local_bytes((B_1q_abs, *carry_1q)) + peak_1q)
+                admitted_peak_1q = int(_local_bytes(admit_1q_objs) + peak_1q)
             overlap = bool(with_v and (live_room_1q >= int(admitted_peak_1q)))
 
             active_by_q = [
@@ -1371,7 +1390,7 @@ class ZetaG:
             def _v_q_step(chunk_in, q_chunk, _pos_chunk, _reload):
                 nonlocal T_q, B_h, qt_pos
                 q = q_chunk[0]
-                B_q = chunk_in[0]
+                B_q = None if solved else chunk_in[0]
                 v_q = (device_put_process_local(np.ascontiguousarray(v_np[q:q + 1]), rep)
                        if with_v else None)
                 ngk_q = device_put_process_local_cached(
@@ -1438,7 +1457,8 @@ class ZetaG:
                 else:
                     with timing.section("v_q.1q_gemm"):
                         jax.block_until_ready((V_q, S_q) if with_v else S_q)
-                    _safe_delete_array(B_q)
+                    if B_q is not None:
+                        _safe_delete_array(B_q)
                 del v_q
                 S_rows.append(S_q)
                 if not with_v:
@@ -1462,8 +1482,8 @@ class ZetaG:
                     range(Q),
                     mesh_xy=mesh,
                     batch_q=1,
-                    inputs=(B_store,),
-                    consume_inputs=(frozenset({0}) if owns_b_host else frozenset()),
+                    inputs=(() if B_store is None else (B_store,)),
+                    consume_inputs=(frozenset({0}) if (owns_b_host and B_store is not None) else frozenset()),
                     outputs=((V_store,) if with_v else ()),
                     step_fn=_v_q_step,
                     overlap_d2h=overlap,
@@ -1471,7 +1491,8 @@ class ZetaG:
                 )
             _vprog.finish(details=((
                 "route",
-                f"1-q {'QDiskSpill' if b_is_disk else 'QHostSpill'} (B {'reused' if b_is_host_spill else 'spilled'}, "
+                f"1-q {'QDiskSpill' if b_is_disk else 'QHostSpill'} "
+                f"({'solved ζ' if solved else ('B reused' if b_is_host_spill else 'B spilled')}, "
                 f"2gemm={use_2gemm}, posix_prefetch={_posix_pf_active}, "
                 f"async_d2h={overlap}, kept_on_host={bool(return_host_spill)}, "
                 f"packed_v={skip_unpack_v})",
@@ -2025,26 +2046,27 @@ def _b_bh(mesh, B, Z):
     key = ('b_bh_jit', _mesh_id(mesh))
     fn = _kernel_cache.get(key)
     if fn is None:
+        from distrib_la import cuda_lhs_jit
         from jax import shard_map
 
         def local(b, z):
-            zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
+            zx = jax.lax.all_gather(jnp.moveaxis(z, 2, 0), 'y', axis=0, tiled=True)  # (g, Q, mu/p)
             if not jnp.iscomplexobj(b):
-                g = int(zx.shape[2])
-                parts = jnp.concatenate([zx.real, zx.imag], axis=2)              # (Q, mu/p, 2g)
-                y = ordered_psum(jnp.einsum('qkg,qkn->qgn', parts, b), 'x')
-                parts = jnp.einsum('qmn,qgn->qmg', b, y)
+                g = int(zx.shape[0])
+                parts = jnp.concatenate([zx.real, zx.imag], axis=0)                  # (2g, Q, mu/p)
+                y = ordered_psum(jnp.einsum('gqk,qkn->qgn', parts, b), 'x')          # (Q, 2g, mu/p)
+                parts = jnp.einsum('qmn,qgn->qmg', b, y)                             # (Q, mu/p, 2g)
                 out = jax.lax.complex(parts[:, :, :g], parts[:, :, g:])
                 return ordered_psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
-            y = jnp.einsum('qkg,qkn->qgn', jnp.conj(zx), b)                      # (Q, g, mu/p)
+            y = jnp.einsum('gqk,qkn->qgn', jnp.conj(zx), b)                          # (Q, g, mu/p)
             y = ordered_psum(y, 'x')
-            out = jnp.einsum('qmn,qgn->qmg', b, jnp.conj(y))                     # (Q, mu/p, g)
+            out = jnp.einsum('qmn,qgn->qmg', b, jnp.conj(y))                         # (Q, mu/p, g)
             return ordered_psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
 
         face = P(None, 'x', 'y')
         sm = shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,
                        check_vma=False)
-        fn = jax.jit(sm, out_shardings=NamedSharding(mesh, face))
+        fn = cuda_lhs_jit(mesh, sm, out_shardings=NamedSharding(mesh, face))
         _kernel_cache[key] = fn
     return fn(B, Z)
 
@@ -2055,18 +2077,19 @@ def _f_apply(mesh, F, Z):
     entry = _kernel_cache.get(key)
     if entry is None:
         from common.collectives import to_transpose_partner
+        from distrib_la import cuda_lhs_jit
         p = int(mesh.shape['x'])
 
         def local(f, z):
-            zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
-            zy = to_transpose_partner(zx, p)                                    # (Q, mu/p, g), k in y
-            out = jnp.einsum('qmk,qkg->qmg', f, zy)                             # (Q, mu/p, g)
+            zx = jax.lax.all_gather(jnp.moveaxis(z, 2, 0), 'y', axis=0, tiled=True)  # (g, Q, mu/p)
+            zy = to_transpose_partner(zx, p)                                         # (g, Q, mu/p), k in y
+            out = jnp.einsum('qmk,gqk->qmg', f, zy)                                  # (Q, mu/p, g)
             return ordered_psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
 
         face = P(None, 'x', 'y')
         sm = shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,
                        check_vma=False)
-        fn = jax.jit(sm, out_shardings=NamedSharding(mesh, face))
+        fn = cuda_lhs_jit(mesh, sm, out_shardings=NamedSharding(mesh, face))
         entry = (sm, fn)
         _kernel_cache[key] = entry
     sm, fn = entry
@@ -2201,8 +2224,8 @@ def _face_step_2gemm_kernel(mesh, Q, g_tile, *, direct_face=False):
     g_t = int(g_tile)
 
     def _one_q_local(b, z, v_q, ngk_q, sl_q, t, m_acc, ws_acc):
-        zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (1, mu/p, g_t)
-        y = jnp.einsum('qkg,qkn->qgn', jnp.conj(zx), b)                     # (1, g_t, mu/p)
+        zx = jax.lax.all_gather(jnp.moveaxis(z, 2, 0), 'y', axis=0, tiled=True)  # (g_t, 1, mu/p)
+        y = jnp.einsum('gqk,qkn->qgn', jnp.conj(zx), b)                          # (1, g_t, mu/p)
         y = ordered_psum(y, 'x')                                            # (1, g_t, mu/p), n in 'y'
         g0 = t * g_t
         g_idx = g0 + jnp.arange(g_t, dtype=jnp.int32)                       # (g_t,)

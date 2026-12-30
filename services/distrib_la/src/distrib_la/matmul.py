@@ -202,14 +202,26 @@ def _whole_of(axis: int):
     return lambda t: jax.lax.complex(*jnp.split(t, 2, axis))
 
 
+def _as_complex128(t):
+    return t.astype(jnp.complex128)
+
+
 def _real_partner(A, B, *, mesh, transa, transb, **how):
     """``op(A) @ op(B)`` with one real operand, half the flops of the complex product.
 
     The real and the imaginary part of the complex operand lie side by side in each tile: twice the
-    columns of ``op(B)``, or twice the rows of ``op(A)``, of one real product.
+    columns of ``op(B)``, or twice the rows of ``op(A)``, of one real product.  When the complex
+    operand is transposed (``trans != 'N'``), its stored free axis swaps mesh axes (``x <-> y``),
+    so the local ``[real, imag]`` split stays aligned with the output face tiles only on square
+    meshes (``px == py``) or when ``trans == 'N'``.
     """
     left = A.dtype.kind == "c"
     trans = transa if left else transb
+    px, py = _mesh_shape(mesh)
+    if px != py and trans != "N":
+        raise ValueError(
+            f"_real_partner requires a square mesh or non-transposed complex operand; "
+            f"got mesh={px}x{py}, trans={trans!r}")
     free = -2 if left == (trans == "N") else -1          # the axis of the stored operand that is not contracted
     parts = _tile_program(mesh, _parts_of(free, trans == "C"))(A if left else B)
     real = "N" if trans == "N" else "T"
@@ -296,10 +308,15 @@ def staged_fits(mesh, a_shape, b_shape, dtype, transa, transb, budget_bytes,
     m, k = _op_shape((int(a_shape[-2]), int(a_shape[-1])), ta)
     _, n = _op_shape((int(b_shape[-2]), int(b_shape[-1])), tb)
     px, py = _mesh_shape(mesh)
+    n_geom = max(1, int(round((m * k * n) ** (1.0 / 3.0))))
+    if m % px == 0 and k % px == 0 and k % py == 0 and n % py == 0:
+        import math
+        tile = math.lcm(px, py)
+        n_geom = max(tile, ((n_geom + tile // 2) // tile) * tile)
     return decide_route(
         "matmul",
         nb=nb,
-        n=int(round((m * k * n) ** (1.0 / 3.0))),
+        n=n_geom,
         dtype=dtype,
         mesh=mesh,
         room=budget_bytes,
@@ -432,19 +449,6 @@ def matmul(
     if C is None and beta_c != 0:
         raise ValueError("C is required when beta is nonzero")
     out_shape = _validate_operands(A, B, C, transa, transb)
-    if A.dtype != B.dtype:
-        stack = (lambda x: x[None]) if A.ndim == 2 else (lambda x: x)
-        out = _real_partner(stack(A), stack(B), mesh=mesh, transa=transa, transb=transb, backend=backend,
-                            batched_route=batched_route, budget_bytes=budget_bytes)
-        out = out if complex(alpha) == 1 else alpha * out
-        return out[0] if A.ndim == 2 else out
-    route = str(batched_route).strip().lower()
-    if route == "auto" and budget_bytes is not None:
-        stack = lambda x: tuple(int(v) for v in ((1, *x.shape) if x.ndim == 2 else x.shape))
-        if staged_fits(mesh, stack(A), stack(B), A.dtype, transa, transb,
-                       budget_bytes, has_c=(beta_c != 0)):
-            route = ROUTE_BATCH_RESHARD
-    provider = resolve_matmul_backend(backend, mesh, batched_route=route)
     px, py = _mesh_shape(mesh)
     m_out, n_out = int(out_shape[-2]), int(out_shape[-1])
     if m_out % px or n_out % py:
@@ -462,14 +466,35 @@ def matmul(
         if int(x.shape[-2]) % px or int(x.shape[-1]) % py:
             raise ValueError(
                 f"matmul {name} face must tile {px}x{py}; got {x.shape[-2:]}")
+    sharding = NamedSharding(mesh, P(None, "x", "y"))
+    A, B = ensure_sharding(A, sharding), ensure_sharding(B, sharding)
+    C = None if C is None else ensure_sharding(C, sharding)
+    if A.dtype != B.dtype:
+        left = A.dtype.kind == "c"
+        trans_c = transa if left else transb
+        if px == py or trans_c == "N":
+            out = _real_partner(A, B, mesh=mesh, transa=transa, transb=transb, backend=backend,
+                                batched_route=batched_route, budget_bytes=budget_bytes)
+            out = out if complex(alpha) == 1 else alpha * out
+            return out[0] if single else out
+        # On rectangular meshes (px != py) with a transposed complex operand,
+        # local tile [real, imag] splits cross x<->y shard boundaries; promote
+        # the real partner to complex128 instead of corrupting the product.
+        if left:
+            B = _tile_program(mesh, _as_complex128)(B)
+        else:
+            A = _tile_program(mesh, _as_complex128)(A)
+    route = str(batched_route).strip().lower()
+    if route == "auto" and budget_bytes is not None:
+        if staged_fits(mesh, tuple(int(v) for v in A.shape), tuple(int(v) for v in B.shape),
+                       A.dtype, transa, transb, budget_bytes, has_c=(beta_c != 0)):
+            route = ROUTE_BATCH_RESHARD
+    provider = resolve_matmul_backend(backend, mesh, batched_route=route)
     if route == ROUTE_BATCH_RESHARD or provider == PANEL:
         # CPU/MPI may only create first-use collective communicators from
         # MPI's main thread, never from the XLA worker that runs shard_map.
         from distrib_la._collectives import warm_mesh_cliques
         warm_mesh_cliques(mesh)
-    sharding = NamedSharding(mesh, P(None, "x", "y"))
-    A, B = ensure_sharding(A, sharding), ensure_sharding(B, sharding)
-    C = None if C is None else ensure_sharding(C, sharding)
     alpha_c = complex(alpha)
     if A.dtype.kind != "c" and (alpha_c.imag or beta_c.imag):
         raise ValueError(

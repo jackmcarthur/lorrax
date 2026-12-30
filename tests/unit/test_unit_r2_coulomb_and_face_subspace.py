@@ -96,14 +96,23 @@ class _BasisStub:
     n_canonical: int
 
 
-def test_fewer_parents_than_ranks_take_the_whole_mesh():
+def test_fewer_parents_than_ranks_take_the_whole_mesh(monkeypatch):
     """One large parent on four ranks is spread over them although it fits one; four are not, nor a small one."""
+    import distrib_la.resolve as dla_res
     from distrib_la import mesh_is_faster
     from gw import tangential_execution as ex
     from gw.response_bank import dense_layout
     from gw.tangential_recipe import CapacityLedger
 
     mesh = _mesh2x2()
+    # On an emulated CPU mesh without ScaLAPACK, pure-JAX matmul can use the whole mesh,
+    # while FFI solve_lu/eigh must stay local instead of crashing resolve_backend.
+    assert mesh_is_faster("matmul", 1, 12800, mesh)
+    assert not mesh_is_faster("solve_lu", 1, 12800, mesh)
+    assert not mesh_is_faster("eigh", 1, 12800, mesh)
+
+    # With a runnable distributed backend (e.g. CUDA cuSOLVERMp or multi-rank CPU ScaLAPACK):
+    monkeypatch.setattr(dla_res, "distributed_backend_available", lambda *_a, **_kw: True)
     for op in ("matmul", "solve_lu", "eigh"):
         assert mesh_is_faster(op, 1, 12800, mesh)
         assert not mesh_is_faster(op, 4, 12800, mesh)

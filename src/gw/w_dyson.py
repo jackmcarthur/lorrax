@@ -1247,7 +1247,6 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
     comfortable room.  Donates ``chi_flat``; never mutates ``V_flat``.
     See docs/theory/bispinor-gw.md#dyson.
     """
-    del nq
     n_ext = int(n_rmu)
     n_log = int(n_rmu_logical)
     if n_log > n_ext:
@@ -1257,7 +1256,10 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
     room_key = None if (mode != "distributed" or room is None) else _lx_mem.bucket(room, step=256 << 20)
     route_key = str(distrib_la_batched_route) if mode == "distributed" else ""
     qc_key = None if (mode != "distributed" or q_chunk is None) else max(1, int(q_chunk))
-    cache_key = (mode, _mesh_key(mesh_xy), n_ext, n_log, route_key, room_key, qc_key)
+    nq_eff = max(1, int(nq))
+    eff_nb_plan = max(1, min(nq_eff, qc_key if qc_key is not None else nq_eff))
+    nb_key = None if mode != "distributed" else min(eff_nb_plan, max(1, int(mesh_xy.size)))
+    cache_key = (mode, _mesh_key(mesh_xy), n_ext, n_log, route_key, room_key, qc_key, nb_key)
     hit = _w_solve_cache.get(cache_key)
     if hit is not None:
         return hit
@@ -1309,7 +1311,8 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
 
     p = linalg_plan(
         "solve_lu", mesh_xy, backend="distributed", n=n_ext,
-        batched_route=distrib_la_batched_route, budget_bytes=room_key)
+        batched_route=distrib_la_batched_route, budget_bytes=room_key,
+        nb=eff_nb_plan)
     px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
     tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
 
@@ -1753,15 +1756,16 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
     and :func:`_resolve_w_solve_fn` so admission and execution always use the same
     ``dyson_budget``, ``contexts``, ``StagePlan`` / ``memory.room()`` snapshot, and ``q_chunk``."""
     from common.gpu_utils import device_budget_bytes
-    from distrib_la import mesh_is_faster, mesh_platform
-    from lxkit import memory
+    from distrib_la import decide_route, distributed_backend_available, mesh_platform
+    from lxkit import LibraryNotBuilt, memory
+    dyson_req = _normalize_dyson_mode(dyson)
     ranks = int(mesh_xy.size)
     tier = 2 if int(host_staged_tier) > 0 else 0
     site = f"W Dyson {int(stack)} x {int(n)}^2" + (f" (host-staged T{tier})" if tier > 0 else "")
     budget = device_budget_bytes()
     if ranks <= 1:
-        return ("distributed", None, None) if dyson == "distributed" else ("local", None, None)
-    platform = str(mesh_platform(mesh_xy) or "CUDA").strip().upper()
+        return ("distributed", None, None) if dyson_req == "distributed" else ("local", None, None)
+    platform = mesh_platform(mesh_xy) or "CUDA"
     leg = _platform_leg(platform)
     contexts = dyson_contexts(platform)
     # Account for vendor contexts already deducted from room() outside budget
@@ -1792,7 +1796,7 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
                                             platform, room), None
     except ValueError as exc:
         lu_ws, refused = None, exc
-    if dyson == "distributed":
+    if dyson_req == "distributed":
         if refused is not None:
             raise refused
         return "distributed", room, qc
@@ -1801,20 +1805,44 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
         keep_v_live=bool(keep_v_live), donate_cuda=donate_lu,
         room_bytes=room)
 
+    eff_nb = max(1, int(stack))
+
     def probe():
         from ffi import _services
         _services.ensure_on_path()
         from distrib_la import resolve_backend
-        resolve_backend("solve_lu", "distributed", mesh_xy, n=int(n), room=room)
-    routes = (("local", local_price),) + (() if refused else (("distributed", mesh_price),))
-    if refused is None and tier == 0 and mesh_is_faster("solve_lu", int(stack), int(n), mesh_xy):
-        try:
-            probe()
-        except (ImportError, OSError, RuntimeError, ValueError):    # no such solver here: admit probes again and says why
-            pass
-        else:                                                       # few matrices: whole ones leave ranks idle
-            routes, probe = routes[::-1], None
-    route = memory.admit(site, routes, effective_budget, probe=probe)
+        resolve_backend("solve_lu", "distributed", mesh_xy, n=int(n), room=room, nb=eff_nb)
+
+    prefer_distributed = False
+    if dyson_req == "auto" and not refused and eff_nb < ranks:
+        dist_avail = distributed_backend_available("solve_lu", mesh_xy, n=int(n))
+        dec = decide_route(
+            "solve_lu",
+            nb=eff_nb,
+            n=int(n),
+            dtype=np.complex128,
+            mesh=mesh_xy,
+            room=int(effective_budget),
+            workspace_bytes=int(local_price.bytes()),
+            whole_mesh_available=dist_avail,
+            provider_bytes=int(mesh_price.bytes()),
+            platform=platform,
+            stage="w_dyson.route",
+        )
+        if dist_avail and not dec.local_batch and mesh_price.bytes() <= effective_budget:
+            try:
+                probe()
+            except (ImportError, OSError, RuntimeError, ValueError, LibraryNotBuilt):
+                prefer_distributed = False
+            else:
+                prefer_distributed = True
+
+    if prefer_distributed:
+        routes = (("distributed", mesh_price), ("local", local_price))
+        route = memory.admit(site, routes, effective_budget)
+    else:
+        routes = (("local", local_price),) + (() if refused else (("distributed", mesh_price),))
+        route = memory.admit(site, routes, effective_budget, probe=probe)
     if route == "local" and local_price.bytes() > effective_budget:
         raise RuntimeError(f"GATE w_dyson_capacity: {site} has no admitted route; "
                            + (f"the distributed solve is refused ({refused}); " if refused else "")
@@ -1830,10 +1858,8 @@ def _dyson_route(dyson, n, stack, mesh_xy):
 
 def _normalize_dyson_mode(value) -> str:
     s = ("auto" if value is None else str(value)).strip().lower()
-    if s in ("auto", "local"):
-        return "local"
-    if s == "distributed":
-        return "distributed"
+    if s in ("auto", "local", "distributed"):
+        return s
     raise ValueError(f"W Dyson plan {value!r} invalid; expected auto, local, or distributed.")
 
 
@@ -1857,9 +1883,10 @@ def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
     routed, room, routed_qc = _dyson_route_plan(
         dyson, int(n_rmu), stack_n, mesh_xy, host_staged_tier=int(host_staged_tier),
         keep_v_live=bool(keep_v_live), room_bytes=room_bytes, stage_plan=stage_plan)
-    if routed != dyson:
-        # The provider plan, not route (c): staged whole matrices are what did not fit.
-        dyson, distrib_la_batched_route = routed, "auto"
+    if routed == "distributed" and dyson != "distributed":
+        # The provider plan, not route (c): staged whole matrices did not fit or speed-promoted.
+        distrib_la_batched_route = "auto"
+    dyson = routed
     pref_scalar = _w_solve_pref_scalar(meta) if pref is None else complex(pref)
 
     # Scalar charge solves take their logical prefix from ``meta``.  The
@@ -1874,7 +1901,7 @@ def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
     q_chunk = routed_qc if (dyson == "distributed" and stack_n > 1) else None
 
     solve_fn = _get_w_solve_fn(
-        mesh_xy, nq, n_rmu, n_log, mode=dyson,
+        mesh_xy, stack_n, n_rmu, n_log, mode=dyson,
         distrib_la_batched_route=distrib_la_batched_route, room=room, q_chunk=q_chunk)
     return solve_fn, device_put_process_local_cached(
         np.asarray(pref_scalar, dtype=np.complex128), NamedSharding(mesh_xy, P()))
@@ -1969,11 +1996,12 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
     if stage_plan is None and (int(mesh_xy.size) > 1 or room_bytes is not None):
         from common.stage_plan import ensure_stage_plan
         stage_plan = ensure_stage_plan("w_dyson", mesh_xy=mesh_xy, room_bytes=room_bytes, host_budget_override=0)
+    pref_in = pref
     solve_fn, pref = _resolve_w_solve_fn(
         meta, mesh_xy, n_rmu=chi0_q.shape[1],
         n_rmu_logical=n_logical, dyson_solver=dyson_solver,
         distrib_la_batched_route=distrib_la_batched_route,
-        pref=pref, nq=None if meta is not None else nq_arg,
+        pref=pref_in, nq=None if meta is not None else nq_arg,
         stack=nq_arg, host_staged_tier=tier,
         keep_v_live=bool(pass_v_to_callback),
         room_bytes=room_bytes, stage_plan=stage_plan)
@@ -1991,13 +2019,12 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
                 return solve_fn(V_q, chi0_q, pref, **_call_kw)
             return solve_fn(V_q, chi0_q, pref)
         # Local solve_fn is a @jax.jit (has .lower); distributed solve_fn is _solve_dist.
-        if hasattr(solve_fn, "lower"):
+        use_local_spilled = hasattr(solve_fn, "lower")
+        b_q_loc = 1
+        if use_local_spilled:
             from common.gpu_utils import device_budget_bytes
             from common.q_sweep import choose_q_batch_width
 
-            solve_1q = _get_w_solve_fn(
-                mesh_xy, 1, int(chi0_q.shape[1]), int(n_logical), mode="local")
-            b_q_loc = 1
             ranks_loc = int(mesh_xy.size)
             if v_slice_fn is None and not (write_output and async_writer is not None) and ranks_loc > 1 and nq_arg >= ranks_loc:
                 if stage_plan is not None:
@@ -2020,6 +2047,55 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
                     nq_arg, int(chi0_q.shape[1]), mesh_xy, float(_r_loc),
                     matrices_per_q=5.0, max_mult=16, allow_batch_reshard=True,
                 )
+            if (b_q_loc == 1 and ranks_loc > 1
+                    and _normalize_dyson_mode(dyson_solver) != "local"):
+                from distrib_la import (
+                    decide_route,
+                    distributed_backend_available,
+                    mesh_platform as _mesh_platform,
+                )
+                from lxkit import LibraryNotBuilt
+                _plat_loc = _mesh_platform(mesh_xy) or "CUDA"
+                _r_check = (
+                    int(stage_plan.entry_room_bytes)
+                    if stage_plan is not None
+                    else (int(room_bytes) if room_bytes is not None else None)
+                )
+                _n_1q = int(chi0_q.shape[1])
+                _dec_1q = decide_route(
+                    "solve_lu",
+                    nb=1,
+                    n=_n_1q,
+                    dtype=np.dtype(chi0_q.dtype),
+                    mesh=mesh_xy,
+                    room=_r_check,
+                    whole_mesh_available=distributed_backend_available("solve_lu", mesh_xy, n=_n_1q),
+                    platform=_plat_loc,
+                    stage="w_dyson.solve_1q",
+                )
+                if not _dec_1q.local_batch:
+                    try:
+                        _dist_fn, _ = _resolve_w_solve_fn(
+                            meta, mesh_xy, n_rmu=chi0_q.shape[1],
+                            n_rmu_logical=n_logical, dyson_solver="distributed",
+                            distrib_la_batched_route="auto",
+                            pref=pref_in, nq=None if meta is not None else nq_arg,
+                            stack=nq_arg, host_staged_tier=tier,
+                            keep_v_live=bool(pass_v_to_callback),
+                            room_bytes=room_bytes, stage_plan=stage_plan)
+                    except (ImportError, OSError, ValueError, RuntimeError, LibraryNotBuilt):
+                        _dist_fn = None
+                    if _dist_fn is not None and not hasattr(_dist_fn, "lower"):
+                        solve_fn = _dist_fn
+                        use_local_spilled = False
+                        _dist_room_kw = (
+                            {"room_bytes": int(stage_plan.entry_room_bytes)}
+                            if (stage_plan is not None and getattr(solve_fn, "_accepts_room_bytes", False))
+                            else {}
+                        )
+        if use_local_spilled:
+            solve_1q = _get_w_solve_fn(
+                mesh_xy, 1, int(chi0_q.shape[1]), int(n_logical), mode="local")
             res = _run_1q_host_staged_dyson(
                 V_q, chi0_q, pref,
                 solve_1q_fn=solve_1q,

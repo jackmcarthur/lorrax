@@ -100,6 +100,7 @@ __all__ = [
     "mesh_is_cpu",
     "mesh_key",
     "resolve_backend",
+    "distributed_backend_available",
     "resolve_eigh_capacity",
     "list_backends",
     "backend_module",
@@ -971,6 +972,87 @@ def _resolve_one_device(op: str, mesh_xy, n, spelling: str, room: int | None = N
 
 #: (platform, px, py) triples whose missing capacity eigh was announced.
 _CAPACITY_UNAVAILABLE_ANNOUNCED: set[tuple[str, int, int]] = set()
+
+
+def distributed_backend_available(
+    op: str,
+    mesh_xy,
+    *,
+    n: int | None = None,
+    backend: str | None = None,
+) -> bool:
+    """Return True when a whole-mesh distributed backend for ``op`` can run on ``mesh_xy``.
+
+    Checks guards 2–6 (platform, compiled capability via ``loader.probe_target``,
+    process coverage, mesh geometry, and optional ``n`` divisibility) without
+    raising or opening any cuSOLVERMp/NCCL/MPI context handle.
+    """
+    px, py = _mesh_shape(mesh_xy)
+    if px * py <= 1:
+        return False
+    op_k = str(op or "").strip().lower()
+    if op_k in ("normal_eigh", "checked_eigh"):
+        op_k = "eigh"
+    elif op_k == "potrf":
+        op_k = "cholesky"
+    if op_k == "matmul":
+        if px != py:
+            return False
+        if n is not None and (int(n) <= 0 or int(n) % px != 0 or int(n) % py != 0):
+            return False
+        return True
+    if op_k not in BACKEND_CHOICES:
+        return False
+    platform = mesh_platform(mesh_xy)
+    be = None if backend is None else str(backend).strip().lower()
+    if be in ("off", NATIVE, ONE_DEVICE):
+        return False
+    if be in (None, "auto", "distributed"):
+        be = _DISTRIBUTED_DEFAULT.get((op_k, platform))
+        if be is None and op_k == "cholesky":
+            be = _AUTO_FFI.get((op_k, platform)) or NATIVE2D
+    if be is None:
+        return False
+    if be == NATIVE2D:
+        if n is not None:
+            n_i = int(n)
+            if n_i < 1 or n_i % px != 0 or n_i % py != 0:
+                return False
+            if op_k == "cholesky":
+                try:
+                    from distrib_la._native2d import block_size_for
+                    block_size_for(n_i, px, py)
+                except ValueError:
+                    return False
+        return True
+    spec = _SPEC.get((op_k, be))
+    if spec is None:
+        return False
+    target, platforms = spec
+    # Guard 2: platform
+    if platform not in platforms:
+        return False
+    # Guard 5: mesh geometry
+    if be == "cusolvermp" and op_k in ("cholesky", "solve_lu") and not (px >= 2 and py >= 2):
+        return False
+    try:
+        _check_geometry(op_k, be, px, py)
+    except ValueError:
+        return False
+    # Guard 6: divisibility
+    if n is not None and (int(n) <= 0 or int(n) % px != 0 or int(n) % py != 0):
+        return False
+    # Guard 4: process coverage (one JAX process per mesh device)
+    devs = getattr(mesh_xy, "devices", None)
+    ndev = int(devs.size) if devs is not None else px * py
+    if _process_count() != ndev or ndev != px * py:
+        return False
+    # Guard 3: compiled capability (dlopen/dlsym probe only; opens no solver context)
+    for _t in (target if isinstance(target, tuple) else (target,)):
+        usable, _ = loader.probe_target(_t, platform)
+        if not usable:
+            return False
+    return True
 
 
 def resolve_eigh_capacity(mesh_xy, *, n: int | None = None) -> tuple[str, str | None]:

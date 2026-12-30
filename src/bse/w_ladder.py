@@ -3333,7 +3333,7 @@ def dyson_close_tile(
                                  priced_bytes=max(0, budget-room), available_bytes=budget)
     linear = plan("solve_lu", mesh, backend="distributed", n=n,
                   batched_route="auto", budget_bytes=available,
-                  cpu_absent_fallback=True)
+                  cpu_absent_fallback=True, nb=1)
     operands = (T, V_q0) if slope_arg is None else (T, V_q0, slope_arg)
     abstract = jax.ShapeDtypeStruct((1, n, n), T.dtype)
     held = {}
