@@ -30,7 +30,7 @@ def parse(text: str, n_filled: int) -> np.ndarray:
             lo, hi, value = int(lo), int(hi if several else lo), float(value)
         except ValueError:
             lo, hi, value = 0, 0, 0.0
-        if not 1 <= lo <= hi <= n_filled:
+        if not (1 <= lo <= hi <= n_filled and np.isfinite(value)):
             raise ValueError(
                 f"GATE level_shift: got: {part!r}; want: blocks 'first-last: eV' of filled bands, 1 to {n_filled}; why: "
                 "the omitted bands are empty bands, and those keep their DFT energies; fix: for example "

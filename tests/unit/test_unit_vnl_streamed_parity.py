@@ -1,7 +1,7 @@
 """Unit parity, sharding, and scaling tests for the canonical ``VNLStreamingPack`` backend.
 
 Verifies ``< 1e-13`` parity against dense ``build_vnl_kdata_traced(..., compute_dZ=True)``,
-``apply_vnl``, ``apply_vnl_velocity_to_ket``, ``vnl_projector_gradient_program``, and
+``apply_vnl``, ``apply_vnl_velocity_to_ket``, ``_vnl_grad_dense_chunk``, and
 ``apply_H_k_batched`` across:
 
 1. Scalar Gamma (including ``q = 0``) and non-Gamma multi-k (``n_k = 2``) with ``live_mask`` padding.
@@ -642,17 +642,36 @@ def test_apply_H_k_streamed_parity_vs_batched(variant, magnetic, multi_k):
 # 6. vnl_projector_gradient_streamed_program parity on 1x1 and 2x2 meshes
 # ===========================================================================
 
+def _dense_vnl_grad_ref(left, right, z_left, z_right, momentum, coupling, atom, n_atoms: int) -> np.ndarray:
+    """Host-gathered dense projector-gradient reference via ``_vnl_grad_dense_chunk``."""
+    from psp.vnl_ops import _vnl_grad_dense_chunk, coupling_nspinor
+
+    ns = coupling_nspinor(coupling)
+    left_np, right_np = np.asarray(left), np.asarray(right)
+    zl_np, zr_np, mom_np = np.asarray(z_left), np.asarray(z_right), np.asarray(momentum)
+    coup_local = jax.tree_util.tree_map(lambda a: jnp.asarray(np.asarray(a)), coupling)
+    atom_local = jnp.asarray(np.asarray(atom), dtype=jnp.int32)
+    total = np.zeros((int(n_atoms), 3), dtype=np.float64)
+    for ik in range(int(left_np.shape[0])):
+        n_g = int(mom_np.shape[1])
+        pL = jnp.asarray(left_np[ik]).reshape(-1, ns, n_g)
+        pR = jnp.asarray(right_np[ik]).reshape(-1, ns, n_g)
+        per_row = _vnl_grad_dense_chunk(
+            pL, pR, jnp.asarray(zl_np[ik]), jnp.asarray(zr_np[ik]), jnp.asarray(mom_np[ik]), coup_local)
+        total += np.asarray(jax.ops.segment_sum(per_row, atom_local, int(n_atoms)))
+    return total
+
+
 @pytest.mark.parametrize("mesh_side", [1, 2])
 @pytest.mark.parametrize("variant", ["scalar_diag", "scalar_gaunt", "soc_full"])
 @pytest.mark.parametrize("cap_bytes", [128 << 20, 16_000])
 def test_vnl_projector_gradient_streamed_vnl_and_velocity_parity(mesh_side, variant, cap_bytes):
-    """Sharded streamed gradient matches dense ``vnl_projector_gradient_program`` to ``< 1e-13``."""
+    """Sharded streamed gradient matches dense ``_vnl_grad_dense_chunk`` to ``< 1e-13``."""
     from lxkit import device_put_process_local
     from psp.vnl_ops import (
         build_vnl_kdata_traced,
         build_vnl_streaming_pack,
         preferred_coupling,
-        vnl_projector_gradient_program,
         vnl_projector_gradient_streamed_program,
     )
 
@@ -683,18 +702,15 @@ def test_vnl_projector_gradient_streamed_vnl_and_velocity_parity(mesh_side, vari
         kd = build_vnl_kdata_traced(k_all[ik], G_all[ik], setup, compute_dZ=True)
         z_dz_list.append(np.asarray(kd.Z_dZ) * live_all[ik][None, None, :])
         mom_list.append((G_all[ik].astype(np.float64) + k_all[ik][None, :]) @ B_np)
-    z_dz_dev = device_put_process_local(np.stack(z_dz_list, axis=0), rep_sh)
-    mom_dev = device_put_process_local(np.stack(mom_list, axis=0), rep_sh)
-    coupling_dev = jax.tree_util.tree_map(
-        lambda x: device_put_process_local(x, rep_sh), preferred_coupling(setup))
-    atom_dev = device_put_process_local(np.asarray(setup.row_atom_idx, dtype=np.int32), rep_sh)
+    z_dz_arr = np.stack(z_dz_list, axis=0)
+    mom_arr = np.stack(mom_list, axis=0)
+    coupling_ref = preferred_coupling(setup)
+    atom_ref = np.asarray(setup.row_atom_idx, dtype=np.int32)
     n_atoms = int(setup.atom_tau.shape[0])
 
-    dense_prog = vnl_projector_gradient_program(mesh, n_atoms)
-
     # 1. mode="vnl"
-    ref_vnl = np.asarray(dense_prog(
-        psi_L, psi_R, z_dz_dev[:, 0], z_dz_dev[:, 0], mom_dev, coupling_dev, atom_dev))
+    ref_vnl = _dense_vnl_grad_ref(
+        psi_L_np, psi_R_np, z_dz_arr[:, 0], z_dz_arr[:, 0], mom_arr, coupling_ref, atom_ref, n_atoms)
     got_vnl = np.asarray(vnl_projector_gradient_streamed_program(
         mesh, mode="vnl", cap_bytes=cap_bytes)(psi_L, psi_R, G_dev, k_dev, live_dev, pack))
     assert got_vnl.shape == (n_atoms, 3) and got_vnl.dtype == np.float64
@@ -703,10 +719,10 @@ def test_vnl_projector_gradient_streamed_vnl_and_velocity_parity(mesh_side, vari
     # 2. mode="velocity", axis=0, 1, 2 — fuses (1+a, 0) + (0, 1+a) in ONE pass.
     for ax in (0, 1, 2):
         ref_vel = (
-            np.asarray(dense_prog(
-                psi_L, psi_R, z_dz_dev[:, 1 + ax], z_dz_dev[:, 0], mom_dev, coupling_dev, atom_dev))
-            + np.asarray(dense_prog(
-                psi_L, psi_R, z_dz_dev[:, 0], z_dz_dev[:, 1 + ax], mom_dev, coupling_dev, atom_dev))
+            _dense_vnl_grad_ref(
+                psi_L_np, psi_R_np, z_dz_arr[:, 1 + ax], z_dz_arr[:, 0], mom_arr, coupling_ref, atom_ref, n_atoms)
+            + _dense_vnl_grad_ref(
+                psi_L_np, psi_R_np, z_dz_arr[:, 0], z_dz_arr[:, 1 + ax], mom_arr, coupling_ref, atom_ref, n_atoms)
         )
         got_vel = np.asarray(vnl_projector_gradient_streamed_program(
             mesh, mode="velocity", axis=ax, cap_bytes=cap_bytes)(
@@ -725,7 +741,6 @@ def test_vnl_projector_gradient_streamed_path2_and_fd_verification():
         build_vnl_kdata_traced,
         build_vnl_streaming_pack,
         preferred_coupling,
-        vnl_projector_gradient_program,
         vnl_projector_gradient_streamed_program,
     )
 
@@ -753,36 +768,31 @@ def test_vnl_projector_gradient_streamed_path2_and_fd_verification():
     live_dev = device_put_process_local(live_all, rep_sh)
 
     B_np = np.asarray(setup.B, dtype=np.float64)
-    z_dz_list = [
+    z_dz_arr = np.stack([
         np.asarray(build_vnl_kdata_traced(k_all[ik], G_all[ik], setup, compute_dZ=True).Z_dZ)
         * live_all[ik][None, None, :]
         for ik in range(n_k)
-    ]
-    mom_list = [(G_all[ik].astype(np.float64) + k_all[ik][None, :]) @ B_np for ik in range(n_k)]
-    z_dz_dev = device_put_process_local(np.stack(z_dz_list, axis=0), rep_sh)
-    mom_dev = device_put_process_local(np.stack(mom_list, axis=0), rep_sh)
-    coupling_dev = jax.tree_util.tree_map(
-        lambda x: device_put_process_local(x, rep_sh), preferred_coupling(setup))
-    atom_dev = device_put_process_local(np.asarray(setup.row_atom_idx, dtype=np.int32), rep_sh)
-
-    dense_prog = vnl_projector_gradient_program(mesh, 12)
-    psi_L_3d = device_put_process_local(psi_L_np.reshape(n_k, nb_total, n_G), rows_sh)
-    psi_R_3d = device_put_process_local(psi_R_np.reshape(n_k, nb_total, n_G), rows_sh)
+    ], axis=0)
+    mom_arr = np.stack([(G_all[ik].astype(np.float64) + k_all[ik][None, :]) @ B_np for ik in range(n_k)], axis=0)
+    coupling_ref = preferred_coupling(setup)
+    atom_ref = np.asarray(setup.row_atom_idx, dtype=np.int32)
+    psi_L_3d_np = psi_L_np.reshape(n_k, nb_total, n_G)
+    psi_R_3d_np = psi_R_np.reshape(n_k, nb_total, n_G)
 
     for cap_b in (128 << 20, 20_000):
         got_vnl = np.asarray(vnl_projector_gradient_streamed_program(
             mesh, mode="vnl", cap_bytes=cap_b)(psi_L, psi_R, G_dev, k_dev, live_dev, pack))
-        ref_vnl = np.asarray(dense_prog(
-            psi_L_3d, psi_R_3d, z_dz_dev[:, 0], z_dz_dev[:, 0], mom_dev, coupling_dev, atom_dev))
+        ref_vnl = _dense_vnl_grad_ref(
+            psi_L_3d_np, psi_R_3d_np, z_dz_arr[:, 0], z_dz_arr[:, 0], mom_arr, coupling_ref, atom_ref, 12)
         np.testing.assert_allclose(got_vnl, ref_vnl, rtol=1e-13, atol=1e-13)
 
         got_vel = np.asarray(vnl_projector_gradient_streamed_program(
             mesh, mode="velocity", axis=2, cap_bytes=cap_b)(psi_L, psi_R, G_dev, k_dev, live_dev, pack))
         ref_vel = (
-            np.asarray(dense_prog(
-                psi_L_3d, psi_R_3d, z_dz_dev[:, 3], z_dz_dev[:, 0], mom_dev, coupling_dev, atom_dev))
-            + np.asarray(dense_prog(
-                psi_L_3d, psi_R_3d, z_dz_dev[:, 0], z_dz_dev[:, 3], mom_dev, coupling_dev, atom_dev))
+            _dense_vnl_grad_ref(
+                psi_L_3d_np, psi_R_3d_np, z_dz_arr[:, 3], z_dz_arr[:, 0], mom_arr, coupling_ref, atom_ref, 12)
+            + _dense_vnl_grad_ref(
+                psi_L_3d_np, psi_R_3d_np, z_dz_arr[:, 0], z_dz_arr[:, 3], mom_arr, coupling_ref, atom_ref, 12)
         )
         np.testing.assert_allclose(got_vel, ref_vel, rtol=1e-13, atol=1e-13)
 

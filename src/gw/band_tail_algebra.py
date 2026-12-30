@@ -24,8 +24,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from solvers.moment_tail import (
     COMMON_NODES, COMMON_POLES, TRIAL_NODES, DenseOps, cap_psd, cho_solve_fwd,
     common_pole_residues, confine_zeroth, consistent_third, dynamic_value_and_vectors,
-    local_ops, norm_bound, positive_part, ritz_value_and_vectors, ritz_vectors,
-    stationary_moments)
+    local_ops, positive_part, ritz_value_and_vectors, ritz_vectors, stationary_moments)
 
 _FACE = P(None, "x", "y")
 #: What :func:`omitted_moments` tries in turn, for each q the first that works: ``(share of
@@ -63,7 +62,7 @@ FACES_PER_Q = 18
 def _lin_program(mesh, count: int, with_one: bool, donate_first: bool = False):
     from distrib_la import face_diagonal_mask
 
-    def local(*args):
+    def _lin_local(*args):
         weights = args[:count]
         if with_one:
             one, tiles = args[count], args[count + 1:]
@@ -73,7 +72,7 @@ def _lin_program(mesh, count: int, with_one: bool, donate_first: bool = False):
         return out + one[:, None, None] * face_diagonal_mask(out.shape[1], out.shape[2]) if with_one else out
     n_rep = count + (1 if with_one else 0)
     in_specs = (*([P()] * n_rep), *([_FACE] * count))
-    fn = shard_map(local, mesh=mesh, in_specs=in_specs, out_specs=_FACE, check_vma=False)
+    fn = shard_map(_lin_local, mesh=mesh, in_specs=in_specs, out_specs=_FACE, check_vma=False)
     out_sh = NamedSharding(mesh, _FACE)
     if donate_first:
         from distrib_la import cuda_lhs_jit
@@ -116,29 +115,29 @@ def weakest_scale_program(mesh):
     """
     from distrib_la import face_diagonal_mask
 
-    def local(tile):
+    def _weakest_scale_local(tile):
         return 1.0 - _top(face_diagonal_mask(tile.shape[1], tile.shape[2]).astype(tile.dtype) - tile)
 
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
+    return jax.jit(shard_map(_weakest_scale_local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
                    out_shardings=NamedSharding(mesh, P()))
 
 
 @lru_cache(maxsize=4)
 def _col_scale_program(mesh):
-    def local(a, vec):
+    def _col_scale_local(a, vec):
         col_start = lax.axis_index("y") * a.shape[2]
         v_slice = lax.dynamic_slice_in_dim(vec, col_start, a.shape[2], axis=1)
         return a * v_slice[:, None, :]
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=(_FACE, P()), out_specs=_FACE,
+    return jax.jit(shard_map(_col_scale_local, mesh=mesh, in_specs=(_FACE, P()), out_specs=_FACE,
                              check_vma=False),
                    out_shardings=NamedSharding(mesh, _FACE))
 
 
 @lru_cache(maxsize=4)
 def _conj_mul_add_program(mesh):
-    def local(a0, b0, a1, b1):
+    def _conj_mul_add_local(a0, b0, a1, b1):
         return jnp.conj(a0) * b0 + jnp.conj(a1) * b1
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=(_FACE,) * 4, out_specs=_FACE,
+    return jax.jit(shard_map(_conj_mul_add_local, mesh=mesh, in_specs=(_FACE,) * 4, out_specs=_FACE,
                              check_vma=False),
                    out_shardings=NamedSharding(mesh, _FACE))
 
@@ -147,29 +146,98 @@ def _conj_mul_add_program(mesh):
 def _lift_program(mesh):
     from distrib_la import face_diagonal_mask
 
-    def local(a, x):
+    def _lift_local(a, x):
         return a + x * _top(a)[:, None, None] * face_diagonal_mask(a.shape[1], a.shape[2])
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=(_FACE, P()), out_specs=_FACE,
+    return jax.jit(shard_map(_lift_local, mesh=mesh, in_specs=(_FACE, P()), out_specs=_FACE,
                              check_vma=False),
                    out_shardings=NamedSharding(mesh, _FACE))
 
 
+@lru_cache(maxsize=4)
+def _finite_one_program(mesh):
+    """Fixed 1-array finiteness checker on ``_FACE`` -> replicated ``(b,)`` int32 (0/1).
+
+    Reused across arbitrary pytree leaf counts (1..10+) so ``first_sound`` and
+    ``all_finite_dev`` compile a single executable instead of one per arity.
+    """
+    def _finite_one_local(a):
+        finite = jnp.all(jnp.isfinite(a), axis=(1, 2))
+        return lax.pmin(finite.astype(jnp.int32), ("x", "y"))
+
+    return jax.jit(
+        shard_map(_finite_one_local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
+        out_shardings=NamedSharding(mesh, P()),
+    )
+
+
+@lru_cache(maxsize=4)
+def _hcat_face_program(mesh):
+    """Zero-collective rank-local column concatenation of two ``_FACE`` stacks along axis 2."""
+    def _hcat_face_local(a, b):
+        return jnp.concatenate([a, b], axis=2)
+
+    return jax.jit(
+        shard_map(_hcat_face_local, mesh=mesh, in_specs=(_FACE, _FACE), out_specs=_FACE, check_vma=False),
+        out_shardings=NamedSharding(mesh, _FACE),
+    )
+
+
+@lru_cache(maxsize=4)
+def _hsplit_face_program(mesh):
+    """Zero-collective rank-local halving of a concatenated ``_FACE`` stack along axis 2."""
+    def _hsplit_face_local(x):
+        half = int(x.shape[2]) // 2
+        return x[:, :, :half], x[:, :, half:]
+
+    face = NamedSharding(mesh, _FACE)
+    return jax.jit(
+        shard_map(_hsplit_face_local, mesh=mesh, in_specs=_FACE, out_specs=(_FACE, _FACE), check_vma=False),
+        out_shardings=(face, face),
+    )
+
+
+@lru_cache(maxsize=4)
+def _vcat_face_program(mesh):
+    """Zero-collective rank-local row concatenation of two ``_FACE`` stacks along axis 1."""
+    def _vcat_face_local(a, b):
+        return jnp.concatenate([a, b], axis=1)
+
+    return jax.jit(
+        shard_map(_vcat_face_local, mesh=mesh, in_specs=(_FACE, _FACE), out_specs=_FACE, check_vma=False),
+        out_shardings=NamedSharding(mesh, _FACE),
+    )
+
+
+@lru_cache(maxsize=4)
+def _vsplit_face_program(mesh):
+    """Zero-collective rank-local halving of a concatenated ``_FACE`` stack along axis 1."""
+    def _vsplit_face_local(x):
+        half = int(x.shape[1]) // 2
+        return x[:, :half, :], x[:, half:, :]
+
+    face = NamedSharding(mesh, _FACE)
+    return jax.jit(
+        shard_map(_vsplit_face_local, mesh=mesh, in_specs=_FACE, out_specs=(_FACE, _FACE), check_vma=False),
+        out_shardings=(face, face),
+    )
+
+
 @lru_cache(maxsize=16)
 def _sound_program(mesh, count: int, with_like: bool = True):
-    """Which matrices of a stack are finite and not too large, the same answer on every rank."""
+    """Legacy multi-arity finiteness/bound checker retained for direct HLO unit tests."""
     from distrib_la import face_diagonal_mask
     from lxkit import ordered_psum
 
     if not with_like:
-        def local_fin(*tiles):
+        def _sound_finite_local(*tiles):
             finite = jnp.all(
                 jnp.stack([jnp.all(jnp.isfinite(a), axis=(1, 2)) for a in tiles]), axis=0)
             return lax.pmin(finite.astype(jnp.int32), ("x", "y"))
-        return jax.jit(shard_map(local_fin, mesh=mesh, in_specs=(_FACE,) * count,
+        return jax.jit(shard_map(_sound_finite_local, mesh=mesh, in_specs=(_FACE,) * count,
                                  out_specs=P(), check_vma=False),
                        out_shardings=NamedSharding(mesh, P()))
 
-    def local(like, x, *tiles):
+    def _sound_with_like_local(like, x, *tiles):
         finite = jnp.all(jnp.stack([jnp.all(jnp.isfinite(a), axis=(1, 2)) for a in tiles]), axis=0)
         ok_fin = lax.pmin(finite.astype(jnp.int32), ("x", "y"))
         if int(tiles[0].shape[1]) == 0 or int(tiles[0].shape[2]) == 0:
@@ -182,16 +250,16 @@ def _sound_program(mesh, count: int, with_like: bool = True):
         lk_tr2 = jnp.sum(jnp.real(like * jnp.conj(like)), axis=(1, 2))
         sums = ordered_psum(jnp.stack([t0_tr, t0_tr2, lk_tr, lk_tr2], axis=0), ("x", "y"))
         return ok_fin * (_rayleigh_from_sums(sums[0], sums[1]) <= x * _rayleigh_from_sums(sums[2], sums[3]))
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=(_FACE, P(), *([_FACE] * count)),
+    return jax.jit(shard_map(_sound_with_like_local, mesh=mesh, in_specs=(_FACE, P(), *([_FACE] * count)),
                              out_specs=P(), check_vma=False),
                    out_shardings=NamedSharding(mesh, P()))
 
 
 @lru_cache(maxsize=4)
 def _pick_program(mesh, donate_old: bool = False):
-    def local(done, old, new):
+    def _pick_local(done, old, new):
         return jnp.where(done[:, None, None], old, new)
-    fn = shard_map(local, mesh=mesh, in_specs=(P(), _FACE, _FACE), out_specs=_FACE,
+    fn = shard_map(_pick_local, mesh=mesh, in_specs=(P(), _FACE, _FACE), out_specs=_FACE,
                    check_vma=False)
     out_sh = NamedSharding(mesh, _FACE)
     if donate_old:
@@ -269,16 +337,29 @@ def face_ops(mesh) -> DenseOps:
         return _lift_program(mesh)(a, device_put_process_local_cached(np.float64(x), rep))
 
     def first_sound(f, values, like=None, x=1.0):
-        limit = None if like is None else device_put_process_local_cached(np.float64(x), rep)
+        top_prog = _top_program(mesh)
+        fin_prog = _finite_one_program(mesh)
+        like_limit = None if like is None else float(x) * np.asarray(top_prog(like))
         kept, done = None, False
         for value in values:
             out = f(value)
             leaves = jax.tree.leaves(out)
-            if like is None:
-                sound = np.asarray(_sound_program(mesh, len(leaves), False)(*leaves)).astype(bool)
+            flags_dev = [fin_prog(a) for a in leaves if a.ndim == 3]
+            flags_1d = [np.isfinite(np.asarray(a)) for a in leaves if a.ndim == 1]
+            check_top = (
+                like_limit is not None
+                and int(leaves[0].shape[1]) > 0
+                and int(leaves[0].shape[2]) > 0
+            )
+            if check_top:
+                top0_h, *flags_h = jax.device_get((top_prog(leaves[0]), *flags_dev))
+                all_flags = [np.asarray(fl, dtype=bool) for fl in flags_h] + flags_1d
+                sound = np.all(np.stack(all_flags, axis=0), axis=0)
+                sound = sound & (np.asarray(top0_h) <= like_limit)
             else:
-                sound = np.asarray(_sound_program(mesh, len(leaves), True)(
-                    like, limit, *leaves)).astype(bool)
+                flags_h = jax.device_get(flags_dev)
+                all_flags = [np.asarray(fl, dtype=bool) for fl in flags_h] + flags_1d
+                sound = np.all(np.stack(all_flags, axis=0), axis=0)
             if kept is not None and np.any(done):
                 mask = device_put_process_local(done, rep)
                 old_leaves = jax.tree.leaves(kept)
@@ -289,6 +370,9 @@ def face_ops(mesh) -> DenseOps:
                 del old_leaves
 
                 def _pick(new, old):
+                    if old.ndim == 1:
+                        return device_put_process_local(
+                            np.where(done, np.asarray(old), np.asarray(new)), rep)
                     can_donate = (
                         old is not new
                         and id(old) not in new_ids
@@ -314,13 +398,17 @@ def face_ops(mesh) -> DenseOps:
                     top=_top_program(mesh),
                     norm_bound=partial(ordered_norm, axis=(1, 2), mesh=mesh, spec=_FACE),
                     col_scale=_col_scale_program(mesh), conj_mul_add=_conj_mul_add_program(mesh),
-                    all_finite=_sound_program(mesh, 1, False),
+                    all_finite=_finite_one_program(mesh),
                     cho_factor=partial(distrib_la.block_cholesky_factor, mesh=mesh),
                     tri_solve=partial(distrib_la.block_tri_solve, mesh=mesh),
                     cho_solve=partial(distrib_la.block_cho_solve, mesh=mesh),
                     cho_solve_fwd=partial(distrib_la.block_cho_solve_fwd, mesh=mesh),
                     hpd_check=partial(distrib_la.block_hpd_check, mesh=mesh),
-                    adj=partial(distrib_la.adjoint_face, mesh=mesh))
+                    adj=partial(distrib_la.adjoint_face, mesh=mesh),
+                    hcat=_hcat_face_program(mesh),
+                    hsplit=_hsplit_face_program(mesh),
+                    vcat=_vcat_face_program(mesh),
+                    vsplit=_vsplit_face_program(mesh))
 
 
 # ---------------------------------------------------------------------------
@@ -338,32 +426,19 @@ def frame_stage(ops: DenseOps, operands) -> dict:
     ``h_sub = h q(P) = V h_inv^+`` power-matched for stored-band subtraction.
     """
     v, = operands
-    if ((ops.cho_solve_fwd is not None or ops.cho_factor is not None)
-            and ops.tri_solve is not None and ops.adj is not None):
-        v_lifted = ops.lift(v, _COULOMB_FLOOR)
-        l_fac, h_dag = cho_solve_fwd(ops, v_lifted, v, return_factor=True)
-        del v_lifted
-        h = ops.adj(h_dag)
-        del h_dag
-        p = ops.herm(ops.tri_solve(l_fac, h, trans="N"))
-        p2 = ops.herm(ops.mm(p, p))
-        p_proj = ops.herm(ops.mm(p2, ops.lin((-2.0, p), one=3.0)))
-        del p, p2
-        h_inv_dag = ops.tri_solve(l_fac, p_proj, trans="C")
-        del l_fac
-        h_inv = ops.adj(h_inv_dag)
-        del h_inv_dag
-        h_sub = ops.mm(h, p_proj)
-        del p_proj
-        return dict(h=h, h_inv=h_inv, h_sub=h_sub)
-    _, l_inv = ops.cholesky(ops.lift(v, _COULOMB_FLOOR))
-    h = ops.mm(v, l_inv, tb="C")
-    p = ops.herm(ops.mm(l_inv, h))
+    v_lifted = ops.lift(v, _COULOMB_FLOOR)
+    l_fac, h_dag = cho_solve_fwd(ops, v_lifted, v, return_factor=True)
+    del v_lifted
+    h = ops.adj(h_dag)
+    del h_dag
+    p = ops.herm(ops.tri_solve(l_fac, h, trans="N"))
     p2 = ops.herm(ops.mm(p, p))
     p_proj = ops.herm(ops.mm(p2, ops.lin((-2.0, p), one=3.0)))
     del p, p2
-    h_inv = ops.mm(p_proj, l_inv)
-    del l_inv
+    h_inv_dag = ops.tri_solve(l_fac, p_proj, trans="C")
+    del l_fac
+    h_inv = ops.adj(h_inv_dag)
+    del h_inv_dag
     h_sub = ops.mm(h, p_proj)
     del p_proj
     return dict(h=h, h_inv=h_inv, h_sub=h_sub)
@@ -394,7 +469,7 @@ def _regular_functional(ops: DenseOps, regular, trial, *, nu: float = 0.0, delta
 
 
 def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=None,
-                    return_static: bool = False, h_dag=None) -> tuple:
+                    return_static: bool = False, h_dag=None, return_kept: bool = False) -> tuple:
     """Moments of the omitted bands, energies over ``unit``, ready to be inverted.
 
     ``closure[kappa]`` counts all bands, between orthonormal fields; ``stored[kappa]`` the
@@ -403,21 +478,24 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
     it alone is arbitrary.  A small part of what was subtracted, spread over energies like the
     tail of a long wave, makes every direction definite (:data:`_REGULAR_CHOICES`).  Then
     ``M_3`` is made consistent with ``M_1`` and ``M_2``, and ``M_0``, which carries the error of the
-    pairs with zero energy, is confined to the interval these allow.
+    pairs with zero energy, is confined to the interval these allow.  When the tail is dropped
+    (``choice[0] == 0.0``), ``consistent_third`` and ``confine_zeroth`` are skipped so the pure
+    regularizer moments stay exact and never leak spurious negative energy into ``occupied[3]``.
 
     Evaluates ``A_tot(0) - J_reg(T_0; 0)`` (subtracting the regular part's Rayleigh-Ritz
     functional at the total trial ``T_0``) so the residual is strictly variational for the
     omitted tail without negative bias.  ``factor`` turns ``int dmu / x`` into the response;
-    without it the moments only serve as a trial and none is returned.
+    without it the moments only serve as a trial and none is returned.  When ``return_kept=True``,
+    appends the exact per-q ``kept_mask`` (``(n_q,)`` float64 of ``0.0`` / ``1.0``).
     """
     bare, removed = [], None
-    if h_dag is None and ops.adj is not None:
+    if h_dag is None:
         h_dag = ops.adj(h)
     for kappa in range(4):
         s_k = stored.pop(0)
         hs = ops.mm(s_k, h)
         del s_k
-        low = ops.herm(ops.mm(h_dag, hs) if h_dag is not None else ops.mm(h, hs, ta="C"))
+        low = ops.herm(ops.mm(h_dag, hs))
         del hs
         removed = low if removed is None else removed
         scale = 1.0 / unit**kappa
@@ -427,46 +505,96 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
         if kappa > 0:
             del low
     h_dag = None
+    nb = int(bare[0].shape[0])
+    bare_dt = bare[0].dtype
+    face_sh = None if isinstance(bare[0], jax.core.Tracer) else getattr(bare[0], "sharding", None)
+    rep_sh = (
+        NamedSharding(face_sh.mesh, P())
+        if isinstance(face_sh, NamedSharding) and face_sh.spec == _FACE
+        else None
+    )
+
+    def _kept_vector(val):
+        if isinstance(val, jax.core.Tracer) or isinstance(bare[0], jax.core.Tracer):
+            return jnp.full((nb,), jnp.asarray(val, dtype=jnp.float64), dtype=jnp.float64)
+        if rep_sh is not None:
+            from common.collectives import device_put_process_local_cached
+            return device_put_process_local_cached(np.full((nb,), float(val), dtype=np.float64), rep_sh)
+        return jnp.full((nb,), float(val), dtype=jnp.float64)
 
     def safe(choice):
         kept, weight, isotropic = (choice[i] for i in range(3))
         regular = ops.lin((weight, ops.lift(removed, isotropic / weight)))
+        reg_typed = regular.astype(bare_dt) if regular.dtype != bare_dt else regular
+        kept_tail = (_kept_vector(kept),) if return_kept else ()
+        if isinstance(kept, jax.core.Tracer):
+            def _kept_branch(_):
+                mk = [ops.lin((kept, a), (sum(c * x**kappa for x, c in _REGULAR), regular))
+                      for kappa, a in enumerate(bare)]
+                mk[3] = consistent_third(ops, mk)
+                mk[0] = confine_zeroth(ops, mk)
+                if factor is None:
+                    return (*mk, regular)
+                a0_t, t0 = ritz_value_and_vectors(ops, mk, 0.0, assume_hermitian=True)
+                j0 = _regular_functional(ops, regular, t0)
+                resp = ops.lin((factor, a0_t), (-factor, j0))
+                resp_shifted = ops.lin((1.0, resp), one=-_LEAST_RESPONSE)
+                try:
+                    ok_resp = ops.hpd_check(resp_shifted, assume_hermitian=True)
+                except TypeError:
+                    ok_resp = ops.hpd_check(resp_shifted)
+                resp = ops.lin((jnp.where(ok_resp, 1.0, jnp.nan), resp))
+                return (*mk, regular, resp, a0_t)
+
+            def _drop_branch(_):
+                md = [ops.lin((sum(c * x**kappa for x, c in _REGULAR), reg_typed)) for kappa in range(4)]
+                if factor is None:
+                    return (*md, regular)
+                return (*md, regular, ops.lin((0.0, reg_typed)), ops.lin((_REG_INV_SUM, reg_typed)))
+
+            return (*lax.cond(kept == 0.0, _drop_branch, _kept_branch, operand=None), *kept_tail)
+
+        if float(kept) == 0.0:
+            m = [ops.lin((sum(c * x**kappa for x, c in _REGULAR), reg_typed)) for kappa in range(4)]
+            if factor is None:
+                return (*m, regular, *kept_tail)
+            return (*m, regular, ops.lin((0.0, reg_typed)), ops.lin((_REG_INV_SUM, reg_typed)), *kept_tail)
+
         m = [ops.lin((kept, a), (sum(c * x**kappa for x, c in _REGULAR), regular))
              for kappa, a in enumerate(bare)]
         m[3] = consistent_third(ops, m)
         m[0] = confine_zeroth(ops, m)
         if factor is None:
-            return (*m, regular)
+            return (*m, regular, *kept_tail)
         if ops.all_finite is not None and not isinstance(m[0], jax.core.Tracer):
             f3, f0 = ops.all_finite(m[3]), ops.all_finite(m[0])
             ok_m = np.asarray(f3).astype(bool) & np.asarray(f0).astype(bool)
             if not bool(np.any(ok_m)):
-                if ops.hpd_check is not None:
-                    return (*m, regular, m[3], m[0])
-                return (*m, regular, m[3], m[0], m[3])
-        a0_tot, t0 = ritz_value_and_vectors(ops, m, 0.0)
+                return (*m, regular, m[3], m[0], *kept_tail)
+        a0_tot, t0 = ritz_value_and_vectors(ops, m, 0.0, assume_hermitian=True)
         j0 = _regular_functional(ops, regular, t0)
         del t0
         response = ops.lin((factor, a0_tot), (-factor, j0))
         del j0
-        if ops.hpd_check is not None:
-            # NaN-mask rows whose response falls below _LEAST_RESPONSE without explicit inversion.
-            resp_shifted = ops.lin((1.0, response), one=-_LEAST_RESPONSE)
-            ok_resp = ops.hpd_check(resp_shifted)
-            del resp_shifted
-            mask = jnp.where(ok_resp, 1.0, jnp.nan)
-            response = ops.lin((mask, response))
-            return (*m, regular, response, a0_tot)
+        # NaN-mask rows whose response falls below _LEAST_RESPONSE without explicit inversion.
         resp_shifted = ops.lin((1.0, response), one=-_LEAST_RESPONSE)
-        guard = ops.inv(resp_shifted)
+        try:
+            ok_resp = ops.hpd_check(resp_shifted, assume_hermitian=True)
+        except TypeError:
+            ok_resp = ops.hpd_check(resp_shifted)
         del resp_shifted
-        return (*m, regular, response, a0_tot, guard)
+        mask = jnp.where(ok_resp, 1.0, jnp.nan)
+        response = ops.lin((mask, response))
+        return (*m, regular, response, a0_tot, *kept_tail)
     out = ops.first_sound(safe, _REGULAR_CHOICES)
     bare.clear()
     removed = None
+    res = [list(out[:4]), out[4], None if factor is None else out[5]]
     if return_static:
-        return list(out[:4]), out[4], None if factor is None else out[5], None if factor is None else out[6]
-    return list(out[:4]), out[4], None if factor is None else out[5]
+        res.append(None if factor is None else out[6])
+    if return_kept:
+        res.append(out[-1])
+    return tuple(res)
 
 
 def tail_kernels(ops: DenseOps, moments, regular, k0, factor: float, *,
@@ -479,7 +607,7 @@ def tail_kernels(ops: DenseOps, moments, regular, k0, factor: float, *,
     ``0 <= K_t(i nu_2) <= K_t(i nu_1) <= K_t(0)`` so ``0 < C <= I`` and ``dK <= 0``.
     """
     if static_total is None:
-        a0_tot, t0 = ritz_value_and_vectors(ops, moments, 0.0)
+        a0_tot, t0 = ritz_value_and_vectors(ops, moments, 0.0, assume_hermitian=True)
         j0 = _regular_functional(ops, regular, t0)
         del t0
     else:
@@ -489,7 +617,7 @@ def tail_kernels(ops: DenseOps, moments, regular, k0, factor: float, *,
     del j0
     k_raw = []
     for nu in COMMON_NODES[1:]:
-        a_nu, t_nu = dynamic_value_and_vectors(ops, moments, a0_tot, nu)
+        a_nu, t_nu = dynamic_value_and_vectors(ops, moments, a0_tot, nu, assume_hermitian=True)
         j_nu = _regular_functional(ops, regular, t_nu, nu=nu, delta0=delta0)
         del t_nu
         k_raw.append(ops.lin((factor, a_nu), (-factor, j_nu)))
@@ -529,16 +657,14 @@ def trial_stage(ops: DenseOps, closure1, stored1, h_sub, *, edge: float, first: 
     for kappa in range(1, 4):
         window[kappa] = ops.lin((first**kappa, window[kappa]))
     if return_trials:
-        trials = [ritz_vectors(ops, window, g) for g in TRIAL_NODES]
+        trials = [ritz_vectors(ops, window, g, assume_hermitian=True) for g in TRIAL_NODES]
         # Index 1 corresponds to COMMON_POLES[0] (matching _check_trial(..., first + COMMON_POLES[0])).
         t0, t1 = trials[1]
     else:
         trials = []
-        t0, t1 = ritz_vectors(ops, window, TRIAL_NODES[1])
+        t0, t1 = ritz_vectors(ops, window, TRIAL_NODES[1], assume_hermitian=True)
     # The columns of the first add up to the diagonal of M_0 T_0 + M_1 T_1.
-    cma = ops.conj_mul_add
-    prod = (jnp.conj(window[0]) * t0 + jnp.conj(window[1]) * t1
-            if cma is None else cma(window[0], t0, window[1], t1))
+    prod = ops.conj_mul_add(window[0], t0, window[1], t1)
     if not return_trials:
         del t0, t1
     return dict(window=window, trials=trials, check=[prod, window[0]])
@@ -603,40 +729,26 @@ def common_pole_samples(ops: DenseOps, weak, kernel_change, stored) -> list:
     cancellation as ``dK -> 0``.
     """
     samples = [ops.lin((-1.0, weak), one=1.0)]
-    parent_scale = norm_bound(ops, samples[0])
+    parent_scale = ops.norm_bound(samples[0])
     for change, s_a in zip(kernel_change, stored):
         w_a = ops.herm(ops.lin((1.0, weak), (-1.0, s_a)))
         d = ops.lin((-1.0, change))
-        alpha = norm_bound(ops, d)
+        alpha = ops.norm_bound(d)
         live = alpha > 1.0e-30
         delta = jnp.where(live, jnp.maximum(1.0e-11 * alpha, 1.0e-11 * parent_scale), 1.0)
-        if ops.cho_solve_fwd is not None or (ops.cho_factor is not None and ops.tri_solve is not None):
-            d_shifted = ops.lin((1.0, d), one=delta)
-            r_dag = cho_solve_fwd(ops, d_shifted, d, return_factor=False)
-            del d_shifted, d
-            b_mat_dag = ops.mm(r_dag, w_a)
-            del w_a
-            inner = ops.herm(ops.mm(b_mat_dag, r_dag, tb="C", alpha=-1.0))
-            del r_dag
-            inner_p1 = ops.lin((1.0, inner), one=1.0)
-            del inner
-            z = cho_solve_fwd(ops, inner_p1, b_mat_dag, return_factor=False)
-            del inner_p1, b_mat_dag
-            dw = ops.herm(ops.mm(z, z, ta="C"))
-            del z
-        else:
-            _, l_inv = ops.cholesky(ops.lin((1.0, d), one=delta))
-            r = ops.mm(d, l_inv, tb="C")
-            del d, l_inv
-            b_mat = ops.mm(w_a, r)
-            del w_a
-            inner = ops.herm(ops.mm(r, b_mat, ta="C", alpha=-1.0))
-            inv_m = ops.inv(ops.lin((1.0, inner), one=1.0), hermitian=True)
-            del r, inner
-            bi = ops.mm(b_mat, inv_m)
-            del inv_m
-            dw = ops.herm(ops.mm(bi, b_mat, tb="C"))
-            del b_mat, bi
+        d_shifted = ops.lin((1.0, d), one=delta)
+        r_dag = cho_solve_fwd(ops, d_shifted, d, return_factor=False, assume_hermitian=True)
+        del d_shifted, d
+        b_mat_dag = ops.mm(r_dag, w_a)
+        del w_a
+        inner = ops.herm(ops.mm(b_mat_dag, r_dag, tb="C", alpha=-1.0))
+        del r_dag
+        inner_p1 = ops.lin((1.0, inner), one=1.0)
+        del inner
+        z = cho_solve_fwd(ops, inner_p1, b_mat_dag, return_factor=False, assume_hermitian=True)
+        del inner_p1, b_mat_dag
+        dw = ops.herm(ops.mm(z, z, ta="C"))
+        del z
         dw = ops.lin((jnp.where(live, 1.0, 0.0), dw))
         samples.append(ops.lin((-1.0, weak), (-1.0, dw), one=1.0))
         del dw
@@ -662,10 +774,9 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float) -> dict:
         operands.clear()
     v = ops.mm(h_inv, b)
     del h_inv, b
-    scale_col = ops.col_scale if ops.col_scale is not None else (lambda a, vec: a * vec[:, None, :])
     stored = []
     for nu in COMMON_NODES[1:]:
-        v_sc = scale_col(v, 1.0 / (poles2 + (nu * edge) ** 2))
+        v_sc = ops.col_scale(v, 1.0 / (poles2 + (nu * edge) ** 2))
         stored.append(ops.mm(v_sc, v, tb="C"))
         del v_sc
     samples = common_pole_samples(ops, weak, change, stored)
@@ -725,10 +836,38 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float) -> dict:
 # Where a stage runs
 # ---------------------------------------------------------------------------
 
+@jax.tree_util.register_pytree_node_class
+class _Rep1D:
+    """Pytree marker tagging a 1-D ``(n_q,)`` output broadcast to ``(n_q, px, py)`` across ``local_batch``."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def tree_flatten(self):
+        return (self.value,), None
+
+    @classmethod
+    def tree_unflatten(cls, _aux, children):
+        return cls(children[0])
+
+
+@lru_cache(maxsize=4)
+def _unbroadcast_1d_program(mesh):
+    """Zero-collective extraction of replicated ``(n_q,)`` from ``(n_q, px, py)`` on ``_FACE``."""
+    def _unbroadcast_1d_local(x):
+        return x[:, 0, 0]
+
+    return jax.jit(
+        shard_map(_unbroadcast_1d_local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
+        out_shardings=NamedSharding(mesh, P()),
+    )
+
+
 @lru_cache(maxsize=16)
 def _local_program(stage, mesh, count: int, n_tables: int, static_key: tuple, float_keys: tuple):
     from distrib_la import local_batch
 
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     resident = tuple(range(count, count + n_tables + (1 if float_keys else 0)))
 
     def kernel(*args):
@@ -737,7 +876,11 @@ def _local_program(stage, mesh, count: int, n_tables: int, static_key: tuple, fl
             scalars = args[count + n_tables]
             for i, name in enumerate(float_keys):
                 kw[name] = scalars[0, i]
-        return stage(local_ops(), list(args[:count]), *args[count : count + n_tables], **kw)
+        out = stage(local_ops(), list(args[:count]), *args[count : count + n_tables], **kw)
+        return jax.tree.map(
+            lambda a: _Rep1D(jnp.broadcast_to(a[:, None, None], (int(a.shape[0]), px, py))) if a.ndim == 1 else a,
+            out,
+        )
     return local_batch(kernel, mesh, resident=resident)
 
 
@@ -769,7 +912,13 @@ def run_stage(stage, mesh, operands, *tables, whole: bool, **static):
             device_put_process_local(np.ascontiguousarray(vals), NamedSharding(mesh, P())),
             mesh,
         ))
-    return program(*operands, *extra)
+    out = program(*operands, *extra)
+    unbroadcast = _unbroadcast_1d_program(mesh)
+    return jax.tree.map(
+        lambda x: unbroadcast(x.value) if isinstance(x, _Rep1D) else x,
+        out,
+        is_leaf=lambda x: isinstance(x, _Rep1D),
+    )
 
 
 def group_width(n_q: int, n: int, mesh, available_bytes: float | None = None, *,
@@ -820,22 +969,20 @@ def trial_stats_program(mesh):
 
 
 def all_finite_dev(arrays, mesh):
-    """Single-collective device finiteness flags for ``arrays`` on ``_FACE``, or host ``bool``."""
+    """Device finiteness flags for ``arrays`` on ``_FACE`` via the fixed 1-array checker."""
     leaves = list(arrays)
     if not leaves:
         return True
-    if (
-        all(
-            isinstance(t, jax.Array)
-            and int(t.ndim) == 3
-            and getattr(getattr(t, "sharding", None), "spec", None) == _FACE
-            for t in leaves
-        )
-        and len({int(t.shape[0]) for t in leaves}) == 1
-    ):
-        return _sound_program(mesh, len(leaves), False)(*leaves)
-    check = _sound_program(mesh, 1, False)
-    return all(bool(np.all(np.asarray(check(t)))) for t in leaves)
+    check = _finite_one_program(mesh)
+    flags = [check(t) for t in leaves]
+    if len(flags) == 1:
+        return flags[0]
+    if len({int(t.shape[0]) for t in leaves}) == 1:
+        res = flags[0]
+        for fl in flags[1:]:
+            res = jnp.minimum(res, fl)
+        return res
+    return all(bool(np.all(fl)) for fl in jax.device_get(flags))
 
 
 def all_finite(arrays, mesh) -> bool:
@@ -885,12 +1032,12 @@ def in_field(a, mesh, *, real: bool):
 
 @lru_cache(maxsize=2)
 def _imaginary_program(mesh):
-    def local(a):
+    def _imaginary_local(a):
         if int(a.shape[1]) == 0 or int(a.shape[2]) == 0:
             return jnp.zeros((2, a.shape[0]), dtype=jnp.float64)
         return lax.pmax(jnp.stack([jnp.max(jnp.abs(x), axis=(1, 2)) for x in (a.imag, a)]),
                         ("x", "y"))
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
+    return jax.jit(shard_map(_imaginary_local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
                    out_shardings=NamedSharding(mesh, P()))
 
 
@@ -904,9 +1051,9 @@ def real_matrices(a, mesh, tol: float) -> np.ndarray:
 
 @lru_cache(maxsize=2)
 def _real_columns_program(mesh):
-    def local(b):
+    def _real_columns_local(b):
         return jnp.concatenate([b.real, b.imag], axis=2)
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=_FACE, check_vma=False),
+    return jax.jit(shard_map(_real_columns_local, mesh=mesh, in_specs=_FACE, out_specs=_FACE, check_vma=False),
                    out_shardings=NamedSharding(mesh, _FACE))
 
 

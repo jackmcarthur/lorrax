@@ -197,3 +197,145 @@ def test_every_spelling_of_the_core_correction_flag(tmp_path, flag, found):
     text = (folder / "Na.upf").read_text()
     (folder / "Na.upf").write_text(text.replace('core_correction="T"', f'core_correction="{flag}"'))
     assert extract_species(load_pseudopotentials(str(folder)))[0].has_nlcc is found
+
+
+def test_ionic_potential_p4_replicated_rho_and_core_none_shortcircuit(tmp_path, monkeypatch):
+    """P0-1: ionic_potential unwraps P=4 replicated rho_val cleanly without device-sharding clash."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common import Meta
+    from psp import scf_potential
+    from psp.pseudos import load_pseudopotentials
+    from wfn_loader import WfnLoader
+
+    mesh = _runtime_mesh()
+    core_dir = _sodium_with_a_core(tmp_path / "psp")
+    pps_core = load_pseudopotentials(str(core_dir))
+    pps_plain = load_pseudopotentials(str(_FIXTURE_NA))
+    with WfnLoader(str(_FIXTURE_NA / "WFN.h5"), mesh=mesh) as wfn:
+        sym = wfn.symmetry()
+        grid = tuple(int(n) for n in Meta.from_system(wfn, sym, 5, 5, NB, 0, False).fft_grid)
+        rng = np.random.default_rng(81)
+        rho_np = 0.05 + 0.02 * rng.random(grid)
+        rho_rep = jax.device_put(jnp.asarray(rho_np, dtype=jnp.float64), NamedSharding(mesh, P()))
+
+        v_p4 = scf_potential.ionic_potential(wfn, pps_core, grid, truncation_2d=False, rho_val=rho_rep)
+        v_1d = scf_potential.ionic_potential(wfn, pps_core, grid, truncation_2d=False, rho_val=rho_np)
+        np.testing.assert_allclose(np.asarray(v_p4), np.asarray(v_1d), atol=1e-12, rtol=1e-12)
+        # Must remain uncommitted so multi-device sweep_matrix_elements accepts it alongside sharded psi.
+        assert not getattr(v_p4, "_committed", False)
+        psi_sh = jax.device_put(jnp.ones((4, 4), dtype=jnp.float64), NamedSharding(mesh, P("x", "y")))
+        out = jax.jit(lambda p, v: p + v[0, 0, 0])(psi_sh, v_p4)
+        np.testing.assert_allclose(np.asarray(out), 1.0 + float(np.asarray(v_p4)[0, 0, 0]), atol=1e-14)
+
+        # Short-circuit when rho_val is None or pseudopotentials carry no core charge (never calls compute_V_H_and_V_xc).
+        def _boom(*_a, **_kw):
+            raise AssertionError("compute_V_H_and_V_xc must not run when rho_val or core is None")
+
+        monkeypatch.setattr(scf_potential, "compute_V_H_and_V_xc", _boom)
+        v_none = scf_potential.ionic_potential(wfn, pps_core, grid, truncation_2d=False, rho_val=None)
+        v_nocore = scf_potential.ionic_potential(wfn, pps_plain, grid, truncation_2d=False, rho_val=rho_rep)
+        assert v_none.shape == grid and v_nocore.shape == grid
+
+
+def test_check_core_xc_uses_agreed_path_and_rank0_payload(tmp_path, monkeypatch):
+    """P0-2: _check_core_xc uses agreed_path_exists and rank0_read_payload instead of raw host I/O."""
+    from file_io import commit_state
+    from gw.gw_jax import _check_core_xc
+    from wfn_loader import WfnLoader
+
+    mesh = _runtime_mesh()
+    core = _sodium_with_a_core(tmp_path / "psp")
+    path = _one_body(tmp_path / "run", core, "nlcc = false\n", "onebody")
+
+    exists_calls = []
+    payload_calls = []
+    real_exists = commit_state.agreed_path_exists
+    real_payload = commit_state.rank0_read_payload
+
+    def _spy_exists(p, *, mesh=None):
+        exists_calls.append((str(p), mesh))
+        return real_exists(p, mesh=mesh)
+
+    def _spy_payload(p, *, stage, read, mesh=None):
+        payload_calls.append((str(p), stage, mesh))
+        return real_payload(p, stage=stage, read=read, mesh=mesh)
+
+    monkeypatch.setattr(commit_state, "agreed_path_exists", _spy_exists)
+    monkeypatch.setattr(commit_state, "rank0_read_payload", _spy_payload)
+
+    with WfnLoader(str(_FIXTURE_NA / "WFN.h5"), mesh=mesh) as wfn:
+        # Missing file: calls agreed_path_exists, never rank0_read_payload for gw.kin_ion.core_xc.
+        missing = str(tmp_path / "missing_kin_ion.h5")
+        _check_core_xc(
+            SimpleNamespace(paths=SimpleNamespace(kin_ion_file=missing), nlcc=True, input_dir=str(core),
+                            raw_input_keys=frozenset()),
+            wfn, mesh, lambda *_: None,
+        )
+        assert len(exists_calls) == 1 and exists_calls[0] == (missing, mesh)
+        core_xc_calls = [c for c in payload_calls if c[1] == "gw.kin_ion.core_xc"]
+        assert len(core_xc_calls) == 0
+
+        # Existing file with nlcc=False matches ("off") and uses rank0_read_payload.
+        _check_core_xc(
+            SimpleNamespace(paths=SimpleNamespace(kin_ion_file=str(path)), nlcc=False, input_dir=str(core),
+                            raw_input_keys=frozenset()),
+            wfn, mesh, lambda *_: None,
+        )
+        core_xc_calls = [c for c in payload_calls if c[1] == "gw.kin_ion.core_xc"]
+        assert len(core_xc_calls) == 1 and core_xc_calls[0] == (str(path), "gw.kin_ion.core_xc", mesh)
+
+        # Mismatched nlcc=True refuses with GATE kin_ion_nlcc.
+        with pytest.raises(ValueError, match="GATE kin_ion_nlcc"):
+            _check_core_xc(
+                SimpleNamespace(paths=SimpleNamespace(kin_ion_file=str(path)), nlcc=True, input_dir=str(core),
+                                raw_input_keys=frozenset()),
+                wfn, mesh, lambda *_: None,
+            )
+
+
+def test_8abd_p2_1_check_core_xc_decodes_bytes(tmp_path, monkeypatch):
+    """8ABD P2-1: _check_core_xc decodes bytes CORE_XC_NOT_AVAILABLE cleanly."""
+    import file_io
+    from file_io import commit_state
+    from file_io.kin_ion import CORE_XC_ATTR, CORE_XC_NOT_AVAILABLE
+    from gw.gw_jax import _check_core_xc
+
+    printed = []
+    dummy_h5 = tmp_path / "kin_ion.h5"
+    dummy_h5.write_bytes(b"stub")
+    with monkeypatch.context() as mp:
+        mp.setattr(commit_state, "agreed_path_exists", lambda *_a, **_kw: True)
+        mp.setattr(file_io, "read_kin_ion_provenance", lambda _p: {CORE_XC_ATTR: CORE_XC_NOT_AVAILABLE.encode()})
+        _check_core_xc(
+            SimpleNamespace(paths=SimpleNamespace(kin_ion_file=str(dummy_h5)), nlcc=True,
+                            input_dir=str(tmp_path), raw_input_keys=frozenset()),
+            None, None, printed.append,
+        )
+    assert any("WARNING:" in msg and "nlcc" in msg for msg in printed)
+
+
+def test_8abd_p2_6_ionic_potential_sharding_guard(monkeypatch):
+    """8ABD P2-6: ionic_potential refuses non-replicated rho_val instead of reading only shard 0."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from psp import ionic_gspace, scf_potential
+
+    devs = jax.devices("cpu")[:4]
+    mesh = Mesh(np.array(devs).reshape(2, 2), ("x", "y"))
+    rho_sharded = jax.device_put(
+        jnp.ones((4, 4, 4), dtype=jnp.float64), NamedSharding(mesh, P("x", "y", None)),
+    )
+    assert not rho_sharded.sharding.is_fully_replicated
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ionic_gspace, "build_ionic_and_core",
+            lambda *_a, **_kw: (jnp.zeros((4, 4, 4)), jnp.ones((4, 4, 4)), jnp.ones((4, 4, 4), dtype=jnp.complex128)),
+        )
+        with pytest.raises(ValueError, match="GATE scf_potential_sharding"):
+            scf_potential.ionic_potential(
+                SimpleNamespace(bdot=np.eye(3), bvec=np.eye(3), blat=1.0),
+                {}, (4, 4, 4), truncation_2d=False, rho_val=rho_sharded,
+            )

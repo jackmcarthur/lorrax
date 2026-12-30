@@ -1139,7 +1139,7 @@ def _finalize_sets_g_local(
 
         def _add_atom(buf, a_i):
             idx_a = jnp.where(s_arange < cnt_own[a_i], idx_own[a_i], jnp.int32(n_r))
-            return buf.at[:, idx_a].add(sp_flat[:, a_i, :], mode="drop", unique_indices=True), None
+            return buf.at[:, idx_a].add(sp_flat[:, a_i, :], mode="drop"), None
 
         atom_r, _ = lax.scan(
             _add_atom, jnp.zeros((n_sets * 3, n_r), dtype=jnp.float64),
@@ -1612,7 +1612,7 @@ def _moment_program_pg(
                 and whole <= _tiles.static_cap_bytes(BAND_TAIL_KEPT_FRAC, floor=1, ceil=1 << 40, snap=False))
         tables = lax.map(table, p_sched) if keep else None
 
-        def right(x):
+        def right_slab(x):
             def plane(r_acc, p_i):
                 theta_p = lax.dynamic_index_in_dim(tables, p_i, keepdims=False) if keep else table(p_i)
                 ei_p = lax.dynamic_slice_in_dim(e_inv_z, p_i * n_pg, n_pg, axis=2)
@@ -1640,7 +1640,7 @@ def _moment_program_pg(
                           dtype=jnp.float64 if paired else jnp.complex128)
             return lax.scan(plane, r, p_sched)[0]
 
-        return _moment_tiles(f, waves, p, b_slab, count, r_cap, paired, right)
+        return _moment_tiles(f, waves, p, b_slab, count, r_cap, paired, right_slab)
 
     rep = P()
     return _compiled(mesh, local, (_BY_ROW, rep, ((_G_SHARD, _G_SHARD),) * n_sets, _G_TABLES_SPEC), _FACE)

@@ -582,7 +582,7 @@ def _band_steps(n_k: int, n: int, few: int):
     return n_steps, cut
 
 
-def _phi_of(proj_mode: str, plan, a_chunk: int, real_gamma: bool, *, all_functions: bool):
+def _phi_of(proj_mode: str, plan, a_chunk: int, real_gamma: bool, *, all_functions: bool, scan_ffts: bool = False):
     """``(coeff, index, k, eps, g_cart, cart, v, proj_t, hoisted, beta) -> `` the orbital functions, or ``[psi, (H-e) psi]``."""
     from . import band_tail_orbitals as bto
     fn = bto.orbital_functions_sharded if all_functions else bto.orbital_phi_sharded
@@ -591,10 +591,18 @@ def _phi_of(proj_mode: str, plan, a_chunk: int, real_gamma: bool, *, all_functio
         if proj_mode == "sharded_hoisted":
             ig, pg, cg, ng, cov = hoisted
             return fn(coeff, index, k, eps, *base, v, None, plan=plan, real_gamma=real_gamma, a_chunk=a_chunk,
-                      hoisted_proj=(ig, pg, beta, cg, ng, cov))
+                      hoisted_proj=(ig, pg, beta, cg, ng, cov), scan_ffts=scan_ffts)
+        if proj_mode == "replicated":
+            n_r = int(np.prod(v.shape))
+            proj_use = (proj_t[0], proj_t[1], beta, proj_t[3], proj_t[4])
+            apply_vnl = lambda psi_flat: btm._apply_vnl_replicated(
+                psi_flat, k, proj_use, n_r=n_r, real_gamma=real_gamma)
+            return btm._orbital_functions_core(
+                coeff, index, k, eps, *base, v, apply_vnl,
+                plan=plan, real_gamma=real_gamma, phi_only=not all_functions, scan_ffts=scan_ffts)
         return fn(coeff, index, k, eps, *base, v, proj_t if proj_mode == "sharded_stream" else None, plan=plan,
                   real_gamma=real_gamma, a_chunk=a_chunk, hoisted_proj=None,
-                  beta_own=beta if proj_mode == "sharded_stream" else None)
+                  beta_own=beta if proj_mode == "sharded_stream" else None, scan_ffts=scan_ffts)
     return evaluate
 
 
@@ -603,7 +611,7 @@ def _hoisted(proj_mode: str, proj_t, real_gamma: bool):
     from jax import lax
     if proj_mode == "none":
         return None, jnp.zeros((), dtype=jnp.float64)
-    if proj_mode == "sharded_stream":
+    if proj_mode in ("sharded_stream", "replicated"):
         return None, proj_t[2]
     ic, pc, bc, cc, nc, cov = proj_t
 
@@ -697,12 +705,21 @@ def _as_ket(g_c, partner):
     return 0.5 * (op + jnp.conj(jnp.take(op, partner[0] if partner.ndim == 2 else partner, axis=-1)))
 
 
+def _dg_de(g):
+    """Exact analytical ``d/de_n`` of ``orbital_functions`` (linear in ``e_n``, 0 FFTs)."""
+    return jnp.zeros_like(g).at[5].set(-g[1]).at[6:9].set(-g[2:5]).at[15].set(-0.5 * g[0])
+
+
 @lru_cache(maxsize=16)
 def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, real_gamma: bool, table_mode: str,
-                                 g_grid=None, ch_chunk: int = 8):
+                                 g_grid=None, ch_chunk: int = 8, remat_orbital: bool = False):
     """Compiled backward pass of the table on the grid through its orbitals, :func:`closure_orbital_pull`.
 
     JAX differentiates LorraX's orbital functions; its forward mode around that gives the slope in the energy.
+    Wall #1 Fix F4: drops the ``real_gamma`` ``floor=2`` constraint whenever ``2 * tape_1 > cap_fft`` and
+    auto-enables ``remat_orbital`` when ``tape_1 > cap_fft`` (0 runtime cost when ``tape_1 <= cap_fft``),
+    combining ``jax.checkpoint`` + ``scan_ffts=True`` with exact analytical ``e_n``-linearity to eliminate
+    outer ``jax.jvp``-over-``jax.vjp`` tape doubling (>5x peak FFT tape shrink).
     """
     from jax import lax
     from jax.sharding import PartitionSpec as P
@@ -712,7 +729,8 @@ def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, real_
     from .wave_rows import compiled
 
     n_r, rep, rows_spec = int(np.prod(plan.fft_grid)), P(), P(None, ("x", "y"), None)
-    phi_of = _phi_of(proj_mode, plan, a_chunk, real_gamma, all_functions=True)
+    phi_of = _phi_of(proj_mode, plan, a_chunk, real_gamma, all_functions=True, scan_ffts=False)
+    phi_of_scan = _phi_of(proj_mode, plan, a_chunk, real_gamma, all_functions=True, scan_ffts=True)
     is_stream, base_mode = table_mode.startswith("stream_"), table_mode.removeprefix("stream_")
     if base_mode not in ("full80", "ch65", "ch42") or (is_stream and (g_grid is None or base_mode == "full80")):
         raise ValueError(f"closure_orbital_pull_program: unknown table_mode {table_mode!r}, or a stream without g_grid.")
@@ -728,9 +746,11 @@ def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, real_
         spins = ng_tot // n_g
         own = lax.axis_index(("x", "y")) * n + jnp.arange(n, dtype=jnp.int32)
         hoisted, beta_init = _hoisted(proj_mode, proj_t, real_gamma)
-        even = bool(real_gamma and n >= 2)                          # two real orbitals share a transform
-        few = tile_units((8.0 if real_gamma else 16.0) * 10.0 * btm.N_ORB * spins * n_r, n, floor=2 if even else 1,
-                         balanced=True, multiple=2 if even else 1, cap_bytes=static_cap_bytes(0.25))
+        tape_1 = (8.0 if real_gamma else 16.0) * 10.0 * btm.N_ORB * spins * n_r
+        cap_fft = static_cap_bytes(0.25)
+        use_remat = bool(remat_orbital) or (tape_1 > float(cap_fft))
+        even = bool(real_gamma and n >= 2 and (2.0 * tape_1 <= float(cap_fft)))  # two real orbitals share a transform
+        few = tile_units(tape_1, n, floor=2 if even else 1, balanced=True, multiple=2 if even else 1, cap_bytes=cap_fft)
         n_steps, cut = _band_steps(n_k, n, few)
         if is_stream:
             tg = jnp.pad(table, ((0, 0), (0, n_chunks * c_blk - n_ch)))
@@ -743,26 +763,83 @@ def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, real_
                 return jnp.sum(w * btm.table_values(table[None], g)[0])
             return jnp.sum(w * btm.table_values_compressed(table[None], g, mode=table_mode)[0])
 
-        def table_value_and_slope(g, w):
-            """The same from a table in plane waves, a few channels at a time: ``(value, d/dg)``."""
+        _dg_src_idx = jnp.asarray((0, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0), dtype=jnp.int32)
+        _dg_src_sc = jnp.asarray(
+            (0.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.5),
+            dtype=jnp.float64,
+        )
+
+        def table_value_and_slope(g, w, *, with_de: bool = False):
+            """The same from a table in plane waves, a few channels at a time: ``(value, d/dg[, d/dg_dot])``."""
             is_c = jnp.iscomplexobj(g)
+            one_s = jnp.asarray(1.0, dtype=jnp.float64)
 
             def step(acc, args):
+                val_c, gb_c, gbd_c = acc
                 blk, ic, jc, jsc, hsc = args
                 pull = btf._g_real_rows_to_rbox(blk, g_tables.partner_loc, cell_all, g_grid.sphere_plan_2z, n_r)
+                js, hs = jsc[:, None, None, None], hsc[:, None, None, None]
+                pw = pull[:, None, :] * w[None, :, None]
 
-                def value(g_in):
-                    js, hs = jsc[:, None, None, None], hsc[:, None, None, None]
-                    gi, right = g_in[ic], js * g_in[jc] + hs * g_in[15][None]
-                    prod = jnp.sum(gi.real * right.real + gi.imag * right.imag if is_c else gi * right, axis=2)
-                    return jnp.sum(pull[:, None, :] * w[None, :, None] * prod)
-                v, back = jax.vjp(value, g)
-                return (acc[0] + v, acc[1] + back(jnp.asarray(1.0, dtype=jnp.float64))[0]), None
-            return lax.scan(step, (jnp.asarray(0.0, dtype=jnp.float64), jnp.zeros_like(g)), schedule, unroll=1)[0]
+                def value(gi, gj, g15):
+                    if is_c:
+                        rhs_r = js * gj.real + hs * g15[None].real
+                        rhs_i = js * gj.imag + hs * g15[None].imag
+                        prod = jnp.sum(gi.real * rhs_r + gi.imag * rhs_i, axis=2)
+                    else:
+                        prod = jnp.sum(gi * (js * gj + hs * g15[None]), axis=2)
+                    return jnp.sum(pw * prod)
+
+                v, back = jax.vjp(value, g[ic], g[jc], g[15])
+                dgi, dgj, dg15 = back(one_s)
+                gb_next = gb_c.at[ic].add(dgi).at[jc].add(dgj).at[15].add(dg15)
+                if with_de:
+                    gdi = _dg_src_sc[ic, None, None, None] * g[_dg_src_idx[ic]]
+                    gdj = _dg_src_sc[jc, None, None, None] * g[_dg_src_idx[jc]]
+                    _, back_d = jax.vjp(value, gdi, gdj, -0.5 * g[0])
+                    ddi, ddj, dd15 = back_d(one_s)
+                    gbd_next = gbd_c.at[ic].add(ddi).at[jc].add(ddj).at[15].add(dd15)
+                else:
+                    gbd_next = gbd_c
+                return (val_c + v, gb_next, gbd_next), None
+
+            gbd_init = jnp.zeros_like(g) if with_de else jnp.zeros((), dtype=jnp.float64)
+            val_tot, gb_tot, gbd_tot = lax.scan(
+                step, (jnp.asarray(0.0, dtype=jnp.float64), jnp.zeros_like(g), gbd_init), schedule, unroll=1,
+            )[0]
+            return (val_tot, gb_tot, gbd_tot) if with_de else (val_tot, gb_tot)
 
         def one(total, args):
             coeff, e, w, k_i = args
             k = jnp.zeros(3, dtype=jnp.float64) if real_gamma else k_crys[k_i]
+
+            if use_remat:
+                _eval_ckpt = jax.checkpoint(
+                    lambda c_in, v_in, beta_in: phi_of_scan(
+                        c_in.reshape(few, spins, n_g), index[k_i], k, e, (g_cart, cart), v_in, proj_t, hoisted, beta_in),
+                    policy=jax.checkpoint_policies.nothing_saveable,
+                )
+                g, back = jax.vjp(_eval_ckpt, coeff, v_scf, beta_init)
+                if is_stream:
+                    value, gb, gb_dot = table_value_and_slope(g, w, with_de=True)
+                else:
+                    @jax.checkpoint
+                    def _loc_vg(g_in):
+                        v_l, vjp_l = jax.vjp(lambda u: table_value(u, w), g_in)
+                        return v_l, vjp_l(jnp.asarray(1.0, dtype=jnp.float64))[0]
+
+                    value, gb = _loc_vg(g)
+                    _, gb_dot = _loc_vg(_dg_de(g))
+                gb_slope = gb_dot.at[0].add(-0.5 * gb[15]).at[1].add(-gb[5]).at[2:5].add(-gb[6:9])
+                # Linear c-adjoint FIRST so gb_slope is freed before back recomputes _eval_ckpt.
+                _, vjp_c = jax.vjp(
+                    lambda c_in: phi_of_scan(
+                        c_in.reshape(few, spins, n_g), index[k_i], k, e, (g_cart, cart), v_scf, proj_t, hoisted, beta_init),
+                    coeff,
+                )
+                slope = vjp_c(gb_slope)[0]
+                opened, *parts = back(gb)
+                return jax.tree.map(jnp.add, total, (*parts, value)), (_as_ket(opened, partner), _as_ket(slope, partner))
 
             def gradient(e_in):
                 def forward(c_in, v_in, beta_in):
@@ -783,13 +860,16 @@ def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, real_
             one, zero, (cut(rows), cut(energy[:, own]), cut(weight[:, own]), k_of), unroll=1)
         if proj_mode == "sharded_hoisted":                          # "sharded_stream": JAX has summed over the ranks
             beta_bar = ordered_psum_scatter(beta_bar, ("x", "y"), scatter_dimension=0, tiled=True)
+        elif proj_mode == "replicated":
+            beta_bar = ordered_psum(beta_bar, ("x", "y"))
         return (tuple(a.reshape(n_k, n_steps * few, ng_tot)[:, :n] for a in out),
                 (ordered_psum(v_bar, ("x", "y")), beta_bar, ordered_psum(value, ("x", "y"))))
 
+    beta_spec = P(("x", "y"), None, None) if proj_mode in ("sharded_hoisted", "sharded_stream") else rep
     return compiled(mesh, local, (
         rows_spec, rep, rep, rep, rep, bto._ham_specs_for_mode(proj_mode), P(("x", "y"), None) if is_stream else rep, rep,
         btf._G_TABLES_SPEC if is_stream else rep),
-        ((rows_spec, rows_spec), (rep, P(("x", "y"), None, None) if proj_mode != "none" else rep, rep)))
+        ((rows_spec, rows_spec), (rep, beta_spec, rep)))
 
 
 def _closure_inputs(mesh, ham, plan, real_gamma: bool, partner, rows, index):
@@ -822,7 +902,7 @@ def closure_on_atoms(mesh, rows, index, k_crys, energy, weight, ham: btm.Hamilto
 
 def closure_orbital_pull(mesh, rows, index, k_crys, energy, weight, ham: btm.Hamiltonian, table, *, plan=None,
                          real_gamma: bool = False, partner=None, table_mode: str = "full80", g_grid=None, g_tables=None,
-                         ch_chunk: int = 8):
+                         ch_chunk: int = 8, remat_orbital: bool = False):
     """The table's part of the closure of orbitals ``rows`` ``(k, n, n_G)``: ``((open, slope), (v_bar, beta_bar, value))``.
 
     ``dE = sum_n 2 Re <dn|open_n>``; ``slope`` is the change of ``open`` with the energy of its orbital; ``v_bar`` and
@@ -833,7 +913,8 @@ def closure_orbital_pull(mesh, rows, index, k_crys, energy, weight, ham: btm.Ham
     plan, mode, chunk, ham_t, zero = _closure_inputs(mesh, ham, plan, real_gamma, partner, rows, index)
     stream = table_mode.startswith("stream_")
     return closure_orbital_pull_program(
-        mesh, plan, mode, chunk, bool(real_gamma), table_mode, g_grid if stream else None, int(ch_chunk))(
+        mesh, plan, mode, chunk, bool(real_gamma), table_mode, g_grid if stream else None, int(ch_chunk),
+        bool(remat_orbital))(
         rows, index, zero if k_crys is None else k_crys, energy, weight, ham_t, table, partner if real_gamma else zero,
         g_tables if stream else zero)
 

@@ -49,7 +49,7 @@ _HAMILTONIAN_TOL = 0.01
 #: belong to the density behind their energies: GW takes its Hartree potential from the orbitals.
 _START_TOL_RY = 2.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
-_KERNEL_TOL = 1.0e-3
+_KERNEL_TOL = 1.0e-5
 #: External states within this distance of the gap shape the trial functions.
 TRIAL_WINDOW_EV = 10.0
 #: The projectors are switched off smoothly between this fraction of the density cutoff
