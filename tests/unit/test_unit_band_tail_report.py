@@ -370,16 +370,22 @@ def test_band_tail_plan_parity_with_runtime_and_concurrent_disk():
     est_cap1 = band_tail_plan(d_large_g, 4, budget_bytes=64e9, resident_bytes=0.0)
     d_large_g2 = Deck(**{**d_large_g.__dict__, "ng_zeta": 400000})
     est_cap2 = band_tail_plan(d_large_g2, 4, budget_bytes=64e9, resident_bytes=0.0)
-    # Untiled r_s would grow by 16*4000*200000*8/4 = 25.6 GB; capped at r_super_cap (4 GiB),
-    # only f_local grows by 2*16*4000*200000/4 = 6.4 GB.
-    expected_f_local_delta = 2.0 * 16.0 * 4000.0 * 200000.0 / 4.0
-    assert est_cap2["s1_hbm_bytes"] - est_cap1["s1_hbm_bytes"] == pytest.approx(expected_f_local_delta)
+    # Untiled r_s would grow by 16*4000*200000*8/4 = 25.6 GB; it is capped at r_super_cap (4 GiB).  In the loop over
+    # the moments the fields lie once, 16*4000*ng/4; while they are made, the largest step for more waves, twice.
+    d_large_g3 = Deck(**{**d_large_g.__dict__, "ng_zeta": 230000})
+    est_cap3 = band_tail_plan(d_large_g3, 4, budget_bytes=64e9, resident_bytes=0.0)
+    assert est_cap3["s1_hbm_bytes"] - est_cap1["s1_hbm_bytes"] == pytest.approx(16.0 * 4000.0 * 30000.0 / 4.0)
+    d_large_g4 = Deck(**{**d_large_g.__dict__, "ng_zeta": 500000})
+    est_cap4 = band_tail_plan(d_large_g4, 4, budget_bytes=64e9, resident_bytes=0.0)
+    assert est_cap4["s1_hbm_bytes"] - est_cap2["s1_hbm_bytes"] == pytest.approx(2.0 * 16.0 * 4000.0 * 100000.0 / 4.0)
     assert est_cap1["r_super_cap_bytes"] == pytest.approx(float(4 << 30))
     est_small_b = band_tail_plan(d_large_g, 4, budget_bytes=8e9, resident_bytes=0.0)
     assert est_small_b["r_super_cap_bytes"] == pytest.approx(float(512 << 20))
     est_small_tile = band_tail_plan(d_large_g, 4, budget_bytes=64e9, resident_bytes=0.0, tile_bytes=float(256 << 20))
     assert est_small_tile["r_super_cap_bytes"] == pytest.approx(float(256 << 20))
-    assert est_cap1["s1_hbm_bytes"] - est_small_b["s1_hbm_bytes"] == pytest.approx(float((4 << 30) - (512 << 20)))
+    d_few_g = Deck(**{**d_large_g.__dict__, "ng_zeta": 50000})
+    est_few, est_few_small = (band_tail_plan(d_few_g, 4, budget_bytes=b, resident_bytes=0.0) for b in (64e9, 8e9))
+    assert est_few["s1_hbm_bytes"] - est_few_small["s1_hbm_bytes"] == pytest.approx(float((4 << 30) - (512 << 20)))
 
     # 5. Concurrent park_disk + v_scr_disk alongside screening disk scratch in memory_plan.
     common_kw = dict(
