@@ -311,11 +311,11 @@ __all__ = (
 )
 
 
-def response_algebra(meta, config, *, mesh_xy, n, ordered=False, photon=False):
+def response_algebra(meta, config, *, mesh_xy, n, parents=None, ordered=False, photon=False):
     """Plan physical Dyson samples and exact high-frequency moments."""
     from .w_isdf import _w_solve_pref_scalar
 
-    execution = dense_layout(meta, config, mesh_xy, n)
+    execution = dense_layout(meta, config, mesh_xy, n, parents)
     route = "batch_reshard" if execution == "local" else "auto"
     backend = "off" if execution == "local" else "distributed"
     pref = _w_solve_pref_scalar(meta)
@@ -414,7 +414,7 @@ class _RoutedProgramMixin:
 
 @dataclass(frozen=True)
 class _LocalOrFaceProgram(_RoutedProgramMixin):
-    """Non-LU bank algebra (slope, charge moments): local-batch when room fits, face otherwise."""
+    """Non-LU bank algebra (slope, charge moments): local-batch or face, by ``distrib_la.decide_route``."""
     builder: tuple
     name: str
     stage: str
@@ -422,17 +422,15 @@ class _LocalOrFaceProgram(_RoutedProgramMixin):
     resolved: dict = field(default_factory=dict, compare=False, repr=False)
 
     def resolve(self, *args):
-        from distrib_la import Plan, mesh_platform
+        from distrib_la import Plan, decide_route, mesh_platform
         mesh, n = self.builder[0], int(self.builder[1])
         px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
         x = args[0]
         nb = max(int(a.shape[0]) for a in args if getattr(a, "ndim", 0) == 3)
         ws_local = _local_batch_dyson_ws(mesh, n, nb, x.dtype)
         room = _dyson_room(self.ledger, mesh, args)
-        use_local = bool(n % px == 0 and n % py == 0 and room is not None and ws_local <= int(room))
-        reason = (f"ws {ws_local / (1 << 20):.1f} MiB <= room {int(room) / (1 << 20):.1f} MiB"
-                  if use_local else
-                  f"ws {ws_local / (1 << 20):.1f} MiB > room {(0 if room is None else int(room)) / (1 << 20):.1f} MiB")
+        dec = decide_route("matmul", nb=nb, n=n, dtype=x.dtype, mesh=mesh, room=room or 0, workspace_bytes=ws_local)
+        use_local, reason = bool(n % px == 0 and n % py == 0 and dec.local_batch), dec.reason
         Plan.record_routing_decision(
             stage=self.stage, op=self.name, shape=f"({nb}, {n}, {n}) {x.dtype}",
             workspace_bytes=ws_local, room_bytes=room,
@@ -1064,14 +1062,17 @@ def operator_digest(values, mesh_xy, *, cache=True):
     return digest
 
 
-def dense_layout(meta, config, mesh_xy, n):
-    """The bank's dense algebra layout: 'local' when whole parents fit the shared ledger, else 'distributed'."""
+def dense_layout(meta, config, mesh_xy, n, parents=None):
+    """The bank's dense algebra layout for ``parents`` matrices (None: at least one per rank): 'local', whole
+    parents per rank, or 'distributed', the faster one that fits the shared ledger."""
     del config
+    from distrib_la import mesh_is_faster
     from .tangential_execution import whole_parent_execution
     whole = _WHOLE_PARENT_MATRICES * 16 * int(n) * int(n)
     execution, _, _ = whole_parent_execution(
         lambda e: (0, whole if e == "local" else -(-whole // int(mesh_xy.size))),
-        ledger=meta.tangential_capacity, whole=int(n))
+        ledger=meta.tangential_capacity, whole=int(n),
+        mesh_first=parents is not None and mesh_is_faster("solve_lu", parents, n, mesh_xy))
     return "local" if execution == "local" else "distributed"
 
 
@@ -1199,7 +1200,7 @@ def _bank_execution(
                                   runs_in="bank.dispatch." + stage, book=False)
             else:
                 layout = getattr(kernel, "dense_layout", None) or dense_layout(
-                    meta, config, mesh_xy, args[0].shape[-1])
+                    meta, config, mesh_xy, args[0].shape[-1], args[0].shape[0])
                 native = response_dense_workspace(mesh_xy, args[0].shape[-1], args[0].shape[0], layout,
                     with_eigh=(stage == "coulomb_sqrt" and not isinstance(kernel, _LocalCoulombProgram)),
                     eigh_plan=getattr(kernel, "eigh_plan", None))
@@ -2902,8 +2903,10 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
     row_index = {q: i for i, q in enumerate(response_rows)}
     face_bytes = 16 * n * n // mesh_xy.size
     caller_live = ambient
+    # With broken time reversal a rank-local solve does q and -q of a charge parent on two ranks at once.
+    solves = len(qids) * (2 if partnered and vertex is None else 1)
     dyson, solve_slope, _, receipt["algebra"] = response_algebra(
-        meta, config, mesh_xy=mesh_xy, n=n, photon=vertex is not None)
+        meta, config, mesh_xy=mesh_xy, n=n, parents=solves, photon=vertex is not None)
     from common import collectives as _coll_rb
 
     def _balance_span_width(nq_tot: int, width: int) -> int:

@@ -209,13 +209,16 @@ def line_selection_price(rows, *, mesh, nq, execution, eigh_backend="auto",
     return int(resident), int(workspace)
 
 
-def whole_parent_execution(price, *, ledger, carry=0, site="tangential whole parents", whole=0):
-    """'local' when whole parents per rank fit the ledger beside its live stages, else 'face'.
+def whole_parent_execution(price, *, ledger, carry=0, site="tangential whole parents", whole=0,
+                           mesh_first=False):
+    """'local', whole parents per rank, or 'face': the faster one that fits the ledger beside its
+    live stages.
 
-    ``price(execution)`` returns the route's ``(resident, workspace)`` bytes per
-    rank; ``carry`` is a resident the work runs beside. The face is the full
-    mesh, one parent after another, priced only when the local route does not
-    fit (its plan opens the provider). Decided and recorded by
+    'local' is the faster one when every rank has a parent; ``mesh_first`` says that the face is
+    (``distrib_la.mesh_is_faster``). ``price(execution)`` returns the route's ``(resident, workspace)``
+    bytes per rank; ``carry`` is a resident the work runs beside. The face is the full
+    mesh, one parent after another, priced only when it is tried (its plan opens the
+    provider). Decided and recorded by
     ``lxkit.memory.admit``. Returns ``(execution, resident,
     workspace)``, the prices of the chosen route. ``whole``: the side of the parents a rank holds
     whole on the local route (the face is its distributed backup, ``memory.require_backup``).
@@ -230,10 +233,9 @@ def whole_parent_execution(price, *, ledger, carry=0, site="tangential whole par
                               workspace_bytes_per_rank=workspace,
                               concurrent_with=ledger.live_stages)
     row = aggregate('local')
-    execution = memory.admit(site, (
-        ('local', dataclasses.replace(ledger.price(row), whole=int(whole))),
-        ('face', lambda: ledger.price(aggregate('face'))
-         + memory.Price(outside=memory.contexts()))),
+    local = ('local', dataclasses.replace(ledger.price(row), whole=int(whole)))
+    face = ('face', lambda: ledger.price(aggregate('face')) + memory.Price(outside=memory.contexts()))
+    execution = memory.admit(site, (face, local) if mesh_first else (local, face),
         int(row['available_device_bytes_per_rank']) + int(ledger.baseline_bytes_per_rank))
     if execution not in prices:
         aggregate(execution)
@@ -242,14 +244,17 @@ def whole_parent_execution(price, *, ledger, carry=0, site="tangential whole par
 
 def line_selection_execution(rows, *, mesh, ledger, nq, eigh_backend="auto", carry=0,
                              line_direction_cap=None):
-    """'local' when the producer's line selection fits with whole parents per rank, else 'face'
-    (priced on the face plan of the deck's eigh request ``eigh_backend``)."""
+    """The producer's line selection with whole parents per rank ('local') or on the 'face'
+    (priced on the face plan of the deck's eigh request ``eigh_backend``): products of W with a
+    block of columns take its time."""
+    import distrib_la
+    side = max(map(int, rows))
     return whole_parent_execution(
         lambda execution: line_selection_price(rows, mesh=mesh, nq=nq, execution=execution,
                                                eigh_backend=eigh_backend,
                                                line_direction_cap=line_direction_cap),
         ledger=ledger, carry=carry, site=f"tangential line selection {int(nq)} parents",
-        whole=max(map(int, rows)))
+        whole=side, mesh_first=distrib_la.mesh_is_faster("matmul", nq, side, mesh))
 
 
 def line_selection_room(ledger, resident, *, carry=0):
