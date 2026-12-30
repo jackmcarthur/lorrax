@@ -1506,9 +1506,35 @@ def _should_defer_line_route(
     )
 
 
+#: Flop a device does while one byte goes to the store and back: 15 Tflop/s (A100, complex products)
+#: against 8 GB/s to host memory and 0.7 GB/s to the scratch files, each way.
+_FLOP_PER_STORED_BYTE = {"host": 2 * 15e12 / 8e9, "file": 2 * 15e12 / 0.7e9}
+
+
+def sample_pass_costs(*, n_samples, n_q, n_mu, n_parent, n_band, n_nodes):
+    """``(one pass over the time nodes, the samples' matrix work, their bytes)`` per matrix element.
+
+    A pass multiplies the wavefunctions at every node for all its samples together, 8 n_parent n_band
+    n_nodes flop. Each sample then takes about 60 n_mu flop (Dyson solve, slope, directions) and 32 bytes.
+    """
+    samples = int(n_samples) * int(n_q)
+    return 8. * int(n_parent) * int(n_band) * int(n_nodes), 60. * int(n_mu) * samples, 32. * samples
+
+
+def passes_beat_store(passes, costs, kind) -> bool:
+    """Whether ``passes`` groups of samples on the devices are done before one pass whose samples wait in
+    ``kind`` ('host' or 'file') memory."""
+    one_pass, _, stored = costs
+    return (int(passes) - 1) * one_pass <= stored * _FLOP_PER_STORED_BYTE[kind]
+
+
 def response_group_size(meta, mesh_xy, *, n_samples, carry_per_sample, stream_workspace,
-                        selection=(0, 0)):
-    """Largest sample group whose carry and stream workspace fit, and its room."""
+                        selection=(0, 0), ceiling=None, least=1):
+    """Largest sample group whose carry and stream workspace fit, and its room.
+
+    ``ceiling``: device bytes per rank above which a group does not grow past ``least`` samples,
+    although the budget has room.
+    """
     from common.gpu_utils import device_budget_bytes
     from runtime.aot_memory import agreed_chunk, agreed_chunks
     ledger = meta.tangential_capacity
@@ -1519,15 +1545,17 @@ def response_group_size(meta, mesh_xy, *, n_samples, carry_per_sample, stream_wo
     )
     stream_workspace = -neg_ws
     selection = tuple(-v for v in neg_sel)
+    live = int(device_budget_bytes()) - device_room
     fixed = max(int(stream_workspace), int(selection[0]) + int(selection[1]))
     fits = lambda g: (ledger.preview(resident_bytes_per_rank=g * carry_per_sample + int(selection[0]),
         workspace_bytes_per_rank=max(stream_workspace, int(selection[1])),
         concurrent_with=ledger.live_stages)["device_budget_status"] == "PASS"
-        and g * carry_per_sample + fixed <= device_room)
+        and g * carry_per_sample + fixed <= device_room
+        and (ceiling is None or g <= int(least) or live + g * carry_per_sample + fixed <= int(ceiling)))
     size = 1
     while size < n_samples and fits(size + 1):
         size += 1
-    return agreed_chunk(size), fixed, device_room, int(device_budget_bytes()) - device_room
+    return agreed_chunk(size), fixed, device_room, live
 
 
 def response_bank_residence(meta, *, segments, n_samples, carry_per_sample, group_size, host_reserved=0):

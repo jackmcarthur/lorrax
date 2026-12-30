@@ -334,8 +334,19 @@ $\Sigma^{\rm out}_n=-g_s(c_0t_0+c_1t_1+c_2t_2)/(1+r)$, where $c_0+c_1s+c_2s^2$ h
 distribution of nearly free electrons: mean energies $\propto q^{-3/2}$ between the boundary $a$ of the
 space, taken from the traces themselves, and the largest wave vector of the fields, each broadened by the
 momenta of the orbitals (variance $\tfrac23(T_n+T_{\rm occ})\,q$). $r$ is the ratio of the third to the
-second order for the single-pole response. Nothing is fitted. For the states of the band tail the result
-is a local operator, read together with the tables of (BT 11).
+second order for the single-pole response. Nothing is fitted.
+
+The term needs no loop of its own over the fields. ${\rm Tr}[A_lC_m]$ over all plane waves is a convolution on
+the FFT grid and gives a local operator, read together with the tables of (BT 11). $A_l$ and $C_m$ between
+the interpolation vectors are the closure moments $M_0\ldots M_2$ without the terms of the nonlocal potential.
+The loop of the closures returns the $C_m$ with 6 more transforms per pair of fields, and
+$-{\rm Tr}[\mathcal PA_l\mathcal PC_m]$ joins the pull of (BT 11) as a change of its matrices,
+
+$$
+S_0\to S_0-\sum_pk_pC_p,\qquad S_1\to S_1-k_1C_0-2k_2C_1,\qquad S_2\to S_2-k_2C_0,\qquad k_p=g_sc_p/(1+r),
+$$
+
+which is read with the local terms only (6 more transforms).
 
 ### 5b A fifth moment: two bounds {#bounds}
 
@@ -358,7 +369,8 @@ $$
 M_4=\langle c\vert(H-\varepsilon)^2\vert c\rangle,\qquad c=[H,F]\psi ,
 $$
 
-105 tables on the FFT grid and one matrix per atom (`gw.band_tail_fifth`). Both bounds hold state by state, their
+105 more tables and a fourth kernel for every atom, in the same basis as the other three (`gw.band_tail_fifth`). The
+14 derivatives of a field that $M_3$ needs serve $M_4$ as well, so all moments come out of one loop. Both bounds hold state by state, their
 errors are of the same size and nearly cancel, and the mean of the two is used. Half their distance bounds
 the error that is left.
 
@@ -380,7 +392,7 @@ the frequencies 0, 1.288, 4.911 and 20.214, which stay within 1 % up to 30 edges
 
 Both bounds need accurate moments. For long waves $M_3$ and $M_4$ are small differences of large terms, so
 the atomic matrices of section 2 are built more carefully than for four moments: the tolerance of their basis is
-$10^{-5}$ instead of $10^{-3}$, the basis always contains the polynomials up to degree 6, which represent long waves
+$10^{-4}$ instead of $10^{-3}$, the basis always contains the polynomials up to degree 6, which represent long waves
 inside a sphere, and the projector spheres reach 5 instead of 8/3 wavelengths beyond the core. A sphere that is
 wider than the cell is built in a multiple of it and then holds grid points more than once.
 
@@ -405,14 +417,15 @@ matrix products on the plane-wave spheres and one transform per point, matrix an
 The transforms use a grid that is just large enough for the projection on $\psi_n$, three quarters of the FFT
 grid in each direction. $K$ is $-V$ for exchange; for $\Sigma_c$ the energy dependence $B(\varepsilon_j-E_n)$ is replaced
 by a parabola in $\varepsilon_j-E_n$, separately for filled and empty $j$, which is accurate enough for the small
-difference between the two products.
+difference between the two products. The mixed products are formed in single precision: their rounding errors
+have random signs and add up to about $10^{-6}$ eV.
 
 ## 6 Scaling and execution {#scaling}
 
 | step | work | k grid |
 |---|---|---|
 | tables and atom matrices of the occupied (and external) orbitals | $N_{\rm occ}N_G\log N_G$ per k; per atom | once |
-| 27 FFTs per interpolation vector, 66 with the internal electrons | $N_\mu N_G\log N_G$ | per q |
+| 27 FFTs per interpolation vector, 66 with the internal electrons, 108 with five moments, 12 more for (BT 12) | $N_\mu N_G\log N_G$ | per q |
 | four overlaps (BT 2), 12 with the internal electrons | $N_\mu^2N_G$ | per q |
 | stored bands | $N_\mu^2P$ per k, then k-FFT | $N_k\log N_k$ |
 | frame, (BT 4)–(BT 7) | $N_\mu^3$ | per q |
@@ -424,11 +437,12 @@ No matrix in $G,G'$ or $r,r'$ is formed, and nothing is stored for pairs $(k,q)$
 
 **What each rank holds** {#memory}. Under Arch P-G, orbitals execute directly on their native
 band-sharded layout `band_sphere_spec()` (`P(None, ('x', 'y'), None, None)`) with zero host repack
-or full-band `all_gather`. After the Stage-1 orbital sweep — which accumulates an unsharded
-80-channel float64 R-box carry per orbital set (`640 * n_sets * N_r` bytes/rank) before reducing
-directly into $O(N_{2\zeta}/P)$ sharded G-space tables (for both non-symmetrized and spatially
-symmetrized runs, with zero whole-grid symmetrization detour) — all retained tables and atomic
-structures scale as $1/P$:
+or full-band `all_gather`. The Stage-1 orbital sweep accumulates its 42 or 65 channels per orbital set
+on the real-space grid (`8 * channels * n_sets * N_r` bytes/rank) as long as they take at most an
+eighth of the free memory, and reduces them once into $O(N_{2\zeta}/P)$ sharded G-space tables (for
+both non-symmetrized and spatially symmetrized runs, with zero whole-grid symmetrization detour).
+Beyond that every orbital's channels are transformed and exchanged at once, with far more transforms
+and communication. All retained tables and atomic structures scale as $1/P$:
 
 - **G-sharded $S_{2\zeta}$ tables:** the compressed orbital tables (42 real-equivalent channels on
   alias-free grids, 65 general) and the 101-channel Stage-2 electron pull accumulator are
@@ -436,13 +450,32 @@ structures scale as $1/P$:
   streamed through bounded 256–512 MiB plane-block slabs.
 - **Sharded atoms & projectors:** nonlocal projectors, sphere bases, and per-atom kernels are
   atom-sharded ($O(N_{\rm at}/P)$), with Wyckoff-orbit basis reuse on symmetry-reduced grids.
-- **Dense faces & parking:** rows of $F$ and right factors are split over interpolation vectors in
-  bounded row super-tiles; dense face stages keep at most `FACES_PER_Q = 18` $(N_\mu, N_\mu)$
-  faces live per q. Between Stage 1 and Stage 2, the frame $(h, h^{-1})$ is recomputed from live
-  $V_q$ (zero parked frame matrices), Hermitian faces (`weak`, `change`, and `window`) are
-  mirror-half packed on square meshes ($P_x = P_y$), real TRIM grids park natively in `float64`,
-  and file-backed `zeta_q.h5` re-streams fields in Stage 2 (spilling to rank-local disk scratch
-  when host RAM exceeds the 0.375 parking headroom).
+- **Orbitals on the atoms:** $\psi$ and $(H-\varepsilon)\psi$ of all orbitals on the projector spheres
+  are the largest object of the stage (137 GB for 368 atoms with 1,447 real orbitals at Γ). They exist
+  for one group of atoms per rank at a time, on the GPUs only: `AtomValues.read` makes a group in a
+  sweep over the orbitals, `sphere_kernels` reduces it to local functions, and the next group follows.
+  The free memory at that point sets the size of the groups, so few ranks cost more sweeps, not memory.
+- **Rows over plane waves:** zeta becomes $F$ part by part. Where $q=-q$ only the real rows of its
+  even part are kept, half as large, and $F$ is one real product, so at most two such sets of rows
+  are live. The right factors of (BT 2) and the products $S_\kappa F$ of the electron pull are made
+  for a tile of rows at a time (4 GB each on an 80 GB device). Every tile needs the rows of a
+  whole mesh column. They come in panels of 256 MB: one is multiplied while the next one crosses to
+  the transpose partner and the one after is gathered.
+- **Products with the tables:** the 24 products per pair of fields and the 101 channels of the pull
+  are limited by memory bandwidth, not by arithmetic. Arrays are ordered (plane, field, channel,
+  row, column): all channels of one plane fit in the GPU's cache, and a 2D transform takes any order
+  of its batch. Channel by channel over all planes the same products take 6 and 3 times as long. The
+  tables are transformed a few channels at a time and kept for all tiles of rows where they take
+  less than a tenth of the device budget; the boxes of the fields are made anew for every block of
+  planes.
+- **Dense faces:** the matrix stages keep at most `FACES_PER_Q = 18` $(N_\mu, N_\mu)$ faces live
+  per q.
+- **Between the two stages:** $F$ waits in host memory beside the matrices, `float64` on real
+  grids. Hermitian faces (`weak`, `change`, and `window`) are mirror-half packed on square meshes
+  ($P_x = P_y$), and the frame $(h, h^{-1})$ is recomputed from the live $V_q$. All of it may take
+  0.375 of the free host memory, where a host copy of zeta counts as free because it goes with the
+  first stage. If $F$ does not fit and zeta is in a file, stage 2 reads it and makes $F$ again; else
+  everything goes to rank-local disk scratch.
 
 **Frame.** Any factor $V=hh^\dagger$ serves in place of $H$ above, with $F=v\zeta\,h^{-\dagger}$,
 $X_\kappa\to h^\dagger X_\kappa h$ and $\tilde V=h\,C\,h^\dagger$. The code takes a Cholesky factor.
@@ -531,9 +564,10 @@ MoS$_2$ $6\times6$ with spin–orbit coupling 15 on 33.
 - Artifact provenance binds `BAND_TAIL_SCHEME` (currently scheme 4, after the Rayleigh spectral-scale
   gauge fix) together with `w_band_tail` and `sigma_band_tail`, so cached models and checkpoints
   never mix across incompatible numerical schemes.
-- The Stage-1 orbital-sweep accumulator holds an unsharded 80-channel float64 R-box carry per
-  set (`640 * n_sets * N_r` bytes/rank) before reducing directly to G-sharded $S_{2\zeta}$ tables
-  (`MEMORY PLAN` prices this $O(N_r)$ floor explicitly); spatial symmetrization runs in G-space
+- The Stage-1 orbital-sweep accumulator holds an unsharded real-space carry of 42 or 65 float64
+  channels per set where that fits (see [above](#memory)) before reducing directly to G-sharded
+  $S_{2\zeta}$ tables; `MEMORY PLAN` prices neither this choice nor the groups of atoms, which both
+  adapt to the free memory. Spatial symmetrization runs in G-space
   on $S_{2\zeta}$ ([above](#g-symmetrization)) with zero whole-grid R-box doubling or Stage-2
   full-box detour.
 - The stored bands should reach about 40 eV above the occupied states in W, and 60 to 70 eV in

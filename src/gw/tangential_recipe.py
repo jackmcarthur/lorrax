@@ -570,11 +570,13 @@ class CapacityLedger:
         # Credit back ONLY stages that were already live when self.room_bytes was snapshotted.
         # Stages reserved AFTER the snapshot (live - self._room_snapshot_stages) are NOT yet
         # reflected in self.room_bytes and therefore reduce headroom rather than cancelling out.
-        if self.room_bytes is None:
-            available = max(0, self.device_budget_bytes_per_rank - self.baseline_bytes_per_rank)
-        else:
+        # Never more than the budget beside the driver's arrays: a stage live at the snapshot may
+        # have reserved bytes it had not allocated yet, and crediting those lifted the room over
+        # the budget (68.7 GB of 60) and the limit over the card.
+        available = max(0, self.device_budget_bytes_per_rank - self.baseline_bytes_per_rank)
+        if self.room_bytes is not None:
             snap_credit = sum(_stage_bytes(name) for name in (live & self._room_snapshot_stages))
-            available = max(0, int(self.room_bytes) + snap_credit)
+            available = min(available, int(self.room_bytes) + snap_credit)
         passed = total <= available
         g = self.geometry
         max_ranks = math.floor(self.limit_bytes_per_rank * g['px'] * g['py'] / total) if total else None

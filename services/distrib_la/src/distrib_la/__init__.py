@@ -86,6 +86,9 @@ layout='face', enable_active_range=False) -> GemmPlan``
     block recursion: products only, no pivoting, no triangular solves.  The
     fast route for definite systems on several nodes; not positive definite
     comes back as NaN.
+``complement_solve(pivoted, *, mesh) -> (A, 1 - A) -> A^-1 - 1``
+    A Dyson solve by ``block_inverse`` where no pivots are needed, checked on
+    probes; the pivoted solve runs only where the check fails.
 ``resolve_backend(op, requested, mesh, *, n=None) -> str``
     The raising probe.  ``n`` is decoupled from the operands on purpose:
     a caller that will pad can ask before it has built anything.
@@ -145,6 +148,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "block_hpd_check": ("distrib_la.block_inverse", "block_hpd_check"),
     "block_hpd_check_local": ("distrib_la.block_inverse", "block_hpd_check_local"),
     "block_inverse": ("distrib_la.block_inverse", "block_inverse"),
+    "complement_solve": ("distrib_la.block_inverse", "complement_solve"),
     "block_inverse_local": ("distrib_la.block_inverse", "block_inverse_local"),
     "block_potrs": ("distrib_la.block_inverse", "block_potrs"),
     "block_tri_solve": ("distrib_la.block_inverse", "block_tri_solve"),
@@ -222,6 +226,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "analytic_op_bytes": ("distrib_la.plan", "analytic_op_bytes"),
     "analytic_single_matrix_bytes": ("distrib_la.plan", "analytic_single_matrix_bytes"),
     "decide_route": ("distrib_la.plan", "decide_route"),
+    "mesh_is_faster": ("distrib_la.plan", "mesh_is_faster"),
     "eigh_rounds": ("distrib_la.plan", "eigh_rounds"),
     "ensure_sharding": ("distrib_la.plan", "ensure_sharding"),
     "new_stack_routes": ("distrib_la.plan", "new_stack_routes"),
@@ -348,7 +353,7 @@ __all__ = [
     "block_cho_solve", "block_cho_solve_local",
     "block_cho_solve_fwd", "block_cho_solve_fwd_local",
     "block_hpd_check", "block_hpd_check_local",
-    "block_inverse", "block_inverse_local",
+    "block_inverse", "block_inverse_local", "complement_solve",
     "block_potrs", "block_tri_solve", "block_tri_solve_local",
     "LocalSubspacePlan", "plan_local_subspace", "plan_subspace",
     "plan_orthogonalization", "subspace_route", "SUBSPACE_ROUTE",
@@ -359,7 +364,7 @@ __all__ = [
     "Plan", "plan", "StackRoute", "RouteDecision", "RoutingDecision",
     "ANALYTIC_TILE_BYTES", "SINGLE_MATRIX_DISTRIBUTE_BYTES",
     "BATCH_EIGH_TILES", "ONE_DEVICE_LU_TILES", "CHOLESKY_LOCAL_TILES",
-    "analytic_op_bytes", "analytic_single_matrix_bytes", "decide_route",
+    "analytic_op_bytes", "analytic_single_matrix_bytes", "decide_route", "mesh_is_faster",
     "record_routing_decision", "routing_decisions", "reset_routing_decisions",
     "eigh_rounds", "RoomExhausted", "room_class", "room_or_exhausted", "room_test",
     "new_stack_routes", "ensure_sharding", "DONATES",

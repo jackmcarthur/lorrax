@@ -37,8 +37,9 @@ _BLOCK, _WORK = 0.2, 30
 _BLOCK_BOTH, _WORK_BOTH = 0.12, 45
 #: What stays free where a stack is kept on the devices: this share of the budget, and room for so many matrices.
 _FREE, _RESERVE = 0.5, 80
-#: Weight the atomic bases may drop.  One leg of a varied moment is off by its square root.
-_KERNEL_TOL = 1.0e-5
+#: What the atomic bases may drop of the kernels, and of the weight of the orbitals.  One leg of a varied moment is off by
+#: the square root of the latter.
+_KERNEL_TOL, _ORBITAL_TOL = 1.0e-5, 1.0e-5
 
 
 @lru_cache(maxsize=2)
@@ -352,7 +353,8 @@ class Preparation:
     bands need ``energy - shift``.
     """
 
-    states, shift = None, 0.0
+    #: ``(own atom, l, s)``: the functions that span the orbitals on a sphere, :class:`gw.band_tail_moments.AtomStates`.
+    states, shift, local_functions = None, 0.0, None
 
     def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None, states=None,
                  keep_handoff: bool = False, handoff_defer_frame: bool = False):
@@ -426,18 +428,20 @@ class Preparation:
                 f"GATE forces_insulator: got: partly filled bands or a gap of {self.gap * RYD_TO_EV:.3f} "
                 "eV; want: every band full or empty; why: the times resolve transitions from the gap up, "
                 "and a Fermi surface moves with the atoms; fix: a system with a gap.")
-        stored = None
+        stored = reader = None
         try:
+            reader = bt._zeta_reader(zeta_source, meta, mesh_xy)
             with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
                 self.crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
-                                             kernel_tol=_KERNEL_TOL)
+                                             kernel_tol=_KERNEL_TOL, orbital_tol=_ORBITAL_TOL)
                 self.lap("orbital tables")
             with _bind_live_stages(meta):
                 with timing.section("forces.moments", announce=True, label="Forces: moments"):
                     stored = bt._stored_moments(wfns, meta, config, levels, self.qids, mesh_xy)
                     self.lap("stored moments", *([stored.raw] if getattr(stored, "is_resident", False) else []))
                     self.potentials = bt.Potentials(self.crystal, op, wfn, meta, config,
-                                                    zeta_source=zeta_source, mesh_xy=mesh_xy)
+                                                    zeta_source=zeta_source, mesh_xy=mesh_xy, reader=reader)
+                    reader = None
                     self.real = np.zeros(self.n_q, bool)                    # q = -q, and so are its matrices (under TRS)
                     self._fields(V_q)
                     self.potentials.close()
@@ -454,6 +458,8 @@ class Preparation:
             # sigma_band_tail, and drop closure-moment OrbitalSetG intermediates (keeping g_tables!).
             from common.collectives import is_host_spill
             from common.host_spill import safe_delete, spill_tree_to_host
+            if self.crystal.atom_states is not None:
+                self.local_functions = self.crystal.atom_states.local
             if self._has_bt_window and self.crystal.atom_states is not None:
                 ast = self.crystal.atom_states
                 ast_sp = spill_tree_to_host((ast.g, ast.fold, ast.c), is_leaf=is_host_spill)
@@ -470,9 +476,11 @@ class Preparation:
             all_trim = all(int(row) == int(self.q_neg[int(row)]) for row in self.qids)
             self.even = bool(self.trs_holds) and ((bool(self.real.all()) and all_trim) or self.n_q == int(sym.nk_tot)) and (
                 carriers is None or uneven_in_time(wfn, carriers) < 1.0e-6)
-        except BaseException:
+        except BaseException as exc:
             if stored is not None:
                 stored.release()
+            if reader is not None:
+                reader[-1](type(exc), exc, exc.__traceback__)
             self.release()
             raise
 
@@ -580,6 +588,8 @@ class Preparation:
         crystal, self.crystal = getattr(self, "crystal", None), None
         if crystal is not None and callable(getattr(crystal, "release", None)):
             crystal.release()
+        safe_delete(self.local_functions)
+        self.local_functions = None
 
     @property
     def n_sets(self) -> int:

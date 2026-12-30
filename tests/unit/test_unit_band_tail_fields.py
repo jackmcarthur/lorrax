@@ -11,7 +11,7 @@ Covers:
    batched ``dot(`` on ``n_r``, zero ``transpose(`` on ``n_r``-sized (or ``r_c``-chunk)
    tensors, zero ``(4, b, n_r)`` atom gather, and zero ``y3``/``e1`` full-tensor copies.
 4. Arch P-G ``theta_G`` 42/65-ch compression, plane-block streaming (``n_blk == 1`` and
-   ``n_blk >= 3``), and balanced ``all_to_all`` ``AtomSlabs`` packing parity.
+   ``n_blk >= 3``), also with all atoms on one rank.
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ jax.config.update("jax_enable_x64", True)
 from common.fft_helpers import SphereBoxPlan                     # noqa: E402
 from gw import band_tail_fields as btf                           # noqa: E402
 from gw import band_tail_moments as btm                          # noqa: E402
+from tests._band_tail_tools import clear_programs, closure_moments, electron_pull  # noqa: E402
 
 
 CART = np.array([[0.78, 0.04, 0.0], [0.02, 0.74, -0.05], [0.0, 0.03, 0.81]], dtype=np.float64)
@@ -270,7 +271,7 @@ def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_nam
         None if not with_atoms else btf.build_sharded_atoms(
             np.asarray(atoms.index), np.asarray(atoms.basis),
             np.full(n_at, int(atoms.index.shape[1]), dtype=np.int32),
-            mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+            mesh, grid=grid, n_atoms=n_at
         )
     )
     sets_g = tuple(btf.build_orbital_sets_g(
@@ -285,14 +286,13 @@ def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_nam
     if paired:
         want_m = want_m.real
     for super_cap in (512 << 20, 1):
-        btf.moment_program.cache_clear()
+        clear_programs()
         with monkeypatch.context() as mp:
             mp.setattr(btf, "_R_SUPER_TILE_BYTES", super_cap)
-            got_m = btf.moment_program(mesh, plan, block, paired, 2, with_atoms)(
-                f_dev, w_on, sets_g, atoms_sh)
+            got_m = closure_moments(mesh, plan, block, paired, f_dev, w_on, sets_g, atoms_sh)
         np.testing.assert_allclose(
             np.asarray(got_m), want_m, rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(want_m).max())))
-    btf.moment_program.cache_clear()
+    clear_programs()
 
     # pull_program + finish_and_fold_pull_g_program vs single-device reference.
     y_ref = np.einsum("kmn,ng->kmg", np.conj(s_mat), f)
@@ -300,15 +300,13 @@ def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_nam
     tab_r, ker_r = _reference_fold_constant(
         *btf.pulled_tables(pb_ref), atoms, g_cart_j, grid=grid, long_waves=long_waves)
 
-    btf.pull_program.cache_clear()
     btf.finish_and_fold_pull_g_program.cache_clear()
     btf._finish_and_fold_pull_g_jit.cache_clear()
     crys_stub = type("Stub", (), {"g_grid": g_grid, "g_tables": g_tables, "atoms": atoms_sh, "grid": grid})()
     # Test with Python float long_waves AND replicated jax.Array long_waves (1 cache entry!).
     for lw in (long_waves, put(np.float64(long_waves), P())):
         acc_got = btf.empty_pull_for_crystal(mesh, crys_stub, plan=plan)
-        acc_got = btf.pull_program(mesh, plan, block, paired, with_atoms)(
-            acc_got, f_dev, s_dev, w_on, atoms_sh)
+        acc_got = electron_pull(mesh, plan, block, paired, acc_got, f_dev, s_dev, w_on, atoms_sh)
         tab_g_sh, ker_g_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, with_atoms)(
             acc_got, atoms_sh, lw)
         assert acc_got.table.is_deleted() and not g_tables.g_int.is_deleted()
@@ -323,7 +321,7 @@ def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_nam
         else:
             assert ker_g_sh is None
     assert btf._finish_and_fold_pull_g_jit.cache_info().currsize == 1
-    btf.pull_program.cache_clear()
+    clear_programs()
 
 
 def _assert_zero_nr_transposes_and_barriers(hlo: str, n_r: int, grid: tuple[int, int, int]):
@@ -509,7 +507,7 @@ def test_theta_g_compression_65_and_42_spectral_derivative_parity(
         g_tables = g_grid.device_tables(mesh)
         atoms_sh = btf.build_sharded_atoms(
             at_idx, basis_np, np.full(n_at, n_s, dtype=np.int32), mesh,
-            grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+            grid=grid, n_atoms=n_at
         )
         for alias_free, want_ch in ((False, btf.THETA_COMPRESSED_65), (True, btf.THETA_COMPRESSED_42)):
             sets_g = btf.build_orbital_sets_g(
@@ -667,7 +665,7 @@ def test_arch_pg_plane_block_moment_and_pull_parity(
     g_tables = g_grid.device_tables(mesh)
     atoms_sh = (
         None if not with_atoms else btf.build_sharded_atoms(
-            at_idx, basis_np, counts_np, mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+            at_idx, basis_np, counts_np, mesh, grid=grid, n_atoms=n_at
         )
     )
     if with_atoms:
@@ -694,9 +692,9 @@ def test_arch_pg_plane_block_moment_and_pull_parity(
         mesh=mesh, long_waves=long_waves, alias_free=False,
     )
 
-    # Test n_blk == 1 (large cap) AND n_blk == 4 (small cap forcing plane-block streaming), the latter with
-    # the boxes of all fields at once and of one block of fields at a time.
-    for slab_cap, expect_multi_blk, boxes in ((256 << 20, False, 1 << 30), (200_000, True, 1 << 30), (200_000, True, 1)):
+    # Test n_blk == 1 (large cap) AND n_blk > 1 (small cap forcing plane-block streaming), the latter with
+    # the products of all fields at once and of three fields of every rank at a time.
+    for slab_cap, expect_multi_blk, n_rows in ((256 << 20, False, None), (200_000, True, None), (200_000, True, 3)):
         _, n_pg_chk, n_blk_chk = btf.choose_plane_blocks(grid, 2, axis=g_grid.axis, cap_bytes=slab_cap)
         if expect_multi_blk:
             assert n_blk_chk >= 3, f"expected n_blk >= 3, got {n_blk_chk} (n_pg={n_pg_chk})"
@@ -705,15 +703,11 @@ def test_arch_pg_plane_block_moment_and_pull_parity(
 
         with monkeypatch.context() as mp:
             mp.setattr(btf, "_PLANE_SLAB_BYTES", slab_cap)
-            mp.setattr(btf, "_FIELD_BOXES_MIN_BYTES", boxes)
-            btf.moment_program.cache_clear()
-            btf.pull_program.cache_clear()
-            btf._pull_program_pg_jit.cache_clear()
+            clear_programs()
 
             # Check BOTH 42-ch and 65-ch sets in moment_program!
             for tag, sets_g in (("42ch", sets_g_42), ("65ch", sets_g_65)):
-                got_m = np.asarray(btf.moment_program(mesh, plan, block, paired, 2, with_atoms)(
-                    f_dev, w_on, tuple(sets_g), atoms_sh))
+                got_m = np.asarray(closure_moments(mesh, plan, block, paired, f_dev, w_on, sets_g, atoms_sh))
                 np.testing.assert_allclose(
                     got_m, ref_m, rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(ref_m).max())),
                     err_msg=f"moment mismatch mesh={mesh_name} atoms={with_atoms} q={q_crys} n_blk={n_blk_chk} {tag}",
@@ -724,8 +718,7 @@ def test_arch_pg_plane_block_moment_and_pull_parity(
             acc_g = btf.empty_pull_for_crystal(mesh, crys_stub, plan=plan)
             assert isinstance(acc_g, btf.PulledG)
             assert acc_g.table.sharding.shard_shape(acc_g.table.shape) == (g_grid.n_2z_loc, btf.ACC_G_ROWS)
-            acc_g = btf.pull_program(mesh, plan, block, paired, with_atoms)(
-                acc_g, f_dev, s_dev, w_on, atoms_sh)
+            acc_g = electron_pull(mesh, plan, block, paired, acc_g, f_dev, s_dev, w_on, atoms_sh, n_rows)
             # Shared g_tables must NOT be deleted by pull_program donation!
             assert not g_tables.g_int.is_deleted()
 
@@ -749,13 +742,11 @@ def test_arch_pg_plane_block_moment_and_pull_parity(
                 )
             else:
                 assert ker_g_sh is None
-    btf.moment_program.cache_clear()
-    btf.pull_program.cache_clear()
+    clear_programs()
 
 
-def test_sharded_atoms_balanced_a2a_slab_packing_parity(cpu_mesh_2x2, monkeypatch):
-    """Force imbalanced atom counts so ``ensure_atom_slabs`` runs the ``all_to_all`` balancing
-    branch (``use_local=False``) on 4-device ``cpu_mesh_2x2`` and verify <1e-12 parity."""
+def test_all_atoms_on_one_rank_give_the_same_moments_and_pull(cpu_mesh_2x2, monkeypatch):
+    """Moments and pull with the planes in blocks where only the first rank's atoms have points on their spheres."""
     mesh = cpu_mesh_2x2
     grid = (10, 8, 8)
     n_r = int(np.prod(grid))
@@ -768,7 +759,6 @@ def test_sharded_atoms_balanced_a2a_slab_packing_parity(cpu_mesh_2x2, monkeypatc
     plan = SphereBoxPlan.from_gvecs(g_raw[:, 0], g_raw[:, 1], g_raw[:, 2], grid)
 
     # 8 atoms (2 per rank on P=4), but ONLY rank 0's atoms (0 and 1) have nonzero sphere points!
-    # That makes k_local_max >> 2 * k_balanced, triggering the balanced all_to_all redistribution path!
     n_at, n_s, rank = 8, 200, 3
     at_idx = np.zeros((n_at, n_s), dtype=np.int32)
     counts = np.zeros(n_at, dtype=np.int32)
@@ -821,21 +811,18 @@ def test_sharded_atoms_balanced_a2a_slab_packing_parity(cpu_mesh_2x2, monkeypatc
     g_grid = btf.S2ZetaGrid.from_cutoff(grid, CART, e_zeta, int(mesh.size), long_waves=1.5)
     g_tables = g_grid.device_tables(mesh)
     atoms_sh = btf.build_sharded_atoms(
-        at_idx, basis_np, counts, mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=3, n_pg=4)
-    assert atoms_sh.slabs is not None and atoms_sh.slabs.n_blk == 3
+        at_idx, basis_np, counts, mesh, grid=grid, n_atoms=n_at)
     sets_g = btf.build_orbital_sets_g(
         theta_r, ker_np, atoms_sh, g_grid, g_tables,
         mesh=mesh, long_waves=1.5, alias_free=False,
     )
     with monkeypatch.context() as mp:
         mp.setattr(btf, "_PLANE_SLAB_BYTES", 150_000)
-        btf.moment_program.cache_clear()
-        btf.pull_program.cache_clear()
-        got_m = np.asarray(btf.moment_program(mesh, plan, 2, paired, 1, True)(
-            f_dev, w_on, tuple(sets_g), atoms_sh))
+        clear_programs()
+        got_m = np.asarray(closure_moments(mesh, plan, 2, paired, f_dev, w_on, sets_g, atoms_sh))
         crys_stub = type("Stub", (), {"g_grid": g_grid, "g_tables": g_tables, "atoms": atoms_sh, "grid": grid})()
         acc_g = btf.empty_pull_for_crystal(mesh, crys_stub, plan=plan)
-        acc_g = btf.pull_program(mesh, plan, 2, paired, True)(acc_g, f_dev, s_dev, w_on, atoms_sh)
+        acc_g = electron_pull(mesh, plan, 2, paired, acc_g, f_dev, s_dev, w_on, atoms_sh)
         _, ker_g_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, True)(acc_g, atoms_sh, 1.5)
     np.testing.assert_allclose(got_m, ref_m, rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(ref_m).max())))
     ker_g_np = np.transpose(np.asarray(ker_g_sh)[:n_at], (1, 2, 0, 3, 4))
@@ -843,8 +830,7 @@ def test_sharded_atoms_balanced_a2a_slab_packing_parity(cpu_mesh_2x2, monkeypatc
         ker_g_np, np.asarray(ker_leg),
         rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(np.asarray(ker_leg)).max())),
     )
-    btf.moment_program.cache_clear()
-    btf.pull_program.cache_clear()
+    clear_programs()
 
 
 @pytest.mark.parametrize("mesh_name", ["cpu_mesh_1x1", "cpu_mesh_2x2"])
@@ -888,7 +874,7 @@ def test_half_pull_projection_equals_pull_program_kernel_and_handoff(request, me
     atoms_sh = btf.build_sharded_atoms(
         np.asarray(atoms.index), np.asarray(atoms.basis),
         np.full(n_at, n_s, dtype=np.int32),
-        mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+        mesh, grid=grid, n_atoms=n_at
     )
     atoms_rep = put(atoms)
 

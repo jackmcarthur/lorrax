@@ -1,4 +1,4 @@
-"""``gw.band_tail_fifth`` against brute force on the toy crystal of ``test_unit_band_tail_moments``."""
+"""Five closure moments and the outside term against brute force on the toy crystal of ``test_unit_band_tail_moments``."""
 import copy
 from types import SimpleNamespace
 
@@ -6,16 +6,18 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 jax.config.update("jax_enable_x64", True)
 
 from gw import band_tail_fields as btf                           # noqa: E402
 from gw import band_tail_fifth as fifth                          # noqa: E402
 from gw import band_tail_moments as btm                          # noqa: E402
-from gw.band_tail_crystal import _Share                          # noqa: E402
+from tests._band_tail_tools import clear_programs, closure_moments, electron_pull  # noqa: E402
 from tests.unit import test_unit_band_tail_moments as toys       # noqa: E402
 
 GRID, N3 = toys.GRID, int(np.prod(toys.GRID))
+N_FIELDS = 8
 
 
 def _mesh():
@@ -35,19 +37,41 @@ def _brute(toy, fields, q, *, eigenstates):
     return out / len(toy.states)
 
 
-def _fifth(toy, sets, *, with_atoms=True, long_waves=toys.LONG_WAVES):
-    """The object of the band tail for orbital sets ``(set, k, n)``, and the orbital functions."""
+def _local_brute(toy, fields, q):
+    """``M_0, M_1, M_2`` of a purely local Hamiltonian, state by state: ``c = [p^2, F] psi``."""
+    out = np.zeros((3, len(toy.f), len(fields), len(fields)), complex)
+    slope = lambda x, k: [toys._ifft(1j * toys._cart(k)[a] * toys._fft(x)) for a in range(3)]
+    for k, g, c, _, eps in toy.states:
+        u = toy.periodic(g, c)
+        for i in range(len(eps)):
+            du = slope(u[i], k)
+            x = np.stack([f * u[i] for f in fields])
+            y = np.stack([-sum(slope(d, q)[a] for a, d in enumerate(slope(f, q))) * u[i]
+                          - 2.0 * sum(d * e for d, e in zip(slope(f, q), du)) for f in fields])
+            for m, (left, right) in enumerate(((x, x), (x, y), (y, y))):
+                out[m, i] += np.einsum("msxyz,nsxyz->mn", left.conj(), right) / N3
+    out = out / len(toy.states)
+    return 0.5 * (out + np.conj(np.swapaxes(out, -1, -2)))
+
+
+def _tail(toy, sets, mesh, *, with_atoms=True):
+    """Orbital sets, atoms and states for five moments, as ``build_crystal`` makes them; the orbital functions."""
     ham, points = toys._hamiltonian(toy)
-    weights, mesh = np.asarray(sets, float) / len(toy.states), _mesh()
-    theta, functions, u = np.zeros((len(weights), fifth.N_TABLE, N3)), [], []
+    weights = np.asarray(sets, float) / len(toy.states)
+    n_sets = len(weights)
+    theta, spill = jnp.zeros((n_sets, btm.N_LEFT, btm.N_ORB, N3)), jnp.zeros(n_sets)
+    fourth, functions, u = np.zeros((int(mesh.size), n_sets, fifth.N_TABLE, N3)), [], []
     for k, g in enumerate(toys._functions(toy, ham)):
+        theta, spill = btm.add_tables(theta, spill, g, jnp.asarray(weights[:, k]))
         h = np.asarray(fifth.second_functions(g))
         functions.append((np.asarray(g), h))
         for s, w in enumerate(weights[:, k]):
             for t, (a, b) in enumerate(zip(fifth._ROW, fifth._COL)):
-                theta[s, t] += np.einsum("i,isr,isr->r", w, h[a].conj(), h[b]).real
+                fourth[k % int(mesh.size), s, t] += np.einsum("i,isr,isr->r", w, h[a].conj(), h[b]).real
         u.append(np.asarray(jnp.stack([g[0], btm.remainder(g)])[..., ham.projectors.index]))
-    parts = None
+    grid = btf.S2ZetaGrid.from_cutoff(GRID, toys.CART, 1.0, int(mesh.size), long_waves=toys.LONG_WAVES, force_full_box=True)
+    tables, index = grid.device_tables(mesh), np.asarray(ham.projectors.index)
+    atoms = kernels = states = None
     if with_atoms:
         u = np.moveaxis(np.concatenate(u, axis=1), 3, 0)
         for a, (idx, _) in enumerate(points):
@@ -56,104 +80,158 @@ def _fifth(toy, sets, *, with_atoms=True, long_waves=toys.LONG_WAVES):
         t = jnp.sum(toys.G_CART.reshape(3, -1) ** 2, axis=0).reshape(GRID)
         b, c = fifth.nonlocal_powers(
             jnp.asarray(np.stack([toys._beta_g(np.zeros(3), a).reshape(4, -1) for a in range(2)])),
-            np.arange(N3), np.stack(toy.e), jnp.asarray(toy.v - toys.E_REF), t=t,
-            indices=np.asarray(ham.projectors.index), counts=counts)
-        own = btm.OwnAtoms((0, 1), np.asarray(ham.projectors.index), np.asarray(ham.projectors.position), b, c)
-        n = len(toy.f)
+            np.arange(N3), np.stack(toy.e), jnp.asarray(toy.v - toys.E_REF), t=t, indices=index, counts=counts)
+        own, n = btm.OwnAtoms((0, 1), index, np.asarray(ham.projectors.position), b, c), len(toy.f)
         orbitals = (np.array(toy.kpts), np.repeat(np.arange(len(toy.kpts)), n),
                     np.concatenate([st[4] for st in toy.states]), u)
-        parts = fifth.atom_parts(
-            orbitals, own, b, c, weights=weights.reshape(len(weights), -1), e_ref=toys.E_REF, unit=1.0, n_r=N3,
-            share=_Share(2, range(2)), index_host=np.asarray(ham.projectors.index), counts=counts, mesh=mesh)
-        assert parts.error < 1e-6
-    crystal = SimpleNamespace(grid=GRID, hamiltonian=ham, long_waves=long_waves)
-    return fifth.FifthMoment(jnp.asarray(theta), parts, crystal, mesh), functions
+        basis, kernels, states, left_out = btm.sphere_kernels(
+            orbitals, own, n_atoms=2, n_r=N3, e_ref=toys.E_REF, n_s=index.shape[1], keep_long=True,
+            weights=weights.reshape(n_sets, -1))
+        assert left_out < 1e-6 and np.asarray(kernels).shape[1] == 4
+        atoms = btf.build_sharded_atoms(index, basis.basis, counts, mesh, grid=GRID, n_atoms=2)
+    sets_g = btf.build_orbital_sets_g(
+        np.asarray(theta), kernels, atoms, grid, tables, mesh=mesh, long_waves=toys.LONG_WAVES,
+        fourth=fifth._to_waves_program(mesh, grid, n_sets)(
+            jax.device_put(fourth, NamedSharding(mesh, P(("x", "y"), None, None, None))), tables))
+    return SimpleNamespace(five=True, sets=sets_g, atoms=atoms, states=states, g_grid=grid, g_tables=tables,
+                           functions=functions, position=ham.projectors.position, mesh=mesh)
 
 
-def _on_waves(g, coef, q, parts, position):
-    coef, waves, paired, plan = toys._padded(
-        g, coef, q, None if parts is None else SimpleNamespace(position=position))
-    return coef, waves, paired, SimpleNamespace(plan=plan, _block_units=lambda paired, units: 2)
+def _on_waves(tail, g, coef, q):
+    coef, waves, paired, plan = toys._padded(g, coef, q, None if tail.atoms is None else tail)
+    rep = NamedSharding(tail.mesh, P())
+    return (jax.device_put(coef[None], NamedSharding(tail.mesh, P(None, ("x", "y"), None))),
+            jax.tree.map(lambda a: jax.device_put(a, rep), waves), paired, plan)
+
+
+def _two_sets(toy):
+    f = np.broadcast_to(toy.f, (2, len(toy.f)))
+    return np.stack([f, np.ones_like(f)])
 
 
 @pytest.mark.parametrize("ns", [1, 2])
 @pytest.mark.parametrize("q", [(0.31, -0.12, 0.22), (0.0, 0.0, 0.0)])
-def test_fifth_moment_matches_brute_force(ns, q):
+def test_five_moments_match_brute_force(ns, q):
     toy, q = toys._toy(ns), np.asarray(q)
     g, coef, fields = toys._fields(np.random.default_rng(7), q)
-    ref = np.einsum("i,imn->mn", toy.f, _brute(toy, fields, q, eigenstates=False))
-    f = np.broadcast_to(toy.f, (2, len(toy.f)))
-    sets, error = np.stack([f, np.ones_like(f)]), []
+    ref = [*toy.brute(fields, q), np.einsum("i,imn->mn", toy.f, _brute(toy, fields, q, eigenstates=False))]
+    error = []
     for with_atoms in (True, False):
-        tail, _ = _fifth(toy, sets, with_atoms=with_atoms)
-        c, waves, _, on = _on_waves(g, coef, q, tail.atoms, tail.crystal.hamiltonian.projectors.position)
-        got = np.asarray(tail.moment(on, c[None], waves, False))[0]
-        error.append(np.linalg.norm(got - ref) / np.linalg.norm(ref))
-    assert error[0] < 1e-3 and error[1] > 50 * error[0], error
+        tail = _tail(toy, _two_sets(toy), _mesh(), with_atoms=with_atoms)
+        f, waves, _, plan = _on_waves(tail, g, coef, q)
+        got = np.asarray(closure_moments(tail.mesh, plan, 2, False, f, waves, tail.sets, tail.atoms))
+        assert got.shape[0] == 10
+        error.append([np.linalg.norm(got[m] - ref[m]) / np.linalg.norm(ref[m]) for m in range(5)])
+    assert error[0][0] < 1e-12 and max(error[0][1:]) < 1e-3, error
+    assert min(error[1][1:]) > 50 * max(error[0][1:]), error
 
 
 @pytest.mark.parametrize("ns", [1, 2])
-def test_single_states_from_the_transposed_fifth_moment(ns):
-    """``Tr[S_4 M_4]`` and its slope ``4 Tr[S_4 M_3]`` for every orbital by itself."""
-    toy, q = toys._toy(ns).in_sphere(3.0), np.array([0.31, -0.12, 0.22])
-    rng = np.random.default_rng(11)
-    g, coef, fields = toys._fields(rng, q)
-    m, n = len(fields), len(toy.f)
-    s = rng.standard_normal((m, m)) + 1j * rng.standard_normal((m, m))
-    s = s + s.conj().T
-    four = _brute(toy, fields, q, eigenstates=True)
-    ref = np.zeros((2, n))
+def test_moments_of_the_local_hamiltonian(ns):
+    """The faces ``with_local``: ``M_1``, ``M_2`` of the first set and ``M_1`` of the second, and nothing else changes."""
+    toy, q = toys._toy(ns).in_sphere(3.0), np.array([0.31, -0.12, 0.22])     # no aliasing: Re psi* grad psi = grad |psi|^2 / 2
+    g, coef, fields = toys._fields(np.random.default_rng(3), q)
+    tail = _tail(toy, _two_sets(toy), _mesh(), with_atoms=False)
+    f, waves, _, plan = _on_waves(tail, g, coef, q)
+    each = _local_brute(toy, fields, q)
+    want = [np.einsum("i,imn->mn", toy.f, each[1]), np.einsum("i,imn->mn", toy.f, each[2]), each[1].sum(0)]
+    got = np.asarray(btf.moment_program(tail.mesh, plan, 2, False, 2, True)(f, waves, tuple(tail.sets)))
+    plain = np.asarray(btf.moment_program(tail.mesh, plan, 2, False, 2)(f, waves, tuple(tail.sets)))
+    assert got.shape[0] == 10 + btf.LOCAL_FACES
+    np.testing.assert_allclose(got[:10], plain, atol=1e-12 * np.abs(plain).max())
+    for x, y in zip(got[10:], want):
+        np.testing.assert_allclose(x, y, atol=1e-10 * np.abs(y).max())
+
+
+def _single_states(tail, s, f, waves, plan, paired=False, *, local=False):
+    """``(value, slope)`` of every orbital from the pull with the matrices ``s``, ``(2, i)``, and its part without atoms."""
+    mesh, n = tail.mesh, len(tail.functions[0][0][0])
+    acc = btf.empty_pull_for_crystal(mesh, tail, local=local)
+    moments = jax.device_put(jnp.asarray(s), NamedSharding(mesh, P(None, "x", "y")))
+    acc = electron_pull(mesh, plan, 2, paired, acc, f, moments, waves, tail.atoms)
+    table, kernel, fourth = btf.finish_and_fold_pull_g_program(mesh, tail.g_grid, True)(acc, tail.atoms, toys.LONG_WAVES)
+    table = btf.expand_table_g_to_rbox_program(mesh, tail.g_grid)(table, tail.g_tables)
+    more = np.asarray(fifth._expand_program(mesh, tail.g_grid)(fourth, tail.g_tables))
+    got = np.zeros((2, len(tail.functions), n))
+    for k, (low, h) in enumerate(tail.functions):
+        got[:, k] = np.asarray(btm.table_values(jnp.asarray(np.asarray(table)), jnp.asarray(low)))
+        for t, (x, y) in enumerate(zip(fifth._ROW, fifth._COL)):
+            got[0, k] += np.einsum("isr,isr,r->i", h[x].conj(), h[y], more[t]).real
+        for t, (x, y) in enumerate(np.ndindex(btm.N_LEFT, fifth.N_FUNC)):
+            got[1, k] += np.einsum("isr,isr,r->i", low[x].conj(), h[y], more[fifth.N_TABLE + t]).real
+    kernel = jnp.asarray(np.transpose(np.asarray(kernel)[:2], (1, 2, 0, 3, 4)))
+    whole = got + np.asarray(btm.atom_state_values(kernel, tail.states)).reshape(got.shape)
+    return whole.mean(axis=1), got.mean(axis=1)                     # the tables hold the mean over k and -k
+
+
+def _matrices(rng, m, n):
+    s = rng.standard_normal((n, m, m)) + 1j * rng.standard_normal((n, m, m))
+    return (s + np.conj(np.swapaxes(s, -1, -2))) * np.array([1.0, 0.3, 0.05, 0.01, 0.002])[:n, None, None]
+
+
+def _every_orbital(toy, fields, q):
+    """``M_0 .. M_4`` of each orbital by itself: ``(5, i, m, m)``."""
+    n, four = len(toy.f), _brute(toy, fields, q, eigenstates=True)
+    out = []
     for i in range(n):
         alone = copy.copy(toy)
         alone.states = [(*st[:3], (np.arange(n) == i) * 1.0, st[4]) for st in toy.states]
-        ref[0, i] = np.einsum("vm,mv->", s, four[i]).real
-        ref[1, i] = 4.0 * np.einsum("vm,mv->", s, alone.brute(fields, q, eigenstates=True)[3]).real
-    f = np.broadcast_to(toy.f, (2, n))
-    tail, functions = _fifth(toy, np.stack([f, np.ones_like(f)]))
-    c, waves, _, on = _on_waves(g, coef, q, tail.atoms, tail.crystal.hamiltonian.projectors.position)
-    tail.drop_tables()                                   # the bases wait in host memory ...
-    assert tail.theta is None and tail.atoms.kernel is None
-    tail.pull(on, c[None], jnp.asarray(s)[None], waves, False)
-    a = tail.atoms                                       # ... and are back
-    value, slope, at = fifth._finish_program(tail.mesh, GRID, True)(
-        *tail.acc, toys.G_CART, np.float64(toys.LONG_WAVES), (a.index, a.basis))
-    value, slope = np.asarray(value), np.asarray(slope)
-    got = np.zeros((2, 2, n))
-    for k, (low, h) in enumerate(functions):
-        for t, (x, y) in enumerate(zip(fifth._ROW, fifth._COL)):
-            got[0, k] += np.einsum("isr,isr,r->i", h[x].conj(), h[y], value[t]).real
-        for x in range(5):
-            for y in range(fifth.N_FUNC):
-                got[1, k] += np.einsum("isr,isr,r->i", low[x].conj(), h[y], slope[x, y]).real
-    local = got.mean(axis=1)
-    for i in range(2):
-        got += np.asarray(fifth._atom_values_program()(
-            at[i], a.fold[i], a.coupling[i], a.g[i], jnp.asarray(a.shift), 1.0 / N3**2)).reshape(got.shape)
-    err = np.abs(got.mean(axis=1) - ref).max(axis=1) / np.abs(ref).max(axis=1)
-    assert err.max() < 1e-3, (err, got.mean(axis=1), ref)
-    assert np.abs(local - ref).max() / np.abs(ref).max() > 50 * err.max()
+        out.append(np.stack([*alone.brute(fields, q, eigenstates=True), four[i]]))
+    return np.stack(out, axis=1)
+
+
+@pytest.mark.parametrize("ns", [1, 2])
+def test_single_states_from_the_transposed_moments(ns):
+    """``sum_l Tr[S_l M_l]`` with five moments and its slope for every orbital; then with matrices for the local Hamiltonian."""
+    toy, q, rng = toys._toy(ns).in_sphere(3.0), np.array([0.31, -0.12, 0.22]), np.random.default_rng(11)
+    g, coef, fields = toys._fields(rng, q)
+    s, each = _matrices(rng, len(fields), 5), _every_orbital(toy, fields, q)
+    power = np.arange(1, 5)[:, None, None]
+    ref = np.stack([np.einsum("lvm,limv->i", s, each).real, np.einsum("lvm,limv->i", power * s[1:], each[:4]).real])
+    tail = _tail(toy, _two_sets(toy), _mesh())
+    f, waves, _, plan = _on_waves(tail, g, coef, q)
+    got, without_atoms = _single_states(tail, s, f, waves, plan)
+    size = np.abs(ref).max(axis=1)
+    err = np.abs(got - ref).max(axis=1) / size
+    assert err.max() < 1e-3, (err, got, ref)
+    assert (np.abs(without_atoms - ref).max(axis=1) / size).max() > 50 * err.max()
+    # More matrices S_0 .. S_2, read with the moments of the local Hamiltonian.
+    more, own = _matrices(np.random.default_rng(12), len(fields), 3), _local_brute(toy, fields, q)
+    both = np.concatenate([(s[0] + more[0])[None], s[1:], s[1:3] + more[1:]])
+    extra = np.stack([np.einsum("lvm,limv->i", more, own).real,
+                      np.einsum("lvm,limv->i", np.arange(1, 3)[:, None, None] * more[1:], own[:2]).real])
+    joined, _ = _single_states(tail, both, f, waves, plan, local=True)
+    np.testing.assert_allclose(joined - got, extra, atol=1e-9 * np.abs(extra).max())
 
 
 @pytest.mark.parametrize("q", [(0.0, 0.0, 0.0), (0.5, 0.0, -0.5)])
-def test_two_real_fields_share_one_transform(q):
+def test_two_real_fields_share_one_transform_and_planes_come_in_blocks(q, cpu_mesh_2x2, monkeypatch):
+    """Moments and pull are the same with two real fields in one transform, on four devices, and block by block of planes."""
     toy, q, rng = toys._toy(1), np.asarray(q), np.random.default_rng(17)
-    f = np.broadcast_to(toy.f, (2, len(toy.f)))
-    tail, _ = _fifth(toy, f[None])
-    g, coef = toys._real_fields(rng, q)
-    c, waves, paired, on = _on_waves(g, coef, q, tail.atoms, tail.crystal.hamiltonian.projectors.position)
-    assert paired
-    want = np.asarray(tail.moment(on, c[None], waves, False))[0]
-    got = np.asarray(tail.moment(on, c[None], waves, True))[0]
-    assert np.isrealobj(got)
-    np.testing.assert_allclose(got, want, atol=1e-10 * np.abs(want).max())
-    s = rng.standard_normal((len(coef), len(coef)))
-    s, out = jnp.asarray(s + s.T)[None], []
-    for x in (False, True):
-        tail.acc = None
-        tail.pull(on, c[None], s if x else s + 0j, waves, x)
-        out.append([np.asarray(y) for y in tail.acc])
-    for a, b in zip(*out):
-        np.testing.assert_allclose(b, a, atol=1e-10 * np.abs(a).max())
+    g, coef = toys._real_fields(rng, q, n=N_FIELDS)
+    s = _matrices(rng, N_FIELDS, 5).real
+    s = np.concatenate([s, 1.7 * s[1:3]])
+    out = []
+    for mesh, pair, slab in ((_mesh(), False, None), (_mesh(), True, None), (_mesh(), True, 60_000), (cpu_mesh_2x2, True, 60_000),
+                             (cpu_mesh_2x2, False, 60_000)):
+        with monkeypatch.context() as mp:
+            clear_programs()
+            if slab is not None:
+                mp.setattr(btf, "_PLANE_SLAB_BYTES", slab)
+                mp.setattr(btf, "_PLANE_SLAB_MAX_BYTES", slab)
+            tail = _tail(toy, _two_sets(toy), mesh)
+            f, waves, paired, plan = _on_waves(tail, g, coef, q)
+            assert paired
+            blocks = btf.choose_plane_blocks(GRID, 2, axis=tail.g_grid.axis, cap_bytes=slab,
+                                             n_channels=2 * (66 + btf.FOURTH_ROWS))[2]
+            assert (blocks > 1) == (slab is not None)
+            moments = btf.moment_program(mesh, plan, 1, pair, 2, True)(f, waves, tuple(tail.sets))
+            assert np.isrealobj(np.asarray(moments)) == pair
+            out.append([np.asarray(moments).real, *_single_states(tail, s if pair else s + 0j, f, waves, plan, pair, local=True)])
+    clear_programs()
+    for x in out[1:]:
+        for a, b in zip(x, out[0]):
+            np.testing.assert_allclose(a, b, atol=1e-9 * np.abs(b).max())
 
 
 @pytest.mark.parametrize("real", [True, False])
@@ -260,25 +338,27 @@ def test_constant_field_of_a_sphere_that_holds_a_point_twice():
 
 
 def test_compressed_kernels_keep_long_waves():
-    """A basis of fewer functions than the kernel has is exact between polynomials if it was told to keep them."""
-    rng, n_s, n_local, n_i, n_b = np.random.default_rng(8), 400, 20, 12, 6
+    """A basis of fewer functions than the kernels have is exact between polynomials if it was told to keep them."""
+    rng, n_s, n_local, n_i, n_b = np.random.default_rng(8), 400, 20, 12, 8
     r = rng.standard_normal((n_s, 3))
     r = 0.3 * r / np.linalg.norm(r, axis=1, keepdims=True) * rng.random((n_s, 1)) ** (1.0 / 3.0)
     phi, b = rng.standard_normal((n_local, n_s)), rng.standard_normal((n_b, n_s))
     g = rng.standard_normal((2, n_i, 1, n_local)) + 1j * rng.standard_normal((2, n_i, 1, n_local))
-    c = rng.standard_normal((3, 1, 1, n_b, n_b)) + 0j
-    args = [jnp.asarray(x) for x in (phi, g, rng.random((2, n_i)), rng.random(n_i), b, c + np.swapaxes(c, -1, -2))]
+    c = rng.standard_normal((4, 1, 1, n_b, n_b)) + 0j
+    args = [jnp.asarray(x) for x in (phi, g, b, c + np.swapaxes(c, -1, -2), rng.random((2, n_i)), rng.random(n_i))]
     p = np.asarray(btm.long_waves(jnp.asarray(r[None]), jnp.asarray(b[None]))[0])
     np.testing.assert_allclose(p.T @ p, np.eye(btm.N_LONG), atol=1e-10)
 
-    def between(rank, *position):
-        out = btm._atom_kernel_program(n_local, 40, rank)(*args, jnp.float64(1.0), *position)
-        a = p.T @ np.asarray(out["basis"])
-        return np.einsum("ma,pkab,nb->pkmn", a, np.asarray(out["kernel"]), a)
-    exact, few = between(n_local * n_b + 10), btm.N_LONG + 10
+    def between(rank, keep):
+        out = btm._atom_kernels_program(300, 4, keep)(*args, jnp.float64(1.0), *((jnp.asarray(r),) if keep else ()))
+        a = p.T @ np.asarray(out["basis"])[:, :rank]
+        return np.einsum("ma,pkab,nb->pkmn", a, np.asarray(out["kernel"])[..., :rank, :rank], a)
+    exact, few = between(300, True), btm.N_LONG + 10
+    assert exact.shape[1] == 4
     size = np.abs(exact).max()
-    np.testing.assert_allclose(between(few, jnp.asarray(r)), exact, atol=1e-8 * size)
-    assert np.abs(between(few) - exact).max() > 1e-4 * size
+    np.testing.assert_allclose(between(300, False), exact, atol=1e-8 * size)
+    np.testing.assert_allclose(between(few, True), exact, atol=1e-8 * size)
+    assert np.abs(between(few, False) - exact).max() > 1e-4 * size
 
 
 @pytest.mark.parametrize("key,value", [

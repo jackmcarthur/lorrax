@@ -16,6 +16,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P         # noqa: E402
 
 from gw import band_tail_algebra as algebra, band_tail_fields as btf, band_tail_moments as btm  # noqa: E402
 from gw.band_tail_algebra import common_pole_samples, omitted_moments, tail_kernels  # noqa: E402
+from tests._band_tail_tools import clear_programs, closure_moments, electron_pull  # noqa: E402
 from solvers.moment_tail import (                                   # noqa: E402
     COMMON_NODES, COMMON_POLES, common_pole_residues, local_ops, shifted_sum)
 
@@ -317,8 +318,8 @@ def test_mesh_programs_equal_one_device(cpu_mesh_2x2, monkeypatch, q, n_mu, bloc
     """Fields, overlaps and their transpose, with real arithmetic where ``q = -q``; the plane
     waves in several chunks."""
     import runtime.tiles
-    for program in (btf.field_program, btf.moment_program, btf.pull_program):
-        program.cache_clear()
+    btf.field_program.cache_clear()
+    clear_programs()
     monkeypatch.setattr(runtime.tiles, "TILE_BYTES", 32 * n_mu * 30)
     rng, grid = np.random.default_rng(n_mu), (8, 7, 8)
     f, plan, atoms, sets, waves, paired, cart, long_waves = _toy(rng, n_mu, grid, np.asarray(q))
@@ -336,12 +337,17 @@ def test_mesh_programs_equal_one_device(cpu_mesh_2x2, monkeypatch, q, n_mu, bloc
     zeta = np.linalg.solve(np.conj(h_inv), f / v)
     field = btf.field_program(mesh)(put(zeta[None], by_row), put(h_inv[None], face), put(v))
     np.testing.assert_allclose(np.asarray(field)[0], f, atol=1e-9)
-    if paired:                                                      # an odd error is taken out
+    if paired:                                  # zeta in parts of two rows of every rank; an odd error is taken out
         noise = 1e-3 * (rng.standard_normal(f.shape) + 1j * rng.standard_normal(f.shape))
-        noise = noise - np.conj(noise[:, waves.partner])
-        even, odd = btf.even_program(mesh)(field + put(noise[None], by_row), put(waves.partner))
+        own = (zeta + noise - np.conj(noise[:, waves.partner])).reshape(4, n_mu // 4, -1)
+        rows, odd = put(np.zeros((1, *f.shape)), by_row), put(np.float64(0.0))
+        for first in range(0, n_mu // 4, 2):
+            part = own[:, first:first + 2].reshape(1, -1, f.shape[1])
+            rows, odd = btf.even_rows_program(mesh)(rows, odd, put(part, by_row), put(waves.partner), put(np.int32(first)))
         assert 1e-5 < float(odd) < 1e-1
-        np.testing.assert_allclose(np.asarray(even)[0], f, atol=1e-9)
+        np.testing.assert_allclose(np.asarray(rows)[0], btf.real_rows(zeta), atol=1e-9)
+        real = btf.field_program(mesh)(rows, put(h_inv[None], face), put(v))
+        np.testing.assert_allclose(np.asarray(real)[0], btf.real_rows(f), atol=1e-9)
 
     on = put(waves)
     g_grid = btf.S2ZetaGrid.from_cutoff(grid, cart, 1.0, int(mesh.size), force_full_box=True)
@@ -349,7 +355,7 @@ def test_mesh_programs_equal_one_device(cpu_mesh_2x2, monkeypatch, q, n_mu, bloc
     n_at, n_s = int(atoms.index.shape[0]), int(atoms.index.shape[1])
     atoms_sh = btf.build_sharded_atoms(
         np.asarray(atoms.index), np.asarray(atoms.basis), np.full(n_at, n_s, dtype=np.int32),
-        mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+        mesh, grid=grid, n_atoms=n_at
     )
     sets_g = tuple(btf.build_orbital_sets_g(
         np.stack([np.asarray(s.theta) for s in sets], axis=0),
@@ -360,7 +366,7 @@ def test_mesh_programs_equal_one_device(cpu_mesh_2x2, monkeypatch, q, n_mu, bloc
     right = np.asarray(btf.right_factors(jnp.asarray(f), jax.tree.map(jnp.asarray, waves), sets,
                                          atoms, plan))
     want = np.einsum("mx,sknx->skmn", np.conj(f), right).reshape(8, n_mu, n_mu)
-    got = btf.moment_program(mesh, plan, block, paired, 2, True)(field, on, sets_g, atoms_sh)
+    got = closure_moments(mesh, plan, block, paired, field, on, sets_g, atoms_sh)
     assert got.dtype == (jnp.float64 if paired else jnp.complex128)
     np.testing.assert_allclose(np.asarray(got), np.conj(np.swapaxes(want, 1, 2)), rtol=1e-9,
                                atol=1e-9 * np.abs(want).max())
@@ -370,9 +376,8 @@ def test_mesh_programs_equal_one_device(cpu_mesh_2x2, monkeypatch, q, n_mu, bloc
     s = s + np.conj(np.swapaxes(s, -1, -2))
     crys_stub = type("Stub", (), {"g_grid": g_grid, "g_tables": g_tables, "atoms": atoms_sh, "grid": grid})()
     acc = btf.empty_pull_for_crystal(mesh, crys_stub, plan=plan)
-    pull = btf.pull_program(mesh, plan, block, paired, True)
     for part in (0.25, 0.75):                                       # it accumulates
-        acc = pull(acc, field, put(part * s, face), on, atoms_sh)
+        acc = electron_pull(mesh, plan, block, paired, acc, field, put(part * s, face), on, atoms_sh)
     table_g, kernel_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, True)(acc, atoms_sh, long_waves)
     table = np.asarray(btf.expand_table_g_to_rbox_program(mesh, g_grid)(table_g, g_tables))
     kernel = np.transpose(np.asarray(kernel_sh)[:n_at], (1, 2, 0, 3, 4))
@@ -1020,7 +1025,7 @@ def test_r2_lane4_electrons_closure_fused_finish_and_seams(
         atoms_loc = btf.Atoms(jnp.asarray(idx), jnp.asarray(pos), jnp.asarray(bas), jnp.asarray(cov))
         atoms_sh = btf.build_sharded_atoms(
             idx, bas, np.full(n_at, n_s, dtype=np.int32), mesh,
-            grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+            grid=grid, n_atoms=n_at
         )
     waves_np, paired = btf.make_waves(
         np.zeros(3), g_raw, np.ones(len(g_raw), bool), cart=cart, plan=plan,
@@ -1080,8 +1085,7 @@ def test_r2_lane4_electrons_closure_fused_finish_and_seams(
 
     def _build_acc():
         acc = btf.empty_pull_for_crystal(mesh, crystal, plan=plan)
-        return btf.pull_program(mesh, plan, 2, paired, with_atoms)(
-            acc, f_dev, s_dev, waves_rep, atoms_sh)
+        return electron_pull(mesh, plan, 2, paired, acc, f_dev, s_dev, waves_rep, atoms_sh)
 
     def _forbid(name):
         def _fn(*_a, **_kw):
@@ -1442,7 +1446,7 @@ def test_r3_lane4_closure_part_releases_blocks_device_cache_before_atoms(cpu_mes
     idx = np.arange(2, dtype=np.int32).reshape(1, 2) % n_r
     bas = np.ones((1, 2, 1), dtype=np.float64)
     atoms_sh = btf.build_sharded_atoms(
-        idx, bas, np.array([2], dtype=np.int32), mesh, grid=grid, n_atoms=1, axis=g_grid.axis, n_blk=1,
+        idx, bas, np.array([2], dtype=np.int32), mesh, grid=grid, n_atoms=1
     )
     g_cart = jnp.asarray(btm.box_momenta(grid, cart))
     crystal = SimpleNamespace(
@@ -1539,22 +1543,19 @@ def test_r4_lane_f_finish_band_tail_seeds_cum_host_with_live_parked_bytes(
         seen_tiers.append(st.tier)
         return st
 
-    meta = SimpleNamespace(mu_basis=SimpleNamespace(n_packed=n), tangential_capacity=None)
     with monkeypatch.context() as mp:
         mp.setenv("LORRAX_SCRATCH_DIR", str(tmp_path))
         mp.setattr(distrib_la, "mesh_is_cpu", lambda _m: False)
         mp.setattr(gpu_utils, "host_bytes_per_process", lambda frac=0.9: h_cap_per_dev * float(n_loc))
         mp.setattr(band_tail, "matrix_store", _spy_matrix_store)
-        # Abort right after store allocation (before reading fake handle) to inspect tiers cleanly.
-        mp.setattr(
-            "file_io.tangential_store.validate_tangential_model",
-            lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("stop_after_alloc")),
-        )
-        with pytest.raises(RuntimeError, match="stop_after_alloc"):
-            band_tail.finish_band_tail(
-                tail, {"path": "fake.h5", "identity": {}}, wfns=None, meta=meta,
-                config=None, sym=None, mesh_xy=mesh,
-            )
+        residues, low = [], []
+        band_tail._result_stores(
+            residues, low, n_q, n, mesh, line=False, device_bytes=0.0,
+            host_bytes=band_tail._live_tail_parked_host_bytes(tail, mesh))
+        assert (len(residues), low) == (3, [])
+        for st in residues:
+            st.release()
+    tail.release_all()
 
     # 1st residue: park + QM <= h_cap -> host (cum_host advances to park + QM).
     # 2nd & 3rd residues: (park + QM) + QM > h_cap -> disk (cum_host stays park + QM)!

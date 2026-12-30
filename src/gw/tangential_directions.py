@@ -1702,6 +1702,9 @@ _RSVD_POWER_STEPS = 6
 _RSVD_EXTRA_CHUNK = 4
 _RSVD_MAX_EXTRA_ROUNDS = 6
 _RSVD_RESIDUAL_TOL = 1e-13
+#: The same where W is complex symmetric: the port of conj z is then conj(Q) itself, not W Q, whose span equals
+#: conj(Q)'s only for converged vectors, and the pencil holds W exactly on whatever Q it is given.
+_RSVD_SYMMETRIC_RESIDUAL_TOL = 1e-8
 _RSVD_SEED = 20261203
 
 
@@ -1775,10 +1778,11 @@ def _rsvd_certify_residuals(
     live=None,
     roundoff_floor: float = 0.0,
     cert_floor: float = 1e-4,
+    residual_tol: float = _RSVD_RESIDUAL_TOL,
 ):
     """Per-row rSVD right-singular residual certification for Takagi closure.
 
-    Certifies ``||W^H u_j - s_j v_j||_2 <= 1e-13 * max(s_j, s_floor) + roundoff_floor * s_max``
+    Certifies ``||W^H u_j - s_j v_j||_2 <= residual_tol * max(s_j, s_floor) + roundoff_floor * s_max``
     across every mode above ``cert_floor * s_max`` (plus ``idx == 0``) AND one explicit
     guard column past the last mode above ``cert_floor * s_max`` (capped at ``guard_end``
     covering the cap, boundary multiplet, and Takagi closure guard).
@@ -1802,7 +1806,7 @@ def _rsvd_certify_residuals(
     req = (idx <= guard_end) & (above_cf | (idx == cf_guard))
     s_floor = jnp.maximum(jnp.minimum(1e-5, 0.1 * cf) * s_max, tiny)
     tol_col = jnp.maximum(
-        _RSVD_RESIDUAL_TOL * jnp.maximum(s_cur, s_floor) + float(roundoff_floor) * s_max,
+        float(residual_tol) * jnp.maximum(s_cur, s_floor) + float(roundoff_floor) * s_max,
         tiny,
     )
     worst_ratio = jnp.max(jnp.where(req, res_col / tol_col, 0.0), axis=-1)
@@ -2494,6 +2498,7 @@ def _rsvd_face_kernel(
                 s, res_col, n=n, ell=ell, k_cert=k_cert_d,
                 roundoff_floor=max(16.0, 2.0 * math.sqrt(float(n))) * float(np.finfo(np.float64).eps),
                 cert_floor=cert_floor_d,
+                residual_tol=_RSVD_SYMMETRIC_RESIDUAL_TOL if sym_cpx else _RSVD_RESIDUAL_TOL,
             )
             eigh_fin = (
                 jnp.all(jnp.isfinite(w_d), axis=-1)
@@ -2846,6 +2851,7 @@ def _rsvd_face_dist_helpers(
             s, res_col, n=n, ell=ell, k_cert=k_cert,
             roundoff_floor=max(16.0, 2.0 * math.sqrt(float(n))) * float(np.finfo(np.float64).eps),
             cert_floor=cert_floor,
+            residual_tol=_RSVD_SYMMETRIC_RESIDUAL_TOL if sym_cpx else _RSVD_RESIDUAL_TOL,
         )
         ok = ok & jnp.all(jnp.isfinite(w_d), axis=-1) & _face_fin_map(evec_d_face) & _face_fin_map(v_right)
         return s, wh_u, v_right, ok, worst_ratio, rho
@@ -3124,6 +3130,16 @@ def _accept_rsvd_rung(
     return ("fallback" if is_final else "grow"), int(c)
 
 
+def _rung_cert_width(ell: int) -> int:
+    """Directions an intermediate rung of ``ell`` columns certifies: all but a quarter of them, 32 at least."""
+    return ell - max(32, ell // 4)
+
+
+def _first_rung(ladder, rank: int) -> int:
+    """The first rung that certifies ``rank`` directions, else the last: those before it cannot be accepted."""
+    return next((k for k, ell in enumerate(ladder[:-1]) if _rung_cert_width(ell) >= rank), len(ladder) - 1)
+
+
 def _rsvd_adaptive_ladder(
     n: int, cap: int, ell_full: int, *, mesh=None, face_mode: bool = False,
 ) -> tuple[int, ...]:
@@ -3153,7 +3169,7 @@ def _rsvd_adaptive_ladder(
 
 def _randomized_right_singular_vectors(
     W, tau, *, eigh_plan, column_extent, multiplet_tol=1e-6, real_rows=None, max_rank=None,
-    symmetric_complex=False,
+    symmetric_complex=False, rank_hint=None,
 ):
     """Fast deterministic block subspace iteration for top-``r`` right singular vectors.
 
@@ -3170,6 +3186,8 @@ def _randomized_right_singular_vectors(
     When ``symmetric_complex`` is True (or a per-parent boolean mask), strictly
     verified complex-symmetric ``W^T = W`` slabs use one-sided Takagi stepping
     with zero ``W^H`` ``ppermute`` transposes.
+    ``rank_hint``: per row the directions a similar matrix had (:class:`LineSelection`: the same
+    parent one frequency before); the rungs that cannot hold them are not tried.
     """
     mesh = eigh_plan.mesh
     face_mode = is_face_stack(W)
@@ -3190,7 +3208,7 @@ def _randomized_right_singular_vectors(
             lambda w_sub: _randomized_right_singular_vectors(
                 w_sub, tau, eigh_plan=eigh_plan, column_extent=column_extent,
                 multiplet_tol=multiplet_tol, real_rows=None, max_rank=max_rank,
-                symmetric_complex=sub_sym),
+                symmetric_complex=sub_sym, rank_hint=rank_hint),
             mesh=mesh,
         )
 
@@ -3258,12 +3276,13 @@ def _randomized_right_singular_vectors(
                 row_spec = None
                 c_i = 0
                 try:
-                    for rung_idx, ell in enumerate(ladder):
+                    first = 0 if rank_hint is None else _first_rung(ladder, rank_hint[parent_idx])
+                    for rung_idx, ell in enumerate(ladder[first:], first):
                         is_final = rung_idx == len(ladder) - 1
                         k_cert = (
                             max(1, min(cap, ell - 1))
                             if is_final
-                            else max(1, min(cap, ell - max(32, ell // 4)))
+                            else max(1, min(cap, _rung_cert_width(ell)))
                         )
                         if _should_use_distributed_rsvd_dilation(1, ell, room_bytes=plan_budget):
                             s_dev, v_dev = _rsvd_face_distributed(
@@ -3442,6 +3461,7 @@ def _randomized_right_singular_vectors(
             q_flat, spectra_flat = _randomized_right_singular_vectors(
                 w_flat, tau, eigh_plan=eigh_plan, column_extent=column_extent,
                 multiplet_tol=multiplet_tol, real_rows=real_rows_flat, max_rank=max_rank,
+                rank_hint=rank_hint,
             )
         finally:
             safe_delete_owned(w_flat, W, q_flat)
@@ -3460,12 +3480,14 @@ def _randomized_right_singular_vectors(
     s_host = None
     v_dev = None
     counts = None
-    for rung_idx, ell in enumerate(ladder):
+    # One rung serves every row, so it has to hold the largest.
+    first = 0 if rank_hint is None else _first_rung(ladder, max(rank_hint))
+    for rung_idx, ell in enumerate(ladder[first:], first):
         is_final = rung_idx == len(ladder) - 1
         k_cert = (
             max(1, min(cap, ell - 1))
             if is_final
-            else max(1, min(cap, ell - max(32, ell // 4)))
+            else max(1, min(cap, _rung_cert_width(ell)))
         )
         batch_fn = _rsvd_batch_kernel(
             mesh, n, ell, cap=k_cert, tau=tau, multiplet_tol=multiplet_tol
@@ -3526,7 +3548,7 @@ def _randomized_right_singular_vectors(
 
 
 def _select(k, W, entries, kind, index, recipe, *, real, eigh_plan, column_extent, logical_n,
-            symmetric_complex=False):
+            symmetric_complex=False, rank_hint=None):
     """Directions of every ``kind`` entry, one batched service call over [parent x sample].
 
     Line supports take the right singular vectors of W above the relative cutoff,
@@ -3550,7 +3572,7 @@ def _select(k, W, entries, kind, index, recipe, *, real, eigh_plan, column_exten
         return _randomized_right_singular_vectors(
             stack, recipe["direction_cutoff"], eigh_plan=eigh_plan, column_extent=column_extent,
             multiplet_tol=tol, real_rows=spectral_rows, max_rank=recipe.get("line_direction_cap"),
-            symmetric_complex=symmetric_complex)
+            symmetric_complex=symmetric_complex, rank_hint=rank_hint)
     width = min(logical_n, max(1, int(recipe["imaginary_width"])))
     return leading_response_directions(
         stack, width, eigh_plan=eigh_plan, column_extent=column_extent,
@@ -3694,7 +3716,7 @@ def _roles(entries, counts, ranks, column_extent, **extra):
 
 
 def line_sample_states(W, dW, recipe, *, sid, ordered, real, mesh_xy, eigh_plan,
-                       column_extent, logical_n, symmetric_complex=False):
+                       column_extent, logical_n, symmetric_complex=False, rank_hint=None):
     """Directions and the states at z (and conj z) of one fitted line sample, Re z != 0.
 
     The producer's half of the constructor's selection (``select_round_states``):
@@ -3727,7 +3749,7 @@ def line_sample_states(W, dW, recipe, *, sid, ordered, real, mesh_xy, eigh_plan,
     )
     q_all, values = _select(k, W, entries[:1], "line", {sid: 0}, recipe, real=real, eigh_plan=eigh_plan,
                             column_extent=column_extent, logical_n=logical_n,
-                            symmetric_complex=sym_for_select)
+                            symmetric_complex=sym_for_select, rank_hint=rank_hint)
     if W.ndim == 3:
         direction, widths = q_all, tuple(int(row.size) for row in values)
     else:
@@ -3831,6 +3853,7 @@ class LineSelection:
         else:
             self.symmetric_complex = bool(symmetric_complex)
         self.extent = port_extent(mesh_xy)
+        self._ranks: dict[tuple[str, int], int] = {}     # directions of (family, parent) one frequency before
         self.to_face = selection_layout(mesh_xy, execution, self.nq)[2]
         self.plans = {f["name"]: constructor_eigenplan(mesh_xy, f["rows"], execution, room=room,
                                                        backend=eigh_backend)
@@ -3875,9 +3898,9 @@ class LineSelection:
                       if any(family["cross"] for family in self.families) else None)
         return blocks, rectangles
 
-    def select(self, sid, operands, *, real_rows=None, symmetric_complex=None):
+    def select(self, sid, operands, *, real_rows=None, symmetric_complex=None, first_parent=0):
         """Directions and the states at z and conj z of every family, from ``operands`` =
-        [W(z), dW/ds] (emptied, :meth:`_cut`)."""
+        [W(z), dW/ds] (emptied, :meth:`_cut`) of the parents from ``first_parent`` on."""
         eff_real = self.nq if real_rows is None else min(self.nq, int(real_rows))
         eff_sym = self.symmetric_complex if symmetric_complex is None else (
             False if self.ordered else symmetric_complex
@@ -3886,11 +3909,13 @@ class LineSelection:
         lines = {}
         for family in self.families:
             W, dW = blocks.pop(family["name"])
+            parents = [(family["name"], int(first_parent) + i) for i in range(self.nq)]
             lines[family["name"]] = line_sample_states(
                 W, dW, family["recipe"], sid=sid, ordered=self.ordered,
                 real=eff_real, mesh_xy=self.mesh, eigh_plan=self.plans[family["name"]],
                 column_extent=self.extent, logical_n=family["logical_n"],
-                symmetric_complex=eff_sym)
+                symmetric_complex=eff_sym, rank_hint=[self._ranks.get(p, 0) for p in parents])
+            self._ranks.update(zip(parents[:eff_real], map(int, lines[family["name"]]["counts"])))
             del W, dW
         if rectangles is not None:
             for family in self.families:
@@ -3937,7 +3962,7 @@ class LineSelection:
             k_cert = (
                 max(1, min(cap, ell - 1))
                 if len(ladder) == 1
-                else max(1, min(cap, ell - max(32, ell // 4)))
+                else max(1, min(cap, _rung_cert_width(ell)))
             )
             if face_mode:
                 if _should_use_distributed_rsvd_dilation(
@@ -4065,7 +4090,8 @@ def _padding_mask(mesh, active):
 
     def apply_mask(a):
         return jnp.where(jnp.asarray(keep)[:, None] & jnp.asarray(keep)[None, :], a, 0)
-    return jax.jit(apply_mask)
+    # In place: the selection owns the pair it is given (``LineSelection._cut``).
+    return jax.jit(apply_mask, donate_argnums=(0,))
 
 
 @lru_cache(maxsize=16)

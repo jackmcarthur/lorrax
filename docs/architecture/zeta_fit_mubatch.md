@@ -94,6 +94,25 @@ onto ζ-sphere slots; (6) store into **`ZStore`** (never on GPU):
   and $V_q = \overline{B_q M_q B_q^\dagger}$, streaming 1-$q$ slabs to
   `QHostSpill` or `SlabIO`. Scalar init sets `consume_fit_factor=True` to drop
   $B$ before unfold while keeping `_head_shell`.
+- **ζ kept in host memory (`ZetaG.holds_zeta`):** a pass that has to leave ζ
+  behind (a ζ file is wanted, or HL-PPM or the band tail of W read ζ after V)
+  puts each solved tile over the Z tile it came from (`isdf.zstore.TileSink`),
+  so no second copy of that size exists, and drops $B$. `zeta_q.h5` is written
+  from there behind the later stages (`SlabIO.open_row_stream`) and
+  authenticated by `ZetaG.finish_file`; later reads copy rows
+  (`ZetaG.read_1q`, whole or in parts). The copy stays only beside a quarter of
+  the node's memory (`gw_init_vcoul._zeta_copy_may_stay`), else the file is
+  finished at once and read instead. A reused file is read into such a store
+  first (`ZetaG.from_file`), on any mesh. A store on scratch disk writes its
+  file inside the pass, which then waits for it.
+- **Real arithmetic (one q of real functions):** where $C$ is real to rounding
+  (`isdf.core._real_c_q`) its eigenproblem and $B$ are real, and $B(B^{\mathsf T}Z)$
+  takes the parts of $Z$ as real columns. If also
+  $Z(-\mathbf G)=\overline{Z(\mathbf G)}$ on a closed G list with $v$ even
+  (`ZetaG._sums_real`, tested on the stored rows before the pass), then
+  $V=\sum_{\mathbf G}h_\mu v h_\nu$ with $h=\operatorname{Re}\zeta+\operatorname{Im}\zeta$,
+  since the cross terms are odd in $\mathbf G$: 10 instead of 24 $\mu^2N_G$ flops.
+  Host stores only.
 
 ## Memory per rank and the planner {#memory-per-rank-and-the-planner}
 

@@ -751,7 +751,8 @@ def eigh_stack_bytes(plan, shape, dtype, phase="all") -> int:
     program, ``local_eigh_workspace``; otherwise ``Plan.mesh_bytes``, the plan's own program
     plus its provider's workspace query).  ``phase`` is the one the plan runs (``Plan`` line
     ``phase = ...``): "first" for an eager call, whose retries price their own program, "all"
-    for a stack traced in a caller's program.  Every rank computes the same figure."""
+    for a stack traced in a caller's program, "in_place" for an eager donated call of a plan that
+    ``solves_in_place``.  Every rank computes the same figure."""
     from distrib_la.plan import (
         BATCH_EIGH_BASE_TILES, BATCH_EIGH_TILES, ROUTE_BATCH_RESHARD,
         _gathered_admitted, _stack_bytes,

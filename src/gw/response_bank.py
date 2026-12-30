@@ -148,6 +148,7 @@ from ._bank_quadrature import (
     bank_points,
     integrate_response_group,
     parent_span,
+    passes_beat_store,
     response_bank_residence,
     response_blocks,
     response_group_size,
@@ -158,6 +159,7 @@ from ._bank_quadrature import (
     response_stream,
     response_support,
     response_weights,
+    sample_pass_costs,
     sample_q_width,
     stream_segments,
     stream_weights,
@@ -311,16 +313,23 @@ __all__ = (
 )
 
 
-def response_algebra(meta, config, *, mesh_xy, n, ordered=False, photon=False):
-    """Plan physical Dyson samples and exact high-frequency moments."""
+def response_algebra(meta, config, *, mesh_xy, n, parents=None, ordered=False, photon=False, real_root=False,
+                     even=False):
+    """Plan physical Dyson samples and exact high-frequency moments.
+
+    ``real_root``: V and its root are real (one q, ``_bank_coulomb.coulomb_is_real``), stored complex.
+    ``even``: the response of a charge under time reversal, whose Dyson matrix needs no pivots
+    (``w_dyson.dyson_sym_wc``).
+    """
     from .w_isdf import _w_solve_pref_scalar
 
-    execution = dense_layout(meta, config, mesh_xy, n)
+    execution = dense_layout(meta, config, mesh_xy, n, parents)
     route = "batch_reshard" if execution == "local" else "auto"
     backend = "off" if execution == "local" else "distributed"
     pref = _w_solve_pref_scalar(meta)
     built = _response_programs(mesh_xy, n, backend, route, pref, ordered,
-                               float(meta.cell_volume) if photon else None)
+                               float(meta.cell_volume) if photon else None, bool(real_root) and not photon,
+                               bool(even) and not photon)
     ledger = getattr(meta, "tangential_capacity", None)
     dyson, moments, lu = built.bind(ledger)
     slope = built.bind_slope(ledger)
@@ -414,7 +423,7 @@ class _RoutedProgramMixin:
 
 @dataclass(frozen=True)
 class _LocalOrFaceProgram(_RoutedProgramMixin):
-    """Non-LU bank algebra (slope, charge moments): local-batch when room fits, face otherwise."""
+    """Non-LU bank algebra (slope, charge moments): local-batch or face, by ``distrib_la.decide_route``."""
     builder: tuple
     name: str
     stage: str
@@ -422,17 +431,15 @@ class _LocalOrFaceProgram(_RoutedProgramMixin):
     resolved: dict = field(default_factory=dict, compare=False, repr=False)
 
     def resolve(self, *args):
-        from distrib_la import Plan, mesh_platform
+        from distrib_la import Plan, decide_route, mesh_platform
         mesh, n = self.builder[0], int(self.builder[1])
         px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
         x = args[0]
         nb = max(int(a.shape[0]) for a in args if getattr(a, "ndim", 0) == 3)
         ws_local = _local_batch_dyson_ws(mesh, n, nb, x.dtype)
         room = _dyson_room(self.ledger, mesh, args)
-        use_local = bool(n % px == 0 and n % py == 0 and room is not None and ws_local <= int(room))
-        reason = (f"ws {ws_local / (1 << 20):.1f} MiB <= room {int(room) / (1 << 20):.1f} MiB"
-                  if use_local else
-                  f"ws {ws_local / (1 << 20):.1f} MiB > room {(0 if room is None else int(room)) / (1 << 20):.1f} MiB")
+        dec = decide_route("matmul", nb=nb, n=n, dtype=x.dtype, mesh=mesh, room=room or 0, workspace_bytes=ws_local)
+        use_local, reason = bool(n % px == 0 and n % py == 0 and dec.local_batch), dec.reason
         Plan.record_routing_decision(
             stage=self.stage, op=self.name, shape=f"({nb}, {n}, {n}) {x.dtype}",
             workspace_bytes=ws_local, room_bytes=room,
@@ -458,7 +465,7 @@ class _Decided(_RoutedProgramMixin):
 
     def resolve(self, *args):
         """The variant program for this call signature."""
-        from distrib_la import Plan, mesh_platform
+        from distrib_la import Plan, complement_solve, mesh_platform
         if any(isinstance(a, jax.core.Tracer) for a in args):
             raise TypeError("response Dyson admission is eager: resolve concrete or abstract operands "
                             "before tracing the resolved checked program")
@@ -505,9 +512,11 @@ class _Decided(_RoutedProgramMixin):
             if use_local_batch:
                 program = _LocalDysonVariant(builder.program_for_local(self.name), lu=lu)
             else:
+                even = bool(self.builder[-1])
                 program = builder.program_for(
-                    self.name, lu.batched, q_chunk=q_chunk if q_chunk < nb else None)
-                program.lu = lu
+                    self.name, complement_solve(lu.batched, mesh=mesh) if even else lu.batched,
+                    q_chunk=q_chunk if q_chunk < nb else None)
+                program.lu = None if even else lu       # the LU's own workspace, booked beside the program
             _VARIANTS[key] = program
         program = _VARIANTS[key]
         self.resolved[signature] = program
@@ -530,15 +539,16 @@ def _dyson_plan(mesh_xy, n, backend, route, room):
 
 
 @lru_cache(maxsize=None)
-def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
+def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume, real_root=False, even=False):
     """Reuse compiled algebra across SC maps without retaining state arrays."""
     from types import SimpleNamespace
     from distrib_la import (batch_layout, checked_program, cuda_lhs_compiler_options,
                             local_batch, matmul, plan, solve_local)
 
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
-    key = (mesh_xy, n, backend, route, pref, ordered, volume)
+    key = (mesh_xy, n, backend, route, pref, ordered, volume, real_root, even)
     ranks = int(mesh_xy.size)
+    root = (lambda h: h.real) if real_root else (lambda h: h)     # half the flops of every product with the root
 
     def _local_staged(fn, *, resident=(), layout="face"):
         if resident:
@@ -672,13 +682,13 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
         from .w_isdf import dyson_sym_pair, dyson_sym_wc
 
         def wc(h, chi_raw):
-            return dyson_sym_wc(h, chi_raw, n=n, pref=pref, mm=_mm, solve=solve)
+            return dyson_sym_wc(root(h), chi_raw, n=n, pref=pref, mm=_mm, solve=solve)
 
         def pair(h, chi_raw, dchi_raw):
-            return dyson_sym_pair(h, chi_raw, dchi_raw, n=n, pref=pref, mm=_mm, solve=solve)
+            return dyson_sym_pair(root(h), chi_raw, dchi_raw, n=n, pref=pref, mm=_mm, solve=solve)
 
         def pair_v(h, v, chi_raw, dchi_raw):
-            return dyson_sym_pair(h, chi_raw, dchi_raw, n=n, pref=pref, mm=_mm, solve=solve, v=v)
+            return dyson_sym_pair(root(h), chi_raw, dchi_raw, n=n, pref=pref, mm=_mm, solve=solve, v=v)
 
         if volume is None:
             resident = (0,) if backend == "off" else ()
@@ -734,6 +744,7 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
     if volume is None:
         def _moments_body(_mm):
             def _fn(h, a0, a1):
+                h = root(h)
                 b0 = congruence(h, a0, _mm=_mm)
                 b1 = congruence(h, a1, _mm=_mm)
                 return (0.5 * congruence(h, b0, _mm=_mm),
@@ -752,6 +763,7 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
 
         def _ordered_moments_body(_mm):
             def _fn(h, a0, a1, o0, o1):
+                h = root(h)
                 return _ordered_recurrence(
                     h, congruence(h, o0, _mm=_mm), congruence(h, a0, _mm=_mm),
                     congruence(h, o1, _mm=_mm), congruence(h, a1, _mm=_mm), _mm)
@@ -759,16 +771,17 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
 
         def _ordered_moments_tail_body(_mm):
             def _fn(h, x0, x1, o1, a1):
+                h = root(h)
                 return _ordered_recurrence(
                     h, x0, x1, congruence(h, o1, _mm=_mm), congruence(h, a1, _mm=_mm), _mm)
             return _fn
 
         _nosolve_specs = {
-            "slope": (lambda _mm: lambda h, wc, dchi_raw: derivative(wc + _mm(h, h), dchi_raw, _mm=_mm), 3, 1, (2,)),
+            "slope": (lambda _mm: lambda h, wc, dchi_raw: derivative(wc + _mm(root(h), root(h)), dchi_raw, _mm=_mm), 3, 1, (2,)),
             "slope_v": (lambda _mm: lambda v, wc, dchi_raw: derivative(wc + v, dchi_raw, _mm=_mm), 3, 1, (2,)),
             "moments": (_moments_body, 3, 2, (1, 2)),
             "ordered_moments": (_ordered_moments_body, 5, 4, (1, 2, 3, 4)),
-            "term": (lambda _mm: lambda h, chi: congruence(h, chi, _mm=_mm), 2, 1, (1,)),
+            "term": (lambda _mm: lambda h, chi: congruence(root(h), chi, _mm=_mm), 2, 1, (1,)),
             "ordered_moments_tail": (_ordered_moments_tail_body, 5, 4, (1, 2, 3, 4)),
         }
     else:
@@ -1064,14 +1077,17 @@ def operator_digest(values, mesh_xy, *, cache=True):
     return digest
 
 
-def dense_layout(meta, config, mesh_xy, n):
-    """The bank's dense algebra layout: 'local' when whole parents fit the shared ledger, else 'distributed'."""
+def dense_layout(meta, config, mesh_xy, n, parents=None):
+    """The bank's dense algebra layout for ``parents`` matrices (None: at least one per rank): 'local', whole
+    parents per rank, or 'distributed', the faster one that fits the shared ledger."""
     del config
+    from distrib_la import mesh_is_faster
     from .tangential_execution import whole_parent_execution
     whole = _WHOLE_PARENT_MATRICES * 16 * int(n) * int(n)
     execution, _, _ = whole_parent_execution(
         lambda e: (0, whole if e == "local" else -(-whole // int(mesh_xy.size))),
-        ledger=meta.tangential_capacity, whole=int(n))
+        ledger=meta.tangential_capacity, whole=int(n),
+        mesh_first=parents is not None and mesh_is_faster("solve_lu", parents, n, mesh_xy))
     return "local" if execution == "local" else "distributed"
 
 
@@ -1199,7 +1215,7 @@ def _bank_execution(
                                   runs_in="bank.dispatch." + stage, book=False)
             else:
                 layout = getattr(kernel, "dense_layout", None) or dense_layout(
-                    meta, config, mesh_xy, args[0].shape[-1])
+                    meta, config, mesh_xy, args[0].shape[-1], args[0].shape[0])
                 native = response_dense_workspace(mesh_xy, args[0].shape[-1], args[0].shape[0], layout,
                     with_eigh=(stage == "coulomb_sqrt" and not isinstance(kernel, _LocalCoulombProgram)),
                     eigh_plan=getattr(kernel, "eigh_plan", None))
@@ -2902,8 +2918,13 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
     row_index = {q: i for i, q in enumerate(response_rows)}
     face_bytes = 16 * n * n // mesh_xy.size
     caller_live = ambient
+    # With broken time reversal a rank-local solve does q and -q of a charge parent on two ranks at once.
+    solves = len(qids) * (2 if partnered and vertex is None else 1)
+    from ._bank_coulomb import coulomb_is_real
     dyson, solve_slope, _, receipt["algebra"] = response_algebra(
-        meta, config, mesh_xy=mesh_xy, n=n, photon=vertex is not None)
+        meta, config, mesh_xy=mesh_xy, n=n, parents=solves, photon=vertex is not None,
+        real_root=vertex is None and coulomb_is_real(bank_io.get("coulomb"), len(qids), mesh_xy),
+        even=vertex is None and not ordered)
     from common import collectives as _coll_rb
 
     def _balance_span_width(nq_tot: int, width: int) -> int:
@@ -3252,14 +3273,18 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 )
                 if plan_cap * carry_per_sample + (-neg_cr) + (-neg_cw) > dev_room_pre:
                     return None, 0, int(device_budget_bytes()) - dev_room_pre, dev_room_pre
+            sizing = partial(response_group_size, meta, mesh_xy, carry_per_sample=carry_per_sample,
+                             selection=chosen_d, **sweep_ceiling)
+            # What fits beside the solve; the stream is compiled for that many samples only.
+            most, _, room, live = sizing(n_samples=plan_cap, stream_workspace=0)
+            if require_all and most < plan_cap:
+                return None, most, live, room
             workspace, whole = _stream_workspace(wfns, meta, mesh_xy, support, q_ids=response_rows,
-                n_outputs=2 * plan_cap, ordered=ordered, vertex=vertex)
+                n_outputs=2 * most, ordered=ordered, vertex=vertex)
             reserve_kconv_tables()
             ledger.live_stages = dyson_ambient
             with timing.section('bank.plan.direct'):
-                size, fixed, room, live = response_group_size(meta, mesh_xy, n_samples=plan_cap,
-                    carry_per_sample=carry_per_sample, stream_workspace=workspace,
-                    selection=chosen_d)
+                size, fixed, room, live = sizing(n_samples=most, stream_workspace=workspace)
             if require_all and int(size) < int(plan_cap):
                 # StreamedBank runs all plan_cap samples in 1 pass; never compile a throwaway size < plan_cap.
                 return None, int(size), live, room
@@ -3268,27 +3293,51 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     size, stage="response direct stream",
                     build=lambda g: _stream_executable(wfns, meta, mesh_xy, support,
                         q_ids=response_rows, n_outputs=2 * g, ordered=ordered, vertex=vertex),
-                    compiled=whole if size == plan_cap else None,
+                    compiled=whole if size == most else None,
                     fixed=fixed, per_unit=carry_per_sample, room=room,
                     extra=lambda g, _: g * carry_per_sample + scratch)
             return check, agreed_chunk(check.chunk), live, room
 
-        check = None
-        if segments is not None and (
-            _force_disk_stream
-            or _force_host_stream
-            or plan_cap * carry_per_sample > _plan_room(dyson_ambient)
-            or (subtile_2d is not None and bool(getattr(subtile_2d, "out_host_spill", False)))
-        ):
-            group_size = 0
-        else:
-            check, group_size, live, room = device_groups(require_all=(segments is not None))
         host_reserved = _planned_host_bank_bytes(
             bank_io, meta, ordered=ordered, nq=len(qids), mesh_xy=mesh_xy, vertex=vertex,
         )
-        residence, residence_receipt = response_bank_residence(
-            meta, segments=segments, n_samples=plan_cap, carry_per_sample=carry_per_sample,
-            group_size=group_size, host_reserved=host_reserved)
+        residence_of = partial(
+            response_bank_residence, meta, segments=segments, n_samples=plan_cap,
+            carry_per_sample=carry_per_sample, host_reserved=host_reserved)
+        # One more pass over the time nodes against the samples' own work and against storing them.
+        pass_costs = None if rules_pre is None or vertex is not None or wfns.green_parent is None else (
+            sample_pass_costs(n_samples=plan_cap, n_q=len(response_rows), n_mu=n,
+                              n_parent=int(wfns.green_parent.plan.n_parent), n_band=int(wfns.slices.nb_full),
+                              n_nodes=max(int(g["count"]) for g in rules_pre["groups"])))
+        # As far as further passes cost no more than a tenth of the samples' work, the sweep stays below what
+        # the pole fit will take: the run's memory is then that of the fit, whatever the budget allows.
+        sweep_ceiling = {}
+        further = 0 if pass_costs is None else int(0.1 * pass_costs[1] / pass_costs[0])
+        if further > 0:
+            from .tangential_screening import _tangential_stage4_peak_with_f
+            sweep_ceiling = dict(
+                least=-(-plan_cap // (1 + further)),
+                ceiling=max(int(device_budget_bytes()) // 4,
+                            int(_tangential_stage4_peak_with_f(wfns, meta, mesh_xy))))
+        check, group_size = None, 0
+        streamable = segments is not None
+        if not (streamable and (_force_disk_stream or _force_host_stream)):
+            if not streamable or (
+                    plan_cap * carry_per_sample <= _plan_room(dyson_ambient)
+                    and not bool(getattr(subtile_2d, "out_host_spill", False))):
+                check, group_size, live, room = device_groups(require_all=streamable)
+            if check is None and pass_costs is not None:
+                check, group_size, live, room = device_groups()
+                passes = -(-plan_cap // group_size)
+                if passes_beat_store(passes, pass_costs, residence_of(group_size=0)[0]):
+                    streamable = False
+                else:
+                    check, group_size = None, 0
+        residence, residence_receipt = residence_of(group_size=group_size)
+        if segments is not None and not streamable:
+            residence, residence_receipt = "device", dict(
+                residence_receipt, reason=f"{-(-plan_cap // group_size)} groups of up to {group_size} samples on "
+                "the devices: another pass over the time nodes costs less than storing the samples")
         stream_bank = None
         if residence != "device":
             from file_io.slab_io import StreamedBank
@@ -4050,7 +4099,9 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         return _contiguous_runs(rows_m, line_width or len(qids))
 
     def _line_carry(w_val: int) -> int:
-        if stream_bank is not None and int(w_val) < len(qids):
+        if stream_bank is None:
+            return rules["slots"] * carry_per_sample
+        if int(w_val) < len(qids):
             return 3 * 2 * int(w_val) * face_bytes
         return carry_per_sample
 
@@ -4090,6 +4141,10 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 return int(bal_k * step)
         return int(best_k * step)
 
+    if p1 > p0 and selection is not None and stream_bank is None and rules["slots"] > 1:
+        # Every sample of the group is resident beside the selection: its eigenproblems get the room that leaves.
+        selection, selection_resident, selection_workspace, line_layout = _admit_line_selection(
+            len(qids), _line_carry(len(qids)))
     if p1 > p0 and (q_width is not None or selection is None or selection.execution == "face"):
         _start_lw = int(q_width) if q_width is not None else len(qids)
         _chosen_lw = _choose_local_line_width(_start_lw)
@@ -4383,6 +4438,9 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                         raw_group = take = None
                     else:
                         raw = None if (_line_stream_chunked or _dense_stream_chunked) else take(row)
+                        if raw is not None and stream_bank is not None and (not partnered or mirror is not None):
+                            # A stored sample is read whole: its two halves, not a third copy beside them.
+                            raw = _MemberPair(raw, 0, [row_index[int(q)] for q in qids])
                     if p0 <= sample < p1:
                         if np.asarray(header["line_written"], bool)[:, sample - p0].any():
                             raise ValueError(f"GATE response_line_panel: sample {sample} is partly committed; "
@@ -4481,6 +4539,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                             _m_old.delete()
                                         _sym_pair.append(_m_new)
                                     pair = _sym_pair
+                                    # Else the slope outlives its selection, into the next frequency's solve.
+                                    del _m_old, _m_new
                                 if timing.stage_sync():
                                     _record_dyson_wait(pair)
                                 memory.book(memory.priced(selection_resident + sel.eigh_bytes(), "line selection: "
@@ -4491,9 +4551,11 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                             sample, pair,
                                             real_rows=nb_span if _pad_tail else None,
                                             symmetric_complex=_prev_line_mask[span[0]:span[1]],
+                                            first_parent=span[0],
                                         )
                                     else:
-                                        lines = sel.select(sample, pair, real_rows=nb_span if _pad_tail else None)
+                                        lines = sel.select(sample, pair, real_rows=nb_span if _pad_tail else None,
+                                                           first_parent=span[0])
                                 if ordered:
                                     if pair_m is not None:
                                         pair = list(pair_m)

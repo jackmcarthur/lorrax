@@ -13,8 +13,8 @@ Covers all 4 audit findings:
   ``capacity`` when ``selected <= capacity < column_extent(selected)`` and no downward clamp
   when grow-only ``min_extent > capacity`` (with live sentinel-column packing & reduction).
 - P2-1: ``_precompile_face_reduce_ahead(..., real_paired=True)`` precompiles only the
-  matching ``float64`` ``real_paired`` Stage-1, ``pack_panels`` (paired widths, ``pairs=1``),
-  and ``_hermitian_stack`` executables with zero wasted ``complex128`` compiles.
+  matching ``float64`` ``real_paired`` Stage-1 and ``pack_panels`` (paired widths, ``pairs=1``)
+  executables with zero wasted ``complex128`` compiles.
 """
 from __future__ import annotations
 
@@ -528,6 +528,70 @@ def test_p1_2_line_sample_states_symmetry_cert_and_per_parent_mask(layout: str):
         np.testing.assert_allclose(rq1[bi], ro0[bi], rtol=1e-13, atol=1e-13)
 
 
+@pytest.mark.parametrize("execution", ["face", "local"])
+def test_a_parent_starts_at_the_rung_it_needed_one_frequency_before(monkeypatch, execution):
+    """A rung that was too narrow for a parent at one frequency is not tried for it at the next.
+
+    One parent has more directions than the first rung certifies, three have few. On the face each
+    starts at its own rung; whole parents per rank share one, so the largest decides. Other parents
+    (``first_parent``) start from the bottom, and the directions are the same either way.
+    """
+    from gw import tangential_directions as td
+    from gw.tangential_recipe import ROLE_CODES
+
+    jax.config.update("jax_enable_x64", True)
+    mesh = _mesh2x2()
+    nq, n, cap = 4, 512, 100
+    recipe = dict(
+        z_ry=np.asarray([0.8 + 0.4j]), role=np.asarray([ROLE_CODES["line"]], np.int8),
+        distinct_id=np.asarray([0], np.int64), held=np.asarray([False]), fit_ids=np.asarray([0], np.int64),
+        direction_cutoff=1e-2, line_direction_cap=cap, multiplet_relative_tolerance=1e-6)
+    rng = np.random.default_rng(20261230)
+    left, right = (np.linalg.qr(rng.standard_normal((n, 140)) + 1j * rng.standard_normal((n, 140)))[0]
+                   for _ in range(2))
+    few = np.concatenate([np.geomspace(1.0, 0.05, 20), np.geomspace(1e-4, 1e-8, 120)])
+    many = np.concatenate([np.geomspace(1.0, 0.05, 105), np.geomspace(1e-4, 1e-8, 35)])
+    w = np.stack([(left * sv[None, :]) @ right.conj().T for sv in (many, few, few, few)])
+    put = lambda a: jax.device_put(jnp.asarray(a), NamedSharding(
+        mesh, P(None, "x", "y") if execution == "face" else P(("x", "y"), None, None)))
+
+    tried = []
+
+    class _Counted:
+        def __init__(self, kernel, ell):
+            self.kernel, self.ell = kernel, ell
+
+        def __call__(self, *args):
+            tried.append(self.ell)
+            return self.kernel(*args)
+
+        def call_warm(self, *args):
+            tried.append(self.ell)
+            return self.kernel.call_warm(*args)
+
+    name = "_rsvd_face_kernel" if execution == "face" else "_rsvd_batch_kernel"
+    build = getattr(td, name)
+    monkeypatch.setattr(td, name, lambda m, size, ell, *a, **kw: _Counted(build(m, size, ell, *a, **kw), ell))
+    sel = td.LineSelection(
+        [dict(name="charge", index=0, recipe=recipe, logical_n=n, rows=n, cross=False)],
+        lambda value, _: value, mesh_xy=mesh, ordered=False, execution=execution, nq=nq,
+        eigh_backend="auto", room=(4 << 30) if execution == "face" else None)
+    seen = []
+    for first_parent in (0, 0, nq):
+        tried.clear()
+        line = sel.select(0, [put(w), put(0.5 * w)], first_parent=first_parent)["charge"]
+        seen.append((list(tried), line["counts"].tolist(), np.asarray(jax.device_get(line["states"][0][1]))))
+    wide = td._rsvd_oversampled_rank(n, cap, mesh=mesh, face_mode=execution == "face")
+    climb, start = (([128, wide, 128, 128, 128], [wide, 128, 128, 128]) if execution == "face"
+                    else ([128, wide], [wide]))
+    assert [ells for ells, _, _ in seen] == [climb, start, climb]
+    for _, counts, q in seen[1:]:
+        assert counts == seen[0][1] == [cap, 20, 20, 20]
+        for b, c in enumerate(counts):
+            a0, a1 = seen[0][2][b, :, :c], q[b, :, :c]
+            assert np.linalg.norm(a0 @ a0.conj().T - a1 @ a1.conj().T) < 1e-9
+
+
 # ===========================================================================
 # P1-3: prepare_real_paired_face_round extent invariants (no upward/downward bugs)
 # ===========================================================================
@@ -660,7 +724,7 @@ def test_p1_3_prepare_real_paired_face_round_extent_invariants():
 
 def test_p2_1_precompile_face_reduce_ahead_real_paired(monkeypatch):
     """Verify _precompile_face_reduce_ahead(..., real_paired=True) compiles ONLY the matching
-    float64 real_paired Stage-1, pack_panels (paired widths, pairs=1), and _hermitian_stack."""
+    float64 real_paired Stage-1 and pack_panels (paired widths, pairs=1)."""
     import common.jax_compile_cache as jcc
     from gw import tangential_constructor as tc
     from gw.tangential_local import _slab_rows
@@ -692,16 +756,16 @@ def test_p2_1_precompile_face_reduce_ahead_real_paired(monkeypatch):
         ordered=False, odd_moments=False, keep_budget=16, carrier=16,
         density_gram=True, real_paired=True,
     )
-    # Stage-1 + _pack_start + 2 unique _pack_place widths (16, 8) + _pack_finish + _hermitian_stack = 6
-    assert len(futs_rp) == 6 and len(calls) == 6
+    # The assembly's division program + _pack_start + 2 unique _pack_place widths (16, 8) + _pack_finish = 5
+    assert len(futs_rp) == 5 and len(calls) == 5
 
-    # Verify Stage-1 args are strictly real_paired float64 (zero complex128 anywhere!).
-    s1_args = calls[0][1]
-    assert isinstance(s1_args[0], tuple) and len(s1_args[0]) == 3
-    assert s1_args[0][0].dtype == jnp.float64 and s1_args[0][1].dtype == jnp.float64
-    assert s1_args[0][2].dtype == jnp.bool_
-    assert s1_args[2].dtype == jnp.float64 and s1_args[2].sharding == face_sh
-    assert all(a.dtype == jnp.float64 for a in s1_args[5])
+    # Verify the division program's args are strictly real_paired float64 (zero complex128 anywhere!).
+    prod, deriv, weights, rows, cols = calls[0][1]
+    for tile in (prod, deriv):
+        assert tile.shape == (2, 40, 40) and tile.dtype == jnp.float64 and tile.sharding == face_sh
+    assert len(weights) == 1 and weights[0].shape == (2, 32) and weights[0].dtype == jnp.float64
+    for nodes in (rows, cols):
+        assert [n.dtype for n in nodes] == [jnp.float64, jnp.float64, jnp.bool_]
 
     # Verify ZERO complex128 leaf in ANY precompiled call when real_paired=True!
     for _, call_args in calls:
@@ -717,9 +781,6 @@ def test_p2_1_precompile_face_reduce_ahead_real_paired(monkeypatch):
         assert call_args[1][0].dtype == jnp.float64
         pp_widths.append(int(call_args[1][0].shape[-1]))
     assert pp_widths == [16, 8]
-
-    # Verify _hermitian_stack uses float64!
-    assert calls[-1][1][0].dtype == jnp.float64 and calls[-1][1][0].shape == (4, 40, 40)
 
     # Verify construct_tangential_poles wires real_paired into _precompile_face_reduce_ahead!
     ctor_src = inspect.getsource(tc.construct_tangential_poles)

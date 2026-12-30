@@ -1389,7 +1389,9 @@ def test_coulomb_algebra_nq1_supercell_whole_mesh_and_room_exhausted():
             assert not isinstance(prog, rb._LocalCoulombProgram)
             assert getattr(prog, "eigh_plan", None) is fake_mesh_plan
             assert getattr(prog, "dense_layout", None) == "distributed"
-            assert prog.compiler_options == {"xla_gpu_enable_latency_hiding_scheduler": True}
+            assert prog.compiler_options == {
+                "xla_gpu_enable_latency_hiding_scheduler": True,
+                "xla_gpu_experimental_parallel_collective_overlap_limit": 2}
     rb._coulomb_algebra_cached.cache_clear()
 
 
@@ -1535,7 +1537,8 @@ def test_cuda_lhs_compiler_options_and_traced_panel_matmul():
             self.devices = np.array([_Dev(i, plat, ver) for i in range(px * py)], dtype=object).reshape(px, py)
 
     assert distrib_la.cuda_lhs_compiler_options(_M(2, 2, "gpu", "cuda 12.4")) == {
-        "xla_gpu_enable_latency_hiding_scheduler": True}
+        "xla_gpu_enable_latency_hiding_scheduler": True,
+        "xla_gpu_experimental_parallel_collective_overlap_limit": 2}
     assert distrib_la.cuda_lhs_compiler_options(_M(1, 1, "gpu", "cuda 12.4")) is None
     assert distrib_la.cuda_lhs_compiler_options(_M(2, 2, "gpu", "rocm 6.2")) is None
     assert distrib_la.cuda_lhs_compiler_options(mesh) is None

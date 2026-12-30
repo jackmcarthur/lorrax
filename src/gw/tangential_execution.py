@@ -169,7 +169,8 @@ def line_selection_price(rows, *, mesh, nq, execution, eigh_backend="auto",
     the face) and either the rSVD subspace panels + ``(2*ell)^2`` dilation
     workspace (when ``line_direction_cap`` triggers rSVD with ``ell < n // 2``)
     or the largest family's ``n x n`` normal matrix ``W^H W`` with its
-    eigenvectors and dense ``eigh`` workspace.
+    eigenvectors and dense ``eigh`` workspace (no cap, or a small matrix; an
+    uncertified subspace falls back to it and books it when it runs).
     """
     import math
     import distrib_la
@@ -177,7 +178,6 @@ def line_selection_price(rows, *, mesh, nq, execution, eigh_backend="auto",
     ranks = int(mesh.size)
     blocks = sum(int(a) * int(b) for a in rows for b in rows)
     largest = max(int(r) for r in rows)
-    plan = constructor_price_plan(mesh, largest, execution, backend=eigh_backend)
     rsvd_ell = None
     if line_direction_cap is not None and int(line_direction_cap) >= 1 and largest >= 64:
         from gw.tangential_directions import _rsvd_oversampled_rank
@@ -198,9 +198,18 @@ def line_selection_price(rows, *, mesh, nq, execution, eigh_backend="auto",
             resident = 16 * 2 * n_loc * (blocks + largest ** 2)
             # The batched local stack's first attempt, proposed (the run's cut and room are its own).
             workspace = distrib_la.eigh_stack_proposal(mesh, (int(nq), largest, largest), np.complex128)
+    elif rsvd_ell is not None:
+        # The subspace iteration over the mesh, one parent after another: the blocks of W and dW/ds, one
+        # more of them while a block is symmetrized, and the panels of ``ell`` columns; its eigenproblem of
+        # side 2 ell sits whole on one rank where it fits (``Plan.place``).
+        dil_side = 2 * rsvd_ell
+        resident = math.ceil(16 * 2 * int(nq) * (blocks + largest * rsvd_ell) / ranks)
+        workspace = (math.ceil(16 * (largest ** 2 + 13 * largest * rsvd_ell) / ranks)
+                     + distrib_la.eigh_stack_proposal(mesh, (1, dil_side, dil_side), np.complex128))
     else:
         # The whole-mesh kernel forms G = W^H W and its vectors for every
         # parent of the stack at once: 2 nq largest^2 tiles.
+        plan = constructor_price_plan(mesh, largest, execution, backend=eigh_backend)
         resident = math.ceil(16 * (2 * int(nq) * blocks + 2 * int(nq) * largest ** 2) / ranks)
         # One parent's eigh as it runs eagerly: its first attempt compiled (Plan.mesh_bytes: +
         # the provider's query); a failed check books its retry program when it runs.
@@ -209,13 +218,16 @@ def line_selection_price(rows, *, mesh, nq, execution, eigh_backend="auto",
     return int(resident), int(workspace)
 
 
-def whole_parent_execution(price, *, ledger, carry=0, site="tangential whole parents", whole=0):
-    """'local' when whole parents per rank fit the ledger beside its live stages, else 'face'.
+def whole_parent_execution(price, *, ledger, carry=0, site="tangential whole parents", whole=0,
+                           mesh_first=False):
+    """'local', whole parents per rank, or 'face': the faster one that fits the ledger beside its
+    live stages.
 
-    ``price(execution)`` returns the route's ``(resident, workspace)`` bytes per
-    rank; ``carry`` is a resident the work runs beside. The face is the full
-    mesh, one parent after another, priced only when the local route does not
-    fit (its plan opens the provider). Decided and recorded by
+    'local' is the faster one when every rank has a parent; ``mesh_first`` says that the face is
+    (``distrib_la.mesh_is_faster``). ``price(execution)`` returns the route's ``(resident, workspace)``
+    bytes per rank; ``carry`` is a resident the work runs beside. The face is the full
+    mesh, one parent after another, priced only when it is tried (its plan opens the
+    provider). Decided and recorded by
     ``lxkit.memory.admit``. Returns ``(execution, resident,
     workspace)``, the prices of the chosen route. ``whole``: the side of the parents a rank holds
     whole on the local route (the face is its distributed backup, ``memory.require_backup``).
@@ -230,10 +242,9 @@ def whole_parent_execution(price, *, ledger, carry=0, site="tangential whole par
                               workspace_bytes_per_rank=workspace,
                               concurrent_with=ledger.live_stages)
     row = aggregate('local')
-    execution = memory.admit(site, (
-        ('local', dataclasses.replace(ledger.price(row), whole=int(whole))),
-        ('face', lambda: ledger.price(aggregate('face'))
-         + memory.Price(outside=memory.contexts()))),
+    local = ('local', dataclasses.replace(ledger.price(row), whole=int(whole)))
+    face = ('face', lambda: ledger.price(aggregate('face')) + memory.Price(outside=memory.contexts()))
+    execution = memory.admit(site, (face, local) if mesh_first else (local, face),
         int(row['available_device_bytes_per_rank']) + int(ledger.baseline_bytes_per_rank))
     if execution not in prices:
         aggregate(execution)
@@ -242,14 +253,17 @@ def whole_parent_execution(price, *, ledger, carry=0, site="tangential whole par
 
 def line_selection_execution(rows, *, mesh, ledger, nq, eigh_backend="auto", carry=0,
                              line_direction_cap=None):
-    """'local' when the producer's line selection fits with whole parents per rank, else 'face'
-    (priced on the face plan of the deck's eigh request ``eigh_backend``)."""
+    """The producer's line selection with whole parents per rank ('local') or on the 'face'
+    (priced on the face plan of the deck's eigh request ``eigh_backend``): products of W with a
+    block of columns take its time."""
+    import distrib_la
+    side = max(map(int, rows))
     return whole_parent_execution(
         lambda execution: line_selection_price(rows, mesh=mesh, nq=nq, execution=execution,
                                                eigh_backend=eigh_backend,
                                                line_direction_cap=line_direction_cap),
         ledger=ledger, carry=carry, site=f"tangential line selection {int(nq)} parents",
-        whole=max(map(int, rows)))
+        whole=side, mesh_first=distrib_la.mesh_is_faster("matmul", nq, side, mesh))
 
 
 def line_selection_room(ledger, resident, *, carry=0):
@@ -754,12 +768,13 @@ def _face_price(mesh, rows, width, side, phase, **terms):
     return FACE_PROGRAM_COPIES * int(price['terms_bytes_per_rank']['phase_dense_temporaries'])
 
 
-def face_reduction_bytes(mesh, width, *, rows, side, carrier, retain_span=False, ordered=None):
-    """Per-rank bytes of ``face_reduce_decoupled`` for ``width`` parents of ``rows`` at pencil ``side``.
+def face_reduction_bytes(mesh, width, *, rows, side, carrier, retain_span=False, ordered=None, item=16):
+    """Per-rank bytes the stages of the face reduction hold for ``width`` parents of ``rows`` at pencil
+    ``side`` beyond the stacks (``staged_scalar_bytes``): the ``max`` across its sequential stages.
 
-    Priced by the ``max`` across its sequential pure-GEMM stages (each held at
-    ``FACE_PROGRAM_COPIES`` for SUMMA collective staging) rather than summing all
-    stages into a monolithic ``2*(14*r^2 + 12*n*r)*16/P`` figure.
+    The ordered route's stage programs are held at ``FACE_PROGRAM_COPIES`` for SUMMA collective
+    staging; the even route runs product by product (``face_even_members``, the keep stage), at
+    ``item`` bytes per entry.
     """
     p = max(1, int(mesh.shape["x"]) * int(mesh.shape["y"]))
     n = max(1, int(rows))
@@ -790,14 +805,9 @@ def face_reduction_bytes(mesh, width, *, rows, side, carrier, retain_span=False,
         stage_elems = max(s1, s2, s3, s4)
     else:
         kept = r if carrier is None else min(r, max(1, int(carrier)))
-        # Sequential pure-GEMM stages of _even_stage_programs:
-        #   Stage 1 (even_members): 3*r^2 + 3*n*r (pencil + packed panels)
-        #   Stage 2 (even_keep_stage): r*kept + 3*kept^2 + n*kept
-        #   Stage 3 (even_output_stage): kept^2 + 2*n*kept
-        s1 = 3 * r * r + 3 * n * r
-        s2 = r * kept + 3 * kept * kept + n * kept
-        s3 = kept * kept + 2 * n * kept
-        stage_elems = max(s1, s2, s3)
+        from gw.tangential_capacity import even_reduction_entries
+        beside = even_reduction_entries(side=r, packed=n, infinity=0, kept=kept)[1]
+        return -(-int(item) * w_par * beside // p)
     return FACE_PROGRAM_COPIES * (-(-16 * w_par * stage_elems // p))
 
 
@@ -1020,21 +1030,34 @@ def _mesh_eigh(mesh, n, backend):
     return dataclasses.replace(p, budget_bytes=None, price_only=False)
 
 
-def staged_eigh(mesh, stack, beside, *, ledger, live, label, backend="auto"):
+def gram_step_bytes(plan, stack, dtype, kept):
+    """Per-rank bytes the Gram step of an even round adds beside the matrices ``stack`` (nb, R, R):
+    the iteration on their ``kept`` columns, the eigensolve in their own tiles, or the plan's program."""
+    import distrib_la
+    nb, side = int(stack[0]), int(stack[-1])
+    if kept is not None and kept_by_iteration(plan.mesh, side, kept, plan, nb):
+        return kept_subspace_bytes(plan.mesh, side, kept, parents=nb, item=np.dtype(dtype).itemsize)
+    in_place = plan.solves_in_place((nb, side, side), dtype)
+    return distrib_la.eigh_stack_bytes(plan, stack, dtype, phase="in_place" if in_place else "first")
+
+
+def staged_eigh(mesh, stack, beside, *, ledger, live, label, backend="auto", dtype=np.complex128, gram_kept=None):
     """The plan of one staged eigh stack ``stack`` (nb, n, n): route (c), whole matrices per rank,
     when its shape price (``distrib_la.eigh_stack_bytes``) beside ``beside`` bytes per rank and
     the ``live`` ledger stages fits the budget AND the 2-D utilization/comm speed crossover
     (``distrib_la.decide_route``) favors local-batch; otherwise the whole mesh
     (``lxkit.memory.admit``, which records the route). Shapes and the
     deck budget only, so every rank decides alike. ``backend`` is the deck's
-    eigh request (``LinalgResolution.eigh_backend``) for the whole mesh."""
+    eigh request (``LinalgResolution.eigh_backend``) for the whole mesh.
+    ``gram_kept``: the stack is an even round's Gram matrix, of which so many
+    columns can be kept (``gram_step_bytes``)."""
     import distrib_la
     from lxkit import memory
     from gw.tangential_capacity import _local_eigenplan
     nb, n = int(stack[0]), int(stack[-1])
     local = _local_eigenplan(mesh, n)
     # Staged eigh stacks run eagerly: price the first-attempt program (retries price themselves).
-    eigh_c = distrib_la.eigh_stack_bytes(local, stack, np.complex128, phase="first")
+    eigh_c = distrib_la.eigh_stack_bytes(local, stack, dtype, phase="first")
     need = int(beside) + eigh_c
     row = ledger.preview(resident_bytes_per_rank=need, workspace_bytes_per_rank=0, concurrent_with=live)
     # ledger.price(row) carries ledger.baseline_bytes_per_rank in operands.fixed while
@@ -1048,7 +1071,7 @@ def staged_eigh(mesh, stack, beside, *, ledger, live, label, backend="auto"):
                     - (int(row['aggregate_bytes_per_rank']) - eigh_c))
     dec = distrib_la.decide_route(
         "eigh",
-        nb=nb, n=n, dtype=np.complex128, mesh=mesh,
+        nb=nb, n=n, dtype=dtype, mesh=mesh,
         room=eigh_room, workspace_bytes=eigh_c,
         whole_mesh_available=(int(mesh.size) > 1 and req_str != "off"),
         requested=req_str,
@@ -1070,7 +1093,8 @@ def staged_eigh(mesh, stack, beside, *, ledger, live, label, backend="auto"):
             # `eigh_stack_bytes(mesh_plan, ...)` already includes `face_out` (Q stack),
             # matching `staged_face_batch_width` and `staged_eigh_context`.
             mesh_need = (row['aggregate_bytes_per_rank'] - need + int(beside)
-                         + distrib_la.eigh_stack_bytes(mesh_plan, stack, np.complex128, phase="first"))
+                         + (distrib_la.eigh_stack_bytes(mesh_plan, stack, dtype, phase="first") if gram_kept is None
+                            else gram_step_bytes(mesh_plan, stack, dtype, gram_kept)))
             mesh_state['plan'] = mesh_plan
         except RuntimeError as refusal:      # no whole-mesh library here: route (c) or that refusal
             mesh_state['refusal'] = refusal
@@ -1105,15 +1129,16 @@ def staged_eigh(mesh, stack, beside, *, ledger, live, label, backend="auto"):
     return mesh_plan
 
 
-def staged_scalar_bytes(*, parents, ranks, side, carrier, packed, ordered, infinity_width=0):
-    """Per-rank bytes of one scalar round's staged reduction of ``parents`` parents (complex128).
+def staged_scalar_bytes(*, parents, ranks, side, carrier, packed, ordered, infinity_width=0, item=16):
+    """Per-rank bytes of one scalar round's staged reduction of ``parents`` parents.
 
     Returns ``(stacks, boundaries)``: peak stacked arrays across the stage boundaries and
     ``((extent, stacks_live_beside_eigh), ...)`` for each decoupled eigensolve
-    (``(H'_vv, Schur, reduced)`` when ``ordered``, else ``(Gram, Ritz)``).
+    (``(H'_vv, Schur, reduced)`` when ``ordered``, else ``(Gram, Ritz)``). ``item`` is 8 for a
+    round in real arithmetic (even only).
     """
     n = int(packed)
-    per_rank = lambda elements: -(-16 * int(elements) * int(parents) // int(ranks))
+    per_rank = lambda elements: -(-int(item) * int(elements) * int(parents) // int(ranks))
     if ordered:
         hvv = int(side) // 2
         c = min(hvv, max(1, int(carrier))) if carrier is not None else hvv
@@ -1130,14 +1155,13 @@ def staged_scalar_bytes(*, parents, ranks, side, carrier, packed, ordered, infin
             (c, per_rank(restricted)),
             (two, per_rank(ritz)),
         )
+    from gw.tangential_capacity import even_reduction_entries
     r = int(side)
     w = min(r, max(1, int(carrier))) if carrier is not None else r
-    iw = int(infinity_width)
-    members = 2 * r * r + n * r + r * iw
-    kept_stage = 3 * w * w + n * w + w * iw
-    outputs = n * w
-    stacks = max(members + r * r + kept_stage, kept_stage + w * w + outputs)
-    # The Gram eigh runs beside its own operand: H and the outputs wait on the host.
+    # The infinity panels are among the entries handed on; the states are spent by then.
+    stacks = even_reduction_entries(side=r, packed=n, infinity=int(infinity_width), kept=w)[0]
+    kept_stage = 3 * w * w + n * w + w * int(infinity_width)
+    # The Gram step runs beside its own operand: the panels wait on the host when it needs their room.
     return per_rank(stacks), (
         (r, per_rank(r * r)),
         (w, per_rank(kept_stage)),
@@ -1161,6 +1185,7 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
     n = int(meta.n_rmu_padded)
     budget = ConstructorCapacity(meta, resolution, mesh_xy=mesh, ledger=ledger,
                                  upstream=upstream, execution='face')
+    budget.one_support = not ordered
     local_n = _local_eigenplan(mesh, n)
     n_dense = max(1, int((selection or {}).get('sample_batch', 1)))
     n_held = max(1, int(held_batch))
@@ -1224,11 +1249,10 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
         stacks_b, bounds = staged_scalar_bytes(
             parents=w, ranks=ranks, side=side, carrier=carrier, packed=n,
             ordered=ordered, infinity_width=infinity_width)
-        held_panels = -(-16 * w * (3 * n * int(side) + 5 * n * int(infinity_width)) // ranks)
-        prog_1 = face_reduction_bytes(
-            mesh, 1, rows=n, side=side, carrier=carrier if ordered else None,
-            ordered=ordered,
-        )
+        # An even round of one parent has spent its states by the assembly's peak; its infinity panels
+        # are among the stacks.
+        held_panels = -(-16 * w * (3 * n * int(side) + 5 * n * int(infinity_width)) // ranks) if ordered or w > 1 else 0
+        prog_1 = face_reduction_bytes(mesh, 1, rows=n, side=side, carrier=carrier, ordered=ordered)
         red_row = ledger.preview(
             resident_bytes_per_rank=stacks_b + held_panels + prior_outputs + prog_1,
             workspace_bytes_per_rank=0, concurrent_with=upstream)
@@ -1238,7 +1262,7 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
         held_inf = -(-16 * w * 5 * n * int(infinity_width) // ranks)
         ctx_outside = int(_lx_mem.contexts().at(ranks)) if whole_ok else 0
         eigh_rows = []
-        for m, bound in bounds:
+        for k, (m, bound) in enumerate(bounds):
             m_i = int(m)
             base_eigh = int(bound) + held_inf + prior_outputs
             local_row = None
@@ -1253,8 +1277,9 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
                     continue
             mp = _get_mesh_plan(m_i) if whole_ok else None
             if mp is not None and getattr(mp, "capacity_refusal", None) is None:
-                mp_ws = distrib_la.eigh_stack_bytes(
-                    mp, (int(w), m_i, m_i), np.complex128, phase="first")
+                stack = (int(w), m_i, m_i)
+                mp_ws = (gram_step_bytes(mp, stack, np.complex128, carrier or m_i) if k == 0 and not ordered
+                         else distrib_la.eigh_stack_bytes(mp, stack, np.complex128, phase="first"))
                 if mp_ws is None:
                     mp_ws = -(-(int(w) + 3) * 16 * m_i * m_i // ranks)
                 mesh_row = ledger.preview(
@@ -1369,8 +1394,10 @@ def staged_eigh_context(
     runs_in: str | None = None,
     restore_room_bytes: int = 0,
     phase: str | None = None,
+    gram_kept: int | None = None,
 ):
-    """Return the ``eigh_rows(k, plan, stack)`` context manager for decoupled face eighs."""
+    """Return the ``eigh_rows(k, plan, stack)`` context manager for decoupled face eighs; with
+    ``gram_kept`` the first is an even round's Gram step (:func:`gram_step_bytes`)."""
     from contextlib import contextmanager
     import distrib_la
 
@@ -1388,7 +1415,8 @@ def staged_eigh_context(
                 f"{prefix}.eigh{k}.{len(ledger.entries)}",
                 resident_bytes_per_rank=(
                     boundaries[k][1] + int(held_extra)
-                    + distrib_la.eigh_stack_bytes(plan, stack.shape, stack.dtype, **eigh_kw)
+                    + (gram_step_bytes(plan, stack.shape, stack.dtype, gram_kept) if k == 0 and gram_kept is not None
+                       else distrib_la.eigh_stack_bytes(plan, stack.shape, stack.dtype, **eigh_kw))
                 ),
                 workspace_bytes_per_rank=0,
                 concurrent_with=base_live,
@@ -1540,6 +1568,299 @@ def _even_stage_programs(mesh, keep_budget, carrier, density_gram=False):
 
     return tuple(face_program(fn, mesh, outputs='mixed' if i < 2 else 'parent')
                  for i, fn in enumerate((stage1, stage2, stage3)))
+
+
+@lru_cache(maxsize=16)
+def _even_vector_programs(mesh, finite, r_inf, rows, density_gram, real_paired):
+    """The replicated-vector work of :func:`face_even_members`: ``(phase weights, equilibration)``.
+
+    Compiled, not eager: the nodes and the mask are host tables, and a vector formed from them alone
+    would live on this process's device only. The tiles' vectors come and go in the tile-interleaved
+    order, the equations read the logical one (finite columns, then the infinity block).
+    """
+    from gw.tangential_pencil import join_vectors, split_vectors
+    from gw.tangential_reduction import (even_density_gram_weights, even_density_gram_weights_real_paired,
+                                         even_scales)
+    ms, p = NamedSharding(mesh, P(None, 'x', 'y')), int(mesh.shape['x'])
+    logical = lambda v: jnp.concatenate(split_vectors(v, (finite, r_inf), p), axis=-1)
+
+    def weights(nodes, active, q_norm2):
+        if real_paired:
+            panel = jax.ShapeDtypeStruct((*q_norm2.shape[:1], rows, finite), jnp.float64)
+            return even_density_gram_weights_real_paired(*nodes, (panel, None), active, q_norm2=q_norm2)
+        return even_density_gram_weights(*nodes, None, active, q_norm2=q_norm2)
+
+    def equilibrate(nodes, active, diagonal, o_norm2, d_norm2, q_norm2, phases):
+        h = dict(q_norm2=q_norm2, phase_terms=tuple(logical(v) for v in phases))
+        if real_paired:
+            h.update(_real_paired=True, sigma=nodes[0], omega=nodes[1], pair=nodes[2])
+        scale, ok, bound = even_scales(
+            logical(diagonal), jnp.sqrt(logical(o_norm2)), active, h, matrix_sharding=ms, density_gram=density_gram,
+            rounding=dict(points=nodes[0], derivative_norm=jnp.sqrt(d_norm2), rows=rows))
+        return join_vectors((scale[:, :finite], scale[:, finite:]), p), ok, bound
+    rep = NamedSharding(mesh, P())
+    return jax.jit(weights, out_shardings=rep), jax.jit(equilibrate, out_shardings=rep)
+
+
+def face_even_members(panels, infinity, nodes, active, *, mesh, density_gram, real_paired):
+    """Stage 1 of the TRS-even face reduction: the equilibrated Gram matrix and what the later stages read.
+
+    ``panels`` is the caller's list ``[Q, WQ, dWQ]`` of packed columns [b,n,F] and comes back empty:
+    each array is deleted when the last product that reads it has run. ``nodes`` are the [b,F] tables
+    ``(sigma, omega, pair)`` of real-paired states or ``(s,)``, ``active`` the [b,R] mask, finite
+    columns first. Returns the implicit-``H`` stage of ``even_members`` with its pencil axis
+    tile-interleaved ([finite | infinity] on every rank).
+
+    Largest live set: the products A and D [R,R] with Q^ and O^ [n,R]; then G, in D's tile, beside A and
+    a sixteenth of the division's temporaries (``gram_tiles_program``).
+    """
+    from gw.tangential_pencil import col_norm2, gram_tiles_program, tile_panels_program
+    from gw.tangential_reduction import _face_diagonal_real
+    mm, ms = face_matmul(mesh), NamedSharding(mesh, P(None, 'x', 'y'))
+    q, o, d = panels
+    panels.clear()
+    qi, m1qi, m3qi = infinity
+    rows, finite, r_inf = int(q.shape[-2]), int(q.shape[-1]), int(qi.shape[-1])
+    nodes = tuple(nodes)
+    weights, equilibrate = _even_vector_programs(mesh, finite, r_inf, rows, bool(density_gram), bool(real_paired))
+    join, scaled = tile_panels_program(mesh, "join"), tile_panels_program(mesh, "both")
+
+    q_norm2, d_norm2 = (col_norm2(x, matrix_sharding=ms) for x in (q, d))
+    q_all = _spent(join(q, qi), q)
+    d_all = _spent(tile_panels_program(mesh, "pad", r_inf)(d), d)
+    gram = _spent(mm(q_all, d_all, transa='C'), d_all)
+    o_all = _spent(join(o, 2 * m1qi), o)
+    a = jax.block_until_ready(mm(o_all, q_all, transa='C'))
+    q = _spent(tile_panels_program(mesh, "head", r_inf)(q_all), q_all)          # the finite columns again
+    phase_weights = (weights(nodes, active, q_norm2),) if density_gram else ()
+    gram, phases = gram_tiles_program(mesh, finite, bool(real_paired), bool(density_gram))(
+        a, gram, phase_weights, nodes, nodes)
+    diagonal = _spent(_face_diagonal_real(gram, ms), a)
+    scale, diagonal_ok, bound = equilibrate(
+        nodes, active, diagonal, col_norm2(o_all, matrix_sharding=ms), d_norm2, q_norm2, phases)
+    return dict(
+        g_inf=tile_panels_program(mesh, "tail", r_inf)(gram), g_eq=scaled(gram, scale, scale),
+        output_eq=tile_panels_program(mesh, "cols")(o_all, scale), scale=scale, diagonal_ok=diagonal_ok,
+        rounding_bound=bound, q_f=q, qi=qi, m3qi=m3qi,
+        **(dict(zip(('h_sigma', 'h_omega', 'h_pair'), nodes)) if real_paired else dict(h_points=nodes[0])))
+
+
+@lru_cache(maxsize=16)
+def _even_project_programs(mesh):
+    import distrib_la
+    from gw.tangential_reduction import (_implicit_h_factors, _implicit_h_matrix, even_projected_outputs,
+                                         even_ritz_stage)
+    ms = NamedSharding(mesh, P(None, 'x', 'y'))
+    kw = dict(matmul=face_matmul(mesh), matrix_sharding=ms)
+    return (face_program(partial(even_projected_outputs, tiled=True, **kw), mesh, outputs='mixed'),
+            distrib_la.cuda_lhs_jit(mesh, partial(_implicit_h_factors, tiled=True, **kw),
+                                    out_shardings=(ms, ms), donate_argnums=(0, 1)),
+            face_program(partial(_implicit_h_matrix, **kw), mesh),
+            face_program(partial(even_ritz_stage, matrix_sharding=ms), mesh, outputs='mixed'))
+
+
+def face_even_project(stage, basis, *, mesh):
+    """``even_project_stage`` on the face, step by step; ``basis["z"]`` and ``basis["gz"]`` are consumed.
+
+    In one program four more [R,K] matrices were live than the two it starts from. The products that
+    read ``z`` come first and are small; then ``z`` and ``gz`` turn into the two factors of H in place.
+    """
+    outputs_of, factors_of, matrix_of, ritz_of = _even_project_programs(mesh)
+    panels = {k: stage[k] for k in ('scale', 'output_eq', 'q_f', 'qi', 'm3qi', 'g_inf') if k in stage}
+    outputs = jax.block_until_ready(outputs_of(panels, basis['z']))
+    nodes = {k: stage[k] for k in ('scale', 'q_f', 'g_inf', 'h_sigma', 'h_omega', 'h_pair', 'h_points') if k in stage}
+    factors = factors_of(basis['gz'], basis['z'], nodes)
+    h_outputs = outputs.pop('h_outputs')
+    h_z = _spent(matrix_of(factors, h_outputs), *factors, *h_outputs)
+    return ritz_of(dict(scale=stage['scale'], diagonal_ok=stage['diagonal_ok']),
+                   {k: basis[k] for k in ('metric', 'kept', 'scalars')}, outputs, h_z)
+
+
+@lru_cache(maxsize=32)
+def even_gram_action_program(mesh, keep_budget, width):
+    """``(G, gamma, U) -> G Z`` on the kept directions (``even_gram_action``), jitted on the face."""
+    from gw.tangential_reduction import even_gram_action
+    from gw.tangential_recipe import shared_real_pole_gates_v1_r3b as gates
+    ms = NamedSharding(mesh, P(None, 'x', 'y'))
+    return face_program(partial(even_gram_action, matmul=face_matmul(mesh), gates=gates, keep_budget=keep_budget,
+                                width=int(width), matrix_sharding=ms), mesh)
+
+
+#: The Gram matrix's kept subspace by iteration (``face_kept_subspace``): from this side on (below it a
+#: whole eigensolve takes seconds), the columns carried over the kept number, and the products with G
+#: before each check. The columns decide the convergence: on a 368-atom cell (20,000 centroids, side
+#: 52,736, kept 15,000) the Gram eigenvalue at 1.1 times the kept number is 0.47 of the last kept one,
+#: at 1.4 times 0.06, and every product gains that factor.
+SUBSPACE_MIN_SIDE = 16384
+SUBSPACE_OVERSAMPLING = 1.4
+SUBSPACE_PRODUCTS = (5, 2, 2)
+#: The subspace is accepted when every kept eigenvalue is exact to this part of itself. The last one
+#: before the cut converges last; a multiplet across the cut is then still recognised (relative 1e-6).
+#: On the same cell 5e-7 (four products) moved no quasiparticle energy by more than 1.9e-6 eV, and 1.1
+#: times the kept number with four products moved them by 1e-5 eV around the gap and 2 meV where Sigma
+#: is steep.
+SUBSPACE_ERROR = 1e-7
+_SUBSPACE_SEED = 20261230
+
+
+def kept_by_iteration(mesh, side, kept, plan, parents=1):
+    """Whether the ``kept`` largest eigenvalues of ``parents`` Gram matrices come from
+    :func:`face_kept_subspace`: a side large enough, a subspace of at most half of it, and not a stack
+    whose ``plan`` keeps every device busy with a whole matrix of its own."""
+    import distrib_la
+    own_device = plan.batched_route == distrib_la.ROUTE_BATCH_RESHARD and int(parents) >= int(mesh.size)
+    return (int(side) >= SUBSPACE_MIN_SIDE and 2 * subspace_columns(mesh, kept) <= int(side)
+            and int(mesh.size) > 1 and not own_device)
+
+
+def kept_subspace_bytes(mesh, side, kept, *, parents=1, item=8):
+    """Per-rank bytes :func:`face_kept_subspace` adds beside G: four panels of its columns."""
+    return -(-4 * int(parents) * int(item) * int(side) * subspace_columns(mesh, kept) // int(mesh.size))
+
+
+def subspace_columns(mesh, kept):
+    """Columns ``face_kept_subspace`` carries for ``kept`` wanted eigenvectors: whole blocks of 256 per
+    rank, the solver's block and a tile that halves evenly."""
+    p = int(mesh.shape['x'])
+    per_rank = int(np.ceil(SUBSPACE_OVERSAMPLING * int(kept) / p))
+    return p * (per_rank if per_rank <= 256 else -(-per_rank // 256) * 256)
+
+
+@lru_cache(maxsize=16)
+def _subspace_programs(mesh):
+    """Jitted pieces of :func:`face_kept_subspace` on face panels; the split and the join of columns are
+    rank-local (tile-interleaved order, any order serves a subspace)."""
+    from types import SimpleNamespace
+    import distrib_la
+    from gw.tangential_directions import _rsvd_face_probe_local
+    from gw.tangential_pencil import col_norm2
+    mm, face = face_matmul(mesh), P(None, 'x', 'y')
+    named, p = NamedSharding(mesh, face), int(mesh.shape['x'])
+
+    def tiles(fn, n_in, n_out=1, donate=()):
+        body = jax.shard_map(fn, mesh=mesh, in_specs=(face,) * n_in, out_specs=face if n_out == 1 else (face,) * n_out,
+                             check_vma=False)
+        return jax.jit(body, out_shardings=named if n_out == 1 else (named,) * n_out, donate_argnums=donate)
+
+    def deflate(q, c):
+        # Twice is enough: the second pass removes what the first one's rounding left.
+        for _ in range(2):
+            c = c - mm(q, mm(q, c, transa='C'))
+        return c
+    face_jit = lambda fn, **kw: distrib_la.cuda_lhs_jit(mesh, fn, out_shardings=named, **kw)
+    @jax.jit
+    def residual2(u, gu, theta):
+        return col_norm2(gu - u * theta[:, None, -int(u.shape[-1]):], matrix_sharding=named)
+    product = face_jit(mm)
+    return SimpleNamespace(
+        probe=lru_cache(maxsize=4)(lambda n, ell: tiles(partial(
+            _rsvd_face_probe_local, m_loc=n // p, k_loc=ell // p, seed=_SUBSPACE_SEED, dtype=jnp.float64), 1)),
+        start=face_jit(lambda g, probe: mm(g, probe.astype(g.dtype)), donate_argnums=(1,)),
+        product=product, deflate=face_jit(deflate, donate_argnums=(1,)),
+        halves=tiles(lambda t: tuple(jnp.split(t, 2, axis=-1)), 1, 2),
+        join=tiles(lambda a, b: jnp.concatenate((a, b), axis=-1), 2),
+        panel=face_jit(lambda y: distrib_la.face_chol_qr2(y, mesh, fallback_eigh=True, shifted=True)),
+        projected=face_jit(lambda q, y: distrib_la.hermitian_part(mm(q, y, transa='C'))),
+        residual2=residual2, p=p,
+        last=lambda width: lambda s: s if s.shape[-1] == width else _last_columns(mesh, width)(s),
+        spectrum=lru_cache(maxsize=4)(lambda side: jax.jit(
+            lambda t: jnp.pad(t, ((0, 0), (side - t.shape[-1], 0))), out_shardings=NamedSharding(mesh, P()))))
+
+
+@lru_cache(maxsize=16)
+def _last_columns(mesh, width):
+    return jax.jit(lambda s: s[..., -int(width):], out_shardings=NamedSharding(mesh, P(None, 'x', 'y')))
+
+
+def _spent(result, *arrays):
+    """``result`` once it is computed, with ``arrays`` deleted: an array still read is freed only later."""
+    from common.host_spill import safe_delete
+    jax.block_until_ready(result)
+    safe_delete(*arrays)
+    return result
+
+
+def _orthonormal_columns(y, programs, panel):
+    """Orthonormal basis of the columns of the face panel ``y`` [b,n,l], which is consumed.
+
+    By halves: a basis of the first, the second made orthogonal to it, a basis of that. The products
+    are l/2 wide; only the last pieces, of at most ``panel`` columns, form a Gram matrix on one process.
+    """
+    if int(y.shape[-1]) <= panel or (int(y.shape[-1]) // programs.p) % 2:
+        return _spent(programs.panel(y), y)
+    first, second = _spent(programs.halves(y), y)
+    first = _orthonormal_columns(first, programs, panel)
+    second = _orthonormal_columns(programs.deflate(first, second), programs, panel)
+    return _spent(programs.join(first, second), first, second)
+
+
+def face_kept_subspace(gram, width, *, mesh, eigh_plan, cut, kept=None, columns=None):
+    """``(gamma, U, G U, receipt)`` of the ``width`` largest eigenvalues of a positive face stack ``gram`` [b,R,R],
+    of which the caller keeps at most ``kept`` (default all; ``width`` pads them to the mesh).
+
+    For ``kept`` well below R: the pole budget keeps 0.29 of the pencil's directions, and an eigensolve
+    of the whole matrix takes four more of its size on the devices, more than one on every host process
+    and most of the pole fit's time. Subspace iteration takes products of G with ``columns`` columns,
+    orthonormalized in between, and the eigenproblem of G projected on them.
+
+    The reduction needs a subspace that holds G's large eigenvalues, not G's eigenvectors, so the
+    result is judged by its eigenvalues. To second order a Ritz value lies ``|r|^2 / (theta -
+    theta_out)`` below its eigenvalue, ``r`` the residual of its vector and ``theta_out`` the smallest
+    Ritz value. The largest of these errors among the kept values (above ``cut`` times the largest),
+    relative to the value, has to stay below ``SUBSPACE_ERROR``. Further products follow while it does
+    not; after the last check the result is ``None`` beside the receipt and the caller's eigensolver
+    decides. The receipt also gives the sum of the errors, the weight of G the subspace misses, over
+    the trace the kept values leave out.
+
+    ``gamma`` [b,R] is replicated and ascending, zero where no eigenvalue was computed; ``U`` and ``G U``
+    [b,R,width] belong to its last entries. ``gram`` is consumed when the subspace is accepted.
+    ``eigh_plan(l)`` plans the small problem. Largest live set: G and four panels of ``columns`` columns.
+    """
+    import math
+    from common import collectives, timing
+    from gw.tangential_reduction import _face_diagonal_real
+    run, side, width = _subspace_programs(mesh), int(gram.shape[-1]), int(width)
+    kept = width if kept is None else min(int(kept), width)
+    ell = min(side, max(width, int(columns or subspace_columns(mesh, kept))))
+    # A panel's Gram matrix and its factors, ten of them, stay below the process's own tile of the panel.
+    panel = math.isqrt(side * ell // (10 * int(mesh.size)))
+    receipt = dict(columns=ell, products=1, value_error=[], missed_weight=[])
+    trace = np.asarray(_face_diagonal_real(gram).addressable_data(0)).sum(axis=-1)
+    with timing.section("subspace.products"):
+        y, q = jax.block_until_ready(run.start(gram, run.probe(side, ell)(gram))), None
+    for products in (SUBSPACE_PRODUCTS[0] - 1, *SUBSPACE_PRODUCTS[1:]):
+        with timing.section("subspace.products"):
+            for _ in range(products):
+                if q is not None:
+                    q.delete()
+                q = _orthonormal_columns(y, run, panel)
+                y = jax.block_until_ready(run.product(gram, q))
+                receipt["products"] += 1
+        with timing.section("subspace.eigh"):
+            small = partial(run.projected, q, y)
+            theta, s = eigh_plan(ell).batched(small(), donate=True, last=width, reload=small)
+            s = run.last(width)(s)
+        with timing.section("subspace.vectors"):
+            u = _spent(run.product(q, s), q)
+            q, gu = None, run.product(y, s)
+            residual2 = np.asarray(run.residual2(u, gu, theta).addressable_data(0))
+            values = np.asarray(theta.addressable_data(0))
+        top, residual2 = values[:, -kept:], residual2[:, -kept:]
+        live = top > cut * values[:, -1:]
+        below = np.where(live, residual2 / np.maximum(top - values[:, :1], np.finfo(float).tiny), 0)
+        dropped = np.maximum(trace - np.where(live, top, 0).sum(axis=-1), cut * values[:, -1])
+        # One decision for every process: the largest error any of them read.
+        error, missed = np.max(collectives.all_gather_processes(np.asarray(
+            [np.max(below / np.where(live, top, 1)), np.max(below.sum(axis=-1) / dropped)])), axis=0)
+        receipt["value_error"].append(float(error))
+        receipt["missed_weight"].append(float(missed))
+        if error <= SUBSPACE_ERROR:            # NaN is no acceptance
+            _spent((u, gu), gram, y, s)
+            receipt["dropped_weight"] = float(np.max(dropped / trace))
+            return run.spectrum(side)(theta), u, gu, receipt
+        _spent((u, gu), s, u, gu)
+    _spent((), y)
+    return None, None, None, receipt
 
 
 def face_reduce_decoupled(states, infinity, tables, *, mesh, eigh_plans, width, ordered, odd_moments,

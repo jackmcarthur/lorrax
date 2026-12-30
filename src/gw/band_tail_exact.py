@@ -18,7 +18,9 @@ only its square is left.  The product with one exact charge needs no second fit:
 matrix products on the plane-wave spheres and one transform per interpolation point, matrix and k.
 ``Sigma_c`` depends on the energy of the stored electron ``x = e_j - E_n`` through
 ``B(x) = sum_p v v^+ / (2 w (x + w))``; for this small correction a polynomial of degree 2 in x,
-separately for filled and empty j, is enough.
+separately for filled and empty j, is enough.  The mixed products are sums of some 1e9 terms of random
+sign in their last digits and are formed in single precision, the matrices ``K`` and the fitted products
+in double.
 """
 from __future__ import annotations
 
@@ -35,7 +37,7 @@ from common.fft_helpers import SphereBoxPlan
 from common.host_spill import safe_delete
 from lxkit import ordered_psum, ordered_psum_scatter
 
-from .wave_rows import apply_face_to_wave_rows, compiled, from_real_rows, padded, real_rows, wave_chunks
+from .wave_rows import apply_face_to_wave_rows, compiled, from_real_rows
 
 _BY_ROW = P(None, ("x", "y"), None)
 _FACE = P(None, "x", "y")
@@ -80,23 +82,15 @@ def interactions(ops, h, v, energies, residues, nodes, pull, *, edge: float, fil
 
 @lru_cache(maxsize=4)
 def _rows_program(mesh, paired: bool):
-    """``Xi_mu`` of every matrix, rows split over the ranks as the fields: ``sum_nu conj(h K)_(mu nu) F_nu``."""
-    p = int(mesh.shape["x"])
+    """``Xi_mu`` of every matrix, rows split over the ranks as the fields: ``sum_nu conj(h K)_(mu nu) F_nu``.
 
-    def local(field, mats, partner):
-        f = field[0]
-        n, n_g = f.shape
-        real = paired and not jnp.iscomplexobj(mats)
-        rows = (real_rows(f) if jnp.iscomplexobj(f) else f) if real else (
-            f if jnp.iscomplexobj(f) else from_real_rows(f, partner))
-        width, starts = wave_chunks(n_g, (8.0 if real else 16.0) * p * n * 2)
-        rows = padded(rows, width)
+    Of real functions (``paired``) the real rows, as the fields themselves come.
+    """
+    p, dtype = int(mesh.shape["x"]), jnp.float32 if paired else jnp.complex64
 
-        def one(mat):
-            out = apply_face_to_wave_rows(mat, rows, starts, width, p)[:, :n_g]
-            return from_real_rows(out, partner) if real else out
-        return lax.map(one, mats)
-    return compiled(mesh, local, (_BY_ROW, _FACE, P()), _BY_ROW)
+    def local(field, mats):
+        return lax.map(lambda mat: apply_face_to_wave_rows(mat, field[0], p).astype(dtype), mats)
+    return compiled(mesh, local, (_BY_ROW, _FACE), _BY_ROW)
 
 
 def _good_size(n: int) -> int:
@@ -128,65 +122,95 @@ def _values_program(mesh, plan, lattice: tuple, n_tile: int):
     return jax.jit(shard_map(local, mesh=mesh, in_specs=(bands, rep, rep, rep), out_specs=bands, check_vma=False))
 
 
+def _phase(g, grid):
+    """``exp(2 pi i g.r)`` on the grid for ``g`` ``(3,)`` in units of the reciprocal vectors."""
+    e = [jnp.exp(2j * jnp.pi * g[c] * jnp.arange(m) / m).astype(jnp.complex64) for c, m in enumerate(grid)]
+    return e[0][:, None, None] * e[1][:, None] * e[2]
+
+
 @lru_cache(maxsize=4)
-def _pair_program(mesh, plan, plan_z, b: int, n_loc: int, ns: int, pairs: tuple, n_w: int, n_mat: int):
+def _pair_program(mesh, plan, plan_z, b: int, n_loc: int, ns: int, pairs: tuple, n_w: int, n_mat: int, real: bool):
     """The sums of :data:`pairs` ``(output, weight, matrix, factor)`` for ``b`` points of every rank.
 
     ``xi`` ``(matrix, q, b, n_G)`` are their rows, ``first`` the place of the first one on its rank;
-    ``at_mu`` and ``ext_mu`` the values at the points of the stored and of the external orbitals.
+    ``at_mu`` and ``ext_mu`` the values at the points of the stored and of the external orbitals.  ``real``: every q
+    has real functions ``exp(i q r) Xi(r)``, given by their real rows, and two of them share a transform.
     """
-    p = int(mesh.size)
+    p, grid, n_out = int(mesh.size), plan.fft_grid, N_POWER + 1
 
     def up(plan_i, coef, index):
         return plan_i.compact_to_rbox(plan_i.scatter_to_compact(coef, index, compact_index=True), norm="forward")
 
-    def local(psi, at_mu, weights, xi, ext, ext_mu, first, live, index_k, index_q, target, shift, star):
+    def local(psi, at_mu, weights, xi, ext, ext_mu, first, live, index_k, index_q, partner, q_crys, target, shift, star):
         n_k, n_q = int(psi.shape[0]), int(xi.shape[1])
         mine = lax.dynamic_slice_in_dim(jnp.arange(n_loc), first, b)
         chunk = (jnp.arange(p)[:, None] * n_loc + mine[None]).reshape(-1)           # of every rank
 
         def density(k):
-            """``conj D_w(r_mu, r)`` of the rank's points: ``(w, b, s, s', *grid)``."""
+            """``D_w(r_mu, r)`` of the rank's points: ``(w, b, s, s', *grid)``."""
             a = at_mu[k][:, :, chunk] * live[chunk]
             part = jnp.einsum("wj,jsm,jtg->wmstg", weights[:, k], jnp.conj(a), psi[k])
             part = ordered_psum_scatter(part, ("x", "y"), scatter_dimension=1, tiled=True)
-            return up(plan, part.reshape(-1, int(psi.shape[-1])), index_k[k]).reshape(n_w, b, ns, ns, *plan.fft_grid)
-        field = lax.map(lambda a: up(plan_z, a[0].reshape(n_mat * b, -1), a[1]).reshape(n_mat, b, *plan.fft_grid),
-                        (jnp.swapaxes(xi + 0j, 0, 1), index_q))                      # (q, mat, b, *grid)
+            return up(plan, part.reshape(-1, int(psi.shape[-1])), index_k[k]).reshape(n_w, b, ns, ns, *grid)
+
+        def field(a):
+            """``Xi`` of one q ``(mat, b, *grid)``, complex, or real without its Bloch phase."""
+            rows, index, mirror, q = a
+            if not real:
+                return up(plan_z, rows.reshape(n_mat * b, -1), index).reshape(n_mat, b, *grid)
+            rows = jnp.pad(rows, ((0, n_mat % 2), (0, 0), (0, 0)))
+            two = from_real_rows(rows[0::2], mirror) + 1j * from_real_rows(rows[1::2], mirror)
+            two = up(plan_z, two.reshape(-1, two.shape[-1]), index).reshape(-1, b, *grid) * _phase(q, grid)
+            return jnp.stack([two.real, two.imag], axis=1).reshape(-1, b, *grid)[:n_mat]
+        fields = lax.map(field, (jnp.swapaxes(xi, 0, 1), index_q, partner, q_crys))  # (q, mat, b, *grid)
         dens = lax.map(density, jnp.arange(n_k))                                     # (k', w, b, s, s', *grid)
 
-        def umklapp(g0):
-            e = [jnp.exp(2j * jnp.pi * g0[c] * jnp.arange(m) / m) for c, m in enumerate(plan.fft_grid)]
-            return e[0][:, None, None] * e[1][:, None] * e[2]
-
         def one_k(k):
-            total = jnp.zeros((N_POWER + 1, b, ns, ns, *plan.fft_grid), jnp.complex128)
-
             def add(total, q):
-                d, x = jnp.conj(dens[target[k, q]]), star[q] * field[q] * umklapp(shift[k, q])
-                for out, w, m, c in pairs:
-                    total = total.at[out].add(c * x[m][:, None, None] * d[w])
-                return total, None
-            total, _ = lax.scan(add, total, jnp.arange(n_q))
+                d, x = dens[target[k, q]], fields[q]
+                turn = star[q].astype(jnp.float32) * _phase(shift[k, q] - (q_crys[q] if real else 0.0), grid)
+                new = [sum(c * x[m][:, None, None] * jnp.conj(d[w]) for out, w, m, c in pairs if out == o) for o in range(n_out)]
+                return total + jnp.stack(new) * turn, None
+            total, _ = lax.scan(add, jnp.zeros((n_out, b, ns, ns, *grid), jnp.complex64), jnp.arange(n_q))
             z = plan.gather_from_compact(plan.rbox_to_compact(
-                jnp.conj(total).reshape(-1, *plan.fft_grid), norm="forward"), index_k[k], compact_index=True)
-            z = jnp.conj(z).reshape(N_POWER + 1, b, ns, ns, -1)
+                jnp.conj(total).reshape(-1, *grid), norm="forward"), index_k[k], compact_index=True)
+            z = jnp.conj(z).reshape(n_out, b, ns, ns, -1)
             here = jnp.conj(ext_mu[k][:, :, mine])                                    # (n, s, b)
-            return jnp.einsum("ntg,pmstg,nsm->pn", ext[k], z, here)
+            half = jnp.einsum("ntg,pmstg->pnms", ext[k], z)
+            return jnp.einsum("pnms,nsm->pn", half.astype(jnp.complex128), here)
         out = lax.map(one_k, jnp.arange(n_k))
         return ordered_psum(jnp.moveaxis(out, 0, 1), ("x", "y"))
     rep, bands = P(), P(None, ("x", "y"), None, None)
     return jax.jit(shard_map(
         local, mesh=mesh,
         in_specs=(bands, bands, P(None, None, ("x", "y")), P(None, None, ("x", "y"), None), rep,
-                  P(None, None, None, ("x", "y")), *([rep] * 7)),
+                  P(None, None, None, ("x", "y")), *([rep] * 9)),
         out_specs=rep, check_vma=False))
+
+
+@lru_cache(maxsize=4)
+def _tile_program(mesh, b: int, n_q: int, real: bool):
+    """``b`` rows of every rank from ``first`` on, of every q: ``(matrix, q, b, n_G)``, without the ``counted`` first ones."""
+    def local(rows, first, counted, mirror):
+        parts = [lax.dynamic_slice_in_dim(x, first, b, axis=1) for x in rows]
+        if not real:
+            parts = [x if jnp.iscomplexobj(x) else from_real_rows(x, mirror[iq]) for iq, x in enumerate(parts)]
+        return jnp.where((jnp.arange(b) >= counted)[:, None], jnp.stack(parts, axis=1), 0)
+    rep = P()
+    return jax.jit(shard_map(local, mesh=mesh, in_specs=((_BY_ROW,) * n_q, rep, rep, rep),
+                             out_specs=P(None, None, ("x", "y"), None), check_vma=False))
+
+
+def _complex_rows(rows, mirror) -> np.ndarray:
+    """:func:`gw.wave_rows.from_real_rows` in host memory."""
+    m = rows[..., mirror]
+    return (0.5 * ((rows + m) + 1j * (m - rows))).astype(np.complex64)
 
 
 class ExactProduct:
     """Collects the matrices q by q in the second stage, then sums over the stored bands."""
 
-    def __init__(self, tail, wfn, meta, mesh, n_q: int, *, make_store):
+    def __init__(self, tail, wfn, meta, mesh, n_q: int):
         levels = tail.crystal.levels
         self.tail, self.wfn, self.meta, self.mesh, self.n_q = tail, wfn, meta, mesh, n_q
         e, f = levels.band_energy, levels.occupation
@@ -196,11 +220,24 @@ class ExactProduct:
         filled, empty = self.f > 0.5, (self.f <= 0.5) & (self.stored > 0)
         top, bottom = float(e[filled].max()), float(e[empty].min())
         self.reach = ((top - float(e[filled].min())) / tail.edge_ry, (float(e[empty].max()) - bottom) / tail.edge_ry)
-        self.rows, self.stores = [], [make_store() for _ in range(N_MATRIX)]
+        self.rows, self.real, self.on_device = [], [], True
+        #: The matrices between centroids, one store for each; the second stage fills them.
+        self.stores: list = []
 
-    def add(self, f, dressed, partner, paired: bool) -> None:
-        """Rows ``Xi`` of the next q from its fields, kept on the host; ``dressed`` ``(matrix, mu, nu)``."""
-        x = _rows_program(self.mesh, bool(paired))(f, dressed, partner)
+    def add(self, f, dressed, paired: bool) -> None:
+        """Rows ``Xi`` of the next q from its fields; ``dressed`` ``(matrix, mu, nu)``.
+
+        They wait on the devices if those of all q take less than a sixth of the budget, else in host memory."""
+        from runtime.tiles import static_cap_bytes
+        x = _rows_program(self.mesh, bool(paired))(f, dressed)
+        self.real.append(bool(paired))
+        if len(self.rows) == 0:                                     # complex rows are twice as large as real ones
+            every = float(x.nbytes) * (2.0 if paired else 1.0) * self.n_q / int(self.mesh.size)
+            self.on_device = every * (0.5 if all(map(self.tail.potentials.fixed, range(self.n_q))) else 1.0) <= static_cap_bytes(
+                1.0 / 6.0, floor=1 << 30, ceil=16 << 30)
+        if self.on_device:
+            self.rows.append(x)
+            return
         self.rows.append(np.concatenate(
             [np.asarray(s.data) for s in sorted(x.addressable_shards, key=lambda s: s.index[1].start or 0)], axis=1))
         safe_delete(x)
@@ -255,7 +292,7 @@ class ExactProduct:
                                      per_orbital_bytes=1.0e6)
         psi, owned = blocks.acquire_resident_psi_g(blocks.n_bands, keep_cached=False)
         nb = int(psi.shape[1])
-        weights = np.zeros((len(w), n_k, nb))
+        weights = np.zeros((len(w), n_k, nb), np.float32)
         weights[:, :, : levels.n_internal] = w[:, :, : levels.n_internal]
         ns = int(psi.shape[2])
         ext = jax.jit(lambda a: a[:, :n_ext], out_shardings=rep)(psi)
@@ -267,13 +304,22 @@ class ExactProduct:
             psi, put(np.asarray(basis.packed_indices, dtype=np.int32)), put(compact(whole, g, live)), put(k_crys))
         ext_mu = jax.jit(lambda a: a[:, :n_ext],
                          out_shardings=NamedSharding(mesh, P(None, None, None, ("x", "y"))))(at_mu)
-        devices = len(mesh.local_devices)
-        n_loc = int(self.rows[0].shape[1]) // devices
-        size = 16.0 * float(np.prod(grid)) * ns * ns * (n_k * len(w) + self.n_q * N_MATRIX + 2 * (N_POWER + 1))
+        single = jax.jit(lambda *a: tuple(x.astype(jnp.complex64) for x in a), out_shardings=tuple(
+            x.sharding for x in (psi, at_mu, ext)))(psi, at_mu, ext)
+        safe_delete(ext, at_mu, *([psi] if owned else []))
+        psi, at_mu, ext = single
+        n_loc = int(self.rows[0].shape[1]) // (int(mesh.size) if self.on_device else len(mesh.local_devices))
+        real = all(self.real)                                       # else all rows are made complex
+        waves = [fields.waves(iq)[0].partner for iq in range(self.n_q)] if any(self.real) else None
+        mirror = np.zeros(g_z[:, 0].shape, np.int32) if waves is None else np.stack([np.asarray(x) for x in waves])
+        size = 8.0 * float(np.prod(grid)) * (
+            ns * ns * (n_k * len(w) + 3 * (N_POWER + 1)) + self.n_q * (N_MATRIX + 1) * (0.5 if real else 1.0))
         b = max(1, min(n_loc, int(room // size)))
-        run = _pair_program(mesh, plan, plan_z, b, n_loc, ns, tuple(pairs), len(w), N_MATRIX)
-        fixed = (put(np.asarray(basis.active_mask) * 1.0), put(compact(plan, g, live)),
-                 put(compact(plan_z, np.moveaxis(g_z, 1, 2), z_live)), put(target.astype(np.int32)),
+        b = -(-n_loc // -(-n_loc // b))                             # equal tiles
+        run = _pair_program(mesh, plan, plan_z, b, n_loc, ns, tuple(pairs), len(w), N_MATRIX, real)
+        fixed = (put(np.asarray(basis.active_mask, np.float32)), put(compact(plan, g, live)),
+                 put(compact(plan_z, np.moveaxis(g_z, 1, 2), z_live)), put(mirror),
+                 put(np.asarray(fields.q, float)), put(target.astype(np.int32)),
                  put(np.rint(shift)), put(np.asarray(tail.wedge.star_sizes(), float)))
         weights = put(weights, P(None, None, ("x", "y")))
         spec = NamedSharding(mesh, P(None, None, ("x", "y"), None))
@@ -285,14 +331,21 @@ class ExactProduct:
 
             def tile(ix, at=at, counted=done - at):
                 own = first.index(ix[2].start or 0) * n_loc + at
-                part = np.stack([x[:, own: own + b] for x in self.rows], axis=1)
+                part = [x[:, own: own + b] for x in self.rows]
+                if not real:
+                    part = [_complex_rows(x, mirror[iq]) if self.real[iq] else x for iq, x in enumerate(part)]
+                part = np.stack(part, axis=1)
                 part[:, :, :counted] = 0.0
                 return part
-            xi = device_put_process_tiles(shape, spec, tile)
+            if self.on_device:
+                xi = _tile_program(mesh, b, len(self.rows), real)(
+                    tuple(self.rows), np.int32(at), np.int32(done - at), fixed[3])
+            else:
+                xi = device_put_process_tiles(shape, spec, tile)
             total = total + run(psi, at_mu, weights, xi, ext, ext_mu, np.int32(at), *fixed)
             safe_delete(xi)
+        safe_delete(ext, weights, at_mu, ext_mu, psi, *(self.rows if self.on_device else ()))
         self.rows = []
-        safe_delete(ext, weights, at_mu, ext_mu, *([psi] if owned else []))
         # The fit uses orbitals with sum |psi|^2 = 1 over the FFT grid, here their mean square is 1.
         mixed = np.real(np.asarray(total)) / (n_k * float(np.prod(full)))            # (1 + power, k, n)
 

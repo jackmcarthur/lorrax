@@ -159,12 +159,17 @@ bloat).
   6. `StreamedBank` / `QStore` / `SlabIO` + `CollectiveIOGuard` — bounded strip writeback + agreed close.
 - **ISDF `C_q` (`isdf.core`):** monolithic `shard_map` over `TILE_BYTES` column
   tiles, band-weighted (`make_fused_conv_kparent` mode 1 selects IBZ `q` in-kernel).
-- <a id="streamed-chi-bank"></a>**Streamed χ bank:** when tangential's response bank
-  (`2 · N_samples · N_rows · 16 · d²` total) overflows HBM, one pass writes
+- <a id="streamed-chi-bank"></a>**The sweep's samples of χ** (`2 · N_samples · N_rows · 16 · d²`
+  in all) stay on the devices, in groups if they do not fit together: each group is one more
+  pass over the time nodes, which multiplies the wavefunctions only
+  (`gw._bank_quadrature.sample_pass_costs`; 7 % of the samples' matrix work at 368 atoms, 20,000
+  points). Where storing them is faster (`passes_beat_store`: many k points, many bands), one pass writes
   finished row passes to per-rank `StreamedBank` (`host` lazy mmap vs `file`
   `O_DIRECT` chosen by `gw._bank_quadrature.response_bank_residence`,
   [SlabIO](slab_io.md#streamed-tier),
   [tangential model §6](tangential_model.md#10-byte-model)).
+  A group also stops growing at the memory the pole fit will take, as far as the further passes cost
+  no more than a tenth of the sweep: the fit then sets the memory of the run, not the budget.
 
 ### Class II — Per-`q` dense LA & unified 3-tier offload {#class-2-offload}
 
@@ -285,6 +290,7 @@ Never duplicate threshold constants in docs or call sites; consult the owning fu
 | crossover / seam | owning function |
 |---|---|
 | Local-batch vs 2D distributed dense LA (`eigh`/`solve_lu`/`cholesky`) | `distrib_la.plan.{decide_route,_speed_prefers_distributed}` ([`distrib_la`](../services/distrib_la.md), [dense LA](dense_linear_algebra.md)) |
+| Whole parents per rank vs whole mesh for the bank's Dyson pair and line selection | `gw.tangential_execution.whole_parent_execution`: the faster one that fits (`distrib_la.mesh_is_faster`) |
 | Staged sweep width `B_q = k·P` vs `1-q` | `common.stage_plan.choose_q_batch_width`, `gw.w_dyson.dyson_sym_sweep_1q`, `gw._bank_coulomb._coulomb_roots_staged_1q` |
 | cuSOLVERMp LU one-tile vs relabeled `mb <= 1020` | `distrib_la._cusolvermp.{lu_one_tile,lu_layout}` |
 | Tier 1 / 2 / 3 `QStore` & disk spill | `common.stage_plan.choose_q_tier`, `common.host_spill.should_use_disk_q_spill` |

@@ -657,6 +657,10 @@ def test_w4f_nearpole_takagi_full_degree_4x_jump_and_inplace_cholqr_recovery(mon
        (exact 11 W-GEMMs, never 22!), latches ``chol_active = False``, and certifies to
        ``< 1e-13`` residual.
     """
+    # Both paths to the same tolerance: this compares their polynomial degrees.
+    monkeypatch.setattr(td, "_RSVD_SYMMETRIC_RESIDUAL_TOL", td._RSVD_RESIDUAL_TOL)
+    td._rsvd_face_dist_helpers.cache_clear()
+    td._rsvd_face_kernel.cache_clear()
     mesh = _mesh2x2()
     face = NamedSharding(mesh, P(None, "x", "y"))
     rng = np.random.default_rng(40046)

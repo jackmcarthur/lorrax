@@ -24,9 +24,12 @@ distribution that free electrons have between the boundary of the space and the 
 vector of the fields, broadened by their own momenta (:func:`inverse_mean`); the next order in
 the interaction is a ratio to this term (:func:`next_order`).  There is no parameter.
 
-Nothing is stored per state.  The result is a local potential for ``|psi_n|^2`` and a tensor
+Nothing is stored per state.  The full trace becomes a local potential for ``|psi_n|^2`` and a tensor
 for ``d_a psi* d_b psi``, summed over q, which the program of the internal electrons reads
-together with its own tables (:func:`add_to_table`).
+together with its own tables (:func:`add_to_table`).  The part inside the space costs almost nothing:
+``A_l`` and ``C_m`` are the closure moments ``M_0 .. M_2`` without their nonlocal terms, so the first
+stage has the ``C_m`` and the pull of the second one takes them as additional matrices ``S_l``
+(:func:`_join_program`).
 """
 from __future__ import annotations
 
@@ -43,7 +46,7 @@ from common.fft_helpers import SphereBoxPlan
 from lxkit import ordered_psum
 
 from . import band_tail_fields as btf
-from .wave_rows import apply_face_to_wave_rows, compiled, from_real_rows, padded, wave_chunks
+from .wave_rows import compiled
 
 _BY_ROW = P(None, ("x", "y"), None)
 _FACE = P(None, "x", "y")
@@ -95,78 +98,39 @@ def _weights(second):
     return jnp.concatenate([second[5:6], 0.5 * second[1:2], 0.5 * second[6:9], 0.25 * second[2:5]])
 
 
-@lru_cache(maxsize=8)
-def _projected_program(mesh, plan, block: int, paired: bool, r_super_cap: int):
-    """``-Tr[P A_l P C_m]`` of one q as tables ``(9, n_r)``, and the trace of ``P``."""
-    import runtime.tiles as _tiles
-    p, n_r = int(mesh.shape["x"]), int(np.prod(plan.fft_grid))
-    r_cap = btf._r_super_cap_bytes(r_super_cap)
-    hoist_cap = min(int(_tiles.TILE_BYTES), int(_tiles.PJRT_DOUBLE_BUF_BYTES))
+@lru_cache(maxsize=4)
+def _split_program(mesh, n_moments: int):
+    """The faces of :func:`btf.moment_program` ``with_local`` of one q, taken apart.
 
-    def local(field, waves, density, face, coulomb, weight):
-        f = field[0]
-        if paired and not jnp.iscomplexobj(f):
-            f = from_real_rows(f, waves.partner)
-        n, n_g = f.shape
-        w = _weights(waves.second)
-        w_box = plan.scatter_to_compact(w, waves.index, compact_index=True)
-        rho, tau = density[0], density[1:]
+    ``C_0, C_1, C_2`` of the occupied states, and ``[Tr W_0 C_0, Tr (W_0 C_1 + W_1 C_0), trace of P]`` with the
+    ``W_l`` of the average external state, all of them of the local Hamiltonian.
+    """
+    def local(faces, field, coulomb, weight):
+        n = int(faces.shape[0]) - btf.LOCAL_FACES
+        c, w0, w1 = jnp.stack([faces[0], faces[n], faces[n + 1]]), faces[n_moments], faces[n + 2]
 
-        def up(x, which):
-            box = plan.scatter_to_compact(x, waves.index, compact_index=True)
-            return plan.compact_to_rbox(
-                box[None] * w_box[jnp.asarray(which)][:, None], norm="forward",
-            ).reshape(len(which), int(x.shape[0]), n_r)
-
-        def bubble(x):
-            """``C_1 x, C_2 x``: ``(2, b, n_G)``."""
-            u = up(x, tuple(range(8)))
-            grad = u[2:5]
-            stress = jnp.stack([sum(tau[_SYM[a][b]] * grad[b] for b in range(3)) for a in range(3)])
-            d = btf._to_waves(jnp.concatenate([
-                rho * grad, rho * u[5:8] + 4.0 * stress, (rho * u[1])[None]]), waves, plan)
-            first = sum(jnp.conj(w[2 + a]) * d[a] for a in range(3))
-            second = sum(jnp.conj(w[5 + a]) * d[a] + jnp.conj(w[2 + a]) * d[3 + a] for a in range(3))
-            return jnp.stack([first, second - jnp.conj(w[1]) * d[6]])
-
-        def right(x_s, _tiles_per, _rows, r_tile, width, _n_g_pad, _dtype):
-            return lax.map(lambda x: jnp.moveaxis(padded(jnp.conj(bubble(x)), width), 1, 0),
-                           x_s).reshape(r_tile, 2, -1)
-
-        c12 = btf._moment_super_loop(
-            f, waves, p, block, 1, 2, 16.0, r_cap, hoist_cap, False, right)
-        # y_m = P C_m F: the matrices are Hermitian, so the conjugate is the transpose.
-        width, starts = wave_chunks(n_g, 16.0 * p * n * 2)
-        rows = padded(f, width)
-        y = [apply_face_to_wave_rows(jnp.conj(c), rows, starts, width, p)[:, :n_g]
-             for c in (face[0] + 0j, c12[0], c12[1])]
-
-        n_blk = -(-n // block)
-
-        def cut(a):
-            return jnp.pad(a, ((0, n_blk * block - n), (0, 0))).reshape(n_blk, block, n_g)
-
-        def re(a, b):
-            return jnp.sum(a.real * b.real + a.imag * b.imag, axis=-2)
-
-        def add(acc, args):
-            x, y0, y1, y2 = args
-            u, z0 = up(x, tuple(range(8))), up(y0, tuple(range(8)))
-            z1, z2 = up(y1, (0, 2, 3, 4)), up(y2, (0,))
-            t0 = re(u[0], z0[0])
-            t1 = jnp.sum(re(u[2:5], z0[2:5]), axis=0) + re(u[0], z1[0])
-            t2 = (jnp.sum(re(u[5:8], z0[2:5]) + re(u[2:5], z0[5:8]), axis=0) - re(u[1], z0[1])
-                  + 2.0 * jnp.sum(re(u[2:5], z1[1:4]), axis=0) + re(u[0], z2[0]))
-            t_ab = [2.0 * (re(u[2 + a], z0[2 + b]) + re(u[2 + b], z0[2 + a])) for a, b in _PAIRS]
-            return acc - weight * jnp.stack([t0, t1, t2, *t_ab]), None
-
-        out, _ = lax.scan(add, jnp.zeros((N_ROWS, n_r)), tuple(cut(a) for a in (f, *y)))
+        def trace(a, b):
+            return jnp.sum(a.real * b.real + a.imag * b.imag)
         inverse = jnp.where(coulomb > 0.0, 1.0 / jnp.where(coulomb > 0.0, coulomb, 1.0), 0.0)
-        rank = jnp.sum((f.real**2 + f.imag**2) * inverse[None])
-        return ordered_psum((out, rank), ("x", "y"))
-
+        numbers = jnp.stack([trace(w0, c[0]), trace(w0, c[1]) + trace(w1, c[0]),
+                             jnp.sum((field.real**2 + field.imag**2) * inverse)])
+        return faces[:n], c, weight * ordered_psum(numbers, ("x", "y"))
     rep = P()
-    return compiled(mesh, local, (_BY_ROW, rep, rep, _FACE, rep, rep), (rep, rep))
+    return compiled(mesh, local, (_FACE, _BY_ROW, rep, rep), (_FACE, _FACE, rep))
+
+
+@lru_cache(maxsize=4)
+def _join_program(mesh):
+    """The pull matrices ``s_0 .. s_3 (, s_4)`` of one q with ``-Tr[P A_l P C_m]`` of every external state.
+
+    With ``k = -g_s c`` that adds ``k_0 C_0 + k_1 C_1 + k_2 C_2`` to ``S_0``, ``k_1 C_0 + 2 k_2 C_1`` to ``S_1`` and ``k_2 C_0`` to ``S_2``.
+    The atoms and the powers of the nonlocal potential have no part in it: the second ``s_1, s_2`` stand behind.
+    """
+    def run(s, c, k):
+        zero = s[0] + k[0] * c[0] + k[1] * c[1] + k[2] * c[2]
+        return jnp.concatenate([zero[None], s[1:], jnp.stack([
+            s[1] + k[1] * c[0] + 2.0 * k[2] * c[1], s[2] + k[2] * c[0]])])
+    return jax.jit(run, out_shardings=NamedSharding(mesh, _FACE))
 
 
 @lru_cache(maxsize=8)
@@ -260,40 +224,38 @@ def _add_program(mesh, g_grid):
 
 
 class OutsideTerm:
-    """Collects the term over q in the first stage of the band tail."""
+    """Collects the term over q in the first stage of the band tail, and joins it to the pull of the second."""
 
     def __init__(self, fields, crystal, weights, *, volume: float, spin: float):
         self.fields, self.mesh, self.spin = fields, fields.mesh, float(spin)
         self.volume, self.weights = float(volume), np.asarray(weights, dtype=np.float64)
+        self.n_moments = 5 if crystal.five else 4
         pick = jnp.asarray(_DENSITY)
         self.density = crystal.sets[0].to_rbox_66(self.mesh)[pick]
         # The average external state fixes the scalars; every state is read with the same ones.
-        self.window = (crystal.sets[1].to_rbox_66(self.mesh)[pick] if len(crystal.sets) > 1
-                       else self.density)
-        self.projected = self.whole = self.rank = None
+        self.window = crystal.sets[1].to_rbox_66(self.mesh)[pick]
+        self.whole = self.numbers = self.grids = self.coefficients = None
         self.count = 0.0
 
-    def add(self, iq: int, f, waves, paired: bool, closure) -> None:
-        """One q: the fields ``f``, their waves, and the closure moments with ``C_0`` in front."""
+    def add(self, iq: int, f, waves, faces) -> tuple:
+        """One q: ``(moments of the sets, C_0 .. C_2)`` from the ``faces`` of :meth:`Potentials.closure` ``with_local``."""
         from common.collectives import replicate_to_mesh
         fields = self.fields
         weight, v = float(self.weights[iq]), np.where(fields.live[iq], fields.v[iq], 0.0)
         v_dev = replicate_to_mesh(v, self.mesh)
         w_dev = replicate_to_mesh(np.float64(weight), self.mesh)
-        block = fields._block_units(False, 40.0)
-        projected, rank = _projected_program(
-            self.mesh, fields.plan, block, bool(paired), int(btf._R_SUPER_TILE_BYTES))(
-                f, waves, self.density, closure, v_dev, w_dev)
+        moments, local, numbers = _split_program(self.mesh, self.n_moments)(faces, f, v_dev, w_dev)
         whole = _whole_program(fields.plan)(waves.second, waves.index, v_dev, w_dev)
-        self.projected = projected if self.projected is None else self.projected + projected
+        self.numbers = numbers if self.numbers is None else self.numbers + numbers
         self.whole = whole if self.whole is None else self.whole + whole
-        self.rank = weight * rank if self.rank is None else self.rank + weight * rank
         self.count += weight * float(np.count_nonzero(v > 0.0))
+        return moments, local
 
-    def finish(self) -> tuple:
-        """``(grids (8, n_r), receipt)``: potential, its slope in ``X = e_j - E``, tensor."""
-        t = _whole_tables_program(tuple(int(x) for x in self.fields.plan.fft_grid))(
-            self.whole, self.density) + self.projected
+    def finish(self) -> dict:
+        """After the last q: ``grids (8, n_r)`` of the full trace, potential, its slope in ``X = e_j - E``, tensor.
+
+        The part inside the space follows with :meth:`join`.  Returns the receipt."""
+        t = _whole_tables_program(tuple(int(x) for x in self.fields.plan.fft_grid))(self.whole, self.density)
         n_r, spin = int(t.shape[1]), self.spin
         # Averages over the external window; densities per volume, energies in Hartree.
         rho, tau = self.window[0], self.window[jnp.asarray((1, 4, 6))].sum(0)
@@ -302,9 +264,11 @@ class OutsideTerm:
             jnp.vdot(rho, t[0]), jnp.vdot(rho, t[1]), jnp.vdot(rho, occ), jnp.vdot(rho, occ * occ),
             jnp.vdot(tau, occ), jnp.vdot(rho, tau_occ), jnp.sum(occ), jnp.sum(tau_occ)]) / n_r
         t0, t1, meet, meet2, kin_n, kin_i, count, kin = (float(x) for x in np.asarray(numbers))
+        inside0, inside1, rank = (float(x) for x in np.asarray(self.numbers))
+        t0, t1 = t0 - inside0, t1 - inside1
         external, occupied = 0.5 * kin_n / meet, 0.5 * kin_i / meet       # <p^2>/2 where they meet
         total = float(self.weights.sum())
-        rank, charges = float(self.rank) / total, self.count / total
+        rank, charges = rank / total, self.count / total
         nominal, high = ((6.0 * pi**2 * m / self.volume) ** (2.0 / 3.0) for m in (rank, charges))
         # The mean of q^(-3/2) on [low, high] is their geometric mean, and the width leaves it alone.
         low = (0.5 * t1 / t0) ** 2 / high
@@ -312,15 +276,25 @@ class OutsideTerm:
         ratio = next_order(spin * meet2 / meet / self.volume, low, external + occupied, 0.5 * kin / count)
         c = inverse_mean(low, high, width) / (1.0 + ratio)
         c = c * 0.5 ** np.arange(1, 4)                                     # 1/s and s^p in Ry
-        grids = (spin / n_r) * jnp.concatenate([
+        self.grids = (spin / n_r) * jnp.concatenate([
             (c[0] * t[0] + c[1] * t[1] + c[2] * t[2])[None],
             (c[1] * t[0] + 2.0 * c[2] * t[1])[None], c[2] * t[3:]])
-        self.density = self.window = self.projected = self.whole = None
-        return grids, dict(
+        self.coefficients = spin * c
+        self.density = self.window = self.whole = self.fields = None
+        return dict(
             rank=round(rank, 1), charges=round(charges, 1), low_ha=round(low, 3),
             nominal_ha=round(nominal, 3), high_ha=round(high, 3), width_ha=round(width, 3),
             kinetic_ha=(round(external, 3), round(occupied, 3)), next_order=round(ratio, 4),
             coefficients=[float(x) for x in c])
+
+    def join(self, s, parked, weight: float):
+        """The pull matrices ``s`` of one q with the part inside the space (:func:`_join_program`)."""
+        from common.collectives import replicate_to_mesh
+        from common.host_spill import restore_tree_from_host, safe_delete
+        c = restore_tree_from_host(parked, consume=True)
+        out = _join_program(self.mesh)(s, c, replicate_to_mesh(-float(weight) * self.coefficients, self.mesh))
+        safe_delete(c)
+        return out
 
 
 def add_to_table(table, grids, g_grid, g_tables, mesh):

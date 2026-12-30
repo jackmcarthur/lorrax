@@ -96,6 +96,34 @@ class _BasisStub:
     n_canonical: int
 
 
+def test_fewer_parents_than_ranks_take_the_whole_mesh():
+    """One large parent on four ranks is spread over them although it fits one; four are not, nor a small one."""
+    from distrib_la import mesh_is_faster
+    from gw import tangential_execution as ex
+    from gw.response_bank import dense_layout
+    from gw.tangential_recipe import CapacityLedger
+
+    mesh = _mesh2x2()
+    for op in ("matmul", "solve_lu", "eigh"):
+        assert mesh_is_faster(op, 1, 12800, mesh)
+        assert not mesh_is_faster(op, 4, 12800, mesh)
+        assert not mesh_is_faster(op, 1, 2048, mesh)
+    # Many ranks and few small matrices: spreading them is slower, however many ranks stand idle.
+    wide = NS(shape={"x": 8, "y": 8}, devices=mesh.devices)
+    assert mesh_is_faster("solve_lu", 1, 60000, wide)
+    assert not mesh_is_faster("solve_lu", 10, 3000, wide) and not mesh_is_faster("eigh", 10, 9000, wide)
+
+    ledger = CapacityLedger(NS(nk_tot=1, nspinor=1, n_rmu=12800), mesh_xy=mesh,
+                            device_budget_bytes=60 * 10**9)
+    ledger.live_stages = ()
+    meta = NS(tangential_capacity=ledger)
+    assert dense_layout(meta, None, mesh, 12800, 1) == "distributed"
+    assert dense_layout(meta, None, mesh, 12800, 4) == "local"
+    assert dense_layout(meta, None, mesh, 12800) == "local"
+    price = lambda execution: (0, 10**9 if execution == "local" else 10**12)
+    assert ex.whole_parent_execution(price, ledger=ledger, whole=12800, mesh_first=True)[0] == "local"
+
+
 # ===========================================================================
 # 1. Optimization A: Staged Coulomb V^(-1/2) cache reuse (1 eigh, 0 extra GPU)
 # ===========================================================================
@@ -770,6 +798,9 @@ def test_w3_adaptive_rsvd_doubling_and_batch_reshard_bypass(monkeypatch):
     assert td._rsvd_adaptive_ladder(11280, 705, 1412, mesh=mesh, face_mode=True) == (128, 512, 1412)
     assert td._rsvd_adaptive_ladder(60000, 3750, 7500, mesh=mesh, face_mode=True) == (128, 512, 2048, 7500)
     assert td._rsvd_adaptive_ladder(256, 40, 80, mesh=mesh, face_mode=True) == (80,)
+    # The first rung worth trying for a known number of directions (it certifies three quarters of its columns).
+    assert [td._first_rung((128, 512, 1600), r) for r in (0, 96, 97, 384, 385, 800)] == [0, 0, 1, 1, 2, 2]
+    assert [td._first_rung((128, 512, 2048, 3200), r) for r in (1536, 1537)] == [2, 3] and td._first_rung((80,), 40) == 0
 
     # 2. Adaptive stepping runtime: rank=20 stops at ell=128; rank=105 steps 128 -> 200 (both < 1e-12 parity)
     n, cap = 512, 100

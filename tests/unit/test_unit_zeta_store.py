@@ -919,9 +919,11 @@ def _fixture(monkeypatch, tmp_path, *, complete=True, fail_write=False):
     zmb._kernel_cache.clear()
     source = np.pad(raw, ((0, 0), (0, 0), (0, 1)))
 
+    # On scratch disk: the store whose zeta file is written inside the V pass (a host store
+    # writes it behind the pass: test_unit_zeta_in_host_memory.py).
     store = zmb.ZStore(mesh=mesh, q_axis=padded_axis(2, 1, name="fixture q"),
         mu_pad=8, g_axis=padded_axis(7, 4, name="fixture G"), b=8,
-        placement="host", n_batch=1)
+        placement="disk", scratch_path=str(tmp_path/"z.scratch"), n_batch=1)
     store.write_batch(0, jax.device_put(source,
         NamedSharding(mesh, P(None, ("x", "y"), None))))
     original_read = store.read_tile
@@ -1035,7 +1037,8 @@ def test_completion_error_uses_collective_io_verdict(monkeypatch, tmp_path, fail
     with h5py.File(zeta.path, "r") as h5:
         assert not bool(h5["isdf_header/zeta_is_done"][()])
         assert ("fit_provenance" in h5["isdf_header"]) == (failed_phase == "done")
-    assert isinstance(verdicts[0][0], OSError) and verdicts[0][1] == "zeta_v_provenance"
+    failed = [verdict for verdict in verdicts if verdict[0] is not None]
+    assert isinstance(failed[0][0], OSError) and failed[0][1] == "zeta_v_provenance"
     assert zeta.pending_file is not None
 
 
