@@ -2004,7 +2004,8 @@ def fit_zeta_to_h5(
                                 return_q_host_spill=_c_host_staged,
                                 use_disk_spill=_c_disk_spill,
                                 disk_spill_dir=_c_disk_dir,
-                                stage_plan=_fit_stage_plan)
+                                stage_plan=_fit_stage_plan,
+                                real_ok=(v == 0 and n_q_disk == 1 and not _c_host_staged))
                         except BaseException:
                             # Release C_q_flat BEFORE vacate_psi_faces.__exit__ restores psi_nmu to GPU.
                             _release_host_spill(C_q_flat)

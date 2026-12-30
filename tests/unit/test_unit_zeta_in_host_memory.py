@@ -44,9 +44,13 @@ def _basis(mesh, logical, packed):
 
 
 class _Case:
-    """Random Z and B on ``mesh``; ``zeta`` ``(Q, logical, ng)`` is the literal ``B (B^H Z)``."""
+    """Random Z and B on ``mesh``; ``zeta`` ``(Q, logical, ng)`` is the literal ``B (B^H Z)``.
 
-    def __init__(self, mesh, *, Q=2, logical=11, ng=13, g_tile=4, packed=False, seed=5):
+    ``real``: one q = 0, functions real in r, ``Z(-G) = conj Z(G) + skew``, a real B and an even v.
+    """
+
+    def __init__(self, mesh, *, Q=2, logical=11, ng=13, g_tile=4, packed=False, seed=5,
+                 real=False, skew=0.0):
         rng = np.random.default_rng(seed)
         c = lambda *n: rng.normal(size=n) + 1j * rng.normal(size=n)
         self.mesh, self.Q, self.logical, self.ng, self.g_tile = mesh, Q, logical, ng, g_tile
@@ -56,6 +60,11 @@ class _Case:
         self.gvec[:, 2] = rng.permutation(np.arange(ng) - ng // 2)
         Z, B = c(Q, logical, ng), c(Q, logical, logical) / logical
         self.v = rng.uniform(0.2, 1.3, (Q, ng))
+        if real:
+            g = self.gvec[0, 2]
+            minus = np.array([np.flatnonzero(g == -x)[0] for x in g])
+            Z, B, self.v = (Z + Z[:, :, minus].conj()) / 2, B.real, (self.v + self.v[:, minus]) / 2
+            Z[0, 0, 0] += skew
         Z *= (np.arange(ng)[None, :] < self.ngk[:, None])[:, None, :]
         self.zeta = B @ (B.conj().swapaxes(1, 2) @ Z)
         self.V = self.literal_v(self.v)
@@ -226,6 +235,74 @@ def test_readers_get_the_same_rows_whole_and_in_parts(tmp_path, monkeypatch, sid
         np.concatenate([host[d] for d in case.mesh.devices.flat]),
         case.zeta_packed[Q - 1][:, :case.ngk[Q - 1]], atol=1e-13)
     zeta.close()
+
+
+@pytest.mark.parametrize("side,packed", [(1, False), (2, False), (2, True)])
+def test_functions_real_in_r_are_summed_in_real_arithmetic(tmp_path, side, packed):
+    """At one q = 0 the real h = Re zeta + Im zeta gives V; what does not qualify takes the complex
+    sum, and V is right either way."""
+    make = lambda **kw: _Case(_mesh(side), Q=1, packed=packed, real=True, **kw)
+    run = lambda zeta, v, case: zeta.contract_v(v, keep=case.keep, consume_fit_factor=True)
+    case, file = make(), tmp_path / "zeta.h5"
+    plain = case.live(tmp_path)
+    assert plain.L_q.dtype == np.float64
+    case.check_v(plain, run(plain, case.v, case))
+    assert plain._last_sums_real and not plain._last_used_2gemm
+    held = case.live(tmp_path, file=file)
+    case.check_v(held, run(held, case.v, case))
+    assert held._last_sums_real and held.holds_zeta
+    held.finish_file()
+    case.check_file(file)
+    case.check_v(held, held.contract_v(case.v, keep=case.keep))       # from the host copy
+    assert held._last_sums_real
+    # a weight that is not even in G
+    uneven = case.v * np.linspace(1.0, 2.0, case.ng)
+    case.check_v(held, held.contract_v(uneven, keep=case.keep), case.literal_v(uneven))
+    assert not held._last_sums_real
+    held.close()
+    # functions that are not real: Z by 1e-9, and zeta from a file by 1e-5
+    skewed = make(skew=1e-9j)
+    zeta = skewed.live(tmp_path)
+    skewed.check_v(zeta, run(zeta, skewed.v, skewed))
+    assert not zeta._last_sums_real
+    from isdf.zeta_mubatch import ZetaG
+    skewed, other = make(skew=1e-5j), tmp_path / "skewed.h5"
+    zeta = skewed.live(tmp_path, file=other)
+    run(zeta, skewed.v, skewed)
+    zeta.close()
+    for this, path, real in ((case, file, True), (skewed, other, False)):
+        read = ZetaG.from_file(
+            str(path), mesh=this.mesh, mu_basis=this.basis, mu_pad=this.basis.n_packed,
+            n_rmu=this.logical, ngk_per_q=this.ngk, gvec_components=this.gvec, g_tile=6)
+        this.check_v(read, read.contract_v(this.v, keep=this.keep))
+        assert read._last_sums_real is real
+        read.close()
+    # a G list with an open end
+    zeta = case.live(tmp_path)
+    zeta.gvec_components = zeta.gvec_components.copy()
+    zeta.gvec_components[0, 2, np.argmax(case.gvec[0, 2])] += 1
+    case.check_v(zeta, run(zeta, case.v, case))
+    assert not zeta._last_sums_real
+
+
+@pytest.mark.parametrize("side", [1, 2])
+def test_the_charge_factor_is_real_where_c_is(side):
+    from isdf.core import factor_c_q
+    mesh, n = _mesh(side), 12
+    rng = np.random.default_rng(3)
+    a = rng.normal(size=(1, n, n))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    for c, real in ((a @ a.swapaxes(1, 2), True),
+                    ((a + 0.1j * rng.normal(size=a.shape)), False)):
+        c = c.astype(complex) if real else c @ c.conj().swapaxes(1, 2)
+        got = {}
+        for ok in (False, True):
+            B = factor_c_q(jax.device_put(c, face), mesh, n_rmu_logical=n, zeta_rcond=1e-10,
+                           consume=True, real_ok=ok)
+            assert B.dtype == (np.float64 if (ok and real) else np.complex128)
+            got[ok] = np.asarray(B) @ np.asarray(B).conj().swapaxes(1, 2)
+        np.testing.assert_allclose(got[True], np.linalg.inv(c), rtol=1e-8)
+        np.testing.assert_allclose(got[True], got[False], atol=1e-10 * abs(got[False]).max())
 
 
 def test_a_truncated_fit_or_failed_metadata_does_not_authenticate_the_file(tmp_path, monkeypatch):

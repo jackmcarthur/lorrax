@@ -31,7 +31,7 @@ import contextlib
 import math
 import os
 import time
-from functools import partial
+from functools import lru_cache, partial
 
 import numpy as np
 import jax
@@ -333,6 +333,7 @@ class ZetaG:
     keep_zeta = False
     #: The file at ``path`` holds this ζ (once :meth:`finish_file` returns).
     in_file = False
+    L_q = None                          # no factor: solved, or retired
     _file = None                        # the file's rows on their way (SlabRowStream)
 
     def __init__(self, store, *, mesh, L_q, lu_piv, solver_kind,
@@ -344,6 +345,8 @@ class ZetaG:
         self.L_q, self.lu_piv = L_q, lu_piv
         # The hoisted transverse LU travels as (LU, pivots): the 'lu' seam.
         self.solver_kind = 'lu' if lu_piv is not None else str(solver_kind)
+        if _is_real_array(self.L_q) and store.placement != 'host':
+            self.L_q = _complex_factor(self.L_q)        # real arithmetic: host stores only
         if self.solver_kind in _FACE_KINDS and (store.g_tile % int(mesh.shape['y']) == 0):
             # Read tiles directly into P(None, 'x', 'y') in O(1/P) memory per rank:
             # prevents the Q < P (e.g. Gamma-only Q=1, P=64) rank-0 O(P) funnel.
@@ -383,6 +386,8 @@ class ZetaG:
             return False
         if int(self.mesh.shape['x']) != int(self.mesh.shape['y']):
             return False
+        if _is_real_array(self.L_q):
+            return False          # ζ first costs 10 μ²N_G flops with a real B, this route 16
         if override is not None:
             return bool(override)
         mu_pad = int(self.store.mu_pad)
@@ -396,6 +401,51 @@ class ZetaG:
         if int(self.store.Q) == 1 and mu_pad < 8192 and int(self.store.n_Gt) <= 1:
             return False
         return True
+
+    @property
+    def _minus_g(self):
+        """``slot of G → slot of -G`` where the one q's G list is closed under inversion, else None."""
+        if not hasattr(self, '_minus_g_slots'):
+            slots = None
+            if int(self.store.Q) == 1 and int(self.ngk_per_q[0]) == self.ngkmax:
+                g = np.asarray(self.gvec_components[0], dtype=np.int64)      # (3, n_G)
+                span = 2 * int(np.max(np.abs(g), initial=0)) + 1
+                key = lambda v: (v[0] * span + v[1]) * span + v[2]
+                order = np.argsort(key(g), kind='stable')
+                at = np.searchsorted(key(g), key(-g), sorter=order)
+                slots = order[np.minimum(at, self.ngkmax - 1)]
+                if not np.array_equal(g[:, slots], -g):
+                    slots = None
+            self._minus_g_slots = slots
+        return self._minus_g_slots
+
+    def _sums_real(self, v_np) -> bool:
+        """Whether ``V = Σ_G h_μ v h_ν`` with the real ``h = Re ζ + Im ζ``, a quarter of the flops (agreed).
+
+        So it is for functions real in r at q = 0, ``ζ(-G) = conj ζ(G)``, with v real and even: the
+        cross terms Re·Im are odd in G and sum to zero.  ζ = C⁺Z inherits it from Z and a real C⁺.
+        Each process holds whole rows and tests one random combination of its own in the norm of
+        V, which bounds the relative error of V.  Rounding alone is near 1e-15 in Z and, amplified
+        by C⁺, 1e-10 to 1e-9 in ζ (1/zeta_rcond = 1e8).  Other functions take the complex sum.
+        """
+        slots = self._minus_g
+        if slots is None or self.store.placement != 'host' or not (
+                self.holds_zeta or _is_real_array(self.L_q)):
+            return False
+        v = np.asarray(v_np)[0, :self.ngkmax]
+        if np.any(v.imag) or np.any(np.abs(v[slots] - v) > 1e-12 * np.abs(v)):
+            return False
+        if not hasattr(self, '_real_in_r'):
+            from common.collectives import reduce_scalar_processes
+            with timing.section("v_q.real_in_r"):
+                row, weight = self.store.random_row(0)[:self.ngkmax], np.abs(v.real)
+            size = np.sum(weight * np.abs(row) ** 2)
+            off = np.sqrt(np.sum(weight * np.abs(row[slots] - row.conj()) ** 2) / size) if size else 0.0
+            off, tol = reduce_scalar_processes(float(off)), 1e-8 if self.holds_zeta else 1e-13
+            self._real_in_r = off <= tol
+            log.debug(f"  {'zeta' if self.holds_zeta else 'Z'}(-G) = conj(G) to {off:.1e} "
+                      f"(limit {tol:.0e}): {'real' if self._real_in_r else 'complex'} sums for V")
+        return self._real_in_r
 
     @property
     def holds_zeta(self) -> bool:
@@ -728,9 +778,12 @@ class ZetaG:
         l_store = try_wrap_q_store(self.L_q, mesh_xy=mesh)
         b_is_host_spill = bool(l_store is not None and not l_store.is_resident)
         s_spec = P(None, 'y', None) if use_2gemm else P(None, _XY, None)
-        carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
+        # Z is not there yet: a real factor and a closed G list let expect the real sums.
+        v_real = _is_real_array(self.L_q) and self._minus_g is not None
+        carry = (_v_carry(mesh, Q, mu, real=v_real) if with_v else None,
                  _shape(mesh, s_spec, (Q, mu, n_keep)))
         s_out_abs = _shape(mesh, P(None, _XY, None), (Q, mu, n_keep))
+        v_out_abs = _shape(mesh, P(None, 'x', 'y'), (Q, mu, mu))
         tile_shape = _shape(
             mesh,
             P(None, 'x', 'y') if direct_face else P(_XY, None, None),
@@ -835,7 +888,7 @@ class ZetaG:
             else:
                 futs.append(_compile_phase(_face_2gemm_finish_v_multiq_kernel(mesh, Q), factor_abs, carry[0], ahead=True))
         if with_v:
-            futs.append(_tail_program(self, carry[0], shell=False, q_owned=False, ahead=True))
+            futs.append(_tail_program(self, v_out_abs, shell=False, q_owned=False, ahead=True))
             futs.append(_tail_program(self, s_out_abs, shell=True, q_owned=False, ahead=True))
         return [f for f in futs if f is not None]
 
@@ -888,9 +941,12 @@ class ZetaG:
             and not self.mu_basis.is_identity
         )
         s_spec = P(None, 'y', None) if use_2gemm else P(None, _XY, None)
-        carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
+        sums_real = bool(with_v and self._sums_real(v_np))
+        self._last_sums_real = sums_real
+        carry = (_v_carry(mesh, Q, mu, real=sums_real) if with_v else None,
                  _shape(mesh, s_spec, (Q, mu, n_keep)))
         s_out_abs = _shape(mesh, P(None, _XY, None), (Q, mu, n_keep))
+        v_out_abs = _shape(mesh, P(None, 'x', 'y'), (Q, mu, mu))
         from common.q_store import try_wrap_q_store
         from common.stage_plan import resolve_room
         live_room, _ = resolve_room(
@@ -974,7 +1030,7 @@ class ZetaG:
             _compile_phase(step_fn, factor_op, tile_shape, v, ngk, sl, t0_dev, *carry, ahead=True)
             if with_v:
                 if not skip_unpack_v:
-                    _tail_program(self, carry[0], shell=False, q_owned=False, ahead=True)
+                    _tail_program(self, v_out_abs, shell=False, q_owned=False, ahead=True)
                 _tail_program(self, s_out_abs, shell=True, q_owned=False, ahead=True)
             zeros = _zero_program(carry)
             e_step, outputs = _compile_phase(step_fn, factor_op, tile_shape, v, ngk, sl, t0_dev, *carry)
@@ -997,7 +1053,9 @@ class ZetaG:
                     e_fin_v_multiq, _ = _compile_phase(
                         _face_2gemm_finish_v_multiq_kernel(mesh, Q), factor_op, carry[0])
                     fin_peak = max(fin_peak, _new_bytes(e_fin_v_multiq))
-            tail_v_in = [] if (not with_v or skip_unpack_v) else [carry[0]]
+            if sums_real:
+                fin_peak = max(fin_peak, _local_bytes(v_out_abs))
+            tail_v_in = [] if (not with_v or skip_unpack_v) else [v_out_abs]
             tail_s_in = [s_out_abs] if with_v else []
             tail, tail_peak = _tail_plan([self], tail_v_in, tail_s_in, q_owned=False)
             writer = (_write_program(self, outputs[2], q_owned=False, zeta_io=zeta_io)
@@ -1083,8 +1141,10 @@ class ZetaG:
                     T_q = B_h = None
                 else:
                     V = e_fin_v_multiq(factor_op, V)
+            if sums_real:
+                V = _as_complex_program(mesh)(V)
             where = (f"{st.n_Gt} G tiles, on the face"
-                     f"{' (2-GEMM)' if use_2gemm else ''}, "
+                     f"{' (2-GEMM)' if use_2gemm else ''}{' (real sums)' if sums_real else ''}, "
                      f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)")
             if consume_fit_factor or temp_restored_factor is not None:
                 # Retire and free B before tail[0](V) unpacks V so B and unpacked V never coexist.
@@ -1518,6 +1578,7 @@ class ZetaG:
             return {dev: bufs[dev.id] for dev in mesh.local_devices}
         if self.L_q is None:
             raise ValueError("ZetaG.materialize_1q_zeta: fit factor was already retired")
+        self.L_q = _complex_factor(self.L_q)
         if self.solver_kind not in _FACE_KINDS:
             raise NotImplementedError(
                 f"ZetaG.materialize_1q_zeta requires a face fit factor; got {self.solver_kind!r}"
@@ -1817,6 +1878,27 @@ def _face_coulomb_gram(mesh, left, weights, right, acc=None, *, budget_bytes=Non
                   budget_bytes=eff_budget)
 
 
+def _is_real_array(a) -> bool:
+    return isinstance(a, jax.Array) and not jnp.iscomplexobj(a)
+
+
+def _complex_factor(L_q):
+    """A real factor in complex128, for the routes without real arithmetic; any other as it is."""
+    return _as_complex_program(None)(L_q) if _is_real_array(L_q) else L_q
+
+
+@lru_cache(maxsize=8)
+def _as_complex_program(mesh):
+    out = {} if mesh is None else dict(out_shardings=NamedSharding(mesh, P(None, 'x', 'y')))
+    return jax.jit(lambda a: a.astype(jnp.complex128), **out)
+
+
+def _v_carry(mesh, Q, mu, *, real: bool):
+    """The V accumulator on the face, float64 for real sums (:meth:`ZetaG._sums_real`)."""
+    return jax.ShapeDtypeStruct((Q, mu, mu), jnp.float64 if real else jnp.complex128,
+                                sharding=NamedSharding(mesh, P(None, 'x', 'y')))
+
+
 def _face_room(room_hint: int | None = None) -> int:
     """Quantize multi-GiB room budgets in 1/8-octave steps (>=87.5% HBM retained)."""
     from common.gpu_utils import shared_device_room
@@ -1911,8 +1993,10 @@ def _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, *,
     zeta = jnp.where(mask[:, None, :], zeta, 0)
     if with_v:
         vt = jnp.where(mask, jnp.take(v, jnp.clip(g_idx, 0, v.shape[-1] - 1), axis=1), 0)
+        real = not jnp.iscomplexobj(V)                       # ZetaG._sums_real
+        left, vt = (zeta.real + zeta.imag, vt.real) if real else (zeta, vt)
         V = jax.lax.with_sharding_constraint(
-            _face_coulomb_gram(mesh, zeta, vt, zeta, acc=V, budget_bytes=room), face)
+            _face_coulomb_gram(mesh, left, vt, left, acc=V, budget_bytes=room), face)
     S = jax.lax.with_sharding_constraint(
         S + _gather_shell_from_face(mesh, zeta, sl, g0, g_t), mush)
     return (V, S, jax.lax.with_sharding_constraint(zeta, mush)) if need_zt else (V, S)
@@ -1934,6 +2018,9 @@ def _b_bh(mesh, B, Z):
     diagonal for B^H): on the 192-atom MoS2 cell (39,680 centroids, 5 q, 4x4 A100) those
     copies set the step's 16.7 GB temporary.  Here the largest buffer per rank is
     (Q, mu/p, g); flops are unchanged; the moved bytes are two thin collectives per tile.
+
+    A real ``B`` (:func:`isdf.core._real_c_q`) multiplies the parts of Z as real columns: half
+    the flops of the complex products.
     """
     key = ('b_bh_jit', _mesh_id(mesh))
     fn = _kernel_cache.get(key)
@@ -1942,6 +2029,13 @@ def _b_bh(mesh, B, Z):
 
         def local(b, z):
             zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
+            if not jnp.iscomplexobj(b):
+                g = int(zx.shape[2])
+                parts = jnp.concatenate([zx.real, zx.imag], axis=2)              # (Q, mu/p, 2g)
+                y = ordered_psum(jnp.einsum('qkg,qkn->qgn', parts, b), 'x')
+                parts = jnp.einsum('qmn,qgn->qmg', b, y)
+                out = jax.lax.complex(parts[:, :, :g], parts[:, :, g:])
+                return ordered_psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
             y = jnp.einsum('qkg,qkn->qgn', jnp.conj(zx), b)                      # (Q, g, mu/p)
             y = ordered_psum(y, 'x')
             out = jnp.einsum('qmn,qgn->qmg', b, jnp.conj(y))                     # (Q, mu/p, g)

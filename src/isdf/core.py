@@ -2831,11 +2831,19 @@ def precompile_charge_factor_ahead(
     return_q_host_spill: bool = False,
     room_bytes: int | None = None,
     stage_plan=None,
+    dtype=jnp.complex128,
 ):
-    """Overlap ``_charge_factor_program`` first-phase XLA compile with WFN loading / CCT."""
+    """Overlap ``_charge_factor_program`` first-phase XLA compile with WFN loading / CCT.
+
+    A single q may have a real C (:func:`_real_c_q`), known only once C exists: both programs.
+    """
+    if int(nq) == 1 and dtype == jnp.complex128:
+        precompile_charge_factor_ahead(
+            mesh_xy=mesh_xy, nq=nq, n_pad=n_pad, n_log=n_log, zeta_rcond=zeta_rcond,
+            room_bytes=room_bytes, stage_plan=stage_plan, dtype=jnp.float64)
     from distrib_la import plan
     nq, n_pad, n_log, rcond = int(nq), int(n_pad), int(n_log), float(zeta_rcond)
-    dtype = jnp.dtype(jnp.complex128)
+    dtype = jnp.dtype(dtype)
     from common.stage_plan import resolve_room
     agreed_room, _ = resolve_room(
         "isdf zeta charge factor", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes, shared=True,
@@ -2861,7 +2869,7 @@ def precompile_charge_factor_ahead(
             return None
     prog_shape = (1, n_pad, n_pad) if stream_1q else shape
     abstract_c = jax.ShapeDtypeStruct(
-        prog_shape, jnp.complex128, sharding=NamedSharding(mesh_xy, P(None, 'x', 'y')))
+        prog_shape, dtype, sharding=NamedSharding(mesh_xy, P(None, 'x', 'y')))
     _, _, get_phase = _charge_factor_program(
         abstract_c, mesh_xy, n_log, rcond, plan_room, None,
         prefer_local_batch=prefer_local_batch, force_distributed=stream_1q,
@@ -3046,6 +3054,36 @@ def _factor_c_q_transverse_inverse(
     return figures(C_reg, inverse)
 
 
+def _real_c_q(C_q, mesh_xy, *, consume: bool):
+    """Re C where C is real to rounding, else C as it is.
+
+    One q of real pair densities (real orbitals, or whole multiplets with time reversal, at
+    Gamma): the eigenproblem and every product with its factor then cost a quarter to a half.
+    The bound is rounding, not a tolerance: C⁺ amplifies what is dropped by up to 1/zeta_rcond.
+    """
+    if not isinstance(C_q, jax.Array) or not jnp.iscomplexobj(C_q):
+        return C_q
+    imag, size = _imag_and_size_program(mesh_xy)(C_q)
+    if not float(imag) <= 16 * np.finfo(np.float64).eps * float(size):
+        return C_q
+    real = _real_part_program(mesh_xy)(C_q)
+    if consume:
+        jax.block_until_ready(real)
+        C_q.delete()
+    return real
+
+
+@lru_cache(maxsize=8)
+def _imag_and_size_program(mesh_xy):
+    return jax.jit(lambda c: (jnp.max(jnp.abs(c.imag)), jnp.max(jnp.abs(c.real))),
+                   out_shardings=NamedSharding(mesh_xy, P()))
+
+
+@lru_cache(maxsize=8)
+def _real_part_program(mesh_xy):
+    return jax.jit(lambda c: c.real, out_shardings=NamedSharding(mesh_xy, P(None, 'x', 'y')))
+
+
 def factor_c_q(
     C_q: jax.Array,
     mesh_xy: Mesh,
@@ -3061,8 +3099,12 @@ def factor_c_q(
     pad_mask=None,
     room_bytes: int | None = None,
     stage_plan=None,
+    real_ok: bool = False,
 ) -> jax.Array:
-    """Compute system-matrix L_q from CCT matrix; see docs/architecture/zeta_fit_mubatch.md."""
+    """Compute system-matrix L_q from CCT matrix; see docs/architecture/zeta_fit_mubatch.md.
+
+    ``real_ok``: the caller takes a float64 charge factor where C is real (:func:`_real_c_q`).
+    """
     nq, n_rmu, n_rmu2 = C_q.shape
     assert n_rmu == n_rmu2, f"C_q must be square, got {n_rmu} x {n_rmu2}"
     if n_rmu_logical is None:
@@ -3098,6 +3140,8 @@ def factor_c_q(
         raise ValueError(
             f"factor_c_q: unknown charge solver_kind {solver_kind!r}; the "
             f"charge channel runs 'rank_truncate'.")
+    if real_ok:
+        C_q = _real_c_q(C_q, mesh_xy, consume=consume)
     # The charge factor: the rank-truncated pseudo-inverse, its eigh on the face.
     return _factor_c_q_face(
         C_q, mesh_xy, n_rmu_logical, zeta_rcond=zeta_rcond, consume=consume,

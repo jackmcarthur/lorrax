@@ -513,6 +513,24 @@ class ZStore(CollectiveIOGuard):
                 [(dev_id, ab) for dev_id in bufs for ab in _row_ranges(m, _host_copy_workers())])
         return fetch
 
+    def random_row(self, q: int) -> np.ndarray:
+        """One combination with random signs of the rows of ``q`` this process holds, ``(n_G,)``."""
+        from common.host_spill import _host_pool_map
+        self._wait_async(drain_zspill=False)
+        nc, out = self.n_batch * self.c, np.zeros((self.n_Gt, self.g_tile), np.complex128)
+        owner = NamedSharding(self.mesh, P(_XY)).devices_indices_map((self.P,))
+        for dev in self.mesh.local_devices:
+            tiles, p = self._host[dev.id], int(owner[dev][0].start or 0)
+            mine = self._face_host_pfs[self._face_host_pfs // nc == p] % nc     # rows a centroid has
+            signs = np.zeros(nc)
+            signs[mine] = np.random.default_rng(17 + p).choice([-1.0, 1.0], size=mine.size)
+
+            def add(t):
+                rows = tiles[t, int(q)].reshape(nc, self.g_tile)
+                out[t] += (signs @ rows.view(np.float64)).view(np.complex128)
+            _host_pool_map(add, range(self.n_Gt))
+        return out.reshape(-1)
+
     def host_bytes(self) -> int:
         """Host memory this process holds for the tiles."""
         return sum(int(a.nbytes) for a in self._host.values()) if self.placement == 'host' else 0
