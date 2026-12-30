@@ -470,21 +470,27 @@ def _atom_parts(phi, n_mix: int):
     return phi.reshape(*phi.shape[:3], phi.shape[3] // n_mix, n_mix, phi.shape[4])
 
 
+def _own_part(x, first, count: int):
+    """``count`` of this rank's atoms, from ``first`` on."""
+    from jax import lax
+    return lax.dynamic_slice_in_dim(x, first, count, axis=0)
+
+
 @lru_cache(maxsize=16)
 def atom_matrices_program(mesh, n_r: int, count: int):
     """The closure on ``count`` of each rank's atoms with one leg in the local functions: matrices for all orbitals alike.
 
-    ``(out, half, constant, first, index, basis, b, c, local, rho) -> out``, with the results ``(x, b_bar, c_bar, value)``
-    of the atoms ``first ..`` written into ``out``, for
+    ``(first, half, constant, index, basis, b, c, local, rho) -> (x, b_bar, c_bar, value)``, atoms ``first ..``, for
 
         value = sum_n w_n sum_(kappa m) D_(kappa m)(e_n) <phi_n b_x| half_kappa basis^T |b_y phi_n> C^m_xy / n_r^2 .
 
-    ``half`` ``(atom, s, 3, r)`` from :func:`gw.band_tail_fields.half_pull_program`, without the part of a ``constant``
-    field; ``b`` ``(atom, x, s)`` and ``c`` ``(atom, 3, P, Q, x, y)`` (:func:`real_coupling`).  In the second leg an orbital
-    is a sum of the ``local`` functions ``(atom, l, s)``, so what stands between them and a grid point is one matrix ``x``
-    ``(atom, j, Q, l, P, s)`` per group of powers, :data:`_GROUPS`.  ``rho`` in the same form is the sum of both legs over
-    the orbitals (:func:`closure_density_program`); the slopes in ``b`` and ``c`` and the value need no more than that.
-    The work does not grow with the number of orbitals.
+    ``half`` ``(atom, s, 3, r)``: the pull of the fields between all points and the basis of an atom
+    (:func:`gw.band_tail_fields.half_pull_program`), without the part of a ``constant`` field; ``b`` ``(atom, x, s)`` and
+    ``c`` ``(atom, 3, P, Q, x, y)`` (:func:`real_coupling`).  In the second leg an orbital is a sum of the ``local``
+    functions ``(atom, l, s)``, so what stands between them and a grid point is one matrix ``x`` ``(atom, j, Q, l, P, s)``
+    per group of powers, :data:`_GROUPS`.  ``rho`` in the same form is the sum of both legs over the orbitals
+    (:func:`closure_atoms_program`); the slopes in ``b`` and ``c`` and the value need no more than that.  The work does
+    not grow with the number of orbitals.
     """
     from jax import lax
     from jax.sharding import PartitionSpec as P
@@ -506,47 +512,42 @@ def atom_matrices_program(mesh, n_r: int, count: int):
             a = jnp.moveaxis(a, axis, 0)
             a = jnp.pad(a, [(0, n_cut * cut - n_s)] + [(0, 0)] * (a.ndim - 1))
             return a.reshape(n_cut, cut, *a.shape[1:])
-        of_orbital, on_b = cuts(local, 1), cuts(b, 1)
-        by_basis = cuts(btm._b_tilde(btm._b_tilde(b, env), env), 1)
-        fold, _ = lax.scan(lambda acc, x: (acc + jnp.einsum("sly,sr->lyr", x[0][:, :, None] * x[1][:, None, :], x[2]), None),
-                           jnp.zeros((n_l, n_x, r)), (of_orbital, by_basis, cuts(basis, 0)))
+        fold = lax.map(lambda b_x: jnp.matmul(local * b_x, basis), btm._b_tilde(btm._b_tilde(b, env), env))  # (x, l, r)
 
         def some_points(_, args):
             h, on, rho_s = args                                     # (s, 3, r), (s, x), (s, j, Q, l, P)
-            u = jnp.einsum("skr,lyr->skly", h, fold)
+            u = jnp.einsum("skr,ylr->skyl", h, fold)
             bc = jnp.einsum("sx,mpqxy->smpqy", on, c)
             x, turned = [], [0.0] * 3
             for j, pairs in enumerate(_GROUPS):
-                x.append(sum(jnp.einsum("spqy,sly->sqlp", bc[:, m - 1], u[:, kappa - 1]) for kappa, m in pairs))
+                x.append(sum(jnp.einsum("spqy,syl->sqlp", bc[:, m - 1], u[:, kappa - 1]) for kappa, m in pairs))
                 for kappa, m in pairs:
-                    turned[m - 1] = turned[m - 1] + jnp.einsum("sqlp,sly->spqy", rho_s[:, j], u[:, kappa - 1])
+                    turned[m - 1] = turned[m - 1] + jnp.einsum("sqlp,syl->spqy", rho_s[:, j], u[:, kappa - 1])
             turned = jnp.stack(turned, axis=1)                      # (s, 3, P, Q, y)
             return None, (jnp.stack(x, axis=1), jnp.einsum("mpqxy,smpqy->sx", c, turned),
                           jnp.einsum("sx,smpqy->mpqxy", on, turned))
-        _, (x, b_bar, c_bar) = lax.scan(some_points, None, (cuts(half, 0), on_b, cuts(rho, 4)))
+        _, (x, b_bar, c_bar) = lax.scan(some_points, None, (cuts(half, 0), cuts(b, 1), cuts(rho, 4)))
         x = jnp.moveaxis(x.reshape(-1, *x.shape[2:])[:n_s], 0, 4)
         c_bar = scale * jnp.sum(c_bar, axis=0)
         return 2.0 * scale * x, 2.0 * scale * b_bar.reshape(-1, n_x)[:n_s].T, c_bar, jnp.sum(c * c_bar)
 
-    def local(out, half, constant, first, *own):
+    def local(first, half, constant, index, basis, b, c, local_f, rho):
         c0 = constant[0] if constant.ndim == 3 else constant
-        own = tuple(lax.dynamic_slice_in_dim(a, first, count, axis=0) for a in own)
-        made = lax.map(lambda a: one_atom(a[0], c0, *a[1:]), (half, *own))
-        return tuple(lax.dynamic_update_slice_in_dim(a, new, first, axis=0) for a, new in zip(out, made))
+        own = tuple(_own_part(a, first, count) for a in (index, basis, b, c, local_f))
+        return lax.map(lambda a: one_atom(a[0], c0, *a[1:]), (half, *own, rho))
 
     def per_atom(ndim):
         return P(("x", "y"), *(None,) * (ndim - 1))
-    found = tuple(per_atom(n) for n in (6, 3, 6, 1))
-    return compiled(mesh, local, (found, per_atom(4), P(), P(), *(per_atom(n) for n in (2, 3, 3, 6, 3, 6))), found,
-                    donate_argnums=(0,))
+    return compiled(mesh, local, (P(), per_atom(4), P(), *(per_atom(n) for n in (2, 3, 3, 6, 3, 6))),
+                    tuple(per_atom(n) for n in (6, 3, 6, 1)))
 
 
-def _spheres_of_all(at_index, at_pos, real_gamma: bool):
-    """Grid points, and positions if the orbitals need their phases, of the atoms of all ranks."""
+def _spheres_of_all(at_index, at_pos, real_gamma: bool, first, count: int):
+    """Grid points, and positions if the orbitals need their phases, of the atoms that all ranks work on."""
     from jax import lax
 
     def every(x):
-        return lax.all_gather(x, ("x", "y"), axis=0, tiled=True)
+        return lax.all_gather(_own_part(x, first, count), ("x", "y"), axis=0, tiled=True)
     return every(at_index), None if real_gamma else every(at_pos)
 
 
@@ -612,55 +613,96 @@ def _hoisted(proj_mode: str, proj_t, real_gamma: bool):
 
 
 @lru_cache(maxsize=16)
-def closure_density_program(mesh, plan, proj_mode: str, a_chunk: int, real_gamma: bool, n_mix: int):
-    """``rho`` of :func:`atom_matrices_program`: both legs of all orbitals on every atom's sphere, summed with their weights."""
+def closure_atoms_program(mesh, plan, proj_mode: str, a_chunk: int, real_gamma: bool, count: int, n_mix: int, backwards: bool):
+    """The orbitals on the spheres of ``count`` of each rank's atoms.
+
+    ``rho`` of :func:`atom_matrices_program`: both legs of all orbitals, summed with their weights.  ``backwards``, with the
+    matrices ``x`` it made: what the atoms leave on the orbitals, ``((open, slope), (v_bar, beta_bar))`` as in
+    :func:`closure_orbital_pull`.
+    """
     from jax import lax
     from jax.sharding import PartitionSpec as P
+    from lxkit import ordered_psum, ordered_psum_scatter
     from runtime.tiles import static_cap_bytes, tile_units
     from . import band_tail_orbitals as bto
     from .wave_rows import compiled
     p_sz, rep, own3 = int(mesh.size), P(), P(("x", "y"), None, None)
+    rows_spec, own6 = P(None, ("x", "y"), None), P(("x", "y"), None, None, None, None, None)
     phi_of = _phi_of(proj_mode, plan, a_chunk, real_gamma, all_functions=False)
 
-    def local(rows, index, k_crys, energy, weight, ham_t, at_index, at_pos, local_f, e_ref):
+    def local(rows, index, k_crys, energy, weight, ham_t, e_ref, first, at_index, at_pos, local_f, x, partner):
         g_cart, cart, v_scf, proj_t = ham_t
         n_k, n, ng_tot = (int(d) for d in rows.shape)
         n_g = int(index.shape[1])
         spins, n_r = ng_tot // n_g, int(np.prod(v_scf.shape))
         own = lax.axis_index(("x", "y")) * n + jnp.arange(n, dtype=jnp.int32)
-        idx, pos = _spheres_of_all(at_index, at_pos, real_gamma)
-        hoisted, beta = _hoisted(proj_mode, proj_t, real_gamma)
-        on_atoms = 8.0 * 2 * 2 * (1 if real_gamma else 2 * spins) * int(np.prod(idx.shape))
+        idx, pos = _spheres_of_all(at_index, at_pos, real_gamma, first, count)
+        on_local = _own_part(local_f, first, count)
+        hoisted, beta_init = _hoisted(proj_mode, proj_t, real_gamma)
+        on_atoms = 8.0 * 4 * 2 * (1 if real_gamma else 2 * spins) * int(np.prod(idx.shape))
         few = tile_units(max(16.0 * 8 * spins * n_r, on_atoms), n, floor=min(n, 2), multiple=2 if n > 1 else 1,
                          cap_bytes=static_cap_bytes(0.05))
         n_steps, cut = _band_steps(n_k, n, few)
+        steps = (cut(rows), cut(energy[:, own]), cut(weight[:, own]),
+                 lax.optimization_barrier(jnp.repeat(jnp.arange(n_k, dtype=jnp.int32), n_steps)))
 
-        def step(rho, args):
+        def at_atoms(c, v, beta, e, k_i):
+            k = jnp.zeros(3, dtype=jnp.float64) if real_gamma else k_crys[k_i]
+            phi = phi_of(c.reshape(few, spins, n_g), index[k_i], k, e, (g_cart, cart), v, proj_t, hoisted, beta)
+            return _at_spheres(phi, idx, _phase_at_k(pos, k))
+
+        def second_leg(phi, e, w):
+            e, w = (lax.all_gather(a, ("x", "y"), axis=0, tiled=True) for a in (e, w))
+            return _on_local_functions(phi, on_local, e, w, e_ref)
+
+        def add_density(rho, args):
             c, e, w, k_i = args
-            k = jnp.zeros(3) if real_gamma else k_crys[k_i]
-            phi = phi_of(c.reshape(few, spins, n_g), index[k_i], k, e, (g_cart, cart), v_scf, proj_t, hoisted, beta)
-            phi = _atom_parts(_to_owners(_at_spheres(phi, idx, _phase_at_k(pos, k)), p_sz), n_mix)
-            e_all, w_all = (lax.all_gather(x, ("x", "y"), axis=0, tiled=True) for x in (e, w))
-            h = _on_local_functions(phi, local_f, e_all, w_all, e_ref)
-            return rho + jnp.einsum("aunqjml,aunqps->ajmlps", h, phi), None
+            phi = _atom_parts(_to_owners(at_atoms(c, v_scf, beta_init, e, k_i), p_sz), n_mix)
+            return rho + jnp.einsum("aunqjml,aunqps->ajmlps", second_leg(phi, e, w), phi), None
 
-        zero = jnp.zeros((at_index.shape[0], len(_GROUPS), n_mix, local_f.shape[1], n_mix, at_index.shape[1]))
-        k_of = lax.optimization_barrier(jnp.repeat(jnp.arange(n_k, dtype=jnp.int32), n_steps))
-        return lax.scan(step, zero, (cut(rows), cut(energy[:, own]), cut(weight[:, own]), k_of), unroll=1)[0]
+        def one(total, args):
+            c, e, w, k_i = args
 
-    pos_spec = rep if real_gamma else own3
-    return compiled(mesh, local, (P(None, ("x", "y"), None), rep, rep, rep, rep, bto._ham_specs_for_mode(proj_mode),
-                                  P(("x", "y"), None), pos_spec, own3, rep),
-                    P(("x", "y"), None, None, None, None, None))
+            def gradient(e_in):
+                phi, back = jax.vjp(lambda *a: at_atoms(*a, e_in, k_i), c, v_scf, beta_init)
+                h = second_leg(_atom_parts(_to_owners(phi, p_sz), n_mix), e_in, w)
+                phi_bar = jnp.einsum("aunqjml,ajmlps->aunqps", h, x)    # twice the first leg: both are the same
+                return back(_to_owners(phi_bar.reshape(*phi_bar.shape[:3], -1, phi_bar.shape[5]), p_sz, back=True))
+            (opened, *parts), (slope, *_) = jax.jvp(gradient, (e,), (jnp.ones_like(e),))
+            return jax.tree.map(jnp.add, total, tuple(parts)), (_as_ket(opened, partner), _as_ket(slope, partner))
+
+        if not backwards:
+            zero = jnp.zeros((count, len(_GROUPS), n_mix, local_f.shape[1], n_mix, at_index.shape[1]))
+            return lax.scan(add_density, zero, steps, unroll=1)[0]
+        (v_bar, beta_bar), out = lax.scan(one, (jnp.zeros_like(v_scf), jnp.zeros_like(beta_init)), steps, unroll=1)
+        if proj_mode == "sharded_hoisted":                          # "sharded_stream": JAX has summed over the ranks
+            beta_bar = ordered_psum_scatter(beta_bar, ("x", "y"), scatter_dimension=0, tiled=True)
+        return (tuple(a.reshape(n_k, n_steps * few, ng_tot)[:, :n] for a in out),
+                (ordered_psum(v_bar, ("x", "y")), beta_bar))
+
+    pos_spec, x_spec = rep if real_gamma else own3, own6 if backwards else rep
+    out_spec = ((rows_spec, rows_spec), (rep, own3 if proj_mode != "none" else rep)) if backwards else own6
+    return compiled(mesh, local, (rows_spec, rep, rep, rep, rep, bto._ham_specs_for_mode(proj_mode), rep, rep,
+                                  P(("x", "y"), None), pos_spec, own3, x_spec, rep), out_spec)
+
+
+def _as_ket(g_c, partner):
+    """``open`` from JAX's slope in the coefficients, ``df = Re sum(g dc) = 2 Re <dc|open>``.
+
+    ``partner``: places of ``-G``, if two real orbitals share a transform; what belongs to one of them is even.
+    """
+    op = 0.5 * jnp.conj(g_c)
+    if partner.ndim == 0:
+        return op
+    return 0.5 * (op + jnp.conj(jnp.take(op, partner[0] if partner.ndim == 2 else partner, axis=-1)))
 
 
 @lru_cache(maxsize=16)
-def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, has_atoms: bool, real_gamma: bool,
-                                 table_mode: str, g_grid=None, ch_chunk: int = 8):
-    """Compiled backward pass of the closure through its orbitals, :func:`closure_orbital_pull`.
+def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, real_gamma: bool, table_mode: str,
+                                 g_grid=None, ch_chunk: int = 8):
+    """Compiled backward pass of the table on the grid through its orbitals, :func:`closure_orbital_pull`.
 
-    The table on the grid is differentiated by JAX through LorraX's orbital functions; the atoms enter with the fixed
-    matrices of :func:`atom_matrices_program`.  JAX's forward mode around it gives the slope in the energy.
+    JAX differentiates LorraX's orbital functions; its forward mode around that gives the slope in the energy.
     """
     from jax import lax
     from jax.sharding import PartitionSpec as P
@@ -669,34 +711,27 @@ def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, has_a
     from . import band_tail_orbitals as bto
     from .wave_rows import compiled
 
-    grid = tuple(int(v) for v in plan.fft_grid)
-    n_r, p_sz, rep = int(np.prod(grid)), int(mesh.size), P()
-    rows_spec, own2, own3 = P(None, ("x", "y"), None), P(("x", "y"), None), P(("x", "y"), None, None)
+    n_r, rep, rows_spec = int(np.prod(plan.fft_grid)), P(), P(None, ("x", "y"), None)
     phi_of = _phi_of(proj_mode, plan, a_chunk, real_gamma, all_functions=True)
-    is_stream = table_mode in ("stream_ch65", "stream_ch42")
-    base_mode = table_mode.removeprefix("stream_")
-    if base_mode not in ("full80", "ch65", "ch42") or (is_stream and g_grid is None):
+    is_stream, base_mode = table_mode.startswith("stream_"), table_mode.removeprefix("stream_")
+    if base_mode not in ("full80", "ch65", "ch42") or (is_stream and (g_grid is None or base_mode == "full80")):
         raise ValueError(f"closure_orbital_pull_program: unknown table_mode {table_mode!r}, or a stream without g_grid.")
     if is_stream:
         c_blk = max(2, (int(ch_chunk) // 2) * 2)
         *channels, n_chunks = btm.theta_channel_chunks(base_mode, c_blk)
         n_ch = btf.THETA_COMPRESSED_42 if base_mode == "ch42" else btf.THETA_COMPRESSED_65
 
-    def local(rows, index, k_crys, energy, weight, ham_t, table, at_index, at_pos, local_f, x, e_ref, partner, g_tables):
+    def local(rows, index, k_crys, energy, weight, ham_t, table, partner, g_tables):
         g_cart, cart, v_scf, proj_t = ham_t
         n_k, n, ng_tot = (int(d) for d in rows.shape)
         n_g = int(index.shape[1])
         spins = ng_tot // n_g
         own = lax.axis_index(("x", "y")) * n + jnp.arange(n, dtype=jnp.int32)
-        part_g = (partner[0] if partner.ndim == 2 else partner) if real_gamma else None
         hoisted, beta_init = _hoisted(proj_mode, proj_t, real_gamma)
         even = bool(real_gamma and n >= 2)                          # two real orbitals share a transform
         few = tile_units((8.0 if real_gamma else 16.0) * 10.0 * btm.N_ORB * spins * n_r, n, floor=2 if even else 1,
                          balanced=True, multiple=2 if even else 1, cap_bytes=static_cap_bytes(0.25))
         n_steps, cut = _band_steps(n_k, n, few)
-        if has_atoms:
-            idx, pos = _spheres_of_all(at_index, at_pos, real_gamma)
-            n_mix = int(x.shape[2])
         if is_stream:
             tg = jnp.pad(table, ((0, 0), (0, n_chunks * c_blk - n_ch)))
             tg = jnp.transpose(tg.reshape(int(table.shape[0]), n_chunks, c_blk), (1, 0, 2))
@@ -725,38 +760,22 @@ def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, has_a
                 return (acc[0] + v, acc[1] + back(jnp.asarray(1.0, dtype=jnp.float64))[0]), None
             return lax.scan(step, (jnp.asarray(0.0, dtype=jnp.float64), jnp.zeros_like(g)), schedule, unroll=1)[0]
 
-        def finish(g_c):
-            # df = Re sum(first dcoeff) = 2 Re <dcoeff|open>.  Two real orbitals share a transform: the even part in G.
-            op = 0.5 * jnp.conj(g_c)
-            return 0.5 * (op + jnp.conj(jnp.take(op, part_g, axis=-1))) if real_gamma else op
-
         def one(total, args):
             coeff, e, w, k_i = args
             k = jnp.zeros(3, dtype=jnp.float64) if real_gamma else k_crys[k_i]
-            phase = _phase_at_k(pos, k) if has_atoms else None
-            w_all = lax.all_gather(w, ("x", "y"), axis=0, tiled=True)
-
-            def on_atoms(phi, e_in):
-                """The slope of the atoms' part in the first leg, twice, since both legs are the same."""
-                phi = _atom_parts(phi, n_mix)
-                h = _on_local_functions(phi, local_f, lax.all_gather(e_in, ("x", "y"), axis=0, tiled=True), w_all, e_ref)
-                out = jnp.einsum("aunqjml,ajmlps->aunqps", h, x)
-                return _to_owners(out.reshape(*out.shape[:3], -1, out.shape[5]), p_sz, back=True)
 
             def gradient(e_in):
                 def forward(c_in, v_in, beta_in):
                     g = phi_of(c_in.reshape(few, spins, n_g), index[k_i], k, e_in, (g_cart, cart), v_in, proj_t,
                                hoisted, beta_in)
-                    phi = _at_spheres(jnp.stack([g[0], btm.remainder(g)]), idx, phase) if has_atoms else ()
-                    return (g if is_stream else table_value(g, w)), phi
-                (out, phi), back = jax.vjp(forward, coeff, v_scf, beta_init)
+                    return g if is_stream else table_value(g, w)
+                out, back = jax.vjp(forward, coeff, v_scf, beta_init)
                 value, slope = table_value_and_slope(out, w) if is_stream else (out, jnp.ones_like(out))
-                phi_bar = on_atoms(_to_owners(phi, p_sz), e_in) if has_atoms else ()
-                first, *parts = back((slope, phi_bar))
-                return lax.stop_gradient(value), (first, *lax.stop_gradient(tuple(parts)))
+                opened, *parts = back(slope)
+                return lax.stop_gradient(value), (opened, *lax.stop_gradient(tuple(parts)))
 
-            (value, (first, *parts)), (_, (slope, *_)) = jax.jvp(gradient, (e,), (jnp.ones_like(e),))
-            return jax.tree.map(jnp.add, total, (*parts, value)), (finish(first), finish(slope))
+            (value, (opened, *parts)), (_, (slope, *_)) = jax.jvp(gradient, (e,), (jnp.ones_like(e),))
+            return jax.tree.map(jnp.add, total, (*parts, value)), (_as_ket(opened, partner), _as_ket(slope, partner))
 
         k_of = lax.optimization_barrier(jnp.repeat(jnp.arange(n_k, dtype=jnp.int32), n_steps))
         zero = (jnp.zeros_like(v_scf), jnp.zeros_like(beta_init), jnp.asarray(0.0, dtype=jnp.float64))
@@ -767,59 +786,56 @@ def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, has_a
         return (tuple(a.reshape(n_k, n_steps * few, ng_tot)[:, :n] for a in out),
                 (ordered_psum(v_bar, ("x", "y")), beta_bar, ordered_psum(value, ("x", "y"))))
 
-    atoms = (own2, rep if real_gamma else own3, own3, P(("x", "y"), None, None, None, None, None)) if has_atoms else (rep,) * 4
     return compiled(mesh, local, (
-        rows_spec, rep, rep, rep, rep, bto._ham_specs_for_mode(proj_mode), own2 if is_stream else rep, *atoms, rep, rep,
-        btf._G_TABLES_SPEC if is_stream else rep), ((rows_spec, rows_spec), (rep, own3 if proj_mode != "none" else rep, rep)))
+        rows_spec, rep, rep, rep, rep, bto._ham_specs_for_mode(proj_mode), P(("x", "y"), None) if is_stream else rep, rep,
+        btf._G_TABLES_SPEC if is_stream else rep),
+        ((rows_spec, rows_spec), (rep, P(("x", "y"), None, None) if proj_mode != "none" else rep, rep)))
 
 
 def _closure_inputs(mesh, ham, plan, real_gamma: bool, partner, rows, index):
-    """What :func:`closure_density` and :func:`closure_orbital_pull` share: ``(plan, projector mode, atoms per chunk, ham)``."""
+    """What both passes over the orbitals share: ``(plan, projector mode, atoms per chunk, ham, 0)``."""
+    from common.collectives import device_put_process_local_cached
     from common.fft_helpers import SphereBoxPlan
+    from jax.sharding import NamedSharding, PartitionSpec as P
     from . import band_tail_orbitals as bto
     if real_gamma and (partner is None or int(rows.shape[2]) != int(index.shape[1])):
         raise ValueError("closure: real orbitals need the places of -G and one component (nspinor = 1).")
     mode, chunk = bto._proj_mode_and_chunk(ham, mesh)
     plan = SphereBoxPlan.full(tuple(int(v) for v in ham.v_scf.shape)) if plan is None else plan
-    return plan, mode, chunk, bto._pack_ham_for_shard_map(ham, mesh, mode)
+    zero = device_put_process_local_cached(np.float64(0.0), NamedSharding(mesh, P()))
+    return plan, mode, chunk, bto._pack_ham_for_shard_map(ham, mesh, mode), zero
 
 
-def _scalar(x, mesh):
-    from common.collectives import device_put_process_local_cached
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    return x if isinstance(x, jax.Array) else device_put_process_local_cached(np.float64(x), NamedSharding(mesh, P()))
+def closure_on_atoms(mesh, rows, index, k_crys, energy, weight, ham: btm.Hamiltonian, e_ref, first, count: int, spheres,
+                     n_mix: int, *, x=None, plan=None, real_gamma: bool = False, partner=None):
+    """:func:`closure_atoms_program` for the atoms ``first ..`` of every rank: ``rho``, or with ``x`` the backward pass.
+
+    ``spheres``: ``(index, position, local functions)`` of the atoms, by rank; ``n_mix``: components that the coupling
+    mixes, ``c.shape[2]``.
+    """
+    plan, mode, chunk, ham_t, zero = _closure_inputs(mesh, ham, plan, real_gamma, partner, rows, index)
+    at_index, at_pos, local_f = spheres
+    return closure_atoms_program(mesh, plan, mode, chunk, bool(real_gamma), int(count), int(n_mix), x is not None)(
+        rows, index, zero if k_crys is None else k_crys, energy, weight, ham_t, e_ref, first, at_index,
+        zero if real_gamma else at_pos, local_f, zero if x is None else x, partner if real_gamma else zero)
 
 
-def closure_density(mesh, rows, index, k_crys, energy, weight, ham: btm.Hamiltonian, e_ref, spheres, n_mix: int, *,
-                    plan=None, real_gamma: bool = False, partner=None):
-    """``rho`` for :func:`atom_matrices_program`; ``spheres``: ``(index, position, local functions)`` of the atoms, by rank;
-    ``n_mix``: components that the coupling mixes, ``c.shape[2]``."""
-    plan, mode, chunk, ham_t = _closure_inputs(mesh, ham, plan, real_gamma, partner, rows, index)
-    zero, (at_index, at_pos, local_f) = _scalar(0.0, mesh), spheres
-    return closure_density_program(mesh, plan, mode, chunk, bool(real_gamma), int(n_mix))(
-        rows, index, zero if k_crys is None else k_crys, energy, weight, ham_t, at_index, zero if real_gamma else at_pos,
-        local_f, _scalar(e_ref, mesh))
-
-
-def closure_orbital_pull(mesh, rows, index, k_crys, energy, weight, ham: btm.Hamiltonian, table, e_ref, *,
-                         spheres=None, x=None, plan=None, real_gamma: bool = False, partner=None,
-                         table_mode: str = "full80", g_grid=None, g_tables=None, ch_chunk: int = 8):
-    """The closure of orbitals ``rows`` ``(k, n, n_G)`` and its slopes: ``((open, slope), (v_bar, beta_bar, value))``.
+def closure_orbital_pull(mesh, rows, index, k_crys, energy, weight, ham: btm.Hamiltonian, table, *, plan=None,
+                         real_gamma: bool = False, partner=None, table_mode: str = "full80", g_grid=None, g_tables=None,
+                         ch_chunk: int = 8):
+    """The table's part of the closure of orbitals ``rows`` ``(k, n, n_G)``: ``((open, slope), (v_bar, beta_bar, value))``.
 
     ``dE = sum_n 2 Re <dn|open_n>``; ``slope`` is the change of ``open`` with the energy of its orbital; ``v_bar`` and
     ``beta_bar`` ``(atom, beta, s)``, by rank, are the slopes in the potential and in the projectors inside the orbital
     functions.  ``table``: ``(5, 16, n_r)``, compressed ``(42 or 65, n_r)`` (``table_mode`` ``ch42``, ``ch65``), or that in
-    plane waves over the ranks (``stream_ch42``, ``stream_ch65``, with ``g_grid`` and ``g_tables``).  ``spheres`` and ``x``:
-    the atoms, :func:`closure_density` and :func:`atom_matrices_program`; ``value`` is that of the table alone.
+    plane waves over the ranks (``stream_ch42``, ``stream_ch65``, with ``g_grid`` and ``g_tables``).
     """
-    plan, mode, chunk, ham_t = _closure_inputs(mesh, ham, plan, real_gamma, partner, rows, index)
-    zero, has_atoms, stream = _scalar(0.0, mesh), x is not None, table_mode.startswith("stream_")
-    at_index, at_pos, local_f = spheres if has_atoms else (zero,) * 3
+    plan, mode, chunk, ham_t, zero = _closure_inputs(mesh, ham, plan, real_gamma, partner, rows, index)
+    stream = table_mode.startswith("stream_")
     return closure_orbital_pull_program(
-        mesh, plan, mode, chunk, has_atoms, bool(real_gamma), table_mode, g_grid if stream else None, int(ch_chunk))(
-        rows, index, zero if k_crys is None else k_crys, energy, weight, ham_t, table, at_index,
-        zero if real_gamma else at_pos, local_f, x if has_atoms else zero, _scalar(e_ref, mesh),
-        partner if real_gamma else zero, g_tables if stream else zero)
+        mesh, plan, mode, chunk, bool(real_gamma), table_mode, g_grid if stream else None, int(ch_chunk))(
+        rows, index, zero if k_crys is None else k_crys, energy, weight, ham_t, table, partner if real_gamma else zero,
+        g_tables if stream else zero)
 
 
 def _stored_part(tail, low, wfns, meta, mesh_xy, *, room_bytes: int | None = None):

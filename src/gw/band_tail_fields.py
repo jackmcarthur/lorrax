@@ -18,7 +18,7 @@ Compact single-device math helpers (:func:`right_factors`, :func:`pull_block`,
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 import hashlib
 from typing import NamedTuple
@@ -1592,7 +1592,7 @@ def _waves_axial_poly_coeffs(waves: Waves, plan, cart_np: np.ndarray, axis: int)
     return jnp.stack(p_sec_rows, axis=0), p_first, p_left
 
 
-def _contract_theta_66_slab(theta_66_p, e2_14_p, s_atom_p):
+def _contract_theta_66_slab(theta_66_p, e2_14_p):
     """Contract ``theta_66_p (n_sets, 66, n_pts)`` with ``e2_14_p (b, 14, n_pts)``."""
     e1_0 = -0.25 * (e2_14_p[:, 8] + e2_14_p[:, 11] + e2_14_p[:, 13])
     e4, e5, e6, e7 = e2_14_p[:, 4], e2_14_p[:, 5], e2_14_p[:, 6], e2_14_p[:, 7]
@@ -1607,9 +1607,6 @@ def _contract_theta_66_slab(theta_66_p, e2_14_p, s_atom_p):
             + t[s5[2]][None, :] * e5 + t[s5[3]][None, :] * e6 + t[s5[4]][None, :] * e7
             for s5 in _SYM5_IDX
         ], axis=1)
-        if s_atom_p is not None:
-            y1 = y1 + s_atom_p[:, s_idx, 0]
-            y2 = y2.at[:, 1].add(s_atom_p[:, s_idx, 1])
         y012_out.append(jnp.concatenate([y0[:, None, :], y1[:, None, :], y2], axis=1))
 
         y3 = jnp.stack([
@@ -1619,8 +1616,6 @@ def _contract_theta_66_slab(theta_66_p, e2_14_p, s_atom_p):
              + sum(t[35 + 6 * i + j][None, :] * e2_14_p[:, 8 + j] for j in range(6)))
             for i, s5 in enumerate(_SYM5_IDX)
         ], axis=1)
-        if s_atom_p is not None:
-            y3 = y3.at[:, 1].add(s_atom_p[:, s_idx, 2])
         y3_out.append(y3)
     return y012_out, y3_out
 
@@ -1834,10 +1829,10 @@ def _moment_super_loop(f, waves: Waves, p: int, b_use: int, many: int, count: in
 
 @lru_cache(maxsize=8)
 def _moment_program_pg(
-    mesh, plan, g_grid: S2ZetaGrid, block: int, paired: bool, n_sets: int, with_atoms: bool,
-    alias_free: bool, n_pg: int, n_blk: int, n_atoms_i: int, rank_a: int, r_super_cap: int, slab_cap: int,
+    mesh, plan, g_grid: S2ZetaGrid, block: int, paired: bool, n_sets: int,
+    alias_free: bool, n_pg: int, n_blk: int, r_super_cap: int, slab_cap: int,
 ):
-    """Arch P-G ``moment_program`` on sharded ``OrbitalSetG`` + ``ShardedAtoms``."""
+    """Arch P-G ``moment_program`` on sharded ``OrbitalSetG``."""
     import runtime.tiles as _tiles
     p = int(mesh.shape["x"])
     many, count, elem_bytes = (2 if paired else 1), 4 * n_sets, (8.0 if paired else 16.0)
@@ -1849,53 +1844,39 @@ def _moment_program_pg(
     cart_np = np.asarray(g_grid.cart, dtype=np.float64)
     ctx = _pg_plane_setup(mesh, plan, g_grid, n_pg, n_blk, for_moment=True)
 
-    def local(field, waves, sets_t, g_tables, atoms_t):
+    def local(field, waves, sets_t, g_tables):
         f = field[0]
-        n, n_g = f.shape
+        n_g = int(f.shape[1])
         g_cart_loc = g_tables.g_int.astype(jnp.float64) @ jnp.asarray(cart_np)
         z_loc = jnp.concatenate([
             _real_rows_to_paired_complex(
                 expand_theta_g_local(s_th, s_co, g_cart_loc, g_tables.partner_loc,
                                      g_tables.valid, alias_free=alias_free),
                 g_tables.partner_loc)
-            for s_th, s_co, _ in sets_t
+            for s_th, s_co in sets_t
         ], axis=1)
-
-        kernels_full = (None if not with_atoms else jnp.concatenate([
-            jnp.swapaxes(lax.all_gather(s_ker, ("x", "y"), axis=0, tiled=True), 0, 1)
-            for _, _, s_ker in sets_t
-        ], axis=0))
 
         if n_blk == 1:
             cell_all = lax.all_gather(g_tables.compact_cell, ("x", "y"), axis=0, tiled=True)
             theta_66_r = _g_paired_to_rbox(z_loc, cell_all, plan_2z, n_r).reshape(n_sets, 66, n_r)
-            atoms_full, waves_eff = None, waves
-            if with_atoms:
-                atoms_full, waves_eff, _ = _gather_full_atoms_and_waves(atoms_t, waves, n_r, with_cover=True)
-            sec14_box, left_w = _scatter_second_14(waves_eff, plan), _left_weights(waves_eff)
+            sec14_box, left_w = _scatter_second_14(waves, plan), _left_weights(waves)
 
             def _make_r_1(x_s, _bpt, _rows, r_tile, width, _ngp, _dt):
                 def right(v):
                     b_loc = int(v.shape[0])
-                    x_box = plan.scatter_to_compact(v, waves_eff.index, compact_index=True)
+                    x_box = plan.scatter_to_compact(v, waves.index, compact_index=True)
                     e2_14 = plan.compact_to_rbox(
                         x_box[:, None] * sec14_box[None], norm="forward").reshape(b_loc, 14, n_r)
-                    s_atom_r = None
-                    if with_atoms:
-                        c = _on_atoms(e2_14[:, 4], waves_eff, atoms_full)
-                        kc = jnp.einsum("tarq,abq->tabr", kernels_full, c)
-                        s_atom_r = spread(_off_atoms_sphere(kc, waves_eff, atoms_full, n_r, n_sets, b_loc),
-                                          atoms_full.cover)
-                    y012_list, y3_list = _contract_theta_66_slab(theta_66_r, e2_14, s_atom_r)
+                    y012_list, y3_list = _contract_theta_66_slab(theta_66_r, e2_14)
                     out_sets = []
                     for s_i in range(n_sets):
-                        g012 = _to_waves(y012_list[s_i], waves_eff, plan)
-                        g3_raw = _to_waves(y3_list[s_i], waves_eff, plan)
+                        g012 = _to_waves(y012_list[s_i], waves, plan)
+                        g3_raw = _to_waves(y3_list[s_i], waves, plan)
                         g2 = sum(left_w[i] * g012[:, 2 + i] for i in range(N_LEFT))
                         g3 = sum(left_w[i] * g3_raw[:, i] for i in range(N_LEFT))
                         out_sets.append(jnp.stack([g012[:, 0], g012[:, 1], g2, g3], axis=0))
                     r = jnp.stack(out_sets, axis=0).reshape(count, b_loc, n_g)
-                    r = _unpair(r, waves_eff.partner) if paired else jnp.conj(r)
+                    r = _unpair(r, waves.partner) if paired else jnp.conj(r)
                     return jnp.moveaxis(_padded(r, width), 1, 0)
                 return lax.map(right, x_s).reshape(r_tile, count, -1)
 
@@ -1903,7 +1884,7 @@ def _moment_program_pg(
 
         # ---- n_blk > 1: ISDF route_g plane-block streaming ----
         n_pts_slab = n_pg * ps
-        b_slab = _choose_b_slab(n, many, block, n_blk, n_pts_slab, slab_cap_eff)
+        b_slab = _choose_b_slab(int(f.shape[0]), many, block, n_blk, n_pts_slab, slab_cap_eff)
         cyl_theta_loc = jnp.take(
             z_loc, g_tables.inv_cyl_loc, axis=0, mode="fill", fill_value=0.0,
         ).reshape(g_grid.n_col_loc, g_grid.n_za, n_sets * 33)
@@ -1914,32 +1895,12 @@ def _moment_program_pg(
             _scatter_second_14(waves, plan),
             (0, 1 + ctx.fwd_perm[0], 1 + ctx.fwd_perm[1], 1 + ctx.fwd_perm[2])))
         left_w_full = None if not ctx.has_nyq_a else _left_weights(waves)
-        k_atoms_full = None if not with_atoms else kernels_full[:, :n_atoms_i]
         p_sched = lax.optimization_barrier(jnp.arange(n_blk, dtype=jnp.int32))
 
         def _make_r_pg(x_s, blocks_per_tile, rows, r_tile, width, n_g_pad, out_dtype):
             x_box_s = plan.scatter_to_compact(x_s, waves.index, compact_index=True)
             x_abc_s = jnp.transpose(
                 x_box_s, (0, 1, 2 + ctx.fwd_perm[0], 2 + ctx.fwd_perm[1], 2 + ctx.fwd_perm[2]))
-            kc_all = None
-            if with_atoms:
-                def _pre_step(c_all_acc, p_i):
-                    tb, ta, to, _, _, ph_p = _gather_slab_atoms(
-                        atoms_t, p_i, waves, n_atoms_i, n_pts_slab, need_goff=True, need_cover=False)
-                    e0_p = lax.dynamic_slice_in_dim(e_inv_z[0], p_i * n_pg, n_pg, axis=1)
-
-                    def _one_ib(args):
-                        c_ib, x_ib = args
-                        e4_p = ctx.ifft_z(jnp.einsum("nabc,ap->npbc", x_ib, e0_p)).reshape(b_slab, n_pts_slab)
-                        vals = jnp.take(e4_p, to, axis=-1, mode="fill", fill_value=0.0)
-                        return c_ib + _project_slab_atoms(vals, tb, ta, ph_p, n_atoms_i)
-
-                    return lax.map(_one_ib, (c_all_acc, x_abc_s)), None
-
-                c_all, _ = lax.scan(
-                    _pre_step, jnp.zeros((blocks_per_tile, n_atoms_i, 2 * b_slab, rank_a), dtype=jnp.float64),
-                    p_sched)
-                kc_all = jnp.einsum("tarq,iabq->itabr", k_atoms_full, c_all)
 
             def _plane_step(r_acc, p_i):
                 e2z_p = lax.dynamic_slice_in_dim(e_inv_2z, p_i * n_pg, n_pg, axis=1)
@@ -1951,28 +1912,15 @@ def _moment_program_pg(
                 t_r_c = ctx.ifft_2z(t_bc).reshape(n_sets, 33, n_pts_slab)
                 theta_66_p = jnp.stack([t_r_c.real, t_r_c.imag], axis=2).reshape(n_sets, 66, n_pts_slab)
 
-                tb = ta = tc = ph_p = None
-                if with_atoms:
-                    tb, ta, _, _, tc, ph_p = _gather_slab_atoms(
-                        atoms_t, p_i, waves, n_atoms_i, n_pts_slab, need_goff=False, need_cover=True)
                 ei_p = lax.dynamic_slice_in_dim(e_inv_z, p_i * n_pg, n_pg, axis=2)
                 ef_p = lax.dynamic_slice_in_dim(e_fwd_z, p_i * n_pg, n_pg, axis=1)
 
                 def _inner_ib(args):
-                    r_ib, x_ib, kc_ib = args
+                    r_ib, x_ib = args
                     x14 = _eval_sec14_plane_slab(
                         x_ib, ei_p, p_sec, sec14_box_full, has_nyq_a=ctx.has_nyq_a, field_first=True)
                     e2_14_p = ctx.ifft_z(x14).reshape(b_slab, 14, n_pts_slab)
-                    s_atom_p = None
-                    if with_atoms:
-                        kc_t = jnp.take(kc_ib, ta, axis=1, mode="fill", fill_value=0.0)
-                        re_s, im_s = jnp.split(jnp.einsum("tkbr,kmr->btkm", kc_t, tb), 2, axis=0)
-                        sc = lax.complex(re_s, im_s)
-                        if ph_p is not None:
-                            sc = sc * jnp.conj(ph_p)[None, None, :, :]
-                        s_atom_p = spread(
-                            (n_r * sc).reshape(b_slab, n_sets, 3, int(tb.shape[0]), int(tb.shape[1])), tc)
-                    y012_list, y3_list = _contract_theta_66_slab(theta_66_p, e2_14_p, s_atom_p)
+                    y012_list, y3_list = _contract_theta_66_slab(theta_66_p, e2_14_p)
                     out_sets = []
                     for s_i in range(n_sets):
                         f012 = ctx.fft_z(y012_list[s_i].reshape(b_slab, 7, n_pg, n_b, n_c))
@@ -1999,8 +1947,7 @@ def _moment_program_pg(
                     r_p = _unpair(r_p, waves.partner) if paired else jnp.conj(r_p)
                     return r_ib + jnp.moveaxis(_padded(r_p, width), 1, 0)
 
-                kc_arg = jnp.zeros((blocks_per_tile,), dtype=jnp.int32) if kc_all is None else kc_all
-                return lax.map(_inner_ib, (r_acc, x_abc_s, kc_arg)), None
+                return lax.map(_inner_ib, (r_acc, x_abc_s)), None
 
             r_blocks, _ = lax.scan(
                 _plane_step, jnp.zeros((blocks_per_tile, rows, count, n_g_pad), dtype=out_dtype), p_sched)
@@ -2009,36 +1956,140 @@ def _moment_program_pg(
         return _moment_super_loop(f, waves, p, b_slab, many, count, elem_bytes, r_cap, hoist_cap, paired, _make_r_pg)
 
     rep = P()
-    set_spec = (_G_SHARD, _G_SHARD, (_AT_SHARD_4D if with_atoms else None))
-    atoms_spec = _pg_atoms_spec(with_atoms=with_atoms, n_blk=n_blk, with_cover=True)
-    return _compiled(mesh, local, (_BY_ROW, rep, (set_spec,) * n_sets, _G_TABLES_SPEC, atoms_spec), _FACE)
+    return _compiled(mesh, local, (_BY_ROW, rep, ((_G_SHARD, _G_SHARD),) * n_sets, _G_TABLES_SPEC), _FACE)
 
 
 @lru_cache(maxsize=8)
-def moment_program(mesh, plan, block: int, paired: bool, n_sets: int, with_atoms: bool):
-    """``M_kappa^dagger`` of every Arch P-G :class:`OrbitalSetG` as faces ``(set kappa, nu, mu)``."""
+def moment_program(mesh, plan, block: int, paired: bool, n_sets: int):
+    """``M_kappa^dagger`` of every Arch P-G :class:`OrbitalSetG` as faces ``(set kappa, nu, mu)``, from the tables alone.
+
+    The atoms come on top (:func:`atom_moments_program`).
+    """
     r_super_cap, slab_cap = int(_R_SUPER_TILE_BYTES), int(_PLANE_SLAB_BYTES)
 
-    def _dispatch(field, waves, sets, atoms):
+    def _dispatch(field, waves, sets):
         if not sets or not isinstance(sets[0], OrbitalSetG):
             raise TypeError("moment_program requires Arch P-G OrbitalSetG sets")
         g_grid = sets[0].g_grid
-        ax, n_pg, n_blk = choose_plane_blocks(g_grid.grid, n_sets, axis=g_grid.axis, cap_bytes=slab_cap)
-        atoms_use = _prepare_pg_atoms(
-            atoms, mesh, with_atoms=with_atoms, n_pg=n_pg, n_blk=n_blk, ax=ax, need_cover=True)
-        try:
-            fn = _moment_program_pg(
-                mesh, plan, g_grid, int(block), bool(paired), int(n_sets), bool(with_atoms),
-                bool(sets[0].alias_free), int(n_pg), int(n_blk),
-                int(atoms_use.n_atoms) if with_atoms else 0,
-                int(atoms_use.rank) if with_atoms else 0, r_super_cap, slab_cap)
-            sets_t = tuple((s.theta, s.constant, s.kernel) for s in sets)
-            atoms_t = _pack_pg_atoms(atoms_use, with_atoms=with_atoms, n_blk=n_blk, with_cover=True)
-            return fn(field, waves, sets_t, sets[0].g_tables, atoms_t)
-        finally:
-            _release_temp_atoms(atoms_use, atoms)
+        _, n_pg, n_blk = choose_plane_blocks(g_grid.grid, n_sets, axis=g_grid.axis, cap_bytes=slab_cap)
+        fn = _moment_program_pg(
+            mesh, plan, g_grid, int(block), bool(paired), int(n_sets), bool(sets[0].alias_free), int(n_pg), int(n_blk),
+            r_super_cap, slab_cap)
+        return fn(field, waves, tuple((s.theta, s.constant) for s in sets), sets[0].g_tables)
 
     return _dispatch
+
+
+# ---------------------------------------------------------------------------
+# The atoms: every field in the basis of every sphere
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=16)
+def atom_projection_program(mesh, plan, block: int, paired: bool):
+    """``c (nu, own atom, r) = sum_s F_nu(s) basis(s, r)`` of all fields on this rank's atoms; complex unless ``paired``.
+
+    Every rank transforms its own fields, ``block`` functions at a time, and sends the values on the spheres to the
+    owners of the atoms.  All that the atoms add to a moment or to a pull is a product of these matrices.
+    """
+    from lxkit import all_to_all
+    rows, p_sz = (2 if paired else 1) * int(block), int(mesh.size)
+
+    def local(field, waves, at_index, at_basis):
+        f = field[0]
+        n, n_g = f.shape
+        n_steps = -(-n // rows)
+        f = jnp.pad(f, ((0, n_steps * rows - n), (0, 0))).reshape(n_steps, rows, n_g)
+        weight = jnp.any(at_basis != 0.0, axis=2)
+        index, weight = (lax.all_gather(a, ("x", "y"), axis=0, tiled=True) for a in (at_index, weight))
+        if waves.phase is not None:
+            weight = weight * jnp.pad(waves.phase, ((0, index.shape[0] - waves.phase.shape[0]), (0, 0)))
+
+        def step(_, x):
+            if paired:
+                x = _pair(x) if jnp.iscomplexobj(x) else _pair_real(x, waves.partner)
+            on = plan.to_rbox(x, waves.index, norm="forward", compact_index=True).reshape(int(block), -1)[:, index] * weight
+            on = jnp.stack([on.real, on.imag], axis=1).reshape(rows, *index.shape) if paired else on
+            on = jnp.moveaxis(on, 1, 0)                             # (atom, nu, s)
+            if p_sz > 1:
+                on = all_to_all(on, ("x", "y"), split_axis=0, concat_axis=1, tiled=True)
+            return None, jnp.moveaxis(jnp.matmul(on, at_basis.astype(on.dtype)), 0, 1)
+
+        _, c = lax.scan(step, None, f, unroll=1)                    # (step, rank and nu, atom, r)
+        c = jnp.moveaxis(c.reshape(n_steps, p_sz, rows, *c.shape[2:]), 1, 0)
+        return c.reshape(p_sz, n_steps * rows, *c.shape[3:])[:, :n].reshape(p_sz * n, *c.shape[3:])
+
+    return _compiled(mesh, local, (_BY_ROW, P(), _AT_SHARD_2D, _AT_SHARD_3D), P(None, ("x", "y"), None))
+
+
+def _row_tiles(n_face: int, p: int, bytes_per_row: float) -> tuple:
+    """``(width, (starts, new))``: the rows of a face that every rank takes at a time.
+
+    The last tile starts early; ``new`` ``(tile, width)`` is 0 for its repeats, else 1.
+    """
+    from runtime.tiles import static_cap_bytes, tile_units
+    width = tile_units(p * bytes_per_row, n_face, cap_bytes=static_cap_bytes(0.03), balanced=True)
+    wanted = np.arange(0, n_face, width)
+    starts = np.minimum(wanted, n_face - width)
+    new = (starts[:, None] + np.arange(width) >= wanted[:, None]) * 1.0
+    return width, lax.optimization_barrier((jnp.asarray(starts), jnp.asarray(new)))
+
+
+@lru_cache(maxsize=16)
+def atom_moments_program(mesh, n_sets: int):
+    """``M^dagger (set kappa, nu, mu)`` with the atoms: plus ``conj(c) k_kappa c^T`` for kappa = 1..3 of every set.
+
+    ``c`` from :func:`atom_projection_program`, kernels ``k`` ``(own atom, 3, r, r)`` of every set.
+    """
+    from lxkit import ordered_psum_scatter
+    p = int(mesh.shape["x"])
+
+    def local(m, c, kernels):
+        n_face, n_all = int(m.shape[1]), int(c.shape[0])
+        flat = c.reshape(n_all, -1)
+        width, tiles = _row_tiles(n_face, p, 2.0 * 3 * n_sets * float(c.dtype.itemsize) * n_all)
+        at = jnp.asarray([4 * i + k for i in range(n_sets) for k in (1, 2, 3)])
+
+        def add(m, tile):
+            start, new = tile
+            rows = (jnp.arange(p)[:, None] * n_face + start + jnp.arange(width)).reshape(-1)
+            left = jnp.conj(c[rows]) * jnp.tile(new, p)[:, None, None]
+            turned = jnp.stack([jnp.einsum("war,arq->waq", left, k[:, j]) for k in kernels for j in range(3)])
+            made = jnp.matmul(turned.reshape(3 * n_sets, p * width, -1), flat.T)
+            made = jnp.moveaxis(made.reshape(3 * n_sets, p, width, p, n_face), (1, 3), (0, 1))
+            made = ordered_psum_scatter(made.reshape(p * p, 3 * n_sets, width, n_face), ("x", "y"),
+                                        scatter_dimension=0, tiled=True)[0]
+            old = lax.dynamic_slice_in_dim(m, start, width, axis=1)
+            return lax.dynamic_update_slice_in_dim(m, old.at[at].add(made), start, axis=1), None
+        return lax.scan(add, m, tiles, unroll=1)[0]
+
+    return _compiled(mesh, local, (_FACE, P(None, ("x", "y"), None), (_AT_SHARD_4D,) * n_sets), _FACE)
+
+
+@lru_cache(maxsize=16)
+def atom_pulls_program(mesh):
+    """The transpose: ``kernel[atom, kappa, r, q] += Re sum s_kappa[nu, mu] conj(c_mu r) c_nu q``, ``s`` ``(3, nu, mu)``."""
+    p = int(mesh.shape["x"])
+
+    def local(kernel, c, s):
+        n_face, n_all = int(s.shape[1]), int(c.shape[0])
+        flat = jnp.conj(c).reshape(n_all, -1)
+        s = s.real if not jnp.iscomplexobj(c) else s
+        width, tiles = _row_tiles(n_face, p, 8.0 * 3 * n_all + float(c.dtype.itemsize) * 2 * flat.shape[1])
+
+        def add(acc, tile):
+            start, new = tile
+            rows = (jnp.arange(p)[:, None] * n_face + start + jnp.arange(width)).reshape(-1)
+            part = lax.all_gather(lax.dynamic_slice_in_dim(s, start, width, axis=1), ("x", "y"), axis=0)
+            part = jnp.moveaxis(part.reshape(p, p, 3, width, n_face), (2, 0, 3), (0, 1, 2)).reshape(3, p * width, n_all)
+            right = c[rows] * jnp.tile(new, p)[:, None, None]
+
+            def one(s_kappa):
+                turned = jnp.matmul(s_kappa.astype(flat.dtype), flat).reshape(right.shape)
+                return jnp.einsum("war,waq->arq", turned, right).real
+            return acc + jnp.stack([one(part[k]) for k in range(3)], axis=1), None
+        return lax.scan(add, kernel, tiles, unroll=1)[0]
+
+    return _compiled(mesh, local, (_AT_SHARD_4D, P(None, ("x", "y"), None), _FACE), _AT_SHARD_4D, donate_argnums=(0,))
 
 
 @lru_cache(maxsize=8)
@@ -2074,182 +2125,57 @@ def empty_pull_for_crystal(mesh, crystal, *, plan=None) -> PulledG:
 
 @lru_cache(maxsize=16)
 def _pull_program_pg_jit(
-    mesh, plan, g_grid: S2ZetaGrid, block: int, paired: bool, with_atoms: bool,
-    n_pg: int, n_blk: int, n_atoms_i: int, rank_a: int, r_super_cap: int, slab_cap: int,
-    return_turned: bool = False,
-    with_half: bool = False,
-    half_many: int = 1,
-    half_atoms_sharded: bool = False,
+    mesh, plan, g_grid: S2ZetaGrid, block: int, paired: bool, n_rows: int, n_pg: int, n_blk: int, slab_cap: int,
 ):
-    """Compiled Arch P-G ``pull_program`` donating ONLY ``(acc_table, acc_kernel_or_half)`` (never ``g_tables``).
-
-    With ``with_half=True`` (mutually exclusive with ``with_atoms=True``), fuses :func:`half_pull_program`
-    into the same 3D/slab IFFT pass so ``both`` is computed once per block instead of twice.
-    """
+    """Compiled Arch P-G ``pull_program`` donating ONLY the accumulated table (never ``g_tables``)."""
     import runtime.tiles as _tiles
-    from common.wfn_transforms import plane_split
     from lxkit import ordered_psum_scatter
     p, many = int(mesh.shape["x"]), (2 if paired else 1)
-    r_cap, slab_cap_eff = _r_super_cap_bytes(r_super_cap), _plane_slab_cap_bytes(slab_cap)
+    slab_cap_eff = _plane_slab_cap_bytes(slab_cap)
     ax, n_b, n_c, n_r = g_grid.axis, g_grid.n_b, g_grid.n_c, g_grid.n_r
     ps, plan_2z = n_b * n_c, g_grid.sphere_plan_2z
     cart_np = np.asarray(g_grid.cart, dtype=np.float64)
     ctx = _pg_plane_setup(mesh, plan, g_grid, n_pg, n_blk, for_moment=False)
 
-    def local(acc_pair, field, s, waves, atoms_t, g_tables):
-        acc_tab, acc_ker = acc_pair
-        f = field[0]
-        n, n_g = f.shape
-        width, starts = _wave_chunks(n_g, (8.0 if paired else 16.0) * p * n * 5)
+    def local(acc_tab, field, s, waves, g_tables, start):
+        n, n_g = n_rows, int(field.shape[2])
+        f, y_wide = _turned_rows(field[0], s, start, n, p, paired)
         is_real_f = paired and not jnp.iscomplexobj(f)
-        f_eff = f if (is_real_f or not paired) else real_rows(f)
-        left = _padded(f_eff, width)
-        s_eff = (s.real if jnp.iscomplexobj(s) else s) if paired else jnp.conj(s)
-        s_mat = jnp.transpose(s_eff.reshape(4, p, n, p * n), (1, 0, 2, 3)).reshape(
-            p * 4 * n, p * n)
-        y_wide = _apply_face_to_wave_rows(s_mat, left, starts, width, p).reshape(4, n, -1)
-        y = y_wide[..., :n_g]
-
-        def turned(rows):
-            """``[F, y_1, y_2, y_3]`` in the memory of ``y``, whose first part is needed no more."""
-            return rows.at[0, :, :n_g].set(f_eff)[..., :n_g]
-
-        h_idx = h_bas = live_h = phase_h = ph_live = None
-        n_at_h = n_s_h = rank_h = 0
-        if with_half:
-            if half_atoms_sharded:
-                h_idx = lax.all_gather(atoms_t[0], ("x", "y"), axis=0, tiled=True)
-                h_bas = lax.all_gather(atoms_t[1], ("x", "y"), axis=0, tiled=True)
-            else:
-                h_idx, h_bas = atoms_t
-            n_at_h, n_s_h, rank_h = (int(d) for d in h_bas.shape)
-            live_h = jnp.any(h_bas != 0.0, axis=2)
-            phase_h = waves.phase
-            if phase_h is not None:
-                if int(phase_h.shape[0]) < n_at_h:
-                    phase_h = jnp.pad(phase_h, ((0, n_at_h - int(phase_h.shape[0])), (0, 0)))
-                phase_h = jnp.where(live_h, phase_h, 0.0)
-            ph_live = live_h if phase_h is None else phase_h
 
         if n_blk == 1:
-            if with_half:
-                rows, n_fblk = many * block, -(-n // (many * block))
-                m_sup = max(1, min(int(half_many), n_fblk))
-                n_sup = -(-n_fblk // m_sup)
-                sec14_box = _scatter_second_14(waves, plan)
-                first_box = _first_box_from_sec14(sec14_box)
-
-                def cut_sup(a):
-                    a = jnp.pad(a, [(0, 0)] * (a.ndim - 2) + [(0, n_sup * m_sup * rows - n), (0, 0)])
-                    a = a.reshape(*a.shape[:-2], n_sup, m_sup, rows, n_g)
-                    return jnp.moveaxis(a, (-4, -3), (0, 1))
-
-                def _one_blk_half(tab_c, b_args):
-                    x_b, yy_b = b_args
-                    if paired:
-                        x_b = _pair_real(x_b, waves.partner) if is_real_f else _pair(x_b)
-                        yy_b = _pair_real(yy_b, waves.partner)
-                    both = _pull_both_rbox(x_b, yy_b, waves, plan, sec14_box, first_box, n_r)
-                    tab_next = tab_c + _pull_101_delta_slab(both[:14], both[14:])
-                    on4 = jnp.stack([jnp.take(both[k], h_idx, axis=1) for k in _PULL_ATOM_CH], axis=0)
-                    on4 = on4 * ph_live[None, None, :, :]
-                    return tab_next, jnp.concatenate([on4.real, on4.imag], axis=1)
-
-                def _one_sup_half(carry, sup_args):
-                    tab_c, half_c = carry
-                    x_s, y_s = sup_args
-                    if m_sup == 1:
-                        tab_next, on4 = _one_blk_half(tab_c, (x_s[0], y_s[0]))
-                    else:
-                        tab_next, on4_stk = lax.scan(_one_blk_half, tab_c, (x_s, y_s), unroll=1)
-                        on4 = jnp.moveaxis(on4_stk, 0, 1).reshape(4, -1, n_at_h, n_s_h)
-                    c_sup = jnp.einsum("bas,asr->bar", on4[0], h_bas)
-                    half_next = half_c + jnp.einsum("kbas,bar->askr", on4[1:], c_sup)
-                    return (tab_next, half_next), None
-
-                (tab_r, half_fin), _ = lax.scan(
-                    _one_sup_half,
-                    (jnp.zeros((ACC_G_ROWS, n_r), dtype=jnp.float64), acc_ker[0]),
-                    (cut_sup(f), cut_sup(y)),
-                    unroll=1,
-                )
-                cell_all = lax.all_gather(g_tables.compact_cell, ("x", "y"), axis=0, tiled=True)
-                tab_delta = _rbox_real_to_g_psum_scatter(tab_r, cell_all, g_tables.partner_loc, plan_2z, g_grid.grid)
-                new_tab = acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
-                new_half = half_fin[None]
-                return ((new_tab, new_half), turned(y)) if return_turned else (new_tab, new_half)
-
-            atoms_full, waves_eff, n_at_pad = None, waves, 0
-            if with_atoms:
-                atoms_full, waves_eff, n_at_pad = _gather_full_atoms_and_waves(atoms_t, waves, n_r, with_cover=False)
+            y = y_wide[..., :n_g]
             rows, n_fblk = many * block, -(-n // (many * block))
-            sec14_box = _scatter_second_14(waves_eff, plan)
+            sec14_box = _scatter_second_14(waves, plan)
             first_box = _first_box_from_sec14(sec14_box)
 
             def cut(a):
                 a = jnp.pad(a, [(0, 0)] * (a.ndim - 2) + [(0, n_fblk * rows - n), (0, 0)])
                 return jnp.moveaxis(a.reshape(*a.shape[:-2], n_fblk, rows, n_g), -3, 0)
 
-            def one_1(carry, args):
-                tab_r, ker_r = carry
+            def one(tab_r, args):
                 x_b, yy_b = args
                 if paired:
-                    x_b = _pair_real(x_b, waves_eff.partner) if is_real_f else _pair(x_b)
-                    yy_b = _pair_real(yy_b, waves_eff.partner)
-                both = _pull_both_rbox(x_b, yy_b, waves_eff, plan, sec14_box, first_box, n_r)
-                if with_atoms:
-                    c_a, zs_a = _pull_atom_proj(both, waves_eff, atoms_full, int(x_b.shape[0]))
-                    ker_r = ker_r + jnp.einsum("adkbr,adbq->akrq", zs_a, c_a)
-                return (tab_r + _pull_101_delta_slab(both[:14], both[14:]), ker_r), None
+                    x_b = _pair_real(x_b, waves.partner) if is_real_f else _pair(x_b)
+                    yy_b = _pair_real(yy_b, waves.partner)
+                both = _pull_both_rbox(x_b, yy_b, waves, plan, sec14_box, first_box, n_r)
+                return tab_r + _pull_101_delta_slab(both[:14], both[14:]), None
 
-            init_k = jnp.zeros((n_at_pad, 3, rank_a, rank_a), dtype=jnp.float64) if with_atoms else None
-            (tab_r, dk_all), _ = lax.scan(
-                one_1, (jnp.zeros((ACC_G_ROWS, n_r), dtype=jnp.float64), init_k), (cut(f), cut(y)))
+            tab_r, _ = lax.scan(one, jnp.zeros((ACC_G_ROWS, n_r), dtype=jnp.float64), (cut(f), cut(y)))
             cell_all = lax.all_gather(g_tables.compact_cell, ("x", "y"), axis=0, tiled=True)
             tab_delta = _rbox_real_to_g_psum_scatter(tab_r, cell_all, g_tables.partner_loc, plan_2z, g_grid.grid)
-            new_tab = acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
-            new_ker = (acc_ker + ordered_psum_scatter(dk_all, ("x", "y"), scatter_dimension=0, tiled=True)
-                       if with_atoms else acc_ker)
-            return ((new_tab, new_ker), turned(y)) if return_turned else (new_tab, new_ker)
+            return acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
 
         # ---- n_blk > 1: ISDF route_g plane-block streaming ----
         n_pts_slab = n_pg * ps
         b_slab = _choose_b_slab(n, many, block, n_blk, n_pts_slab, slab_cap_eff)
-        if with_half:
-            b_slab = min(
-                b_slab,
-                _tiles.tile_units(
-                    16.0 * float(n_at_h) * float(3 * n_s_h + rank_h),
-                    b_slab, cap_bytes=r_cap,
-                ),
-            )
-            if int(half_many) > 0:
-                b_slab = max(1, min(b_slab, max(1, int(half_many) * block)))
         rows = many * b_slab
         n_fblk = -(-n // rows)
-        p_of_as = off_of_as = None
-        if with_atoms:
-            n_at_pad = int(acc_ker.shape[0]) * int(mesh.size)
-            blocks_per_super = _tiles.tile_units(
-                8.0 * float(n_atoms_i) * 8.0 * float(b_slab) * float(rank_a),
-                n_fblk, cap_bytes=r_cap, balanced=True)
-        elif with_half:
-            n_at_pad = 0
-            blocks_per_super = _tiles.tile_units(
-                8.0 * float(n_at_h) * float(3 * n_s_h + rank_h) * float(2 * b_slab),
-                n_fblk, cap_bytes=r_cap, balanced=True)
-            if int(half_many) > 0:
-                blocks_per_super = max(1, min(blocks_per_super, max(1, int(half_many) * block // max(1, b_slab))))
-            coord_a_h, inp_a_h = plane_split(h_idx, g_grid.grid, ax)
-            p_of_as = coord_a_h // n_pg
-            off_of_as = (coord_a_h - p_of_as * n_pg) * ps + inp_a_h
-        else:
-            # The five fields of a super block stand as boxes at once.  Each super block repeats the table's
-            # own transforms and their sum over the ranks, so as few as the memory takes.
-            box = plan.full_size if plan.is_full else plan.bbox_size
-            n_at_pad, blocks_per_super = 0, _tiles.tile_units(
-                16.0 * 5 * b_slab * box, n_fblk, balanced=True,
-                cap_bytes=_tiles.static_cap_bytes(_FIELD_BOXES_SHARE, floor=_FIELD_BOXES_MIN_BYTES, ceil=1 << 40))
+        # The five fields of a super block stand as boxes at once.  Each super block repeats the table's
+        # own transforms and their sum over the ranks, so as few as the memory takes.
+        box = plan.full_size if plan.is_full else plan.bbox_size
+        blocks_per_super = _tiles.tile_units(
+            16.0 * 5 * b_slab * box, n_fblk, balanced=True,
+            cap_bytes=_tiles.static_cap_bytes(_FIELD_BOXES_SHARE, floor=_FIELD_BOXES_MIN_BYTES, ceil=1 << 40))
         n_super, r_super = -(-n_fblk // blocks_per_super), blocks_per_super * rows
 
         def _prep_fields(arr, i_sup, real_rows_in):
@@ -2272,8 +2198,7 @@ def _pull_program_pg_jit(
             first_box_full = jnp.transpose(_first_box_from_sec14(s14), perm4)
         p_sched = lax.optimization_barrier(jnp.arange(n_blk, dtype=jnp.int32))
 
-        def _one_super_pull(carry, i_sup):
-            cyl_acc, dk_acc = carry
+        def _one_super_pull(cyl_acc, i_sup):
             x_s = _prep_fields(f, i_sup, is_real_f)
             y_s = jnp.swapaxes(_prep_fields(y_wide, i_sup, True), 0, 1)
             xy_box = plan.scatter_to_compact(
@@ -2281,20 +2206,11 @@ def _pull_program_pg_jit(
             xy_abc = jnp.transpose(
                 xy_box, (0, 1, 2, 3 + ctx.fwd_perm[0], 3 + ctx.fwd_perm[1], 3 + ctx.fwd_perm[2]))
 
-            def _p_step(p_carry, p_i):
-                cyl_c, ap_c = p_carry
+            def _p_step(cyl_c, p_i):
                 ei_p = lax.dynamic_slice_in_dim(e_inv_z, p_i * n_pg, n_pg, axis=2)
                 ef2z_p = lax.dynamic_slice_in_dim(e_fwd_2z, p_i * n_pg, n_pg, axis=0)
-                tb = ta = to = ph_p = off_p = None
-                if with_atoms:
-                    tb, ta, to, _, _, ph_p = _gather_slab_atoms(
-                        atoms_t, p_i, waves, n_atoms_i, n_pts_slab, need_goff=True, need_cover=False)
-                elif with_half:
-                    in_slab = live_h & (p_of_as == p_i)
-                    off_p = jnp.where(in_slab, off_of_as, jnp.int32(n_pts_slab))
 
-                def _ib_step(acc_p_c, ib_args):
-                    xy_ib, ap_ib = ib_args
+                def _ib_step(acc_p_c, xy_ib):
                     x_ib, y_ib = xy_ib[0], xy_ib[1:]
                     e14_bc = _eval_sec14_plane_slab(
                         x_ib, ei_p, p_sec, sec14_box_full, has_nyq_a=ctx.has_nyq_a, field_first=False)
@@ -2307,191 +2223,86 @@ def _pull_program_pg_jit(
                         t3_bc = jnp.einsum("nabc,fabc,ap->fnpbc", y_ib[3], first_box_full, ei_p[0])
                     both_p = ctx.ifft_z(jnp.concatenate([e14_bc, y01_bc, t2_bc, t3_bc], axis=0)).reshape(
                         26, b_slab, n_pts_slab)
-                    acc_p_new = acc_p_c + _pull_101_delta_slab(both_p[:14], both_p[14:])
-                    if with_atoms:
-                        s_at = jnp.stack([jnp.take(both_p[k], to, axis=-1, mode="fill", fill_value=0.0)
-                                          for k in _PULL_ATOM_CH], axis=0)
-                        ap_ib = ap_ib + _project_slab_atoms(s_at, tb, ta, ph_p, n_atoms_i).reshape(
-                            n_atoms_i, 2, 4, b_slab, rank_a)
-                    elif with_half:
-                        c_ib, y_at_ib = ap_ib
-                        on4_p = jnp.stack([jnp.take(both_p[k], off_p, axis=-1, mode="fill", fill_value=0.0)
-                                           for k in _PULL_ATOM_CH], axis=0)
-                        if phase_h is not None:
-                            on4_p = on4_p * phase_h[None, None, :, :]
-                        on4_ri = jnp.concatenate([on4_p.real, on4_p.imag], axis=1)
-                        ap_ib = (c_ib + jnp.einsum("bas,asr->bar", on4_ri[0], h_bas), y_at_ib + on4_ri[1:])
-                    return acc_p_new, ap_ib
+                    return acc_p_c + _pull_101_delta_slab(both_p[:14], both_p[14:]), None
 
-                ap_dummy = ap_c if (with_atoms or with_half) else jnp.zeros((blocks_per_super,), dtype=jnp.int32)
-                acc_p, ap_new = lax.scan(
-                    _ib_step, jnp.zeros((ACC_G_ROWS, n_pts_slab), dtype=jnp.float64), (xy_abc, ap_dummy))
+                acc_p, _ = lax.scan(_ib_step, jnp.zeros((ACC_G_ROWS, n_pts_slab), dtype=jnp.float64), xy_abc)
                 acc_p_pad = jnp.concatenate([acc_p, jnp.zeros((1, n_pts_slab), dtype=jnp.float64)], axis=0)
                 f_bc = ctx.fft_2z(
                     lax.complex(acc_p_pad[0::2], acc_p_pad[1::2]).reshape(51, n_pg, n_b, n_c)
                 ).reshape(51, n_pg, g_grid.kb * g_grid.kc)
                 f_cols_t = jnp.transpose(jnp.take(f_bc, col_to_bc, axis=-1, mode="fill", fill_value=0.0), (2, 0, 1))
                 f_loc = ordered_psum_scatter(f_cols_t, ("x", "y"), scatter_dimension=0, tiled=True)
-                return (cyl_c + jnp.einsum("cmp,pa->cma", f_loc, ef2z_p),
-                        ap_new if (with_atoms or with_half) else ap_c), None
+                return cyl_c + jnp.einsum("cmp,pa->cma", f_loc, ef2z_p), None
 
-            if with_atoms:
-                ap_init = jnp.zeros((blocks_per_super, n_atoms_i, 2, 4, b_slab, rank_a), dtype=jnp.float64)
-            elif with_half:
-                ap_init = (
-                    jnp.zeros((blocks_per_super, 2 * b_slab, n_at_h, rank_h), dtype=jnp.float64),
-                    jnp.zeros((blocks_per_super, 3, 2 * b_slab, n_at_h, n_s_h), dtype=jnp.float64),
-                )
-            else:
-                ap_init = jnp.zeros((), dtype=jnp.int32)
-            (cyl_acc, ap_fin), _ = lax.scan(_p_step, (cyl_acc, ap_init), p_sched)
-            if with_atoms:
-                dk_phys = jnp.einsum("iadkbr,iadbq->akrq", ap_fin[:, :, :, 1:], ap_fin[:, :, :, 0])
-                if n_at_pad > n_atoms_i:
-                    dk_phys = jnp.pad(dk_phys, ((0, n_at_pad - n_atoms_i), (0, 0), (0, 0), (0, 0)))
-                dk_acc = dk_acc + dk_phys
-            elif with_half:
-                c_fin, y_at_fin = ap_fin
-                c_flat = c_fin.reshape(-1, n_at_h, rank_h)
-                y_flat = jnp.moveaxis(y_at_fin, 1, 0).reshape(3, -1, n_at_h, n_s_h)
-                dk_acc = dk_acc + jnp.einsum("kbas,bar->askr", y_flat, c_flat)
-            return (cyl_acc, dk_acc), None
+            return lax.scan(_p_step, cyl_acc, p_sched)[0], None
 
-        cyl_zero = jnp.zeros((g_grid.n_col_loc, 51, g_grid.n_za), dtype=jnp.complex128)
-        if with_atoms:
-            dk_zero = jnp.zeros((n_at_pad, 3, rank_a, rank_a), dtype=jnp.float64)
-        elif with_half:
-            dk_zero = acc_ker[0]
-        else:
-            dk_zero = jnp.zeros((), dtype=jnp.int32)
+        cyl_fin = jnp.zeros((g_grid.n_col_loc, 51, g_grid.n_za), dtype=jnp.complex128)
         if n_super == 1:
-            (cyl_fin, dk_fin), _ = _one_super_pull((cyl_zero, dk_zero), 0)
+            cyl_fin, _ = _one_super_pull(cyl_fin, 0)
         else:
-            (cyl_fin, dk_fin), _ = lax.scan(_one_super_pull, (cyl_zero, dk_zero), jnp.arange(n_super))
+            cyl_fin, _ = lax.scan(_one_super_pull, cyl_fin, jnp.arange(n_super))
 
         cyl_flat = jnp.transpose(cyl_fin, (0, 2, 1)).reshape(g_grid.n_col_loc * g_grid.n_za, 51)
         z_loc = jnp.take(cyl_flat, g_tables.cyl_slot_loc, axis=0, mode="fill", fill_value=0.0)
         tab_delta = _paired_complex_to_real_rows(z_loc, g_tables.partner_loc, ACC_G_ROWS)
-        new_tab = acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
-        if with_atoms:
-            new_ker = acc_ker + ordered_psum_scatter(dk_fin, ("x", "y"), scatter_dimension=0, tiled=True)
-        elif with_half:
-            new_ker = dk_fin[None]
-        else:
-            new_ker = acc_ker
-        return ((new_tab, new_ker), turned(y_wide)) if return_turned else (new_tab, new_ker)
+        return acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
 
-    rep = P()
-    acc_spec = (_G_SHARD, _EACH_HALF if with_half else (_AT_SHARD_4D if with_atoms else rep))
-    if with_half:
-        atoms_spec = (_AT_SHARD_2D, _AT_SHARD_3D) if half_atoms_sharded else (rep, rep)
-    else:
-        atoms_spec = _pg_atoms_spec(with_atoms=with_atoms, n_blk=n_blk, with_cover=False)
-    out_spec = (acc_spec, _BY_ROW) if return_turned else acc_spec
-    return _compiled(mesh, local, (acc_spec, _BY_ROW, _FACE, rep, atoms_spec, _G_TABLES_SPEC),
-                     out_spec, donate_argnums=(0,))
+    return _compiled(mesh, local, (_G_SHARD, _BY_ROW, _FACE, P(), _G_TABLES_SPEC, P()), _G_SHARD, donate_argnums=(0,))
+
+
+def _turned_rows(f, s, start, n_rows: int, p: int, paired: bool) -> tuple:
+    """``(F, y)`` of ``n_rows`` of this rank's fields, zeros behind the last one; ``y = s^* F`` ``(k, nu, n_G)``, padded.
+
+    ``s`` ``(k, nu, mu)``: Hermitian faces.  The rows of ``y`` are real where two fields share a transform.
+    """
+    n, n_g = f.shape
+    k = int(s.shape[0])
+    width, starts = _wave_chunks(n_g, (8.0 if paired else 16.0) * p * (n + k * n_rows))
+    left = _padded(real_rows(f) if (paired and jnp.iscomplexobj(f)) else f, width)
+    s = (s.real if jnp.iscomplexobj(s) else s) if paired else jnp.conj(s)
+    at = start + jnp.arange(n_rows)
+    s = jnp.take(s.reshape(k, p, n, p * n), at, axis=2, mode="fill", fill_value=0)
+    s = jnp.transpose(s, (1, 0, 2, 3)).reshape(p * k * n_rows, p * n)
+    y = _apply_face_to_wave_rows(s, left, starts, width, p).reshape(k, n_rows, -1)
+    return jnp.take(f, at, axis=0, mode="fill", fill_value=0), y
+
+
+@lru_cache(maxsize=8)
+def turned_rows_program(mesh, paired: bool, n_rows: int):
+    """``[F, y_1, y_2, y_3]`` ``(4, nu, n_G)`` of ``n_rows`` fields of every rank, from ``start`` on; ``s`` ``(3, nu, mu)``."""
+    p = int(mesh.shape["x"])
+
+    def local(field, s, start):
+        f, y = _turned_rows(field[0], s, start, n_rows, p, paired)
+        f = real_rows(f) if (paired and jnp.iscomplexobj(f)) else f
+        return jnp.concatenate([f[None], y[..., :f.shape[1]]], axis=0)
+    return _compiled(mesh, local, (_BY_ROW, _FACE, P()), _BY_ROW)
 
 
 @lru_cache(maxsize=32)
-def pull_program(
-    mesh, plan, block: int, paired: bool, with_atoms: bool, *,
-    return_turned: bool = False, with_half: bool = False, half_many: int = 1,
-):
-    """Add one q to the Arch P-G :class:`PulledG` accumulator; ``s`` ``(4, nu, mu)`` are Hermitian faces.
+def pull_program(mesh, plan, block: int, paired: bool, n_rows: int):
+    """Add ``n_rows`` fields of every rank, from ``start`` on, to the table of the Arch P-G :class:`PulledG` accumulator.
 
-    With ``return_turned=True``, also returns ``[F, y_1, y_2, y_3]`` (shape ``(4, nu, n_G)``,
-    ``_BY_ROW``, real rows when ``paired=True``) so callers needing :func:`half_pull_program` do
-    not recompute ``y = s F``.
-
-    With ``with_half=True`` (mutually exclusive with ``with_atoms=True``), fuses sphere
-    half-pull accumulation into the same IFFT pass: call as ``prog(acc, field, s, waves, atoms_half, half_acc)``
-    (accepting replicated or ``P(('x', 'y'), ...)``-sharded ``atoms_half``) and returns
-    ``(acc_out, half_out)`` (or ``(acc_out, half_out, turned_out)`` when ``return_turned=True``).
+    ``s`` ``(4, nu, mu)`` are Hermitian faces.  The atoms come on top (:func:`atom_pulls_program`).
     """
-    if with_half and with_atoms:
-        raise ValueError("pull_program: with_half=True is mutually exclusive with with_atoms=True")
-    r_super_cap, slab_cap = int(_R_SUPER_TILE_BYTES), int(_PLANE_SLAB_BYTES)
+    slab_cap = int(_PLANE_SLAB_BYTES)
 
-    def _is_sharded_xy(arr) -> bool:
-        spec = getattr(getattr(arr, "sharding", None), "spec", None)
-        return bool(spec is not None and len(spec) >= 1 and spec[0] == ("x", "y"))
-
-    def _dispatch(acc, field, s, waves, atoms, half=None):
+    def _dispatch(acc, field, s, waves, start):
         if not isinstance(acc, PulledG):
             raise TypeError(f"pull_program requires Arch P-G PulledG accumulator, got {type(acc).__name__}")
-        if with_half:
-            if half is None or atoms is None:
-                raise ValueError("pull_program(..., with_half=True) requires atoms and half accumulator.")
-            if acc.kernel is not None:
-                raise ValueError("pull_program(..., with_half=True) is mutually exclusive with acc.kernel.")
         g_grid = acc.g_grid
-        ax, n_pg, n_blk = choose_plane_blocks(
+        _, n_pg, n_blk = choose_plane_blocks(
             g_grid.grid, 2, axis=g_grid.axis, cap_bytes=slab_cap, n_channels=ACC_G_ROWS)
-        if with_half:
-            h_sharded = _is_sharded_xy(atoms.basis)
-            if _is_sharded_xy(atoms.index) != h_sharded:
-                raise ValueError(
-                    "pull_program(..., with_half=True): atoms.index and atoms.basis must have "
-                    "matching ('x', 'y') sharding."
-                )
-            fn = _pull_program_pg_jit(
-                mesh, plan, g_grid, int(block), bool(paired), False, int(n_pg), int(n_blk),
-                0, 0, r_super_cap, slab_cap, bool(return_turned),
-                True, max(1, int(half_many)), h_sharded,
-            )
-            res = fn((acc.table, half), field, s, waves, (atoms.index, atoms.basis), acc.g_tables)
-            if return_turned:
-                (new_tab, new_half), turned_out = res
-                return (PulledG(new_tab, None, acc.g_tables, acc.g_grid, n_atoms=acc.n_atoms, rank=acc.rank),
-                        new_half, turned_out)
-            new_tab, new_half = res
-            return PulledG(new_tab, None, acc.g_tables, acc.g_grid, n_atoms=acc.n_atoms, rank=acc.rank), new_half
-
-        atoms_use = _prepare_pg_atoms(
-            atoms, mesh, with_atoms=with_atoms, n_pg=n_pg, n_blk=n_blk, ax=ax, need_cover=False)
-        try:
-            fn = _pull_program_pg_jit(
-                mesh, plan, g_grid, int(block), bool(paired), bool(with_atoms), int(n_pg), int(n_blk),
-                int(atoms_use.n_atoms) if with_atoms else 0,
-                int(atoms_use.rank) if with_atoms else 0, r_super_cap, slab_cap,
-                bool(return_turned))
-            atoms_t = _pack_pg_atoms(atoms_use, with_atoms=with_atoms, n_blk=n_blk, with_cover=False)
-            res = fn((acc.table, acc.kernel), field, s, waves, atoms_t, acc.g_tables)
-            if return_turned:
-                (new_tab, new_ker), turned_out = res
-                return PulledG(new_tab, new_ker, acc.g_tables, acc.g_grid, n_atoms=acc.n_atoms, rank=acc.rank), turned_out
-            new_tab, new_ker = res
-            return PulledG(new_tab, new_ker, acc.g_tables, acc.g_grid, n_atoms=acc.n_atoms, rank=acc.rank)
-        finally:
-            _release_temp_atoms(atoms_use, atoms)
+        fn = _pull_program_pg_jit(
+            mesh, plan, g_grid, int(block), bool(paired), int(n_rows), int(n_pg), int(n_blk), slab_cap)
+        return replace(acc, table=fn(acc.table, field, s, waves, acc.g_tables, start))
 
     return _dispatch
 
 
-# ---------------------------------------------------------------------------
-# Open-leg atomic pull (one leg on every sphere point, one in atoms.basis)
-# ---------------------------------------------------------------------------
-
 def half_pull_bytes(n_atoms: int, n_s: int, rank: int) -> int:
     """Bytes of the pull between all points and the basis of ``n_atoms`` atoms, :func:`half_pull_program`."""
     return 8 * 3 * int(n_atoms) * int(n_s) * int(rank)
-
-
-@lru_cache(maxsize=8)
-def turn_fields_program(mesh, paired: bool):
-    """``F`` and ``y_kappa = s_kappa^* F`` as rows ``(1 + k, nu, n_G)``; real rows if ``paired``."""
-    p = int(mesh.shape["x"])
-
-    def local(field, s):
-        f = real_rows(field[0]) if (paired and jnp.iscomplexobj(field[0])) else field[0]
-        s_eff = (s.real if jnp.iscomplexobj(s) else s) if paired else jnp.conj(s)
-        k, n, n_g = int(s_eff.shape[0]), int(f.shape[0]), int(f.shape[1])
-        width, starts = _wave_chunks(n_g, (8.0 if paired else 16.0) * p * n * (k + 1))
-        s_mat = jnp.transpose(s_eff.reshape(k, p, n, p * n), (1, 0, 2, 3)).reshape(k * p * n, p * n)
-        y = _apply_face_to_wave_rows(s_mat, _padded(f, width), starts, width, p).reshape(k, n, -1)
-        return jnp.concatenate([f[None], y[..., :n_g]], axis=0)
-
-    return _compiled(mesh, local, (_BY_ROW, _FACE), _BY_ROW)
 
 
 @lru_cache(maxsize=16)

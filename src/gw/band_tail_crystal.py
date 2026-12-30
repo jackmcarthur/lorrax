@@ -779,6 +779,11 @@ def _resolve_band_tail_k_star(
     )
 
 
+def _kinds(share: _Share, atom_z) -> tuple:
+    """Atoms of one element have projectors of one shape."""
+    return () if atom_z is None else tuple(-1 if a is None else int(atom_z[a]) for a in share.own)
+
+
 def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
                       g_cart_dev, mesh, species_list=None, k_star: BandTailKStar | None = None):
     """Build sharded ``O(N_at/P)`` projectors on spheres and this rank's atoms for ``sphere_kernels``."""
@@ -846,7 +851,7 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
         z_batch, cells, couplings, v0, cart=cart,
         indices=indices_own_arr, counts=counts_own_arr, t=t_dev, z_is_real=(inv_err <= 1.0e-10),
     )
-    own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev)
+    own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev, _kinds(share, atom_z))
 
     if index_host is None:
         # Pack (index, pos, counts) into ONE rank-ordered all-gather instead of 4 separate collectives.
@@ -1078,6 +1083,7 @@ def shard_atoms_and_sphere_kernels(
     weights,
     unit: float,
     tol: float,
+    orbital_tol: float | None = None,
     band_of,
     index_host,
     pos_host,
@@ -1122,7 +1128,7 @@ def shard_atoms_and_sphere_kernels(
         orbitals, own, n_atoms=share.n_atoms, n_r=n_r, e_ref=e_ref,
         n_s=int(own.index.shape[1]),
         weights=weights,
-        unit=unit, tol=float(tol),
+        unit=unit, tol=float(tol), orbital_tol=orbital_tol,
         gather=share.gather, gather_device=_keep_sharded_atoms,
         band_of=band_of, gathered_index_pos=(index_host, pos_host), mesh=mesh_xy,
         sym_spheres=(None if k_star is None else k_star.sym_spheres),
@@ -1153,12 +1159,14 @@ def shard_atoms_and_sphere_kernels(
 
 
 def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None,
-                  kernel_tol: float = _KERNEL_TOL) -> Crystal:
+                  kernel_tol: float = _KERNEL_TOL, orbital_tol: float | None = None) -> Crystal:
     """Potential of the WFN's own density, projectors, G-sharded tables; and the test of all three.
 
-    ``kernel_tol``: relative orbital weight the atomic bases may drop.  Moments are off by about as
+    ``kernel_tol``: relative size of what the atomic bases may drop of the kernels.  ``orbital_tol``: weight of the
+    orbitals that the local functions behind them may leave out, ``kernel_tol`` if None.  Moments are off by about as
     much, their derivatives by its square root.
     """
+    orbital_tol = float(kernel_tol if orbital_tol is None else orbital_tol)
     from common.host_spill import safe_delete
     from file_io.qe_save_reader import dft_sys_dim
     from psp.dft_scalars import spin_degeneracy_factor
@@ -1296,19 +1304,19 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps = shard_atoms_and_sphere_kernels(
             orbitals=orbitals, own=own, share=share, n_r=n_r, e_ref=levels.top_ry,
             weights=blocks.per_slot(np.stack(sets_use)) / nk_norm,
-            unit=levels.edge_ry, tol=kernel_tol, band_of=blocks.band_of,
+            unit=levels.edge_ry, tol=kernel_tol, orbital_tol=orbital_tol, band_of=blocks.band_of,
             index_host=index_host, pos_host=pos_host, counts_all=counts_all,
             grid=grid, n_sets=len(levels.sets), g_axis=g_grid.axis,
             mesh_xy=mesh_xy, k_star=k_star, gather_wyckoff_reps=True,
         )
         del u, orbitals
         receipt.update(sphere_rank=int(atoms_sh.rank), orbital_weight_left_out=left_out)
-        if not left_out <= 10.0 * kernel_tol:
+        if not left_out <= 10.0 * orbital_tol:
             raise ValueError(
                 f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
-                f"projector sphere left out; want: below {10.0 * kernel_tol:g}; why: the local "
-                "basis is too small for these orbitals; fix: add a larger set to "
-                "band_tail_moments._SIZES.")
+                f"projector sphere left out; want: below {10.0 * orbital_tol:g}; why: the local "
+                "functions are too few for these orbitals; fix: add a larger number to "
+                "band_tail_moments._LOCAL_FUNCTIONS.")
     laps.append(time.monotonic())
 
     # <psi | H - eps | psi> = 0 state by state; its sum and per-band RMS must vanish.

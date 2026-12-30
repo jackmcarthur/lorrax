@@ -609,6 +609,10 @@ def _wedge_q(op, meta) -> np.ndarray:
     return np.asarray(op.q_irr_frac, dtype=np.float64)
 
 
+#: Share of the device budget that fields times matrices may take at a time.
+_TURNED_SHARE = 0.3
+
+
 class Potentials:
     """``F_nu = v sum_mu zeta_mu (h^-1)^+_(mu nu)`` for the rows of V, against the tables.
 
@@ -716,9 +720,27 @@ class Potentials:
     def closure(self, f, waves, paired: bool):
         """Closure moments of every orbital set, ``(set kappa, nu, mu)``, real where paired."""
         c = self.crystal
-        return btf.moment_program(
-            self.mesh, self.plan, self.block(paired), paired, len(c.sets), c.atoms is not None)(
-                f, waves, tuple(c.sets), c.atoms)
+        moments = btf.moment_program(self.mesh, self.plan, self.block(paired), paired, len(c.sets))(f, waves, tuple(c.sets))
+        if c.atoms is None:
+            return moments
+        on_atoms = self.on_atoms(f, waves, paired)
+        try:
+            return btf.atom_moments_program(self.mesh, len(c.sets))(moments, on_atoms, tuple(s.kernel for s in c.sets))
+        finally:
+            safe_delete(on_atoms)
+
+    def on_atoms(self, f, waves, paired: bool):
+        """The fields in the bases of this rank's atoms, :func:`gw.band_tail_fields.atom_projection_program`."""
+        atoms, block = self.crystal.atoms, self._block_units(paired, 4.0)
+        return btf.atom_projection_program(self.mesh, self.plan, block, paired)(f, waves, atoms.index, atoms.basis)
+
+    def row_parts(self, f, paired: bool) -> list:
+        """``[(start, rows)]``: the fields of every rank in parts whose products with four matrices fit the device."""
+        from runtime.tiles import tile_units
+        n = int(f.shape[1]) // int(self.mesh.size)
+        n_rows = tile_units((8.0 if paired else 16.0) * 5 * int(f.shape[2]), n, balanced=True,
+                            cap_bytes=int(_TURNED_SHARE * device_budget_bytes()))
+        return [(collectives.replicate_to_mesh(np.int32(i), self.mesh), n_rows) for i in range(0, n, n_rows)]
 
     def empty_pull(self):
         return btf.empty_pull_for_crystal(self.mesh, self.crystal, plan=self.plan)
@@ -726,9 +748,15 @@ class Potentials:
     def pull(self, acc, iq: int, f, s, paired: bool, *, waves=None):
         """Add ``sum_kappa Tr[S_kappa M_kappa]`` of one q; ``s`` ``(4, nu, mu)``."""
         w = self.waves(iq)[0] if waves is None else waves
-        return btf.pull_program(self.mesh, self.plan, self.pull_block_size(paired), paired,
-                                self.crystal.atoms is not None)(
-            acc, f, s, w, self.crystal.atoms)
+        for start, n_rows in self.row_parts(f, paired):
+            acc = btf.pull_program(self.mesh, self.plan, self.pull_block_size(paired), paired, n_rows)(acc, f, s, w, start)
+        if self.crystal.atoms is None:
+            return acc
+        on_atoms = self.on_atoms(f, w, paired)
+        try:
+            return dataclasses.replace(acc, kernel=btf.atom_pulls_program(self.mesh)(acc.kernel, on_atoms, s[1:]))
+        finally:
+            safe_delete(on_atoms)
 
 
 # ---------------------------------------------------------------------------
@@ -1364,7 +1392,8 @@ def _build_set1_crystal_from_handoff(
                     indices=indices_own_arr, counts=counts_own_arr, t=t_dev,
                     z_is_real=(inv_err <= 1.0e-10),
                 )
-                own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev)
+                own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev,
+                                   btc._kinds(share, getattr(setup, "atom_z", None)))
 
         ham_use = btm.Hamiltonian(g_cart_dev, ham_base.cart, v_scf_use, proj_use)
         if need_spatial_sym or g_grid_use is None or g_tables_use is None:

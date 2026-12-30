@@ -37,8 +37,9 @@ _BLOCK, _WORK = 0.2, 30
 _BLOCK_BOTH, _WORK_BOTH = 0.12, 45
 #: What stays free where a stack is kept on the devices: this share of the budget, and room for so many matrices.
 _FREE, _RESERVE = 0.5, 80
-#: Weight the atomic bases may drop.  One leg of a varied moment is off by its square root.
-_KERNEL_TOL = 1.0e-5
+#: What the atomic bases may drop of the kernels, and of the weight of the orbitals.  One leg of a varied moment is off by
+#: the square root of the latter.
+_KERNEL_TOL, _ORBITAL_TOL = 1.0e-5, 1.0e-5
 
 
 @lru_cache(maxsize=2)
@@ -431,7 +432,7 @@ class Preparation:
         try:
             with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
                 self.crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
-                                             kernel_tol=_KERNEL_TOL)
+                                             kernel_tol=_KERNEL_TOL, orbital_tol=_ORBITAL_TOL)
                 self.lap("orbital tables")
             with _bind_live_stages(meta):
                 with timing.section("forces.moments", announce=True, label="Forces: moments"):

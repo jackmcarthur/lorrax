@@ -6,7 +6,8 @@ leave one table on the FFT grid (:func:`gw.band_tail_fields.pull_program`) and m
 
     E = sum_n w_n value(psi_n, e_n; V, projectors),
 
-evaluated and differentiated by :func:`gw.band_tail_electrons.closure_orbital_pull`:
+evaluated and differentiated by :func:`gw.band_tail_electrons.closure_orbital_pull` and, on the atoms, by
+:func:`gw.band_tail_electrons.closure_on_atoms`:
 
 * with respect to the orbital: ``dE = sum_n 2 Re <dn|open_n>``;
 * the same again with respect to ``e_n``, which is what rotations among the outer states need.  ``M_1`` and
@@ -16,16 +17,15 @@ evaluated and differentiated by :func:`gw.band_tail_electrons.closure_orbital_pu
 
 **Atoms.**  The moments need the matrices only in a small basis, the products of occupied orbitals with
 projector functions.  A varied orbital, a moved projector or a changed potential is not in it, and large terms
-cancel between them.  So the varied leg keeps every point of the sphere (:func:`gw.band_tail_fields.half_pull_program`),
-``(n_s, 3, r)`` per atom.  In the other leg an orbital is a sum of few functions, the local ones of
-:func:`gw.band_tail_moments.sphere_kernels`; with them the atoms become fixed matrices, the same for all orbitals
-(:func:`gw.band_tail_electrons.atom_matrices_program`).  Each rank works on its own atoms, as many at a time as the memory
-takes.
+cancel between them.  So the varied leg keeps every point of the sphere, ``(n_s, 3, r)`` per atom.  In the other leg an
+orbital is a sum of few functions, the local ones of :func:`gw.band_tail_moments.sphere_kernels`; with them the atoms
+become fixed matrices, the same for all orbitals (:func:`gw.band_tail_electrons.atom_matrices_program`).  Each rank works on
+its own atoms, as many at a time as the memory takes.
 """
 from __future__ import annotations
 
 from dataclasses import replace
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import jax
 import jax.numpy as jnp
@@ -46,9 +46,9 @@ from .. import (
 from ..band_tail_crystal import _ProjectorRows, _Share, everywhere, here
 from .planewaves import Orbitals
 
-#: Share of the device budget the matrices with one leg on all points of a rank's atoms may take.
-_HALF_SHARE = 0.25
-#: The same for the functions on the atoms' spheres that make them, on their way to the owners.
+#: Share of the device budget the matrices of the atoms that a rank works on at a time may take.
+_ATOMS_SHARE = 0.25
+#: The same for the fields on the atoms' spheres on their way to the owners.
 _SPHERE_SHARE = 0.05
 #: The same for the table on the grid; a larger one stays in plane waves.
 _TABLE_SHARE = 0.15
@@ -123,9 +123,11 @@ class Closure:
             return collectives.put_local_device_shards((int(mesh.size) * own.shape[0], *own.shape[1:]), spec, [(devices[0], own)])
         return collectives.device_put_process_local(btf._pad_leading_to_mesh(np.asarray(own), int(mesh.size)), spec)
 
-    def _of_atoms(self, x) -> np.ndarray:
-        """The blocks of this process's atoms, on the host."""
-        return np.asarray(x.addressable_data(0) if len(self.prep.mesh.local_devices) == 1 else collectives.gather_to_host(x))
+    @staticmethod
+    def _blocks(x) -> np.ndarray:
+        """``(device of this process, atom, ...)`` on the host."""
+        shards = sorted(x.addressable_shards, key=lambda shard: shard.index[0].start or 0)
+        return np.stack([np.asarray(shard.data) for shard in shards])
 
     def release(self) -> None:
         """Release the device arrays of the atoms."""
@@ -142,40 +144,61 @@ class Closure:
         own = orbitals.energy - (orbitals.pad(prep.shift) if np.any(prep.shift) else 0.0)
         operands = (orbitals.rows, self.index, self.k_crys, everywhere(own + crystal.levels.top_ry, mesh),
                     everywhere(weight, mesh), self.hamiltonian)
-        e_ref = float(crystal.levels.top_ry)
         real = bool(getattr(orbitals, "real_gamma", False) and self.partner is not None and self.real_couplings)
         how = dict(plan=self.plan, real_gamma=real, partner=self.partner if real else None)
-        spheres = (atoms.index, self.hamiltonian.projectors.position, self.local)
-        table, mode, constant, turned = self._table(pulls, row)
-        rho = bte.closure_density(mesh, *operands, e_ref, spheres, int(self.c.shape[2]), **how)
-        x, b_bar, c_bar, value = self._atoms(turned, constant, rho)
-        safe_delete(rho, constant, *(f for f, *_ in turned))
+        s_of = lambda iq, first=0: jnp.concatenate([pulls.get(row + kappa, range(iq, iq + 1)) for kappa in range(first, 4)])
+        table, mode, constant = self._table(s_of)
         stream = dict(g_grid=crystal.g_grid, g_tables=crystal.g_tables) if mode.startswith("stream_") else {}
-        (opened, slope), (v_bar, beta_bar, on_grid) = bte.closure_orbital_pull(
-            mesh, *operands, table, e_ref, spheres=spheres, x=x, table_mode=mode, **how, **stream)
-        safe_delete(table, x)
-        self._agrees(float(here(on_grid)) + value, pulls, row)
-        b_bar, c_bar, beta_bar = (self._of_atoms(a) for a in (b_bar, c_bar, beta_bar))
-        b_bar = b_bar + np.pad(beta_bar, ((0, 0), (0, b_bar.shape[1] - beta_bar.shape[1]), (0, 0)))  # V_NL psi in the tables
+        rows, (v_bar, beta_bar, value) = bte.closure_orbital_pull(mesh, *operands, table, table_mode=mode, **how, **stream)
+        safe_delete(table)
+        value, beta_bar = float(here(value)), self._blocks(beta_bar)
+        # The atoms, as many of every rank at a time as the memory takes.
+        n_own, n_s = (int(d) for d in atoms.index.addressable_shards[0].data.shape)
+        n_mix, n_local, n_r = int(self.c.shape[2]), int(self.local.shape[1]), int(np.prod(crystal.grid))
+        per_atom = 8.0 * n_s * (2 * len(bte._GROUPS) * n_mix**2 * n_local + 3 * int(atoms.rank))
+        count = -(-n_own // -(-n_own // max(1, min(n_own, int(_ATOMS_SHARE * prep.device_budget / per_atom)))))
+        spheres = (atoms.index, self.hamiltonian.projectors.position, self.local)
+        b_bar, c_bar = (np.zeros((beta_bar.shape[0], n_own, *a.shape[1:])) for a in (self.b, self.c))
+        e_ref, done = everywhere(np.float64(crystal.levels.top_ry), mesh), 0
+        while done < n_own:                                         # equal parts, for one compiled program
+            start = min(done, n_own - count)
+            first, skip = everywhere(np.int32(start), mesh), done - start
+            on_atoms = partial(bte.closure_on_atoms, mesh, *operands, e_ref, first, count, spheres, n_mix, **how)
+            half, rho = self._half(s_of, first, count), on_atoms()
+            x, b_part, c_part, v_part = bte.atom_matrices_program(mesh, n_r, count)(
+                first, half, constant, atoms.index, atoms.basis, self.b, self.c, self.local, rho)
+            safe_delete(half, rho)
+            if skip:                                                # the last part starts early, repeats left out
+                x = x * jnp.tile((jnp.arange(count) >= skip) * 1.0, int(mesh.size)).reshape(-1, *(1,) * (x.ndim - 1))
+            more, (v_more, beta_more) = on_atoms(x=x)
+            safe_delete(x)
+            rows, v_bar = tuple(a + b for a, b in zip(rows, more)), v_bar + v_more
+            beta_bar = beta_bar + self._blocks(beta_more)
+            b_bar[:, start:start + count], c_bar[:, start:start + count] = self._blocks(b_part), self._blocks(c_part)
+            value += float(np.sum(np.asarray(collectives.gather_to_host(v_part)).reshape(-1, count)[:, skip:]))
+            done = start + count
+        safe_delete(constant)
+        self._agrees(value, pulls, row)
+        b_bar[:, :, :beta_bar.shape[2]] += beta_bar                 # V_NL psi in the orbital functions
+        b_bar, c_bar = (a.reshape(-1, *a.shape[2:]) for a in (b_bar, c_bar))
         force, potential = np.zeros((self.share.n_atoms, 3)), np.zeros(crystal.grid)
         for i, (a, z, args) in enumerate(self.own):                 # every rank runs the same programs
             df, dv = self.backward(jnp.asarray(z), self.v0, jnp.asarray(b_bar[i]), jnp.asarray(c_bar[i]), self.momentum, *args)
             if a is not None:                                       # else a place behind the last atom
                 force[a], potential = np.asarray(df), potential + np.asarray(dv)
         force, potential = (np.asarray(collectives.psum_replicate(x, mesh)) for x in (force, potential))
-        return opened, slope, (np.asarray(here(v_bar)) + potential).reshape(-1), force
+        return (*rows, (np.asarray(here(v_bar)) + potential).reshape(-1), force)
 
-    def _table(self, pulls, row: int) -> tuple:
-        """``(table on the grid, its form, constant part, [([F, y_1, y_2, y_3], waves, block, paired) of every q])``."""
+    def _table(self, s_of) -> tuple:
+        """``(table on the grid, its form, pull of a constant field)`` of the matrices ``s_of(iq)``, summed over q."""
         prep, mesh, crystal = self.prep, self.prep.mesh, self.crystal
-        acc, turned = btf.empty_pull_for_crystal(mesh, replace(crystal, atoms=None)), []
+        fields = prep.potentials
+        acc = btf.empty_pull_for_crystal(mesh, replace(crystal, atoms=None))
         for iq in range(prep.n_q):                                  # where q = -q two real fields share a transform
-            paired, (waves, _) = bool(prep.real[iq]), prep.potentials.waves(iq)
-            block = prep.potentials.pull_block_size(paired)
-            s = jnp.concatenate([pulls.get(row + kappa, range(iq, iq + 1)) for kappa in range(4)])
-            acc, fields = btf.pull_program(mesh, prep.potentials.plan, block, paired, False, return_turned=True)(
-                acc, prep.fields[iq:iq + 1], s, waves, None)
-            turned.append((fields, waves, block, paired))
+            paired, f = bool(prep.real[iq]), prep.fields[iq:iq + 1]
+            waves, s = fields.waves(iq)[0], s_of(iq)
+            for start, n_rows in fields.row_parts(f, paired):
+                acc = btf.pull_program(mesh, fields.plan, fields.pull_block_size(paired), paired, n_rows)(acc, f, s, waves, start)
         table_g, constant = btf.finish_and_fold_pull_g_program(mesh, crystal.g_grid, False, with_constant=True)(
             acc, None, np.float64(crystal.long_waves))
         channels = btf.THETA_COMPRESSED_42 if self.compressed == "ch42" else btf.THETA_COMPRESSED_65
@@ -183,30 +206,25 @@ class Closure:
         make = btf.expand_table_g_value_to_rbox_program if on_grid else btf.compress_pull_table_g_program
         table = make(mesh, crystal.g_grid, self.compressed == "ch42")(table_g, crystal.g_tables)
         safe_delete(table_g)
-        return table, self.compressed if on_grid else "stream_" + self.compressed, constant, turned
+        return table, self.compressed if on_grid else "stream_" + self.compressed, constant
 
-    def _atoms(self, turned, constant, rho) -> tuple:
-        """``(x, b_bar, c_bar, value)`` of :func:`gw.band_tail_electrons.atom_matrices_program` for all atoms."""
-        prep, mesh, atoms = self.prep, self.prep.mesh, self.crystal.atoms
-        n_own, n_s, rank = (int(d) for d in atoms.basis.addressable_shards[0].data.shape)
-        count = max(1, min(n_own, int(_HALF_SHARE * prep.device_budget / btf.half_pull_bytes(1, n_s, rank))))
-        count = -(-n_own // -(-n_own // count))                     # equal parts, for one compiled program
-        values = 8.0 * 4 * 2 * 2 * count * mesh.size * n_s          # one complex field and its y on the spheres, there and back
-
-        def zeros(n, *shape):
-            return jnp.zeros((mesh.size * n, *shape), device=NamedSharding(mesh, P(("x", "y"), *(None,) * len(shape))))
-        out = (zeros(n_own, *rho.shape[1:]), zeros(n_own, *self.b.shape[1:]), zeros(n_own, *self.c.shape[1:]), zeros(n_own))
-        for first in range(0, n_own, count):                        # the last part starts early and writes some atoms again
-            half, at = zeros(count, n_s, 3, rank), everywhere(np.int32(min(first, n_own - count)), mesh)
-            for fields, waves, block, paired in turned:
-                tiles = -(-prep.n_mu // (mesh.size * (2 if paired else 1) * block))
-                many = max(1, min(tiles, int(_SPHERE_SHARE * prep.device_budget / (values * block))))
-                half = btf.half_pull_program(mesh, prep.potentials.plan, block, many, paired, count)(
-                    half, fields, waves, atoms.index, atoms.basis, at)
-            out = bte.atom_matrices_program(mesh, int(np.prod(self.crystal.grid)), count)(
-                out, half, constant, at, atoms.index, atoms.basis, self.b, self.c, self.local, rho)
-            safe_delete(half)
-        return *out[:3], float(np.sum(collectives.gather_to_host(out[3])))
+    def _half(self, s_of, first, count: int):
+        """The pull of the atoms ``first ..`` between all points of their spheres and their bases ``(atom, s, 3, r)``."""
+        prep, mesh, atoms, fields = self.prep, self.prep.mesh, self.crystal.atoms, self.prep.potentials
+        n_s = int(atoms.index.shape[1])
+        half = jnp.zeros((mesh.size * count, n_s, 3, int(atoms.basis.shape[2])), device=NamedSharding(mesh, btf._AT_SHARD_4D))
+        for iq in range(prep.n_q):
+            paired, f = bool(prep.real[iq]), prep.fields[iq:iq + 1]
+            waves, s, block = fields.waves(iq)[0], s_of(iq, 1), fields._block_units(paired, 8.0)
+            rows = (2 if paired else 1) * block
+            on_spheres = 8.0 * 4 * 2 * 2 * block * count * mesh.size * n_s      # there, and at the owners
+            for start, n_rows in fields.row_parts(f, paired):
+                many = max(1, min(-(-n_rows // rows), int(_SPHERE_SHARE * prep.device_budget / on_spheres)))
+                turned = btf.turned_rows_program(mesh, paired, n_rows)(f, s, start)
+                half = btf.half_pull_program(mesh, fields.plan, block, many, paired, count)(
+                    half, turned, waves, atoms.index, atoms.basis, first)
+                safe_delete(turned)
+        return half
 
     def _agrees(self, value: float, pulls, row: int) -> None:
         """What was differentiated must be what the energy was made of, ``sum_kappa Tr[s_kappa M_kappa]``."""
