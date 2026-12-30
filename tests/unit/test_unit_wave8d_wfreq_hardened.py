@@ -684,19 +684,32 @@ def test_p22_line_selection_slices_rank_hint_to_eff_real(monkeypatch):
         ("charge", 2): 999,
         ("charge", 3): 777,
     }
+    sel._rounds = {
+        ("charge", 0): 1,
+        ("charge", 1): 2,
+        ("charge", 2): 99,
+        ("charge", 3): 88,
+    }
     monkeypatch.setattr(sel, "_cut", lambda ops: ({"charge": (ops[0], ops[1])}, None))
     seen_hints: list[list[int]] = []
+    seen_rounds: list[list[int]] = []
 
-    def _fake_line_sample_states(W, dW, recipe, *, rank_hint=None, **kw):
+    def _fake_line_sample_states(W, dW, recipe, *, rank_hint=None, rounds=None, **kw):
         seen_hints.append(list(rank_hint))
+        seen_rounds.append(list(rounds))
+        rounds[0], rounds[1] = 2, 3
         return {"counts": [11, 15], "states": []}
 
     monkeypatch.setattr(td, "line_sample_states", _fake_line_sample_states)
     sel.select(sid=0, operands=[object(), object()], real_rows=2, first_parent=0)
     assert seen_hints == [[10, 14]]
+    assert seen_rounds == [[1, 2]]
     assert sel._ranks[("charge", 0)] == 11
     assert sel._ranks[("charge", 1)] == 15
     assert sel._ranks[("charge", 2)] == 999  # untouched padding slot
+    assert sel._rounds[("charge", 0)] == 2
+    assert sel._rounds[("charge", 1)] == 3
+    assert sel._rounds[("charge", 2)] == 99  # untouched padding slot
 
 
 def test_p01_matmul_real_partner_rectangular_mesh_and_divisibility():
@@ -855,5 +868,233 @@ def test_p2_precompile_charge_factor_ahead_skips_float64_on_host_spill(monkeypat
         mesh_xy=mesh, nq=1, n_pad=8, n_log=8, return_q_host_spill=False, room_bytes=8 << 30,
     )
     assert seen_dtypes == ["float64", "complex128"]
+
+
+# ===========================================================================
+# 9. Critic C1 Polish Fixes: P0-1, P0-2, P1-5, P2-2, P2-3
+# ===========================================================================
+
+def test_c1_p01_one_device_handoff_forwards_last_reload_and_solves_in_place(monkeypatch):
+    """C1 P0-1: Plan.batched forwards last/reload on rounds==0 handoff to _library_plan();
+    solves_in_place and _in_place_bytes resolve lib_be via _whole_mesh_backend()."""
+    import distrib_la
+    pm = importlib.import_module("distrib_la.plan")
+    res = importlib.import_module("distrib_la.resolve")
+    loader = importlib.import_module("distrib_la.loader")
+    cusmp = importlib.import_module("distrib_la._cusolvermp")
+    ws_mod = importlib.import_module("distrib_la.workspace")
+
+    mesh2x2 = _mesh2x2()
+    pm._STACK_CLASSES.clear()
+    pm._STACK_ROUTES.clear()
+    pm._LIBRARY_PLANS.clear()
+    try:
+        monkeypatch.setattr(res, "mesh_platform", lambda _m: "CUDA")
+        monkeypatch.setattr(pm, "mesh_platform", lambda _m: "CUDA")
+        monkeypatch.setattr(res, "_process_count", lambda: 4)
+        monkeypatch.setattr(loader, "probe_target", lambda _t, _p: (True, ""))
+        monkeypatch.setattr(cusmp, "solves_in_place", lambda: True)
+
+        # Size-routed ONE_DEVICE -> cusolvermp eigh plan (n=16384 at tight room forces whole mesh).
+        p = distrib_la.plan(
+            "eigh", mesh2x2, backend="distributed", n=64, nb=4,
+            batched_route="auto", budget_bytes=64 * GIB,
+        )
+        assert p.backend == "one_device" and p._whole_mesh_usable()
+        assert p._whole_mesh_backend() == "cusolvermp"
+
+        # 1. solves_in_place recognizes size-routed ONE_DEVICE -> cusolvermp when route_for == ROUTE_BACKEND_BATCHED
+        monkeypatch.setattr(pm.Plan, "route_for", lambda self, shape, dt, traced=True: pm.ROUTE_BACKEND_BATCHED)
+        assert p.solves_in_place((1, 64, 64), np.float64) is True
+
+        # 2. _in_place_bytes replaces backend=lib_be ('cusolvermp') so workspace query prices cuSOLVERMp, not one_device
+        seen_backends = []
+
+        def _fake_ws_details(sized, op, shapes, dtype, **_kw):
+            seen_backends.append((sized.backend, sized.n, sized.budget_bytes))
+            return {"native_device_bytes": 128 << 20}
+
+        monkeypatch.setattr(ws_mod, "_workspace_details", _fake_ws_details)
+        monkeypatch.setattr(cusmp, "solve_layout", lambda n, _p: (n, 64))
+        ipb = p._in_place_bytes(1, 64, np.float64)
+        assert seen_backends == [("cusolvermp", 64, None)]
+        assert ipb > (128 << 20)
+
+        # 3. Plan.batched forwards last and reload explicitly across rounds==0 handoff
+        forwarded = []
+
+        class _FakeLib:
+            def batched(self, A, *args, donate=False, compute_evecs=True, last=None, reload=None, **kw):
+                forwarded.append((donate, compute_evecs, last, reload, kw))
+                return ("ok", last, reload)
+
+        reload_fn = lambda: None
+        monkeypatch.setattr(pm.Plan, "_decide", lambda self, A, args, traced, route: ("one_device", route, 0))
+        monkeypatch.setattr(pm.Plan, "_library_plan", lambda self: _FakeLib())
+        face = NamedSharding(mesh2x2, P(None, "x", "y"))
+        a_arr = jax.device_put(np.eye(64, dtype=np.float64)[None], face)
+        out = p.batched(a_arr, donate=True, compute_evecs=True, last=16, reload=reload_fn)
+        assert out == ("ok", 16, reload_fn)
+        assert forwarded == [(True, True, 16, reload_fn, {})]
+    finally:
+        pm._STACK_CLASSES.clear()
+        pm._STACK_ROUTES.clear()
+        pm._LIBRARY_PLANS.clear()
+
+
+def test_c1_p02_measured_rounds_whole_avail_false_and_library_not_built(monkeypatch):
+    """C1 P0-2: _measured_rounds respects _whole_mesh_usable(n=n, backend=library), passes
+    whole_mesh_available=False to decide_route, gates policy_handoff on whole_avail, and
+    catches LibraryNotBuilt at both _library_plan() probe sites."""
+    import distrib_la
+    from lxkit import memory as lx_mem
+
+    pm = importlib.import_module("distrib_la.plan")
+    res = importlib.import_module("distrib_la.resolve")
+    loader = importlib.import_module("distrib_la.loader")
+
+    mesh2x2 = _mesh2x2()
+    pm._STACK_CLASSES.clear()
+    pm._STACK_ROUTES.clear()
+    pm._LIBRARY_PLANS.clear()
+    try:
+        # 1. On a real Plan where probe_target returns False (unavailable library):
+        #    _whole_mesh_usable is False -> decide_route receives whole_mesh_available=False
+        #    and policy_handoff does NOT fire even under force_distributed_la=True.
+        monkeypatch.setattr(res, "mesh_platform", lambda _m: "CUDA")
+        monkeypatch.setattr(pm, "mesh_platform", lambda _m: "CUDA")
+        monkeypatch.setattr(res, "_process_count", lambda: 4)
+        monkeypatch.setattr(loader, "probe_target", lambda _t, _p: (False, "not built"))
+
+        p = distrib_la.plan(
+            "solve_lu", mesh2x2, backend="distributed", n=64, nb=4,
+            batched_route="auto", budget_bytes=64 * GIB,
+        )
+        assert p.backend == "one_device"
+        assert p._whole_mesh_usable(n=64, backend="cusolvermp") is False
+
+        seen_avail = []
+        orig_decide_route = pm.decide_route
+
+        def _spy_decide_route(*a, **kw):
+            seen_avail.append(kw.get("whole_mesh_available"))
+            return orig_decide_route(*a, **kw)
+
+        monkeypatch.setattr(pm, "decide_route", _spy_decide_route)
+        lib_calls = []
+        monkeypatch.setattr(pm.Plan, "_library_plan", lambda self: lib_calls.append(1) or self)
+        a_s = jax.ShapeDtypeStruct((4, 64, 64), np.complex128)
+        b_s = jax.ShapeDtypeStruct((4, 64, 64), np.complex128)
+        with patch.object(lx_mem, "force_distributed_la", return_value=True):
+            r = pm._measured_rounds(p, a_s, (b_s,))
+        assert seen_avail == [False]
+        assert r == 1 and lib_calls == []
+
+        # 2. Catch LibraryNotBuilt cleanly at BOTH policy_handoff (site 1) and room-exceeded (site 2)
+        monkeypatch.setattr(loader, "probe_target", lambda _t, _p: (True, ""))
+        monkeypatch.setattr(
+            pm.Plan, "_library_plan",
+            lambda self: (_ for _ in ()).throw(loader.LibraryNotBuilt("missing cusolvermp")),
+        )
+        # Site 1: policy_handoff triggers via force_distributed_la, LibraryNotBuilt caught -> local fallback rounds
+        monkeypatch.setattr(
+            pm, "decide_route",
+            lambda *a, **kw: NS(local_batch=False, workspace_bytes=0, rounds=2)
+            if kw.get("whole_mesh_available", True)
+            else NS(local_batch=True, workspace_bytes=0, rounds=3),
+        )
+        with patch.object(lx_mem, "force_distributed_la", return_value=True):
+            assert pm._measured_rounds(p, a_s, (b_s,)) == 3
+
+        # Site 2: policy_handoff is False, candidates exceed tight room -> LibraryNotBuilt caught -> None
+        p_tight = replace(p, budget_bytes=1)
+        monkeypatch.setattr(pm, "_speed_prefers_distributed", lambda *a, **kw: (False, 1.0, 0.0))
+        assert pm._measured_rounds(p_tight, a_s, (b_s,)) is None
+    finally:
+        pm._STACK_CLASSES.clear()
+        pm._STACK_ROUTES.clear()
+        pm._LIBRARY_PLANS.clear()
+
+
+def test_c1_p15_p22_p23_w_dyson_nonmultiple_promotion_cache_key_and_block_inverse_local(monkeypatch):
+    """C1 P1-5 / P2-2 / P2-3: w_dyson promotes non-multiple-of-P stacks at tier=0 when mesh is faster,
+    distinctly keys _w_solve_cache for nb==P vs nb==P+1, and block_inverse_local accepts assume_hermitian."""
+    from distrib_la.block_inverse import block_inverse_local
+    from gw import w_dyson
+
+    # P2-2: block_inverse_local accepts assume_hermitian=True/False with identical HPD inverse.
+    rng = np.random.default_rng(202612)
+    m = rng.standard_normal((2, 6, 6)) + 1j * rng.standard_normal((2, 6, 6))
+    hpd = np.einsum("bij,bkj->bik", m, m.conj()) + 2.0 * np.eye(6)[None]
+    inv_f = np.asarray(block_inverse_local(jnp.asarray(hpd), hermitian=True, assume_hermitian=False))
+    inv_t = np.asarray(block_inverse_local(jnp.asarray(hpd), hermitian=True, assume_hermitian=True))
+    np.testing.assert_allclose(inv_t, inv_f, atol=1e-13, rtol=1e-13)
+    np.testing.assert_allclose(inv_t @ hpd, np.broadcast_to(np.eye(6), (2, 6, 6)), atol=1e-12)
+
+    # P2-3: _w_solve_cache keys (min(nb, P), nb % P != 0) separately for nb==4 vs nb==5 on P=4.
+    import distrib_la
+    mesh = _mesh2x2()
+    seen_plan_nb = []
+
+    def _fake_plan(op, mesh_xy, *, nb=None, **_kw):
+        seen_plan_nb.append(nb)
+        return NS(batched=lambda a, b, **_k: b, supports_donated_lu=False, backend="fake")
+
+    w_dyson._w_solve_cache.clear()
+    try:
+        with patch.object(distrib_la, "plan", side_effect=_fake_plan):
+            fn_4 = w_dyson._get_w_solve_fn(mesh, 4, 8, 8, mode="distributed", distrib_la_batched_route="auto")
+            fn_5 = w_dyson._get_w_solve_fn(mesh, 5, 8, 8, mode="distributed", distrib_la_batched_route="auto")
+        assert fn_4 is not fn_5
+        assert seen_plan_nb == [4, 5]
+        assert len(w_dyson._w_solve_cache) == 2
+    finally:
+        w_dyson._w_solve_cache.clear()
+
+    # P1-5: tier==0 with nb=5 on P=4 enters decide_route and promotes when u_local < eta_mp,
+    # while tier>0 (host_staged_tier=2) with nb=5 does not preempt choose_q_batch_width.
+    from common import gpu_utils, stage_plan
+    from lxkit import memory as lx_mem
+
+    class _CudaDev:
+        id, platform, device_kind, client = 0, "gpu", "NVIDIA A100", None
+
+    cuda_mesh = NS(
+        shape={"x": 2, "y": 2}, size=4, axis_names=("x", "y"),
+        devices=np.array([[_CudaDev(), _CudaDev()], [_CudaDev(), _CudaDev()]], dtype=object),
+    )
+    monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda: 256 * GIB)
+    monkeypatch.setattr(stage_plan, "resolve_room", lambda *_a, **_kw: (0, 200 * GIB))
+    monkeypatch.setattr(distrib_la, "mesh_platform", lambda _m: "CUDA")
+    monkeypatch.setattr(distrib_la, "distributed_backend_available", lambda *_a, **_kw: True)
+    monkeypatch.setattr(distrib_la, "supports_donated_distributed_la", lambda *_a, **_kw: True)
+    monkeypatch.setattr(distrib_la, "resolve_backend", lambda *_a, **_kw: "cusolvermp")
+    monkeypatch.setattr(w_dyson, "dyson_lu_workspace", lambda *_a, **_kw: lx_mem.Term(fixed=1 * GIB, source="mock"))
+    monkeypatch.setattr(lx_mem, "run", lambda: {})
+    monkeypatch.setattr(lx_mem, "admit", lambda _site, routes, _bud, **_kw: routes[0][0])
+
+    # P1-5: tier==0 with nb=5 >= P=4 consults decide_route (honoring force_distributed_la / crossover),
+    # while tier>0 (host_staged_tier=2) with nb=5 >= P=4 skips preemption to keep choose_q_batch_width.
+    decide_nbs: list[int] = []
+    orig_decide = distrib_la.decide_route
+
+    def _spy_decide(*a, **kw):
+        decide_nbs.append(int(kw.get("nb", 0)))
+        return orig_decide(*a, **kw)
+
+    monkeypatch.setattr(distrib_la, "decide_route", _spy_decide)
+    with patch.object(lx_mem, "force_distributed_la", return_value=True):
+        r_tier0, _, _ = w_dyson._dyson_route_plan("auto", 8192, 5, cuda_mesh, host_staged_tier=0)
+        assert r_tier0 == "distributed"
+        assert decide_nbs == [5]
+        # On host_staged_tier=2 with nb=5 >= P=4, keeps local route priority (choose_q_batch_width).
+        r_tier2, _, _ = w_dyson._dyson_route_plan("auto", 8192, 5, cuda_mesh, host_staged_tier=2)
+        assert r_tier2 == "local"
+        assert decide_nbs == [5]
+    # Underfilled nb=1 < P=4 promotes on speed crossover on both tier=0 and tier=2.
+    r_under, _, _ = w_dyson._dyson_route_plan("auto", 8192, 1, cuda_mesh, host_staged_tier=2)
+    assert r_under == "distributed"
+    assert decide_nbs == [5, 1]
+
 
 

@@ -217,8 +217,7 @@ def tangential_fit_bytes(mu: int, px: int, py: int, *, n_q: int, trs_allowed: bo
 
     The reduction's two small eigenproblems, of the kept rank and of the iteration's columns, run whole
     on one device where the service finds that faster within ``room`` (``distrib_la.decide_route``):
-    eight matrices there, the solver's workspace among them. On 16 A100 the kept rank of 15,360 took
-    15 GB so, beside 5 GB for everything the mesh shares.
+    eight matrices there, the solver's workspace among them (15 GB at side 15,360, measured).
     """
     if not trs_allowed:
         return tangential_stage4_ritz_1q_ws(mu, px, py)[1]

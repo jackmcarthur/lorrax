@@ -390,10 +390,22 @@ directions, the span comes from subspace iteration: five products of $G$ with a
 block of $1.4K$ columns, orthonormalized in between, and the eigenproblem of
 $G$ projected on that block. To second order a Ritz value lies
 $\|r\|^2/(\theta-\theta_{\rm out})$ below its eigenvalue, with $r$ the residual
-of its vector and $\theta_{\rm out}$ the smallest Ritz value of the block. The
-subspace is accepted when this error is at most $10^{-7}$ of every kept value,
-so that a multiplet across the cut is still recognised; otherwise two more
-products follow, and after three checks the whole eigenproblem is solved.
+of its vector and $\theta_{\rm out}$ the largest eigenvalue the block does not
+hold, estimated from the lowest Ritz values. The subspace is accepted when this
+error is at most $10^{-7}$ of every kept value, so that a multiplet across the
+cut is still recognised.
+
+Otherwise the check gives the number of products that are missing. The first is a
+product with $G$, the other $k$ are products with $G-\sigma_j$, where the
+$\sigma_j$ are the roots of the Chebyshev polynomial $T_k$ on
+$[0,\theta_{\rm out}]$. These $k$ shrink the error of the last kept value
+$\theta_K$ by $T_k(2\theta_K/\theta_{\rm out}-1)^2$, where $k$ products with $G$
+would shrink it by $(\theta_K/\theta_{\rm out})^{2k}$. If more than 16 products
+are missing, or after three checks, the whole eigenproblem is solved.
+
+The wide direction selections of §5.1 (imaginary axis and infinity) use the same
+iteration on $-W$ and $M_1$, with eight products before the first check: a check
+costs as much as five products there.
 
 ### 5.4 Why this works, and what sets the sampling
 

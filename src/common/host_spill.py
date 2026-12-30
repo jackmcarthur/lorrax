@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, NamedTuple, Sequence
 
+from runtime.blas_env import blas_thread_pool as _blas_thread_pool
 from runtime.tiles import IO_STRIPE_BYTES, PJRT_DOUBLE_BUF_BYTES, PJRT_H2D_CHUNK_BYTES
 
 # ---------------------------------------------------------------------------
@@ -779,10 +780,14 @@ def _parallel_multi_lincomb_2d(
     ranges = [(edges[i], edges[i + 1]) for i in range(len(edges) - 1) if edges[i + 1] > edges[i]]
     if len(ranges) <= 1:
         _run_stripe((0, n_el))
-    else:
-        from runtime.blas_env import blas_thread_pool
-        with blas_thread_pool(1):
+    elif (
+        threading.current_thread() is threading.main_thread()
+        and os.environ.get("OPENBLAS_NUM_THREADS", "").strip() != "1"
+    ):
+        with _blas_thread_pool(1):
             _host_pool_map(_run_stripe, ranges, workers=len(ranges))
+    else:
+        _host_pool_map(_run_stripe, ranges, workers=len(ranges))
 
 
 # ---------------------------------------------------------------------------

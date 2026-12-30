@@ -874,6 +874,7 @@ class ZetaG:
             if use_2gemm else _face_step_kernel(
                 mesh, Q, st.g_tile, bool(with_v),
                 inverse=(self.solver_kind == 'inverse'),
+                solved=self.holds_zeta,
                 direct_face=direct_face, need_zt=need_zt, room_hint=room_q)
         )
         v_abs = S((Q, int(st.g_axis.carrier)), jnp.complex128, sharding=rep) if with_v else None
@@ -1491,7 +1492,7 @@ class ZetaG:
                 )
             _vprog.finish(details=((
                 "route",
-                f"1-q {'QDiskSpill' if b_is_disk else 'QHostSpill'} "
+                f"1-q {'QDiskSpill' if (b_is_disk or (V_store is not None and V_store.tier == 'disk')) else 'QHostSpill'} "
                 f"({'solved ζ' if solved else ('B reused' if b_is_host_spill else 'B spilled')}, "
                 f"2gemm={use_2gemm}, posix_prefetch={_posix_pf_active}, "
                 f"async_d2h={overlap}, kept_on_host={bool(return_host_spill)}, "

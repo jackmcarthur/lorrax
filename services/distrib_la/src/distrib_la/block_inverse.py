@@ -221,12 +221,13 @@ block_cho_solve_local = _local_cho_solve
 block_hpd_check_local = _local_hpd_check
 
 
-def block_inverse_local(a, *, hermitian: bool = True):
+def block_inverse_local(a, *, hermitian: bool = True, assume_hermitian: bool = False):
     """Inverse of a stack ``(b, n, n)`` on one device; traceable (:func:`local_batch` kernels).
 
     For ``hermitian=True`` runs direct zero-padding Cholesky + triangular solve + Gram
     (``L = cholesky(Herm(a))``, ``X = L^-1``, ``X^H X``): 3 XLA ops, ROCm >2 GiB safe via
-    :func:`tri_solve_local`, and cleanly returns ``NaN`` on non-HPD inputs.
+    :func:`tri_solve_local`, and cleanly returns ``NaN`` on non-HPD inputs.  When
+    ``assume_hermitian=True``, skips explicit Hermitian projection ``0.5 * (a + a^H)``.
 
     For ``hermitian=False`` runs unpivoted block Gauss-Jordan sweeps of width
     :data:`_SWEEP_EXTENT` in a single ``lax.scan`` loop.
@@ -235,7 +236,7 @@ def block_inverse_local(a, *, hermitian: bool = True):
     if n == 0:
         return a
     if hermitian:
-        low = jnp.linalg.cholesky(0.5 * (a + _dagger(a)))
+        low = jnp.linalg.cholesky(a if assume_hermitian else 0.5 * (a + _dagger(a)))
         ok = jnp.all(jnp.isfinite(low), axis=(-2, -1))
         one = jnp.broadcast_to(jnp.eye(n, dtype=a.dtype), a.shape)
         inv_l = tri_solve_local(low, one)

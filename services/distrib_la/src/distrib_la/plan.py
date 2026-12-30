@@ -619,6 +619,11 @@ def _speed_prefers_distributed(
         eta0 = 0.50
         L_bw = 4500.0 if multi else 1500.0
         L_lat = (4800.0 if multi else 2000.0) * math.sqrt(p)
+        if multi and be_k == "cusolvermp" and dt.itemsize == 8:
+            # Seconds for one float64 matrix, cuSOLVERMp 0.9.1 on 16 A100 (4 nodes) against one of
+            # them with the way there and back: side 10240 2.4 and 2.0, 12800 3.2 and 3.5, 15360 4.0
+            # and 5.6, 17920 5.0 and 8.6. The mesh wins from about 12,000 on. complex128: not measured.
+            L_lat = 3250.0 * math.sqrt(p)
     elif op_k == "solve_lu" and be_k == NATIVE2D:
         eta0 = 0.25
         L_bw = 6000.0 if multi else 2500.0
@@ -1347,7 +1352,7 @@ def _measured_rounds(p, A, args, single: bool = False):
     Admits analytic fit / 2D speed crossover with zero XLA compiles; only inside the
     boundary band (``single_ws <= room < stack_ws``) verifies actual compiled footprint.
     """
-    from distrib_la import resolve as _resolve
+    from distrib_la import loader as _dla_loader, resolve as _resolve
     dtypes = (A.dtype,) + tuple(x.dtype for x in args)
     shapes = (tuple(int(s) for s in A.shape),) + tuple(tuple(int(s) for s in x.shape) for x in args)
     room = None if p.budget_bytes is None else int(p.budget_bytes)
@@ -1359,9 +1364,14 @@ def _measured_rounds(p, A, args, single: bool = False):
     ranks = px * py
     nb, n = (1 if single else int(shapes[0][0])), int(shapes[0][-1])
     width_eff = int(shapes[1][-1]) if p.op == "solve_lu" and len(shapes) > 1 else n
+    whole_avail = (
+        bool(p._whole_mesh_usable(n=n, backend=library))
+        if hasattr(p, "_whole_mesh_usable")
+        else True
+    )
     dec = decide_route(
         p.op, nb=nb, n=n, dtype=dtypes[0], mesh=p.mesh, room=room,
-        width=width_eff, whole_mesh_available=True, backend=library,
+        width=width_eff, whole_mesh_available=whole_avail, backend=library,
         platform=platform, stage=f"distrib_la.{p.op}", record=True,
     )
     if dec.local_batch:
@@ -1383,7 +1393,7 @@ def _measured_rounds(p, A, args, single: bool = False):
         nb, n, ranks, dtypes[0], op=p.op, backend=library,
         per_node=_effective_per_node(platform),
     )
-    policy_handoff = (
+    policy_handoff = whole_avail and (
         in_checked_retry()
         or (tiles_mesh and ranks > 1 and _lx_memory.force_distributed_la())
         or (tiles_mesh and batch_reshard_underfilled(nb, ranks))
@@ -1393,7 +1403,7 @@ def _measured_rounds(p, A, args, single: bool = False):
     if policy_handoff:
         try:
             p._library_plan()
-        except (RuntimeError, ValueError) as exc:
+        except (RuntimeError, ValueError, _dla_loader.LibraryNotBuilt) as exc:
             if "GATE " in str(exc):
                 raise
             note = (f"  [distrib_la.plan] {p.op} distributed library plan probe fell back "
@@ -1443,7 +1453,7 @@ def _measured_rounds(p, A, args, single: bool = False):
         return chosen
     try:
         p._library_plan()
-    except (RuntimeError, ValueError) as exc:
+    except (RuntimeError, ValueError, _dla_loader.LibraryNotBuilt) as exc:
         if "GATE " in str(exc):
             raise
         note = (f"  [distrib_la.plan] {p.op} distributed library plan fallback "
@@ -1724,11 +1734,15 @@ class Plan:
     def solves_in_place(self, shape, dtype) -> bool:
         """Whether an eager ``batched(A, donate=True)`` of the eigh stack ``shape`` consumes ``A``:
         the whole-mesh cuSOLVERMp solve in the operand's own tiles."""
-        if self.op != "eigh" or self.backend != "cusolvermp" or self.route_for(
+        lib_be = self._whole_mesh_backend() if self._whole_mesh_usable() else self.backend
+        if self.op != "eigh" or lib_be != "cusolvermp" or self.route_for(
                 shape, dtype, False) != ROUTE_BACKEND_BATCHED:
             return False
         from distrib_la._cusolvermp import solves_in_place
-        return (self._whole_mesh_eigh_route(int(shape[0]), int(shape[-1]), dtype) == ROUTE_BACKEND_BATCHED
+        return (self._whole_mesh_eigh_route(
+                    int(shape[0]), int(shape[-1]), dtype,
+                    _static=ROUTE_BACKEND_BATCHED, _backend=lib_be,
+                ) == ROUTE_BACKEND_BATCHED
                 and solves_in_place())
 
     @property
@@ -2068,7 +2082,7 @@ class Plan:
                 return decided.route
         return static
 
-    def _whole_mesh_usable(self) -> bool:
+    def _whole_mesh_usable(self, *, n: int | None = None, backend: str | None = None) -> bool:
         """True when this plan can actually run a matrix across the whole mesh.
 
         Covers direct distributed plans (``cusolvermp`` / ``elpa`` / ``scalapack`` /
@@ -2080,6 +2094,9 @@ class Plan:
         if self.capacity_refusal is not None:
             return False
         if self.backend not in (NATIVE, ONE_DEVICE):
+            if n is not None:
+                px, py = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
+                return int(n) > 0 and int(n) % px == 0 and int(n) % py == 0
             return True
         if not self._measured_applies() or self.budget_bytes is None:
             return False
@@ -2087,7 +2104,7 @@ class Plan:
         if px != py or px * py <= 1:
             return False
         from distrib_la.resolve import distributed_backend_available
-        return distributed_backend_available(self.op, self.mesh)
+        return distributed_backend_available(self.op, self.mesh, n=n, backend=backend)
 
     def _whole_mesh_backend(self) -> str:
         """Concrete whole-mesh backend used when :meth:`_whole_mesh_usable` is True."""
@@ -2291,7 +2308,12 @@ class Plan:
         from distrib_la.workspace import _workspace_details
         p, item = int(self.mesh.shape["x"]), int(np.dtype(dtype).itemsize)
         side = solve_layout(n, p)[0]
-        sized = self if self.n in (None, n) and self.budget_bytes is None else replace(self, n=n, budget_bytes=None)
+        lib_be = self._whole_mesh_backend() if self._whole_mesh_usable() else self.backend
+        sized = (
+            self
+            if self.n in (None, n) and self.budget_bytes is None and self.backend == lib_be
+            else replace(self, n=n, budget_bytes=None, backend=lib_be)
+        )
         workspace = int(_workspace_details(sized, "eigh", ((nb, n, n),), dtype)["native_device_bytes"])
         padded = nb * ((side // p) ** 2 - (n // p) ** 2) * item
         return nb * (side // p) ** 2 * item + padded + workspace + nb * n * 8 + (32 << 20)
@@ -2793,7 +2815,8 @@ class Plan:
             if len(call_ops) == 2 and donate_args:
                 from distrib_la._cusolvermp import _shares_buffer
                 if _shares_buffer(call_ops[0], call_ops[1]):
-                    call_ops = (call_ops[0], call_ops[1].copy())
+                    import lxkit
+                    call_ops = (call_ops[0], lxkit.device_copy(call_ops[1]))
             return program("all", donate_args)(*call_ops)
         # An eager eigh runs its first attempt and check alone; the retries
         # are a separate program, compiled and run only on the reduced
@@ -3097,7 +3120,8 @@ class Plan:
         rounds = _rounds if _rounds is not None else self._decide(A, args, traced, route)[2]
         if rounds == 0:
             return self._library_plan().batched(
-                A, *args, donate=donate, compute_evecs=compute_evecs, **kwargs,
+                A, *args, donate=donate, compute_evecs=compute_evecs,
+                last=last, reload=reload, **kwargs,
             )
         ops = tuple(ensure_sharding(x, self.batch_in_sharding)
                     for x in (A, *args))

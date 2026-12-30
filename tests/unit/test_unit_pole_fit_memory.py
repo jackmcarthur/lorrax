@@ -5,11 +5,11 @@
 - ``_face_reduce_even_compact`` around an in-place solver gives the same model;
 - ``face_kept_subspace``: the large eigenvalues of a Gram matrix from products with it, its own
   measure of its error, and the eigensolver taking over where that is too large;
+- the same iteration for the wide direction selections on the imaginary axis;
 - the estimate of the fit against measured peaks.
 """
 from __future__ import annotations
 
-from functools import partial
 from types import SimpleNamespace as NS
 
 import jax
@@ -214,7 +214,7 @@ def test_iteration_finds_the_subspace_and_knows_what_it_missed(mesh, monkeypatch
     lam = np.exp(-np.arange(n) / 8.0)
     g, basis = _gram_with(lam, dtype, nq)
     monkeypatch.setattr(te, "SUBSPACE_ERROR", 1.0)                       # one check: see what three products give
-    monkeypatch.setattr(te, "SUBSPACE_PRODUCTS", (3, 2))
+    monkeypatch.setattr(te, "SUBSPACE_PRODUCTS", 3)
     gram = jax.device_put(g, NamedSharding(mesh, FACE))
     gamma, u, gu, receipt = te.face_kept_subspace(
         gram, width, mesh=mesh, columns=32, cut=1e-8, eigh_plan=lambda m: _local_eigenplan(mesh, m))
@@ -234,23 +234,93 @@ def test_iteration_finds_the_subspace_and_knows_what_it_missed(mesh, monkeypatch
     assert np.linalg.norm(outside, axis=1).max() < 3 * (lam[32] / lam[7]) ** 2
 
 
-def test_iteration_continues_until_it_is_accepted_or_leaves_the_matrix(mesh, monkeypatch):
+@pytest.mark.parametrize("dtype,decays", [(np.float64, (16,)), (np.float64, (8,)), (np.complex128, (3, 16))])
+def test_iteration_counts_the_missing_products(mesh, monkeypatch, dtype, decays):
+    """Eigenvalues falling by e every 3, 8 or 16, 24 of 96 kept from 32 columns: after three products and a
+    check the missing ones come at once, fewer than powers of G need, and the result is as exact as it says."""
     from gw import tangential_execution as te
     from gw.tangential_capacity import _local_eigenplan
-    kept = partial(te.face_kept_subspace, mesh=mesh, columns=32, cut=1e-8, eigh_plan=lambda m: _local_eigenplan(mesh, m))
-    face = NamedSharding(mesh, FACE)
-    monkeypatch.setattr(te, "SUBSPACE_ERROR", 1e-3)
-    monkeypatch.setattr(te, "SUBSPACE_PRODUCTS", (3, 2, 2))
-    gamma, *_, receipt = kept(jax.device_put(_gram_with(np.exp(-np.arange(96) / 8.0), np.float64)[0], face), 24)
-    assert gamma is not None and 1 < len(receipt["value_error"]) <= 3
-    assert receipt["value_error"][-1] <= 1e-3 < receipt["value_error"][-2]
-    assert receipt["products"] == 1 + 2 * len(receipt["value_error"])
-    # A spectrum without decay at the budget: no subspace is accepted, and the matrix is still there.
+    monkeypatch.setattr(te, "SUBSPACE_PRODUCTS", 3)
+    lam = np.exp(-np.arange(96) / np.asarray(decays, float)[:, None])
+    g = np.concatenate([_gram_with(row, dtype, seed=i)[0] for i, row in enumerate(lam)])
+    gamma, u, gu, receipt = te.face_kept_subspace(
+        jax.device_put(g, NamedSharding(mesh, FACE)), 24, mesh=mesh, columns=32, cut=1e-14,
+        eigh_plan=lambda m: _local_eigenplan(mesh, m))
+    first, *_, final = receipt["value_error"]
+    assert final <= te.SUBSPACE_ERROR < first
+    np.testing.assert_allclose(np.asarray(gamma)[:, -24:], lam[:, 23::-1], rtol=2e-7)
+    np.testing.assert_allclose(np.asarray(gu), g @ np.asarray(u), atol=1e-13)
+    assert receipt["products"] < 3 + np.log(first / te.SUBSPACE_ERROR) * max(decays) / (2 * 8)
+
+
+def test_iteration_leaves_a_spectrum_without_decay_to_the_eigensolver(mesh):
+    """One check shows that no affordable number of products separates the kept values; the matrix is intact."""
+    from gw import tangential_execution as te
+    from gw.tangential_capacity import _local_eigenplan
     flat = _gram_with(np.linspace(1.0, 0.9, 96), np.float64)[0]
-    gram = jax.device_put(flat, face)
-    gamma, u, gu, receipt = kept(gram, 24)
-    assert gamma is None and u is None and gu is None and len(receipt["value_error"]) == 3
+    gram = jax.device_put(flat, NamedSharding(mesh, FACE))
+    gamma, u, gu, receipt = te.face_kept_subspace(
+        gram, 24, mesh=mesh, columns=32, cut=1e-8, eigh_plan=lambda m: _local_eigenplan(mesh, m))
+    assert gamma is None and u is None and gu is None
+    assert receipt["products"] == te.SUBSPACE_PRODUCTS and len(receipt["value_error"]) == 1
     np.testing.assert_array_equal(np.asarray(gram), flat)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_deflation_takes_the_basis_in_pieces(mesh, monkeypatch, dtype):
+    """24 orthonormal columns, the rows of 8 at a time on a rank: what is left of 16 others is orthogonal to all."""
+    from gw import tangential_execution as te
+    rng, put = np.random.default_rng(5), lambda a: jax.device_put(a, NamedSharding(mesh, FACE))
+    draw = lambda k: (rng.normal(size=(2, 96, k)) + 1j * rng.normal(size=(2, 96, k))).astype(dtype) if dtype == np.complex128 \
+        else rng.normal(size=(2, 96, k))
+    q, c = np.linalg.qr(draw(24))[0], draw(16)
+    monkeypatch.setattr(te, "DEFLATION_COLUMNS", 8)
+    te._subspace_programs.cache_clear()
+    try:
+        left = np.asarray(te._subspace_programs(mesh).deflate(put(q), put(c)))
+    finally:
+        te._subspace_programs.cache_clear()
+    np.testing.assert_allclose(left, c - q @ (np.swapaxes(q.conj(), 1, 2) @ c), atol=1e-13)
+    np.testing.assert_allclose(np.swapaxes(q.conj(), 1, 2) @ left, 0, atol=1e-14)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("apart", [0.0, 1e-8, 1e-10, 1e-14])
+def test_nearly_dependent_columns_get_an_orthonormal_basis(mesh, dtype, apart):
+    """Two of 32 columns repeat others up to ``apart``, one within its panel of 8 and one across panels. One pass
+    leaves overlaps of rounding over ``apart``; the basis handed on is exact, zero where nothing is left."""
+    from gw import tangential_execution as te
+    rng, put = np.random.default_rng(7), lambda a: jax.device_put(a, NamedSharding(mesh, FACE))
+    draw = lambda *k: rng.normal(size=k) + (1j * rng.normal(size=k) if dtype == np.complex128 else 0.0)
+    y = draw(1, 96, 32).astype(dtype)
+    for twin, column in ((6, 5), (20, 3)):
+        y[..., twin] = y[..., column] + apart * draw(1, 96)
+    run = te._subspace_programs(mesh)
+    if apart == 1e-10:
+        once = np.asarray(te._orthonormal_columns(put(y), run, 8))[0]
+        assert abs(once.conj().T @ once - np.eye(32)).max() > 1e-9
+    q, defect = te._orthonormal_basis(put(y), run, 8)
+    q = np.asarray(q)[0]
+    unit = np.linalg.norm(q, axis=0) > 0.5
+    assert unit.sum() == (32 if apart > 1e-12 else 30)
+    assert (defect > te.BASIS_DEFECT) == (apart > 1e-12)                # found, and only then done again
+    np.testing.assert_allclose(q.conj().T @ q, np.diag(unit.astype(float)), atol=1e-13)
+    np.testing.assert_allclose(q @ (q.conj().T @ y[0]), y[0], atol=1e-12)
+
+
+def test_shifts_are_the_least_polynomial_that_suffices():
+    from gw.tangential_execution import SUBSPACE_ERROR, _next_shifts
+    x = np.linspace(0, 1, 2001)[:, None]
+    for ratio, error in ((1.6, 5e-3), (3.0, 1e-4), (16.0, 5e-7), (1e9, 1e-3)):
+        shifts = _next_shifts(np.array([error]), np.array([ratio]), np.array([1.0]))[:, 0]
+        assert shifts[0] == 0 and np.all((shifts >= 0) & (shifts < 1))
+        gain = lambda s: abs(np.prod(ratio - s) / np.abs(np.prod(x - s, axis=1)).max())
+        assert gain(shifts) ** 2 >= 4 * error / SUBSPACE_ERROR
+        assert len(shifts) == 1 or gain(shifts) > 1.5 ** (len(shifts) - 1) * ratio ** len(shifts)
+    two = _next_shifts(np.array([5e-3, 0.0]), np.array([1.6, 0.0]), np.array([1.0, 0.0]))
+    assert two.shape[1] == 2 and np.all(two[:, 1] == 0)                 # a zero matrix beside the real one
+    assert _next_shifts(np.array([np.nan]), np.array([2.0]), np.array([1.0])) is None
+    assert _next_shifts(np.array([1e-2]), np.array([1.0]), np.array([1.0])) is None
 
 
 def test_where_the_iteration_applies():
@@ -264,9 +334,10 @@ def test_where_the_iteration_applies():
     assert not kept_by_iteration(grid, 10752, 3072, whole)              # solved whole in seconds
     assert not kept_by_iteration(grid, 52736, 20000, whole)             # its block would pass half the side
     assert not kept_by_iteration(NS(shape=dict(x=1, y=1), size=1), 52736, 15000, whole)
-    # P1-4: rectangular mesh and backend='off' never enter face_kept_subspace.
+    # P1-4: rectangular mesh and backend/requested='off' never enter face_kept_subspace.
     assert not kept_by_iteration(NS(shape=dict(x=2, y=4), size=8), 52736, 15000, whole)
     assert not kept_by_iteration(grid, 52736, 15000, NS(batched_route="backend_batched", backend="off"))
+    assert not kept_by_iteration(grid, 52736, 15000, NS(batched_route="backend_batched", backend="native", requested="off"))
 
 
 def test_p14_staged_eigh_library_guard_and_zero_gram_subspace(mesh, monkeypatch):
@@ -365,6 +436,46 @@ def test_model_on_the_iterated_subspace_is_the_eigensolver_s(mesh, monkeypatch, 
     np.testing.assert_allclose(b0 @ b0.T, b1 @ b1.T, atol=1e-10)
 
 
+# ---------------------------------------------------------------- the directions of W on the imaginary axis
+
+
+@pytest.mark.parametrize("accepted", [1e-7, -1.0])
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_wide_directions_come_from_the_iteration_or_from_the_eigensolver(mesh, monkeypatch, dtype, accepted):
+    """A fifth of the spectrum of -W, the last wanted eigenvalue double: twenty asked, twenty-one returned,
+    the same span and values from the iteration as from the whole eigenproblem, W itself untouched."""
+    from gw import tangential_directions as td, tangential_execution as te
+    from gw.tangential_capacity import _local_eigenplan
+    n, width = 96, 20
+    lam = np.exp(-np.arange(n) / 4.0)
+    lam[width] = lam[width - 1]
+    g, basis = _gram_with(lam, dtype)
+    w = jax.device_put(-g[:, None], NamedSharding(mesh, P(None, None, "x", "y")))
+    monkeypatch.setattr(te, "SUBSPACE_ERROR", accepted)
+    monkeypatch.setattr(te, "kept_by_iteration", lambda *_a: True)
+    monkeypatch.setattr(te, "_mesh_eigh", lambda m, k, _b: _local_eigenplan(m, k))
+    monkeypatch.setattr(td, "_subspace_face_bucket", lambda *_a, **_k: None)
+    done, kept = [], te.face_kept_subspace
+
+    def seen(*a, **k):
+        out = kept(*a, **k)
+        done.append(out[0] is not None)
+        return out
+    monkeypatch.setattr(te, "face_kept_subspace", seen)
+    q, spectra = td.leading_response_directions(
+        w, width, eigh_plan=_local_eigenplan(mesh, n), column_extent=lambda c: 4 * -(-int(c) // 4),
+        multiplet_tol=1e-6, herm_sign=-1.0, min_extent=20)
+    assert done == [accepted > 0]
+    np.testing.assert_array_equal(np.asarray(w), -g[:, None])
+    q, values = np.asarray(q)[0, 0], np.asarray(spectra[0][0])
+    assert values.shape == (21,) and q.shape == (n, 24) and np.all(q[:, 21:] == 0)
+    np.testing.assert_allclose(values, lam[:21], rtol=1e-6)
+    q = q[:, :21]
+    np.testing.assert_allclose(q.conj().T @ q, np.eye(21), atol=1e-12)
+    top = basis[0][:, :21]
+    np.testing.assert_allclose(np.linalg.svd(top.conj().T @ q, compute_uv=False), 1.0, atol=1e-6)
+
+
 # ---------------------------------------------------------------- the estimate
 
 
@@ -391,9 +502,10 @@ def test_estimate_of_the_fit_is_what_the_runs_took(monkeypatch):
     assert plan == pytest.approx(1.6e9 + 2 * twenty, rel=0.03)
     assert tangential_fit_bytes(20000, 2, 2, n_q=4, trs_allowed=True) == pytest.approx(1.6e9 + 4 * twenty, rel=0.03)
     assert tangential_fit_bytes(20000, 2, 2, n_q=1, trs_allowed=False) == tangential_stage4_ritz_1q_ws(20000, 2, 2)[1]
-    # 16 GPUs: the Ritz problem of the kept rank runs whole on one, 16.3 GB measured with the root of V
-    # (17.1 with V and a band tail's matrix); from about 18,000 on it goes over the mesh, as with 50,000 points
-    assert tangential_fit_bytes(20000, 4, 4, n_q=1, trs_allowed=True, room=58e9) == pytest.approx(16.3e9, rel=0.05)
+    # 16 GPUs: everything goes over the mesh, 5.7 GB measured with the root of V, and so with 50,000 points;
+    # with 14,000 the Ritz problem, 11,264, runs whole on one of them, eight matrices there
+    assert tangential_fit_bytes(20000, 4, 4, n_q=1, trs_allowed=True, room=58e9) == pytest.approx(5.7e9, rel=0.07)
+    assert tangential_fit_bytes(14000, 4, 4, n_q=1, trs_allowed=True, room=58e9) == pytest.approx(64 * 11264 ** 2, rel=0.08)
     fifty = sum(even_reduction_entries(side=131250, packed=50000, infinity=6250, kept=37500))
     assert tangential_fit_bytes(50000, 4, 4, n_q=1, trs_allowed=True, room=58e9) == pytest.approx(2.5e9 + fifty / 2, rel=0.03)
     # a small pencil is solved whole: matrix, vectors and three more in float64
