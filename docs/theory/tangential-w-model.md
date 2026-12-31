@@ -701,7 +701,8 @@ against runs with 2.5 to 7 times as many points and more bands (band tail with a
 | SiC | 23 | 258 | 1.7 | – | 0.3 |
 | MoS$_2$ | 89 | 642 | 7.1 | 4.4 | 2.0 |
 
-The width per imaginary frequency is what matters; more directions at infinity or on the line change nothing.
+The width per imaginary frequency is what matters: with three times the poles alone silicon stays at 2.5 meV, with twice the
+directions at infinity or on the line in addition it reaches 2.3 and 2.1, with twice those per imaginary frequency 0.3.
 
 ## 9 Signed interactions: the photon sectors
 
