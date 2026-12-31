@@ -840,6 +840,45 @@ def _atom_values_scan_program(
 
 
 @lru_cache(maxsize=16)
+def _some_atom_values_program(
+    mesh: Mesh, plan, n_bchunks: int, bw: int, nb_loc: int,
+    proj_mode: str, a_chunk: int, pair_real: bool, n_steps: int,
+):
+    """The same for all own atoms and ``n_steps`` steps of the chunk from ``first`` on, zeros behind the last one."""
+    from common.wfn_layout import band_sphere_spec
+    from lxkit import all_to_all
+
+    p_sz = int(mesh.size)
+
+    def local(at_all, first, psi_chunk, idx_chunk, k_chunk, eps_chunk, ham_t):
+        hoisted_proj, *tiles, k_of_step = _hoist_proj_and_tile_bands(
+            ham_t, psi_chunk, eps_chunk, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc,
+            proj_mode=proj_mode, pair_real=pair_real,
+        )
+        tiles, total = (*tiles, k_of_step), int(k_of_step.shape[0])
+        if n_steps < total:
+            tiles = tuple(lax.dynamic_slice_in_dim(jnp.pad(a, [(0, -total % n_steps)] + [(0, 0)] * (a.ndim - 1)),
+                                                   first, n_steps, axis=0) for a in tiles)
+
+        def _step(_, args):
+            c_step, e_step, k_i = args
+            phi = _eval_orbital_functions_in_smap(
+                c_step, idx_chunk[k_i], k_chunk[k_i], e_step, ham_t,
+                plan=plan, proj_mode=proj_mode, a_chunk=a_chunk,
+                pair_real=pair_real, hoisted_proj=hoisted_proj, phi_only=True,
+            )
+            vals = jnp.transpose(jnp.take(phi, at_all, axis=-1), (3, 0, 1, 2, 4))
+            return None, vals if p_sz == 1 else all_to_all(vals, ("x", "y"), split_axis=0, concat_axis=2, tiled=True)
+        u = jnp.moveaxis(lax.scan(_step, None, tiles)[1], 0, 2)
+        return u.reshape(*u.shape[:2], -1, *u.shape[4:])
+
+    return jax.jit(shard_map(
+        local, mesh=mesh,
+        in_specs=(P(), P(), band_sphere_spec(), P(), P(), P(None, ("x", "y")), _ham_specs_for_mode(proj_mode)),
+        out_specs=_AT_SHARD_VALUES, check_vma=False))
+
+
+@lru_cache(maxsize=16)
 def _values_rbox_scan_program(
     mesh: Mesh, plan, n_bchunks: int, bw: int, nb_loc: int, n_req: int,
     proj_mode: str, a_chunk: int, pair_real: bool,
@@ -1434,7 +1473,8 @@ class AtomValues:
 
     Together they are the largest object of the band tail: 137 GB for 368 atoms with 1,447 real orbitals at Gamma,
     twice that for complex ones.  They are therefore never held together.  :meth:`read` evaluates a group of atoms
-    in one sweep over the orbitals, straight into the memory of the devices that own the atoms.
+    in one sweep over the orbitals, straight into the memory of the devices that own the atoms.  :meth:`sweep` hands out
+    all own atoms for a part of the orbitals after the other.
     """
 
     def __init__(self, blocks: OrbitalBlocks, ham: btm.Hamiltonian, n_own: int, pair_real: bool,
@@ -1447,15 +1487,11 @@ class AtomValues:
 
     def read(self, lo: int, hi: int) -> jax.Array:
         """The values of the atoms ``lo .. hi`` of every process, on its device.  Collective."""
-        from common.collectives import device_put_process_local, gather_to_host
+        from common.collectives import device_put_process_local
 
         blocks, mesh = self.blocks, self.blocks.mesh
-        p_sz, n_s, rep = int(mesh.size), self.shape[4], NamedSharding(mesh, P())
-        if self._inputs is None:
-            self._inputs = blocks._prepare_scan_inputs(self.ham, blocks.n_bands)
-            index = np.asarray(gather_to_host(self.ham.projectors.index), dtype=np.int32)
-            self._index = pad_leading_to_mesh(index, p_sz, 0).reshape(p_sz, -1, n_s)
-        _, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, idx_2d_dev, k_2d_dev, eps_sh, _ = self._inputs
+        n_s, rep = self.shape[4], NamedSharding(mesh, P())
+        _, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, idx_2d_dev, k_2d_dev, eps_sh, _ = self._ready()
         # Several devices in one process (the CPU meshes of the tests) share its atoms: read all, then cut.
         several = len(mesh.local_devices) > 1
         a0, a1 = (0, self._index.shape[1]) if several else (int(lo), int(hi))
@@ -1469,6 +1505,51 @@ class AtomValues:
         if not several:
             return u.addressable_data(0)
         return jnp.asarray(np.concatenate([np.asarray(x.data) for x in u.addressable_shards])[int(lo):int(hi)])
+
+    def _ready(self) -> tuple:
+        """What the sweeps share, made for the first one."""
+        from common.collectives import gather_to_host
+        if self._inputs is None:
+            self._inputs = self.blocks._prepare_scan_inputs(self.ham, self.blocks.n_bands)
+            index = np.asarray(gather_to_host(self.ham.projectors.index), dtype=np.int32)
+            p_sz = int(self.blocks.mesh.size)
+            self._index = pad_leading_to_mesh(index, p_sz, 0).reshape(p_sz, -1, self.shape[4])
+        return self._inputs
+
+    @staticmethod
+    def _steps(size: float, steps: int) -> int:
+        """Steps of ``size`` bytes per rank in one part, which is there twice while it is put in order."""
+        from runtime.tiles import static_cap_bytes, tile_units
+        return tile_units(2.0 * size, steps, balanced=True, cap_bytes=static_cap_bytes(0.2, ceil=1 << 40))
+
+    def sweep(self, take) -> None:
+        """``take(u, slots)``: the values ``u (own atom, 2, n, ns, n_s)`` of as many orbitals as fit the device, part after part.
+
+        ``slots`` ``(n,)``: their places in ``blocks.k_of``, -1 for none.  Collective.
+        """
+        from common.collectives import device_put_process_local
+        from common.host_spill import safe_delete
+
+        blocks, mesh = self.blocks, self.blocks.mesh
+        p_sz, rep, program = int(mesh.size), NamedSharding(mesh, P()), None
+        _, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, idx_2d_dev, k_2d_dev, eps_sh, _ = self._ready()
+        at_all, per_step = self._index.reshape(-1, self.shape[4]), p_sz * bw
+        size = float(self.dtype.itemsize) * self._index.shape[1] * 2 * per_step * self.shape[3] * self.shape[4]
+        at_all = device_put_process_local(np.ascontiguousarray(at_all), rep)
+        for k0, k1, psi_sub in blocks.iter_psi_g_chunks(blocks.n_bands, k_chunk=self.k_chunk, keep_resident=True):
+            steps = (k1 - k0) * n_bchunks
+            if program is None:
+                n_steps = self._steps(size, steps)
+                program = _some_atom_values_program(
+                    mesh, blocks.plan, n_bchunks, bw, nb_loc, proj_mode, a_chunk, self.pair_real, n_steps)
+            for first in range(0, steps, n_steps):
+                u = program(at_all, device_put_process_local(np.int32(first), rep), psi_sub,
+                            idx_2d_dev[k0:k1], k_2d_dev[k0:k1], eps_sh[k0:k1], ham_t)
+                own = (u.addressable_data(0) if len(mesh.local_devices) == 1 else jnp.asarray(
+                    np.concatenate([np.asarray(x.data) for x in u.addressable_shards])[:self.shape[0]]))
+                at = (k0 * n_bchunks + first) * per_step + np.arange(min(n_steps, steps) * per_step)
+                take(own, np.where(at < k1 * n_bchunks * per_step, at, -1))
+                safe_delete(u, own)
 
     def close(self) -> None:
         """Free the orbitals and tables the sweeps kept on the devices."""

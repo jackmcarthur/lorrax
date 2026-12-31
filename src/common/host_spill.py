@@ -1798,33 +1798,6 @@ def _store_writable_q_shard(spill: QHostSpill, q_idx: int, dev, buf, *, is_cpu: 
         slot[dev] = dst
 
 
-def axpy_q_host_slots(
-    spill: QHostSpill, dst_q: int, src_slots: Sequence[dict[Any, Any]], weights: Sequence[Any], *,
-    add: bool = True, max_workers: int | None = None,
-) -> None:
-    """Accumulate ``spill[dst_q] = (+= if add) sum_i weights[i] * src_slots[i]`` in host RAM."""
-    import numpy as np
-    if not src_slots:
-        return
-    q_i, dt = int(dst_q), np.dtype(spill.dtype)
-    existed = spill.q_shards[q_i] is not None
-    devs = list(src_slots[0].keys())
-    dev_shapes = [(dev, tuple(int(s) for s in src_slots[0][dev].shape)) for dev in devs]
-    if add and existed:
-        slot = _ensure_writable_ram_slot(spill, q_i, dev_shapes, dt, zero_init=False)
-    else:
-        if (slot := spill.q_shards[q_i]) is None:
-            slot = spill.q_shards[q_i] = {}
-        for dev, want_shape in dev_shapes:
-            if not _is_writable_c_buf(slot.get(dev), want_shape, dt):
-                slot[dev] = _alloc_host_buf(want_shape, dt, zero=False)
-    for dev in devs:
-        _parallel_lincomb_2d(
-            slot[dev], [s[dev] for s in src_slots], weights,
-            add=bool(add and existed), max_workers=max_workers,
-        )
-
-
 def combine_q_host_slots_to_device(
     slot_maps_by_q: Sequence[Sequence[dict[Any, Any] | None]],
     weights_matrix,
@@ -3180,7 +3153,7 @@ _EXPORTED_NAMES = (
     "disk_q_spill_policy", "tier_pin_policy", "should_use_disk_q_spill", "is_disk_spill", "is_q_spill",
     "is_host_spill", "allocate_q_disk_spill", "spill_to_q_disk", "as_q_spill_view", "view_q_spill_rows",
     "_verified_local_nvme_dir", "_prefer_verified_local_nvme", "resolve_scratch_dir", "can_stream_host_disjoint",
-    "iter_q_spill_slots", "_store_writable_q_shard", "axpy_q_host_slots", "combine_q_host_slots_to_device", "_validate_q_host_write", "allocate_q_host_spill",
+    "iter_q_spill_slots", "_store_writable_q_shard", "combine_q_host_slots_to_device", "_validate_q_host_write", "allocate_q_host_spill",
     "spill_to_q_host", "_stream_disk_nd_slot", "write_q_host_slice", "write_q_host_subtile", "_glibc_malloc_hooks",
     "_maybe_trim_host_heap", "release_q_slice", "q_host_spill_nbytes", "release_host_spill",
     "release_spill_tree", "spill_tree_host_bytes",

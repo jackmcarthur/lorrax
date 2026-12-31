@@ -4,6 +4,7 @@ Atoms and orbitals are cut into equal shares.  The shares must add up to the who
 all of them must have one shape: ranks that ran different programs would wait for each
 other forever (GaAs on four GPUs did, when the shapes followed the species).
 """
+import functools
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -232,7 +233,10 @@ def test_levels_of_a_metal(sodium, monkeypatch, caplog):
 
 
 def test_a_metal_is_rebuilt_from_the_density_of_its_dft_run(sodium, cpu_mesh_1x1):
-    """``<H - eps>`` vanishes with the smeared density and not with one electron too many."""
+    """``<H - eps>`` nearly vanishes with the smeared density and not with one electron too many.
+
+    What is left, 5.9e-4 Ry, belongs to the fixture (3^3 k points).  It is the same for every tolerance of the atoms' functions
+    from 1e-5 on; with 1e-3 an error of 3e-4 Ry hid half of it."""
     from gw.band_tail_crystal import Levels, build_crystal
     wfn, energy, scf = sodium
     meta = SimpleNamespace(sys_dim=3, fft_grid=tuple(int(n) for n in wfn.fft_grid))
@@ -245,9 +249,7 @@ def test_a_metal_is_rebuilt_from_the_density_of_its_dft_run(sodium, cpu_mesh_1x1
         receipt = dict(seconds={})
         build_crystal(wfn, meta, config, levels, mesh_xy=cpu_mesh_1x1, receipt=receipt)
         residual.append(abs(receipt["hamiltonian_residual_ry"]))
-    # At exact kernel convergence (_KERNEL_TOL = 1e-5), the smeared Na fixture residual is ~5.52e-4 Ry
-    # (vs ~5.57e-3 Ry, >10x larger, with the wrong integer-occupied density).
-    assert residual[0] < 1e-3 and residual[1] > 5.0 * residual[0], residual
+    assert 4e-4 < residual[0] < 7e-4 and residual[1] > 5.0 * residual[0], residual
 
 
 # ---------------------------------------------------------------------------
@@ -556,11 +558,10 @@ def test_orbital_blocks_and_share_on_2x2_mesh_and_crystal_spill(cpu_mesh_1x1, cp
 
 
 def test_orbital_values_by_groups_of_atoms(monkeypatch, cpu_mesh_1x1, cpu_mesh_2x2):
-    """Kernels and states do not depend on how many atoms have their orbital values in memory at once, and the
-    sweep that makes the values holds those of its group once."""
-    import runtime.tiles as tiles
+    """The values on some atoms are those of all atoms, and the sweep that makes them holds them once.  The kernels are the
+    same from all values and from parts of the orbitals."""
     from gw import band_tail_orbitals as bto
-    from lxkit import memory as device_memory
+    from gw.band_tail_crystal import orbitals_by_few
     from runtime.aot_memory import buffer_peak_bytes
 
     wfn, rng = _Wfn(n_k=2, n_b=12, ns=1, seed=5), np.random.default_rng(6)
@@ -573,7 +574,7 @@ def test_orbital_values_by_groups_of_atoms(monkeypatch, cpu_mesh_1x1, cpu_mesh_2
     own = btm.OwnAtoms(tuple(range(n_at)), index, position, jnp.asarray(rng.standard_normal((n_at, 3 * n_beta, n_s))),
                        jnp.asarray(powers + np.swapaxes(powers, -1, -2)))
     cart = 2 * np.pi / 5.0 * np.eye(3)
-    made, memory = {}, {}
+    memory = {}
 
     def values(mesh, **caps):
         ham = btm.Hamiltonian(
@@ -609,38 +610,23 @@ def test_orbital_values_by_groups_of_atoms(monkeypatch, cpu_mesh_1x1, cpu_mesh_2
     np.testing.assert_allclose(b4.from_slots(np.moveaxis(np.asarray(u4.read(1, 6)), 2, -1)),
                                blocks.from_slots(np.moveaxis(whole[1:6], 2, -1)), atol=1e-12)
 
-    # The kernels.  24 local functions are too few, 100 are enough; the last atom needs them, whatever group it is in.
-    def kernels(n_group, u_in, block=24, room=None):
-        with monkeypatch.context() as mp:
-            mp.setattr(btm, "_LOCAL_FUNCTIONS", (24, 100))
-            if room is None:
-                mp.setattr(btm, "_atoms_per_group", lambda *_a: n_group)
-            else:
-                mp.setattr(device_memory, "room_or_none", lambda **_k: room)
-            mp.setattr(tiles, "static_cap_bytes", lambda *_a, **_k: 16 * 8 * n_s * block)
-            return btm.sphere_kernels(
-                (blocks.k_crys, blocks.k_of, blocks.per_slot(energy), u_in), own, n_atoms=n_at, n_r=n_r, e_ref=0.5,
-                n_s=n_s, weights=blocks.per_slot(occupation[None]) / 2, band_of=blocks.band_of, tol=1e-6,
-                gathered_index_pos=(index, position))
+    # The kernels from all values at once, and from two sweeps that hand out three orbitals of all atoms at a time.
+    weights = blocks.per_slot(occupation[None]) / 2
 
-    want = kernels(n_at, whole)
-    for n_group in (n_at, 3, 1):                            # one group; three with two atoms made twice; seven
-        made[n_group] = kernels(n_group, blocks.tables([occupation], u.ham, n_at_padded=n_at)[2])
-        assert blocks._psi_G is None                        # the reader has freed what it kept on the device
-    # The free memory sets the groups: all atoms beside 24 local functions of each, two atoms beside 100.
-    reader, seen = blocks.tables([occupation], u.ham, n_at_padded=n_at)[2], []
-    read, atom, function = reader.read, 16 * 2 * 24 * n_s, n_at * (8 * n_s + 16 * 2 * 24)
-    reader.read = lambda lo, hi: seen.append((lo, hi)) or read(lo, hi)
-    made["room"] = kernels(None, reader, room=(2.5 * atom + 100 * function + 1.5 * 16 * 8 * n_s * 24) / 0.9)
-    assert seen == [(0, 7), (0, 2), (2, 4), (4, 6), (5, 7)]
-    operator = lambda x: np.einsum("asr,pkarq,atq->pkast", x[0].basis, x[1], x[0].basis)
-    for got in (*made.values(), kernels(3, jnp.asarray(whole))):
-        assert got[2].g.shape == (n_at, 2, 24, 1, 100)
-        for x, y in ((got[0].basis, want[0].basis), (got[1], want[1]), (got[2].g, want[2].g),
-                     (got[2].fold, want[2].fold), (got[3], want[3])):
-            np.testing.assert_allclose(np.asarray(x), np.asarray(y), atol=1e-11 * np.abs(y).max())
-    by_blocks = kernels(3, jnp.asarray(whole), block=5)     # and with five orbitals of an atom at a time
-    np.testing.assert_allclose(operator(by_blocks), operator(want), atol=1e-9 * np.abs(operator(want)).max())
+    def kernels(u_in):
+        return btm.sphere_kernels(
+            (blocks.k_crys, blocks.k_of, blocks.per_slot(energy), u_in), own, n_atoms=n_at, n_r=n_r, e_ref=0.5,
+            n_s=n_s, weights=weights, band_of=blocks.band_of, tol=1e-6, gathered_index_pos=(index, position))
+
+    def operators(made):
+        return np.einsum("asr,pkarq,atq->pkast", made[0].basis, made[1], made[0].basis)
+    want = operators(kernels(whole))
+    monkeypatch.setattr(bto.AtomValues, "_steps", staticmethod(lambda size, steps: 3))
+    reader = blocks.tables([occupation], u.ham, n_at_padded=n_at)[2]
+    few_functions = orbitals_by_few(reader, own, blocks, weights, unit=1.0, tol=1e-6, mesh=cpu_mesh_1x1)
+    assert blocks._psi_G is None                            # the reader has freed what it kept on the device
+    for u_in in (reader, few_functions):
+        np.testing.assert_allclose(operators(kernels(u_in)), want, atol=1e-9 * np.abs(want).max())
 
 
 def test_crystal_to_host_and_to_device_deduplicate_aliased_arrays(monkeypatch, cpu_mesh_1x1):
@@ -1222,6 +1208,34 @@ def test_build_crystal_ibz_k_star_vs_full_bz_parity_on_sodium(sodium, cpu_mesh_1
     finally:
         c_full.release()
         c_ibz.release()
+
+
+def test_too_few_local_functions_are_refused(sodium, cpu_mesh_1x1, monkeypatch):
+    """``build_crystal`` records how much of the orbitals' weight the local functions of an atom leave out, and refuses to
+    go on where that is more than ten times ``orbital_tol``."""
+    from gw import band_tail_moments as btm
+    from gw.band_tail_crystal import Levels, build_crystal
+
+    wfn, energy, scf = sodium
+    meta = SimpleNamespace(sys_dim=3, fft_grid=tuple(int(n) for n in wfn.fft_grid))
+    config = SimpleNamespace(input_dir=str(FIXTURES / "fixture_na"), _pseudo_dir=str(FIXTURES / "fixture_na"))
+    n, win = scf.shape[1], np.full(scf.shape, 1.0 / scf.shape[1])
+    levels = Levels(energy, energy[:, :n], scf, scf, win, float(energy[scf > 1e-3].max()), 3.0,
+                    energy.shape[1], energy.shape[1], 3.0)
+
+    def left_out_after(refused: bool) -> float:
+        receipt = dict(seconds={})
+        build = functools.partial(build_crystal, wfn, meta, config, levels, mesh_xy=cpu_mesh_1x1, receipt=receipt, sym=None,
+                                  orbital_tol=1e-5)
+        if refused:
+            with pytest.raises(ValueError, match=r"GATE w_band_tail_orbitals: got: .* of the orbital weight .*\._SUMS"):
+                build()
+        else:
+            build().release()
+        return receipt["orbital_weight_left_out"]
+    assert left_out_after(refused=False) <= 1e-5
+    monkeypatch.setattr(btm, "_SUMS", 4)
+    assert left_out_after(refused=True) > 1e-4
 
 
 def test_arch_pg_sharded_projectors_k_streaming_and_slim_crystal_lifecycle(

@@ -223,11 +223,14 @@ def apply_face_to_wave_rows(mat, rows, p: int, *, already_mirrored: bool = False
     return lax.scan(one, out, lax.optimization_barrier(jnp.arange(n_panel, dtype=jnp.int32)), unroll=1)[0]
 
 
-def wave_rows_product(left, right, p: int):
-    """``left right^T`` as the face ``(p m, p n)``: the rows ``left (m, n_G)`` of a mesh row, ``right (n, n_G)`` of a mesh column."""
+def wave_rows_product(left, right, p: int, *, conj: bool = False):
+    """``left right^T`` as the face ``(p m, p n)``: the rows ``left (m, n_G)`` of a mesh row, ``right (n, n_G)`` of a mesh column.
+
+    ``conj``: with the conjugate of ``left``, taken panel by panel.
+    """
     (m, n_g), n = left.shape, int(right.shape[0])
     dtype = jnp.result_type(left, right)
     width, n_panel = _panels(n_g, float(dtype.itemsize) * float(p * (m + n)))
 
-    return _over_panels(right.astype(dtype), p, width, n_panel, lambda out, j, c, a: out + a @ c.T,
+    return _over_panels(right.astype(dtype), p, width, n_panel, lambda out, j, c, a: out + (jnp.conj(a) if conj else a) @ c.T,
                         jnp.zeros((p * m, p * n), dtype=dtype), left.astype(dtype))

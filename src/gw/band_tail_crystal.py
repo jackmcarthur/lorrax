@@ -48,7 +48,9 @@ _HAMILTONIAN_TOL = 0.01
 #: Mean ``|<H - eps>|`` per occupied state (Ry) from which on the user is told that the orbitals do not
 #: belong to the density behind their energies: GW takes its Hartree potential from the orbitals.
 _START_TOL_RY = 2.0e-3
-#: Relative weight the per-atom bases of the nonlocal kernels may drop.
+#: What the atoms' own functions may drop: relative size in the nonlocal kernels, weight in the orbitals behind them.
+#: With 1e-3 the levels of GaAs are off by 0.7 meV (rms), 3 meV at most, and two choices of these functions
+#: agree above the semicore states only from 1e-5 on.
 _KERNEL_TOL = 1.0e-5
 #: External states within this distance of the gap shape the trial functions.
 TRIAL_WINDOW_EV = 10.0
@@ -1173,15 +1175,40 @@ def shard_atoms_and_sphere_kernels(
     return atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps
 
 
-def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None,
-                  kernel_tol: float = _KERNEL_TOL, orbital_tol: float | None = None) -> Crystal:
+def by_orbits(k_star: BandTailKStar | None) -> bool:
+    """Whether the kernels of symmetric atoms come from one of them."""
+    return k_star is not None and k_star.orbits is not None
+
+
+def orbitals_by_few(values, own, blocks, weights, *, unit: float, tol: float, mesh):
+    """The orbitals on the spheres of the own atoms as sums of few functions, from two sweeps (:class:`btm.LocalFunctions`).
+
+    ``values``: the :class:`gw.band_tail_orbitals.AtomValues` of ``blocks``, closed when this is done.  Atoms with symmetric
+    partners are done by orbits, from the values themselves.
+    """
+    local = btm.LocalFunctions(own, blocks.k_crys, blocks.k_of, weights, blocks.band_of, unit=unit)
+    values.sweep(local.sketch)
+    values.sweep(local.project)
+    values.close()
+    return local.finish(tol, btm.largest_of_ranks(mesh))
+
+
+def check_orbitals(left_out: float, orbital_tol: float) -> None:
+    if not left_out <= 10.0 * orbital_tol:
+        raise ValueError(
+            f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
+            f"projector sphere left out; want: below {10.0 * orbital_tol:g}; why: the local "
+            "functions are too few for these orbitals; fix: raise band_tail_moments._SUMS.")
+
+
+def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None, kernel_tol: float = _KERNEL_TOL,
+                  orbital_tol: float | None = None) -> Crystal:
     """Potential of the WFN's own density, projectors, G-sharded tables; and the test of all three.
 
     ``kernel_tol``: relative size of what the atomic bases may drop of the kernels.  ``orbital_tol``: weight of the
-    orbitals that the local functions behind them may leave out, ``kernel_tol`` if None.  Moments are off by about as
-    much, their derivatives by its square root.
+    orbitals that the local functions behind them may leave out.  Moments are off by about as much, their derivatives by its
+    square root.
     """
-    orbital_tol = float(kernel_tol if orbital_tol is None else orbital_tol)
     from common.host_spill import safe_delete
     from file_io.qe_save_reader import dft_sys_dim
     from psp.dft_scalars import spin_degeneracy_factor
@@ -1296,6 +1323,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
                 if k_star is not None else levels.sets)
     nk_norm = k_star.nk_full if k_star is not None else n_k
 
+    weights_use = blocks.per_slot(np.stack(sets_use)) / nk_norm
     table, spill, u, diag_abs, diag_sq, local_res_arr = blocks.tables(
         sets_use, ham, n_at_padded=n_padded, return_diag=True, return_local_res=True,
         nk_norm=nk_norm, g_grid=g_grid, g_tables=g_tables, alias_free=alias_free, k_chunk=k_chunk)
@@ -1307,8 +1335,11 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         if table_sym is not table:
             safe_delete(table)
         table = table_sym
+    orbital_tol = float(kernel_tol if orbital_tol is None else orbital_tol)
     if share is None:
-        blocks.release_device_cache()               # else after sphere_kernels, which sweeps over psi_G again
+        blocks.release_device_cache()
+    elif not by_orbits(k_star):
+        u = orbitals_by_few(u, own, blocks, weights_use, unit=levels.edge_ry, tol=orbital_tol, mesh=mesh_xy)
     timing.stage_wait(table)
     laps.append(time.monotonic())
 
@@ -1317,7 +1348,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         orbitals = (blocks.k_crys, blocks.k_of, blocks.per_slot(energy_use), u)
         atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps = shard_atoms_and_sphere_kernels(
             orbitals=orbitals, own=own, share=share, n_r=n_r, e_ref=levels.top_ry,
-            weights=blocks.per_slot(np.stack(sets_use)) / nk_norm,
+            weights=weights_use,
             unit=levels.edge_ry, tol=kernel_tol, orbital_tol=orbital_tol, band_of=blocks.band_of,
             index_host=index_host, pos_host=pos_host, counts_all=counts_all,
             grid=grid,
@@ -1325,12 +1356,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         )
         del u, orbitals
         receipt.update(sphere_rank=int(atoms_sh.rank), orbital_weight_left_out=left_out)
-        if not left_out <= 10.0 * orbital_tol:
-            raise ValueError(
-                f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
-                f"projector sphere left out; want: below {10.0 * orbital_tol:g}; why: the local "
-                "functions are too few for these orbitals; fix: add a larger number to "
-                "band_tail_moments._LOCAL_FUNCTIONS.")
+        check_orbitals(left_out, orbital_tol)
     laps.append(time.monotonic())
 
     # <psi | H - eps | psi> = 0 state by state; its sum and per-band RMS must vanish.

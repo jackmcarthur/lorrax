@@ -1645,7 +1645,7 @@ def test_r4_lane_f_build_band_tail_static_group_width_dtype_and_routing_decision
             mp.setattr(band_tail, "build_crystal", lambda *_a, **kw: (
                 seen_crystal_sym.append(kw.get("sym"))
                 or kw["receipt"].update(orbital_remainder_ry=0.1)
-                or SimpleNamespace(sets=[None], atoms=None, grid=(2, 2, 2), release=lambda: None)
+                or SimpleNamespace(sets=[None], atoms=None, atom_states=None, grid=(2, 2, 2), release=lambda: None)
             ))
             mp.setattr(band_tail, "_stored_moments", lambda *_a, **_k: SimpleNamespace(release=lambda: None))
             mp.setattr(band_tail, "Potentials", _StubPotentials)
