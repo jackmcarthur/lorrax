@@ -389,6 +389,7 @@ def test_stack_device_fused_spread_and_collect_parity_and_fixed_arity(cpu_mesh_2
         for iq, r in enumerate(real_arr):
             if r:
                 raw[:, iq] = raw[:, iq].real
+    raw = 0.5 * (raw + np.conj(np.swapaxes(raw, -1, -2)))
 
     for rows in (range(0, 1), range(1, 3)):
         for l_idx in range(n_rows):

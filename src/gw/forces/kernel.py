@@ -192,7 +192,7 @@ class Kernel:
         safe_delete(d)
         out = None
         try:
-            out = Stack(prep, 1, readonly_ok=True)
+            out = Stack(prep, 1, readonly_ok=True, hermitian=False)
             for rows in prep.groups:
                 span = slice_q_span(dq, rows.start, len(rows), mesh)
                 try:

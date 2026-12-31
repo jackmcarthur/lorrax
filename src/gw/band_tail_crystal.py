@@ -316,6 +316,8 @@ class Crystal:
     _wyckoff_basis_reps: np.ndarray | None = field(default=None, repr=False)
     #: Cached host reciprocal lattice ``(3, 3)`` for regenerating dropped ``hamiltonian.g_cart`` on ``to_device``.
     _cart_host: np.ndarray | None = field(default=None, repr=False)
+    #: Optional 1D ``int32`` permutation ``slot -> canonical atom`` for LPT-balanced atom sharding (``None`` = identity).
+    atom_order: np.ndarray | None = None
 
     def atom_positions_for_waves(self) -> np.ndarray | None:
         """Return host ``(n_at, n_s, 3)`` sphere positions for :func:`btf.make_waves`, or ``None``."""
@@ -641,37 +643,103 @@ class _ProjectorRows:
         return np.asarray(self._resolved_couplings()[:int(n_atoms)], dtype=np.complex128)
 
 
+def _lpt_atom_order(n_atoms: int, n_buckets: int, weights) -> tuple[int, ...] | None:
+    """Deterministic LPT greedy assignment returning ``slot -> canonical atom`` permutation.
+
+    Sorts atoms by descending ``(weight[a], a)`` and assigns each to the lightest bucket ``r``
+    with remaining capacity ``cap[r] = max(0, min(n_atoms, (r + 1) * size) - r * size)``,
+    where ``size = ceil(n_atoms / n_buckets)``.  Returns ``None`` (identity) when
+    ``n_buckets <= 1``, ``n_atoms <= 1``, or all weights are equal.
+    """
+    n_at, nb = int(n_atoms), int(n_buckets)
+    if nb <= 1 or n_at <= 1 or weights is None:
+        return None
+    w = np.asarray(weights, dtype=np.float64)
+    if w.shape != (n_at,):
+        raise ValueError(f"_Share.of: weights shape {w.shape} != ({n_at},)")
+    if not np.all(np.isfinite(w)) or float(np.ptp(w)) <= 1.0e-12 * max(float(np.max(np.abs(w))), 1.0):
+        return None
+    size = -(-n_at // nb)
+    caps = [max(0, min(n_at, (r + 1) * size) - r * size) for r in range(nb)]
+    active = [r for r in range(nb) if caps[r] > 0]
+    if len(active) <= 1:
+        return None
+    loads = [0.0] * nb
+    buckets: list[list[int]] = [[] for _ in range(nb)]
+    ranked = sorted(range(n_at), key=lambda a: (float(w[a]), int(a)), reverse=True)
+    for a in ranked:
+        best = min(
+            (r for r in active if len(buckets[r]) < caps[r]),
+            key=lambda r: (loads[r], len(buckets[r]), r),
+        )
+        buckets[best].append(int(a))
+        loads[best] += float(w[a])
+    order = tuple(a for b in buckets for a in b)
+    return None if order == tuple(range(n_at)) else order
+
+
 @dataclass(frozen=True)
 class _Share:
-    """This rank's contiguous part of the atoms; every rank has equally many places."""
+    """This rank's part of the atoms; every rank has equally many places (contiguous or LPT-balanced)."""
 
     n_atoms: int
-    places: range                       # of n_padded
+    places: range                       # slot indices in [0, n_padded)
+    order: tuple[int, ...] | None = None  # slot -> canonical atom (None => identity)
 
     @classmethod
-    def of(cls, n_atoms: int, mesh) -> "_Share":
+    def of(cls, n_atoms: int, mesh, *, weights=None, order=None) -> "_Share":
         from common.collectives import process_rank
+        n_at = int(n_atoms)
         ranks = process_world(mesh)
-        size = -(-n_atoms // ranks)
+        size = -(-n_at // ranks)
         r = 0 if ranks == 1 else int(process_rank())
-        return cls(n_atoms, range(r * size, (r + 1) * size))
+        ord_t: tuple[int, ...] | None = None
+        if order is not None:
+            ord_arr = np.asarray(order, dtype=np.int64).reshape(-1)
+            if ord_arr.size != n_at or not np.array_equal(np.sort(ord_arr), np.arange(n_at)):
+                raise ValueError(f"_Share.of: order must be a permutation of 0..{n_at - 1}, got {order!r}")
+            cand = tuple(int(a) for a in ord_arr)
+            ord_t = None if cand == tuple(range(n_at)) else cand
+        elif weights is not None:
+            n_buckets = max(ranks, int(getattr(mesh, "size", ranks)))
+            ord_t = _lpt_atom_order(n_at, n_buckets, weights)
+        return cls(n_at, range(r * size, (r + 1) * size), ord_t)
+
+    @property
+    def slots(self) -> list:
+        """Slot indices in ``[0, n_atoms)``, ``None`` for a place behind the last one."""
+        return [s if s < self.n_atoms else None for s in self.places]
 
     @property
     def own(self) -> list:
-        """The atoms, None for a place behind the last one."""
-        return [a if a < self.n_atoms else None for a in self.places]
+        """Canonical atom indices, ``None`` for a place behind the last one."""
+        if self.order is None:
+            return [s if s < self.n_atoms else None for s in self.places]
+        return [self.order[s] if s < self.n_atoms else None for s in self.places]
+
+    @property
+    def order_array(self) -> np.ndarray | None:
+        """1D ``int32`` permutation ``slot -> canonical atom`` (or ``None`` for identity)."""
+        return None if self.order is None else np.asarray(self.order, dtype=np.int32)
 
     def gather(self, values, _numbers=None):
-        """One block per atom from all ranks: ``(n_atoms, ...)``."""
+        """One block per atom from all ranks: ``(n_atoms, ...)`` in canonical atom order."""
         from common.collectives import gather_indexed_blocks
-        rows = np.asarray(self.places)
-        return np.asarray(gather_indexed_blocks(
-            np.stack(values), np.where(rows < self.n_atoms, rows, -1), self.n_atoms))
+        rows = np.array([-1 if a is None else int(a) for a in self.own], dtype=np.int64)
+        return np.asarray(gather_indexed_blocks(np.stack(values), rows, self.n_atoms))
 
     def gather_device(self, local_dev: jax.Array, mesh) -> jax.Array:
-        """Gather ``(n_own, ...)`` directly on device across ranks into ``(n_atoms, ...)``."""
+        """Gather ``(n_own, ...)`` directly on device across ranks into ``(n_atoms, ...)`` in canonical order."""
         from common.collectives import all_gather_leading_device
-        return all_gather_leading_device(local_dev, self.n_atoms, mesh)
+        from common.host_spill import safe_delete_owned
+        gathered = all_gather_leading_device(local_dev, self.n_atoms, mesh)
+        if self.order is None:
+            return gathered
+        inv = np.empty(self.n_atoms, dtype=np.int32)
+        inv[np.asarray(self.order, dtype=np.int32)] = np.arange(self.n_atoms, dtype=np.int32)
+        out = jnp.take(gathered, jnp.asarray(inv, dtype=jnp.int32), axis=0)
+        safe_delete_owned(gathered, local_dev, out)
+        return out
 
 
 def _lattice_bohr_for(wfn, cart: np.ndarray) -> np.ndarray:
@@ -1158,6 +1226,8 @@ def shard_atoms_and_sphere_kernels(
         basis_sh, k_sh = sharded_captured["basis"], sharded_captured["kernel"]
         if kernels_unused is not k_sh:
             safe_delete(kernels_unused)
+        if atom_states is not None and share.order is not None:
+            atom_states = replace(atom_states, own=tuple(share.slots))
     else:
         # Fused Wyckoff path returns small-cell (n_atoms, ...) directly -> shard immediately.
         basis_sh = _shard_atoms_np(basis.basis)
@@ -1202,7 +1272,7 @@ def check_orbitals(left_out: float, orbital_tol: float) -> None:
 
 
 def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None, kernel_tol: float = _KERNEL_TOL,
-                  orbital_tol: float | None = None) -> Crystal:
+                  orbital_tol: float | None = None, balance_atoms: bool = True) -> Crystal:
     """Potential of the WFN's own density, projectors, G-sharded tables; and the test of all three.
 
     ``kernel_tol``: relative size of what the atomic bases may drop of the kernels.  ``orbital_tol``: weight of the
@@ -1296,7 +1366,19 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         species_list=species_list, q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)))
     projectors = own = share = index_host = pos_host = counts_all = None
     if int(setup.total_R) > 0:
-        share = _Share.of(int(setup.atom_tau.shape[0]), mesh_xy)
+        n_at_setup = int(setup.atom_tau.shape[0])
+        weights_lpt = None
+        if balance_atoms and not (k_star is not None and k_star.needs_spatial_sym) and int(mesh_xy.size) > 1:
+            from psp.vnl_ops import atom_projector_layout
+            owner_p, _, _, _ = atom_projector_layout(setup)
+            n_beta_a = np.bincount(np.asarray(owner_p, dtype=np.int64), minlength=n_at_setup)
+            radii_w = _sphere_radii(
+                wfn, pseudos, np.asarray(setup.atom_tau, dtype=np.float64),
+                _lattice_bohr_for(wfn, cart), warn=False,
+                species_list=species_list, atom_z=getattr(setup, "atom_z", None),
+            )
+            weights_lpt = (radii_w ** 3) * np.maximum(n_beta_a, 1).astype(np.float64)
+        share = _Share.of(n_at_setup, mesh_xy, weights=weights_lpt)
         (projectors, own, found, orbits, sym_spheres,
          index_host, pos_host, counts_all) = _build_projectors(
             wfn, pseudos, setup, share, v_scf - levels.top_ry, grid=grid, cart=cart,
@@ -1407,5 +1489,5 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         grid=grid, levels=levels, blocks=blocks, hamiltonian=ham, atoms=atoms_sh, sets=sets,
         atom_states=atom_states, long_waves=long_waves, k_star=k_star, g_grid=g_grid,
         g_tables=g_tables, _atom_positions_host=pos_host, _wyckoff_basis_reps=wyckoff_basis_reps,
-        _cart_host=cart.copy(),
+        _cart_host=cart.copy(), atom_order=(None if share is None else share.order_array),
     )

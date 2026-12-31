@@ -268,6 +268,7 @@ def test_stack_host_add_mixed_put_parity_and_detach(cpu_mesh_2x2):
     s_dev = Stack(p_dev, n_rows)
 
     raw = rng.normal(size=(3, n_q, n_mu, n_mu)) + 1j * rng.normal(size=(3, n_q, n_mu, n_mu))
+    raw = 0.5 * (raw + np.conj(np.swapaxes(raw, -1, -2)))
     w1 = rng.normal(size=(2, n_rows))
     w2 = rng.normal(size=(2, n_rows))
     parts_real = [_face(raw[0, 0:1].real, mesh), _face(raw[1, 0:1].real, mesh)]
@@ -315,6 +316,7 @@ def test_stack_settle_deferred_device_mixing_barriers_and_parity(cpu_mesh_2x2, m
     assert s_host.waiting == [] and s_dev.waiting == []
 
     raw = rng.normal(size=(3, n_q, n_mu, n_mu)) + 1j * rng.normal(size=(3, n_q, n_mu, n_mu))
+    raw = 0.5 * (raw + np.conj(np.swapaxes(raw, -1, -2)))
     w1 = rng.normal(size=(2, n_rows))
     w2 = rng.normal(size=(2, n_rows))
     parts_real = [_face(raw[0, 0:1].real, mesh), _face(raw[1, 0:1].real, mesh)]
@@ -432,10 +434,10 @@ def test_stack_settle_error_cleanup_and_release_before_store(cpu_mesh_2x2, monke
 
 
 def test_stack_put_forwards_optional_writer(cpu_mesh_2x2, monkeypatch):
-    """Stack.put forwards delete= and optional writer= to store.put_device."""
+    """Stack.put forwards delete= and optional writer= to store.put_device (unpacked & packed)."""
     mesh = cpu_mesh_2x2
     p_host = _make_prep(mesh, n_q=2, n_mu=4, real_mask=[True, True], roomy=False)
-    s = Stack(p_host, 2)
+    s = Stack(p_host, 2, hermitian=False)
     seen_kw: list[dict] = []
     orig_put = s.store.put_device
 
@@ -456,6 +458,15 @@ def test_stack_put_forwards_optional_writer(cpu_mesh_2x2, monkeypatch):
     assert not x1.is_deleted()
     np.testing.assert_allclose(np.asarray(s.get(1, range(1, 2))), 2.0, atol=1e-15)
     s.release()
+
+    # Packed Hermitian Stack with writer + keep=True deletes only the packed temp, keeping caller x1 live!
+    sp = Stack(p_host, 2, hermitian=True)
+    assert sp._packed is True
+    with AsyncQStoreWriter(sp.store) as writer:
+        sp.put(1, range(1, 2), x1, keep=True, writer=writer)
+    assert not x1.is_deleted()
+    np.testing.assert_allclose(np.asarray(sp.get(1, range(1, 2))), 2.0, atol=1e-15)
+    sp.release()
 
 
 # ---------------------------------------------------------------------------
@@ -554,13 +565,14 @@ def test_preparation_fields_prefetch_and_single_vq_fetch(cpu_mesh_2x2, monkeypat
 
     # C) fields_aside preserves DeviceQStore + __getitem__ slicing on restore!
     prep_dq = _make_prep(mesh, n_q=n_q, n_mu=n_mu, real_mask=[True] * n_q, roomy=False)
-    arr_dq = _rows(np.arange(n_q * n_mu * n_g, dtype=np.float64).reshape(n_q, n_mu, n_g), mesh)
+    arr_dq_np = np.arange(n_q * n_mu * n_g, dtype=np.float64).reshape(n_q, n_mu, n_g)
+    arr_dq = _rows(arr_dq_np, mesh)
     prep_dq.fields = prep_mod._wrap_fields_qstore(DeviceQStore(arr_dq, mesh_xy=mesh), mesh_xy=mesh)
     with prep_dq.fields_aside():
         assert prep_dq.fields is None
         assert prep_dq._fields_aside_host_bytes > 0.0
     assert isinstance(prep_dq.fields, DeviceQStore) and is_q_store(prep_dq.fields)
-    np.testing.assert_allclose(np.asarray(prep_dq.fields[1:2]), np.asarray(arr_dq)[1:2], atol=1e-15)
+    np.testing.assert_allclose(np.asarray(prep_dq.fields[1:2]), arr_dq_np[1:2], atol=1e-15)
     prep_dq.release()
 
     # D) Multi-group complex128 host V_q when roomy=True: g_idx >= 1 cached -> STILL 1 fetch per group!

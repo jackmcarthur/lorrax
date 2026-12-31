@@ -622,6 +622,36 @@ class ZetaG:
             self._start_file()
         return V
 
+    def write_file_direct(self, *, print_fn=None):
+        """Solve ζ into the host store (when possible) and write ``zeta_q_G`` via direct POSIX rows.
+
+        Falls back to collective ``SlabIO(mode='a')`` + :meth:`write_file` when ``not self.can_hold_zeta``
+        (disk store or q-local LU factor) or when :meth:`SlabIO.open_row_stream` returns ``None``.
+        """
+        from file_io.slab_io import SlabIO
+        Q = self.store.Q
+        shape = (Q, self.n_rmu, self.ngkmax)
+        if self.can_hold_zeta:
+            if not self.holds_zeta:
+                sink = TileSink(self.store)
+                self.contract_v(
+                    None, keep=np.zeros((Q, 1), np.int32), zeta_io=sink,
+                    print_fn=print_fn, with_v=False, consume_fit_factor=True,
+                )
+                sink.sync_writes()
+                self.release_fit_factor(delete=True)
+                self._mark_solved()
+            stream = SlabIO.open_row_stream(self.path, 'zeta_q_G', mesh=self.mesh, shape=shape)
+            if stream is not None:
+                with stream:
+                    stream.wait(stream.submit(self._file_runs(), self.store.rows_copy(into_store=False)))
+                self.in_file = True
+                return
+        with SlabIO(self.path, mode='a', mesh=self.mesh) as io:
+            io.create_dataset('zeta_q_G', shape=shape, dtype=np.complex128)
+            self.write_file(io, print_fn=print_fn)
+        self.in_file = True
+
     def _mark_solved(self):
         """The store's rows are ζ from here on, each device's own packed centroids."""
         from common.gpu_utils import record_host_hold
