@@ -541,6 +541,21 @@ With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 15
 1.20 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. In an MoS₂ sheet, 61 points per occupied band instead of 121 change
 the $E_c$ force by 1.6 % and that of $E_x-E_{xc}$ by 0.15 %. [Carriers](exciton-forces.md#accuracy) are 0.5 % off in the median.
 
+**What the trial vectors of the omitted bands leave open.** They are made from moments with a [regular part](band-tail.md#regular) of 1 %, and the slope keeps
+them fixed (section 4). So the force misses a term of first order in that part. In a cell of 184 atoms (hackmanite, $E_c=-1557.3$ eV) with stored bands up to only
+32 eV above the valence edge, where the run warns, energy and force still depend on it:
+
+| regular part | $E_c$ against 1 % | RPA force against 1 %, eV/Å: largest component | rms | sum over the atoms, eV/Å |
+|---|---|---|---|---|
+| 3 % | +0.69 eV | 0.017 | 0.003 | 0.05 |
+| 1 % (the code) | | | | 0.05 |
+| 0.3 % | −0.45 eV | 0.053 | 0.009 | 0.14 |
+| 0.1 % | +1.04 eV | 0.038 | 0.011 | 0.09 |
+
+Below 0.3 % the error of the subtraction takes over. The whole RPA correction to the forces is 0.077 eV/Å (rms) there, so with such bands it is known to about
+0.01 eV/Å (rms) and 0.05 on single atoms. With bands up to 55 eV this has not been measured. The force of an exciton in a cell of the same size moves by 0.0004 eV/Å (rms) and
+at most 0.006 between 1 and 0.3 %.
+
 The forces sum to zero if the energy does not change when all atoms shift together and if its derivative is complete. Rank 0 prints the sum, and the code does not remove it. In a
 two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 86 and 83 meV/bohr. Cells folded from the small ones and with their atoms in another order
 give the $E_c$ force of the small cell on every atom to 0.02 % (Si, 16 atoms), 0.6 % (GaAs, 16 atoms) and 0.13 % (MoS₂, 108 atoms at $\Gamma$ against 3 atoms with
