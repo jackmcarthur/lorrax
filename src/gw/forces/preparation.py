@@ -1217,7 +1217,7 @@ class Preparation:
                 if ast_1 is not None:
                     local_s1 = getattr(ast_1, "local", None)
                     safe_delete(ast_1.g, ast_1.fold)
-                    safe_delete_owned(ast_1.c, own.c)
+                    safe_delete_owned(ast_1.c, getattr(own, "c", None))
                     ast_1 = None
                 btc.check_orbitals(left_out, float(_KERNEL_TOL))
             else:
@@ -1310,7 +1310,7 @@ class Preparation:
                 safe_delete(local_s1)
             if ast_1 is not None:
                 safe_delete(ast_1.g, ast_1.fold, getattr(ast_1, "local", None))
-                safe_delete_owned(ast_1.c, own.c if own is not None else None)
+                safe_delete_owned(ast_1.c, getattr(own, "c", None))
             raise
         finally:
             if hasattr(blocks, "release_device_cache"):

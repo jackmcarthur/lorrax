@@ -657,7 +657,7 @@ def exchange_minus_xc(work: Workspace) -> tuple:
     prep.lap("exact exchange")
     prep.receipt["start_ev"] = float(np.sum(density * field.missing)) * RYD_TO_EV
     return energy, Slope(rhs=per_k_live * (y - field.on(field.replaced(), occupied)),
-                         core=0.0 if field.nlcc else -v_xc * field.volume_element, start=density)
+                         core=0.0 if getattr(field, "nlcc", False) else -v_xc * field.volume_element, start=density)
 
 
 # ---------------------------------------------------------------------------

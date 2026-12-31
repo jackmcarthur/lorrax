@@ -1341,7 +1341,7 @@ def test_one_atom_with_a_coupling_between_the_components(spins):
     c_real = bte.real_coupling(jnp.asarray(c))[None]
     n_r = n_s
     _, _, _, val = bte.atom_matrices_program(mesh, n_r, 1)(
-        jnp.int32(0), jnp.asarray(half)[None], jnp.zeros((3, n_r)),
+        jnp.int32(0), jnp.int32(0), jnp.asarray(half)[None], jnp.zeros((3, n_r)),
         jnp.arange(n_s, dtype=jnp.int32)[None], jnp.asarray(basis)[None],
         b_j[None], c_real, local_f, rho,
     )

@@ -273,13 +273,17 @@ class Closure:
         ``half``: the pull of ``count`` atoms of every rank between all points of their spheres and their bases
         ``(atom, s, 3, r)``; then the table on the grid, its form, and the pull of a constant field.
         """
+        from common.q_store import is_q_store
         prep, mesh, crystal, atoms = self.prep, self.prep.mesh, self.crystal, self.crystal.atoms
         fields, n_s = prep.potentials, int(atoms.index.shape[1])
         half = jnp.zeros((mesh.size * count, n_s, 3, int(atoms.basis.shape[2])), device=NamedSharding(mesh, btf._AT_SHARD_4D))
         acc = btf.empty_pull_for_crystal(mesh, replace(crystal, atoms=None)) if with_table else None
-        fields_raw = getattr(prep.fields, "raw", prep.fields)
+        fields_is_qs = is_q_store(prep.fields)
+        fields_own_slice = fields_is_qs or isinstance(prep.fields, jax.Array)
+        fields_raw = getattr(prep.fields, "raw", None) if fields_is_qs else prep.fields
         for iq in range(prep.n_q):                                  # where q = -q two real fields share a transform
-            paired, f = bool(prep.real[iq]), prep.fields[iq:iq + 1]
+            paired = bool(prep.real[iq])
+            f = prep.fields.get_device(iq, iq + 1) if fields_is_qs else prep.fields[iq:iq + 1]
             try:
                 waves, s, block = fields.waves(iq)[0], s_of(iq, 0 if with_table else 1), fields._block_units(paired, 8.0)
                 on_spheres = 8.0 * 4 * 2 * 2 * block * count * mesh.size * n_s      # there, and at the owners
@@ -293,7 +297,8 @@ class Closure:
                         half, turned, waves, atoms.index, atoms.basis, first)
                     safe_delete(turned)
             finally:
-                safe_delete_owned(f, fields_raw)
+                if fields_own_slice:
+                    safe_delete_owned(f, fields_raw)
         if not with_table:
             return (half,)
         table_g, constant = btf.finish_and_fold_pull_g_program(mesh, crystal.g_grid, False, with_constant=True)(

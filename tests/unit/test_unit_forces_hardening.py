@@ -216,12 +216,33 @@ def test_stack_on_the_host_adds_and_mixes_like_one_on_the_devices(cpu_mesh_2x2, 
         st.release()
 
 
-def test_equal_parts_need_no_padding():
-    """The width of the parts of the occupied orbitals divides their number, as large as the budget allows."""
-    from runtime.tiles import static_cap_bytes
-    cap = float(static_cap_bytes(0.1))
-    for n, most, want in ((272, 24, 17), (136, 6, 4), (137, 12, 1), (12, 100, 12), (7, 0.5, 1)):
-        assert pw._equal_parts(n, cap / (most + 0.5), 0.1) == want
+def test_prime_band_counts_stream_without_pad_copy_or_collapse(cpu_mesh_2x2, monkeypatch):
+    """Clamped dynamic_slice_in_dim handles prime n cleanly at width few=4 instead of collapsing to 1."""
+    import runtime.tiles as tiles
+    mesh, rng = cpu_mesh_2x2, np.random.default_rng(29)
+    grid = (5, 5, 5)
+    g = np.array([[i, j, k] for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)], dtype=np.int32)
+    n_g = len(g)
+    k_crys = np.zeros((1, 3), dtype=np.float64)
+    live = np.ones((1, n_g), bool)
+    partner = pw.partners(k_crys, g[None], live, grid)
+    spheres = pw.Spheres(grid, (1, 1, 1), k_crys, np.array([0]), g[None], live, partner, spins=1)
+    conv_ref = pw.Convolution(spheres, k_crys, g[None], live, mesh)
+    n_r = int(np.prod(conv_ref.grid))
+    fields_d = _rows(rng.normal(size=(1, 4 * 7, n_g)), mesh)         # 7 (prime) local rows per rank
+    one_d = pw.everywhere(rng.normal(size=(1, 1, n_g)), mesh)
+    theta_d = _rows(rng.normal(size=(1, 4 * 7, n_g)), mesh)
+    # Reference (uncapped, single chunk) vs tight cap forcing few=4 across prime n=7 local rows.
+    ws_ref = conv_ref.with_state(fields_d, one_d)
+    add_ref = conv_ref.added_up(fields_d, theta_d)
+    pw._one_state_program.cache_clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(tiles, "static_cap_bytes", lambda *_a, **_kw: int(16.0 * 6 * n_r * 2))
+        ws_tile = conv_ref.with_state(fields_d, one_d)
+        add_tile = conv_ref.added_up(fields_d, theta_d)
+    pw._one_state_program.cache_clear()
+    np.testing.assert_allclose(np.asarray(ws_tile), np.asarray(ws_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(add_tile), np.asarray(add_ref), rtol=1e-12, atol=1e-12)
 
 
 def test_rows_in_parts_are_all_rows_once(cpu_mesh_2x2, monkeypatch):

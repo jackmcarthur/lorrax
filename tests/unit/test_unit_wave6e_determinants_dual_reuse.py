@@ -311,10 +311,11 @@ def test_frequency_stage_streaming_sinks_logdet_and_tail_stage_kept(cpu_mesh_2x2
     vecs = rng.standard_normal((2, len(x_pts), n)) + 1j * rng.standard_normal((2, len(x_pts), n))
     closure_m = [np.einsum("qai,qa,qaj->qij", np.conj(vecs), (EDGE * x_pts)[None] ** k, vecs) for k in range(4)]
     closure_m = [0.5 * (m + np.conj(np.swapaxes(m, 1, 2))) for m in closure_m]
-    # Make q=1 have stored == closure (zero omitted tail -> kept[1] == 0).
+    # Make q=1 have stored > closure (negative omitted tail -> dropped -> kept[1] == 0).
     stored_m = [m.copy() for m in closure_m]
     for k in range(4):
         stored_m[k][0] *= 0.25
+        stored_m[k][1] *= 2.5
     h_id = np.broadcast_to(np.eye(n, dtype=np.complex128)[None], (2, n, n)).copy()
     tail_out = matrices.tail_stage(
         fops, [*(_face(m, mesh) for m in closure_m), *(_face(m, mesh) for m in stored_m), _face(h_id, mesh)],
