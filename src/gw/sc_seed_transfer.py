@@ -60,6 +60,9 @@ HERMITICITY_TOL_RY = 1.0e-10
 #: Maximum shifted Miller-index span safe against int64 overflow (span^3 < 2^63).
 _MAX_MILLER_SPAN = 1_600_000
 
+#: Number of k-points per chunk when fetching G-vectors for overlap matching.
+_GVEC_MATCH_K_CHUNK = 64
+
 
 def _safe_delete(*arrays) -> None:
     """Release device arrays without double-deleting aliases."""
@@ -597,8 +600,87 @@ def _scale_real_2d_kernel(mesh: Mesh):
 
 @lru_cache(maxsize=32)
 def _slice_carry_kernel(mesh: Mesh, nb: int, out_sh: NamedSharding):
-    """Slice padded ``(nk, nb_pad, nb_pad)`` to logical ``(nk, nb, nb)`` carry layout."""
+    """Slice padded ``(nk, nb_pad, nb_pad)`` to logical ``(nk, nb, nb)`` carry layout.
+
+    When ``out_sh`` is 2-D sharded ``P(None, 'x', 'y')`` on a multi-device mesh,
+    runs a 2-pass ring ``lax.ppermute`` (``'x'`` then ``'y'``) inside
+    ``shard_map`` so resharding from ``nb_pad`` to ``nb`` emits ZERO
+    ``all_gather`` and uses O(1/P) memory per rank.
+    """
     nb_i = int(nb)
+    px = int(mesh.shape["x"])
+    py = int(mesh.shape["y"])
+    spec_t = tuple(out_sh.spec)
+
+    if spec_t == (None, "x", "y") and (px > 1 or py > 1):
+        if nb_i % px != 0 or nb_i % py != 0:
+            raise ValueError(
+                f"_slice_carry_kernel: nb={nb_i} must be divisible by "
+                f"(px, py)=({px}, {py}) for P(None, 'x', 'y') carry layout."
+            )
+        ml_out = nb_i // px
+        nl_out = nb_i // py
+        perm_x = [(i, (i + 1) % px) for i in range(px)]
+        perm_y = [(i, (i + 1) % py) for i in range(py)]
+
+        def _local(arr_loc):
+            nk_l = int(arr_loc.shape[0])
+            ml_in = int(arr_loc.shape[1])
+            nl_in = int(arr_loc.shape[2])
+            if ml_in == ml_out and nl_in == nl_out:
+                return arr_loc
+            ix = jax.lax.axis_index("x")
+            iy = jax.lax.axis_index("y")
+            r_out = ix * ml_out + jnp.arange(ml_out, dtype=jnp.int32)
+            c_out = iy * nl_out + jnp.arange(nl_out, dtype=jnp.int32)
+
+            # Pass 1: route rows along 'x' from input stride ml_in to output stride ml_out.
+            acc_x0 = jnp.zeros((nk_l, ml_out, nl_in), dtype=arr_loc.dtype)
+
+            def _body_x(step, carry):
+                acc_x, cur = carry
+                src_ix = (ix - step + px) % px
+                r_start = src_ix * ml_in
+                idx_r = r_out - r_start
+                in_r = (idx_r >= 0) & (idx_r < ml_in)
+                picked = jnp.take(
+                    cur, jnp.where(in_r, idx_r, ml_in),
+                    axis=1, mode="fill", fill_value=0,
+                )
+                acc_x = jnp.where(in_r[None, :, None], picked, acc_x)
+                cur = jax.lax.ppermute(cur, "x", perm_x)
+                return acc_x, cur
+
+            acc_x, _ = jax.lax.fori_loop(0, px, _body_x, (acc_x0, arr_loc))
+
+            # Pass 2: route cols along 'y' from input stride nl_in to output stride nl_out.
+            acc_y0 = jnp.zeros((nk_l, ml_out, nl_out), dtype=arr_loc.dtype)
+
+            def _body_y(step, carry):
+                acc_y, cur = carry
+                src_iy = (iy - step + py) % py
+                c_start = src_iy * nl_in
+                idx_c = c_out - c_start
+                in_c = (idx_c >= 0) & (idx_c < nl_in)
+                picked = jnp.take(
+                    cur, jnp.where(in_c, idx_c, nl_in),
+                    axis=2, mode="fill", fill_value=0,
+                )
+                acc_y = jnp.where(in_c[None, None, :], picked, acc_y)
+                cur = jax.lax.ppermute(cur, "y", perm_y)
+                return acc_y, cur
+
+            acc_y, _ = jax.lax.fori_loop(0, py, _body_y, (acc_y0, acc_x))
+            return acc_y
+
+        sm = shard_map(
+            _local,
+            mesh=mesh,
+            in_specs=P(None, "x", "y"),
+            out_specs=P(None, "x", "y"),
+            check_vma=False,
+        )
+        return jax.jit(sm, out_shardings=out_sh)
 
     @functools.partial(jax.jit, out_shardings=out_sh)
     def _fn(arr):
@@ -654,7 +736,10 @@ def compute_band_overlap_2d(
     from ffi import _services
     _services.ensure_on_path()
     from distrib_la import panel_matmul
-    from common.collectives import device_put_process_local
+    from common.collectives import (
+        device_put_process_local,
+        device_put_process_local_cached,
+    )
     from runtime.padding import padded_axis
     from runtime.tiles import tile_units
 
@@ -679,9 +764,6 @@ def compute_band_overlap_2d(
     new_wfn.adopt_mesh(mesh)
 
     rep_sh = NamedSharding(mesh, P())
-    idx_old_dev = device_put_process_local(_pad_index_array(idx_old, ng_p), rep_sh)
-    idx_new_dev = device_put_process_local(_pad_index_array(idx_new, ng_p), rep_sh)
-
     gather_old = _gather_and_alltoall_2d_kernel(mesh, ng_p, ns, True)
     gather_new = _gather_and_alltoall_2d_kernel(mesh, ng_p, ns, False)
     wfn_spec = P(None, ("x", "y"), None, None)
@@ -710,54 +792,75 @@ def compute_band_overlap_2d(
             bm = min(nb_old_pad, half_groups * p_dev)
             bn = min(nb_new_pad, half_groups * p_dev)
 
-    if not use_tiled:
-        psi_old = old_wfn.load(
-            bands=(0, nb_old_i), k=[int(kf_old)], sharding=wfn_spec, bispinor=False,
-        )
-        a_2d = gather_old(psi_old, idx_old_dev)
-        _safe_delete(psi_old)
+    idx_old_dev = idx_new_dev = None
+    psi_old = a_2d = psi_new = b_2d = tile_1k = out_face = None
+    try:
+        idx_old_dev = device_put_process_local(_pad_index_array(idx_old, ng_p), rep_sh)
+        idx_new_dev = device_put_process_local(_pad_index_array(idx_new, ng_p), rep_sh)
 
-        psi_new = new_wfn.load(
-            bands=(0, nb_new_i), k=[int(kf_new)], sharding=wfn_spec, bispinor=False,
-        )
-        b_2d = gather_new(psi_new, idx_new_dev)
-        _safe_delete(psi_new)
+        if not use_tiled:
+            psi_old = old_wfn.load(
+                bands=(0, nb_old_i), k=[int(kf_old)], sharding=wfn_spec, bispinor=False,
+            )
+            a_2d = gather_old(psi_old, idx_old_dev)
+            _safe_delete(psi_old)
+            psi_old = None
 
-        s_1k = panel_matmul(
-            a_2d, b_2d, mesh=mesh, panel_bytes=int(panel_bytes),
-            transa="N", transb="T",
-        )
-        _safe_delete(a_2d, b_2d)
-        return s_1k
-
-    # Scale-out tiled path: outer band blocks in multiples of P, zero replication.
-    out_face = _zero_2d_face_kernel(mesh, 1, nb_old_pad, nb_new_pad)()
-    scatter_fn = _scatter_tile_2d_kernel(mesh)
-    for m0 in range(0, nb_old_i, bm):
-        m1 = min(nb_old_i, m0 + bm)
-        psi_old = old_wfn.load(
-            bands=(m0, m1), k=[int(kf_old)], sharding=wfn_spec, bispinor=False,
-        )
-        a_2d = gather_old(psi_old, idx_old_dev)
-        _safe_delete(psi_old)
-        m0_dev = device_put_process_local(np.int32(m0), rep_sh)
-        for n0 in range(0, nb_new_i, bn):
-            n1 = min(nb_new_i, n0 + bn)
             psi_new = new_wfn.load(
-                bands=(n0, n1), k=[int(kf_new)], sharding=wfn_spec, bispinor=False,
+                bands=(0, nb_new_i), k=[int(kf_new)], sharding=wfn_spec, bispinor=False,
             )
             b_2d = gather_new(psi_new, idx_new_dev)
             _safe_delete(psi_new)
-            tile_1k = panel_matmul(
+            psi_new = None
+
+            s_1k = panel_matmul(
                 a_2d, b_2d, mesh=mesh, panel_bytes=int(panel_bytes),
                 transa="N", transb="T",
             )
-            _safe_delete(b_2d)
-            n0_dev = device_put_process_local(np.int32(n0), rep_sh)
-            out_face = scatter_fn(out_face, tile_1k, m0_dev, n0_dev)
-            _safe_delete(tile_1k)
-        _safe_delete(a_2d)
-    return out_face
+            _safe_delete(a_2d, b_2d)
+            a_2d = b_2d = None
+            return s_1k
+
+        # Scale-out tiled path: outer band blocks in multiples of P, zero replication.
+        out_face = _zero_2d_face_kernel(mesh, 1, nb_old_pad, nb_new_pad)()
+        scatter_fn = _scatter_tile_2d_kernel(mesh)
+        for m0 in range(0, nb_old_i, bm):
+            m1 = min(nb_old_i, m0 + bm)
+            psi_old = old_wfn.load(
+                bands=(m0, m1), k=[int(kf_old)], sharding=wfn_spec, bispinor=False,
+            )
+            a_2d = gather_old(psi_old, idx_old_dev)
+            _safe_delete(psi_old)
+            psi_old = None
+            m0_dev = device_put_process_local_cached(np.int32(m0), rep_sh)
+            for n0 in range(0, nb_new_i, bn):
+                n1 = min(nb_new_i, n0 + bn)
+                psi_new = new_wfn.load(
+                    bands=(n0, n1), k=[int(kf_new)], sharding=wfn_spec, bispinor=False,
+                )
+                b_2d = gather_new(psi_new, idx_new_dev)
+                _safe_delete(psi_new)
+                psi_new = None
+                tile_1k = panel_matmul(
+                    a_2d, b_2d, mesh=mesh, panel_bytes=int(panel_bytes),
+                    transa="N", transb="T",
+                )
+                _safe_delete(b_2d)
+                b_2d = None
+                n0_dev = device_put_process_local_cached(np.int32(n0), rep_sh)
+                out_face = scatter_fn(out_face, tile_1k, m0_dev, n0_dev)
+                _safe_delete(tile_1k)
+                tile_1k = None
+            _safe_delete(a_2d)
+            a_2d = None
+        result = out_face
+        out_face = None
+        return result
+    except BaseException:
+        _safe_delete(psi_old, a_2d, psi_new, b_2d, tile_1k, out_face)
+        raise
+    finally:
+        _safe_delete(idx_old_dev, idx_new_dev)
 
 
 def validate_overlap_singular_values(
@@ -769,6 +872,7 @@ def validate_overlap_singular_values(
     config,
     panel_bytes: int,
     print_fn=None,
+    eigh_kind: str | None = None,
 ) -> tuple[float, float]:
     """Validate finiteness and singular values of ``S_1k`` on ``P(None, 'x', 'y')``.
 
@@ -797,59 +901,76 @@ def validate_overlap_singular_values(
             "  why:  cannot transfer a QP Hamiltonian across an empty subspace.\n"
             "  fix:  verify band_range in both the seed and target deck.")
 
-    is_fin = bool(jax.device_get(_all_finite_2d_kernel(mesh)(S_1k)))
-    if not is_fin:
-        raise ValueError(
-            "GATE sc_seed_transfer_overlap: non-finite entries in band overlap S(k).\n"
-            "  got:  NaN or Inf in S(k)\n"
-            "  want: all finite overlap elements\n"
-            "  why:  corrupted WFN coefficients invalidate Hamiltonian projection.\n"
-            "  fix:  inspect both WFN.h5 files for non-finite wavefunctions.")
+    fin_dev = s_clean = gram_raw = gram_h = gram_eigh = evals_dev = None
+    try:
+        fin_dev = _all_finite_2d_kernel(mesh)(S_1k)
+        is_fin = bool(jax.device_get(fin_dev))
+        _safe_delete(fin_dev)
+        fin_dev = None
+        if not is_fin:
+            raise ValueError(
+                "GATE sc_seed_transfer_overlap: non-finite entries in band overlap S(k).\n"
+                "  got:  NaN or Inf in S(k)\n"
+                "  want: all finite overlap elements\n"
+                "  why:  corrupted WFN coefficients invalidate Hamiltonian projection.\n"
+                "  fix:  inspect both WFN.h5 files for non-finite wavefunctions.")
 
-    m_pad = int(S_1k.shape[1])
-    n_pad = int(S_1k.shape[2])
-    s_clean = (
-        _mask_rect_2d_kernel(mesh, nb_old_i, nb_new_i, m_pad, n_pad)(S_1k)
-        if (m_pad != nb_old_i or n_pad != nb_new_i)
-        else S_1k
-    )
+        m_pad = int(S_1k.shape[1])
+        n_pad = int(S_1k.shape[2])
+        if m_pad != nb_old_i or n_pad != nb_new_i:
+            s_clean = _mask_rect_2d_kernel(
+                mesh, nb_old_i, nb_new_i, m_pad, n_pad,
+            )(S_1k)
+            s_arg = s_clean
+        else:
+            s_arg = S_1k
 
-    if nb_new_i <= nb_old_i:
-        gram_raw = panel_matmul(
-            s_clean, s_clean, mesh=mesh, panel_bytes=int(panel_bytes),
-            transa="C", transb="N",
-        )
-        r_pad = n_pad
-    else:
-        gram_raw = panel_matmul(
-            s_clean, s_clean, mesh=mesh, panel_bytes=int(panel_bytes),
-            transa="N", transb="C",
-        )
-        r_pad = m_pad
-    if s_clean is not S_1k:
+        if nb_new_i <= nb_old_i:
+            gram_raw = panel_matmul(
+                s_arg, s_arg, mesh=mesh, panel_bytes=int(panel_bytes),
+                transa="C", transb="N",
+            )
+            r_pad = n_pad
+        else:
+            gram_raw = panel_matmul(
+                s_arg, s_arg, mesh=mesh, panel_bytes=int(panel_bytes),
+                transa="N", transb="C",
+            )
+            r_pad = m_pad
         _safe_delete(s_clean)
+        s_clean = None
 
-    gram_h = _hermitise_on_band_grid(gram_raw, mesh)
-    if gram_h is not gram_raw:
-        _safe_delete(gram_raw)
+        gram_h = _hermitise_on_band_grid(gram_raw, mesh)
+        if gram_h is not gram_raw:
+            _safe_delete(gram_raw)
+        gram_raw = None
 
-    # Stamp Gershgorin upper-bound sentinels on pad diagonals [r:r_pad] so
-    # zero-padded rows/cols never masquerade as zero singular values and the
-    # matrix stays on P(None, 'x', 'y') without slicing to an indivisible r.
-    if r < r_pad:
-        gram_eigh = _eigh_pad_sentinel_kernel(mesh, r, donate=True)(gram_h)
-    else:
-        gram_eigh = gram_h
+        # Stamp Gershgorin upper-bound sentinels on pad diagonals [r:r_pad] so
+        # zero-padded rows/cols never masquerade as zero singular values and the
+        # matrix stays on P(None, 'x', 'y') without slicing to an indivisible r.
+        if r < r_pad:
+            gram_eigh = _eigh_pad_sentinel_kernel(mesh, r, donate=True)(gram_h)
+            gram_h = None
+        else:
+            gram_eigh = gram_h
+            gram_h = None
 
-    say = print_fn if print_fn is not None else (lambda *_a, **_k: None)
-    eigh_kind = _resolve_sc_eigh(r_pad, mesh, config, print_fn=say, nk=1)
-    evals_dev, _ = _sc_eigh_bands(
-        gram_eigh, kind=eigh_kind, mesh_xy=mesh, config=config,
-        eigenvalues_only=True,
-    )
-    _safe_delete(gram_eigh)
+        if eigh_kind is None:
+            say = print_fn if print_fn is not None else (lambda *_a, **_k: None)
+            eigh_kind = _resolve_sc_eigh(r_pad, mesh, config, print_fn=say, nk=1)
+        evals_dev, _ = _sc_eigh_bands(
+            gram_eigh, kind=eigh_kind, mesh_xy=mesh, config=config,
+            eigenvalues_only=True,
+        )
+        _safe_delete(gram_eigh)
+        gram_eigh = None
 
-    lam = np.asarray(jax.device_get(evals_dev), dtype=np.float64)[0, :r]
+        lam = np.asarray(jax.device_get(evals_dev), dtype=np.float64)[0, :r]
+        _safe_delete(evals_dev)
+        evals_dev = None
+    finally:
+        _safe_delete(fin_dev, s_clean, gram_raw, gram_h, gram_eigh, evals_dev)
+
     if not np.all(np.isfinite(lam)):
         raise ValueError(
             "GATE sc_seed_transfer_overlap: non-finite Gram eigenvalues for S(k).\n"
@@ -915,13 +1036,21 @@ def _project_stack_on_little_groups_2d(
 ) -> tuple[jax.Array, float]:
     """Symmetrize ``H_pad_stack`` over each kept k-point's little group on ``P(None, 'x', 'y')``.
 
+    Always derives spatial-operation count, IBZ parents, and antiunitary frame
+    flags from ``new_wfn.symmetry()`` rather than ``new_sym``, because
+    ``inputs.sym`` may be a ``SymMaps.trivial_view()`` when ISDF centroids are
+    not orbit-closed.
+
     Skips immediately (zero reads, ``moved = 0.0``) when every kept k-point has
     a trivial little group (typical for symmetry-broken displaced geometries).
     """
     from ffi import _services
     _services.ensure_on_path()
     from distrib_la import panel_matmul
-    from common.collectives import device_put_process_local
+    from common.collectives import (
+        device_put_process_local,
+        device_put_process_local_cached,
+    )
     from file_io.qp_wfn import (
         ORPHAN_GAUGE_UNITARITY_TOL,
         _fill_unitary_pad_diag_kernel,
@@ -933,14 +1062,15 @@ def _project_stack_on_little_groups_2d(
 
     nk_loop = int(H_pad_stack.shape[0])
     nb_new = int(band_stop) - int(band_start)
-    n_spatial = int(np.asarray(new_sym.sym_matrices).shape[0])
-    if ks is not None and not ks.is_identity:
-        rows = np.asarray(ks.rows, dtype=np.int32)
-        parents = np.asarray(ks.labels, dtype=np.int32)
-    else:
-        rows = np.arange(nk_loop, dtype=np.int32)
-        parents = np.asarray(new_sym.irr_idx_k, dtype=np.int32)[rows]
-    frame = np.asarray(new_sym.sym_idx_k, dtype=np.int32)[rows] >= n_spatial
+    file_sym = new_wfn.symmetry()
+    n_spatial = int(np.asarray(file_sym.sym_matrices).shape[0])
+    rows = (
+        np.asarray(ks.rows, dtype=np.int32)
+        if (ks is not None and not ks.is_identity)
+        else np.arange(nk_loop, dtype=np.int32)
+    )
+    parents = np.asarray(file_sym.irr_idx_k, dtype=np.int32)[rows]
+    frame = np.asarray(file_sym.sym_idx_k, dtype=np.int32)[rows] >= n_spatial
 
     unique_parents = list(dict.fromkeys(int(p) for p in parents.tolist()))
     groups = {p: [int(r) for r in new_wfn.little_group_rows(p)] for p in unique_parents}
@@ -979,104 +1109,148 @@ def _project_stack_on_little_groups_2d(
 
     worst_moved = 0.0
     out_stack = H_pad_stack
+    psi_p = child = idx_p_dev = idx_c_dev = a_2d = b_2d = None
+    d_raw = d_1k = d_fin = d_err = d_conj = hd = term = None
+    inv_size = proj_raw = proj_h = moved_fin = moved_k = None
+    h_orig_by_ik: dict[int, jax.Array | None] = {}
+    acc_by_ik: dict[int, jax.Array | None] = {}
 
-    for p in nontrivial_parents:
-        ngk_p = ngk_by_parent[p]
-        g_parent = np.asarray(
-            new_wfn.gvecs(k=IBZRows((p,)), cache=False)[0, :ngk_p], dtype=np.int32,
-        )
-        psi_p = new_wfn.load(
-            bands=(int(band_start), int(band_stop)),
-            k=IBZRows((p,)),
-            sharding=wfn_spec,
-            bispinor=False,
-        )
-        iks = parent_to_iks[p]
-        h_orig_by_ik = {
-            ik: get_k(out_stack, device_put_process_local(np.int32(ik), rep_sh))
-            for ik in iks
-        }
-        acc_by_ik = {ik: zero_1k() for ik in iks}
-        group_rows = groups[p]
-
-        for row in group_rows:
-            child, g_child = new_wfn.unfold_parent_by_row(psi_p, parent=p, row=row)
-            idx_p, idx_c = match_gvecs_umklapp(
-                g_parent, np.asarray(g_child[:ngk_p], dtype=np.int32), zero_g0,
+    try:
+        for p in nontrivial_parents:
+            ngk_p = ngk_by_parent[p]
+            g_parent = np.asarray(
+                new_wfn.gvecs(k=IBZRows((p,)), cache=False)[0, :ngk_p], dtype=np.int32,
             )
-            if int(idx_p.size) != ngk_p:
-                _safe_delete(child, psi_p, *h_orig_by_ik.values(), *acc_by_ik.values())
-                raise ValueError(
-                    f"GATE qp_wfn_orphan_gauge: stored k row {p} and its "
-                    f"unfolded little-group row {row} carry different G spheres."
+            psi_p = new_wfn.load(
+                bands=(int(band_start), int(band_stop)),
+                k=IBZRows((p,)),
+                sharding=wfn_spec,
+                bispinor=False,
+            )
+            iks = parent_to_iks[p]
+            h_orig_by_ik = {
+                ik: get_k(
+                    out_stack,
+                    device_put_process_local_cached(np.int32(ik), rep_sh),
                 )
-            idx_p_dev = device_put_process_local(_pad_index_array(idx_p, ng_lg_pad), rep_sh)
-            idx_c_dev = device_put_process_local(_pad_index_array(idx_c, ng_lg_pad), rep_sh)
-            a_2d = gather_conj(psi_p, idx_p_dev)
-            b_2d = gather_plain(child, idx_c_dev)
-            _safe_delete(child)
-            d_raw = panel_matmul(
-                a_2d, b_2d, mesh=mesh, panel_bytes=int(panel_bytes),
-                transa="N", transb="T",
-            )
-            _safe_delete(a_2d, b_2d)
-            d_1k = fill_pad(d_raw)
-            if d_1k is not d_raw:
-                _safe_delete(d_raw)
-            d_fin, d_err = check_u(d_1k)
-            if not (bool(jax.device_get(d_fin))
-                    and float(jax.device_get(d_err)) <= ORPHAN_GAUGE_UNITARITY_TOL):
+                for ik in iks
+            }
+            acc_by_ik = {ik: zero_1k() for ik in iks}
+            group_rows = groups[p]
+
+            for row in group_rows:
+                child, g_child = new_wfn.unfold_parent_by_row(psi_p, parent=p, row=row)
+                idx_p, idx_c = match_gvecs_umklapp(
+                    g_parent, np.asarray(g_child[:ngk_p], dtype=np.int32), zero_g0,
+                )
+                if int(idx_p.size) != ngk_p:
+                    raise ValueError(
+                        f"GATE qp_wfn_orphan_gauge: stored k row {p} and its "
+                        f"unfolded little-group row {row} carry different G spheres."
+                    )
+                idx_p_dev = device_put_process_local(
+                    _pad_index_array(idx_p, ng_lg_pad), rep_sh,
+                )
+                idx_c_dev = device_put_process_local(
+                    _pad_index_array(idx_c, ng_lg_pad), rep_sh,
+                )
+                a_2d = gather_conj(psi_p, idx_p_dev)
+                b_2d = gather_plain(child, idx_c_dev)
+                _safe_delete(idx_p_dev, idx_c_dev, child)
+                idx_p_dev = idx_c_dev = child = None
+
+                d_raw = panel_matmul(
+                    a_2d, b_2d, mesh=mesh, panel_bytes=int(panel_bytes),
+                    transa="N", transb="T",
+                )
+                _safe_delete(a_2d, b_2d)
+                a_2d = b_2d = None
+
+                d_1k = fill_pad(d_raw)
+                if d_1k is not d_raw:
+                    _safe_delete(d_raw)
+                d_raw = None
+
+                d_fin, d_err = check_u(d_1k)
+                fin_ok = bool(jax.device_get(d_fin))
                 err_val = float(jax.device_get(d_err))
-                _safe_delete(d_1k, psi_p, *h_orig_by_ik.values(), *acc_by_ik.values())
-                raise ValueError(
-                    "GATE little_group_band_representation: parent "
-                    f"{p}, operation row {row}: the overlap of bands "
-                    f"[{band_start},{band_stop}) with their image is not unitary "
-                    f"(max|DᴴD − 1| = {err_val:.2e} > {ORPHAN_GAUGE_UNITARITY_TOL:.0e}): "
-                    "the band window cuts a multiplet."
-                )
+                _safe_delete(d_fin, d_err)
+                d_fin = d_err = None
+                if not (fin_ok and err_val <= ORPHAN_GAUGE_UNITARITY_TOL):
+                    raise ValueError(
+                        "GATE little_group_band_representation: parent "
+                        f"{p}, operation row {row}: the overlap of bands "
+                        f"[{band_start},{band_stop}) with their image is not unitary "
+                        f"(max|DᴴD − 1| = {err_val:.2e} > {ORPHAN_GAUGE_UNITARITY_TOL:.0e}): "
+                        "the band window cuts a multiplet."
+                    )
 
-            antiunitary = int(row) >= n_spatial
-            d_conj = None
-            for ik in iks:
-                if bool(frame[ik]):
-                    if d_conj is None:
-                        d_conj = conj_2d(d_1k)
-                    d_use = d_conj
-                else:
-                    d_use = d_1k
-                hd = panel_matmul(
-                    h_orig_by_ik[ik], d_use, mesh=mesh, panel_bytes=int(panel_bytes),
-                )
-                term = panel_matmul(
-                    d_use, hd, mesh=mesh, panel_bytes=int(panel_bytes), transa="C",
-                )
-                _safe_delete(hd)
-                if antiunitary:
-                    term_c = conj_2d(term)
+                antiunitary = int(row) >= n_spatial
+                d_conj = None
+                for ik in iks:
+                    if bool(frame[ik]):
+                        if d_conj is None:
+                            d_conj = conj_2d(d_1k)
+                        d_use = d_conj
+                    else:
+                        d_use = d_1k
+                    hd = panel_matmul(
+                        h_orig_by_ik[ik], d_use, mesh=mesh, panel_bytes=int(panel_bytes),
+                    )
+                    term = panel_matmul(
+                        d_use, hd, mesh=mesh, panel_bytes=int(panel_bytes), transa="C",
+                    )
+                    _safe_delete(hd)
+                    hd = None
+                    if antiunitary:
+                        term_c = conj_2d(term)
+                        _safe_delete(term)
+                        term = term_c
+                    acc_by_ik[ik] = add_2d(acc_by_ik[ik], term)
                     _safe_delete(term)
-                    term = term_c
-                acc_by_ik[ik] = add_2d(acc_by_ik[ik], term)
-                _safe_delete(term)
-            _safe_delete(d_conj, d_1k)
+                    term = None
+                _safe_delete(d_conj, d_1k)
+                d_conj = d_1k = None
 
-        _safe_delete(psi_p)
-        inv_size = device_put_process_local(
-            np.float64(1.0 / float(len(group_rows))), rep_sh,
-        )
-        for ik in iks:
-            proj_raw = scale_2d(acc_by_ik[ik], inv_size)
-            _safe_delete(acc_by_ik[ik])
-            proj_h = _hermitise_on_band_grid(proj_raw, mesh)
-            if proj_h is not proj_raw:
-                _safe_delete(proj_raw)
-            _, moved_k = diff_2d(proj_h, h_orig_by_ik[ik])
-            worst_moved = max(worst_moved, float(jax.device_get(moved_k)))
-            _safe_delete(h_orig_by_ik[ik])
-            out_stack = set_k(
-                out_stack, proj_h, device_put_process_local(np.int32(ik), rep_sh),
+            _safe_delete(psi_p)
+            psi_p = None
+            inv_size = device_put_process_local(
+                np.float64(1.0 / float(len(group_rows))), rep_sh,
             )
-            _safe_delete(proj_h)
+            for ik in iks:
+                proj_raw = scale_2d(acc_by_ik[ik], inv_size)
+                _safe_delete(acc_by_ik[ik])
+                acc_by_ik[ik] = None
+                proj_h = _hermitise_on_band_grid(proj_raw, mesh)
+                if proj_h is not proj_raw:
+                    _safe_delete(proj_raw)
+                proj_raw = None
+                moved_fin, moved_k = diff_2d(proj_h, h_orig_by_ik[ik])
+                worst_moved = max(worst_moved, float(jax.device_get(moved_k)))
+                _safe_delete(moved_fin, moved_k, h_orig_by_ik[ik])
+                moved_fin = moved_k = None
+                h_orig_by_ik[ik] = None
+                out_stack = set_k(
+                    out_stack,
+                    proj_h,
+                    device_put_process_local_cached(np.int32(ik), rep_sh),
+                )
+                _safe_delete(proj_h)
+                proj_h = None
+            _safe_delete(inv_size)
+            inv_size = None
+            h_orig_by_ik.clear()
+            acc_by_ik.clear()
+    except BaseException:
+        _safe_delete(
+            psi_p, child, idx_p_dev, idx_c_dev, a_2d, b_2d,
+            d_raw, d_1k, d_fin, d_err, d_conj, hd, term,
+            inv_size, proj_raw, proj_h, moved_fin, moved_k,
+            *h_orig_by_ik.values(), *acc_by_ik.values(),
+        )
+        if out_stack is not H_pad_stack:
+            _safe_delete(out_stack)
+        raise
 
     return out_stack, worst_moved
 
@@ -1107,12 +1281,17 @@ def _transfer_qp_hamiltonian_with_role(
     old_wfn_path: str,
 ):
     """Build initial ``SCState`` and resolved ``initial_state_role`` for cross-geometry seeding."""
+    from contextlib import ExitStack
     from dataclasses import replace as _replace
     from ffi import _services
     _services.ensure_on_path()
     from distrib_la import adjoint_face, panel_matmul
+    import symmetry_maps
     from wfn_loader import WfnLoader
-    from common.collectives import device_put_process_local
+    from common.collectives import (
+        device_put_process_local,
+        device_put_process_local_cached,
+    )
     from common.parallel_transport import (
         fingerprint_from_binding,
         wfn_fingerprint_collective,
@@ -1163,493 +1342,596 @@ def _transfer_qp_hamiltonian_with_role(
 
     header = read_qp_rotations_header_with_provenance(artifact_path, mesh=mesh)
 
-    with WfnLoader(resolved_old_wfn, mesh=mesh) as old_wfn:
-        old_fp = authenticate_qp_rotations_source_wfn(
-            header, old_wfn, artifact_path=artifact_path, mesh=mesh,
-        )
-        new_fp = (
-            fingerprint_from_binding(inputs.wfn_fingerprint_binding, new_wfn)
-            if inputs.wfn_fingerprint_binding is not None
-            else wfn_fingerprint_collective(new_wfn, mesh=mesh)
-        )
-        if str(old_fp) == str(new_fp):
-            log.info(
-                "  SC seed transfer: sc_initial_qp_wfn_file matches current WFN "
-                f"fingerprint ({str(new_fp)[:12]}); dispatching to same-geometry "
-                "QP seed import (zero overlap cost)."
+    H_pad_stack = None
+    s_1k = u_raw = u_1k = u_fin = u_err = None
+    e_qp_dev = ue_1k = h_old_1k = e_dft_old_dev = dh_old_1k = None
+    tmp_1k = dh_new_1k = e_dft_new_dev = h_new_1k = h_new_dag = None
+    h_fin = h_asym = h_new_herm = None
+    h_for_eigh = e_pad_dev = u_pad_dev = H_carry = None
+
+    try:
+        with ExitStack() as wfn_stack:
+            old_wfn = wfn_stack.enter_context(WfnLoader(resolved_old_wfn, mesh=mesh))
+            old_fp = authenticate_qp_rotations_source_wfn(
+                header, old_wfn, artifact_path=artifact_path, mesh=mesh,
             )
-            same_inputs = _replace(inputs, initial_state_role="external_qp_seed")
-            return (
-                make_initial_state_from_qp_rotations(same_inputs, artifact_path),
-                "external_qp_seed",
+            new_fp = (
+                fingerprint_from_binding(inputs.wfn_fingerprint_binding, new_wfn)
+                if inputs.wfn_fingerprint_binding is not None
+                else wfn_fingerprint_collective(new_wfn, mesh=mesh)
             )
+            if str(old_fp) == str(new_fp):
+                # Close old_wfn BEFORE same-geometry import opens/reads the same file.
+                wfn_stack.close()
+                log.info(
+                    "  SC seed transfer: sc_initial_qp_wfn_file matches current WFN "
+                    f"fingerprint ({str(new_fp)[:12]}); dispatching to same-geometry "
+                    "QP seed import (zero overlap cost)."
+                )
+                same_inputs = _replace(inputs, initial_state_role="external_qp_seed")
+                return (
+                    make_initial_state_from_qp_rotations(same_inputs, artifact_path),
+                    "external_qp_seed",
+                )
 
-        # ---- Pre-flight compatibility gates (before any coefficient read) ----
-        old_nspin = int(old_wfn.nspin)
-        new_nspin = int(new_wfn.nspin)
-        if old_nspin != new_nspin or old_nspin != 1:
-            raise ValueError(
-                "GATE sc_seed_transfer_mismatch: spin channel count mismatch.\n"
-                f"  got:  old_wfn.nspin={old_nspin}, new_wfn.nspin={new_nspin}\n"
-                "  want: old_wfn.nspin == new_wfn.nspin == 1\n"
-                "  why:  cross-geometry QP transfer requires matching single-spin "
-                "WFN layout.\n"
-                "  fix:  ensure both geometries use nspin=1 WFNs.")
-
-        old_nspinor = int(old_wfn.nspinor)
-        new_nspinor = int(new_wfn.nspinor)
-        if old_nspinor != new_nspinor:
-            raise ValueError(
-                "GATE sc_seed_transfer_mismatch: spinor component count mismatch.\n"
-                f"  got:  old_wfn.nspinor={old_nspinor}, new_wfn.nspinor={new_nspinor}\n"
-                "  want: old_wfn.nspinor == new_wfn.nspinor\n"
-                "  why:  scalar (nspinor=1) and spinor (nspinor=2) wavefunctions "
-                "cannot form an inner product.\n"
-                "  fix:  use matching scalar/SOC WFN.h5 files for both geometries.")
-
-        art_nspinor = header.get("nspinor")
-        if art_nspinor is not None and int(art_nspinor) != old_nspinor:
-            raise ValueError(
-                "GATE sc_seed_transfer_mismatch: rotations artifact nspinor "
-                "provenance disagrees with source WFN.\n"
-                f"  got:  artifact.nspinor={int(art_nspinor)}, "
-                f"old_wfn.nspinor={old_nspinor}\n"
-                "  want: matching nspinor provenance\n"
-                "  why:  spinor provenance mismatch indicates incompatible artifacts.\n"
-                "  fix:  pair the rotations file with the exact WFN.h5 that created it.")
-
-        cfg_bispinor = bool(getattr(inputs.config, "bispinor", False))
-        if cfg_bispinor and old_nspinor != 2:
-            raise ValueError(
-                "GATE sc_seed_transfer_mismatch: bispinor run requires 2-spinor "
-                "source WFN.\n"
-                f"  got:  config.bispinor=True, old_wfn.nspinor={old_nspinor}\n"
-                "  want: old_wfn.nspinor == 2\n"
-                "  why:  4-component bispinor runs operate on 2-component Pauli WFNs.\n"
-                "  fix:  supply a 2-spinor source WFN and rotations artifact.")
-
-        art_bispinor = header.get("bispinor")
-        if art_bispinor is not None and bool(art_bispinor) != cfg_bispinor:
-            raise ValueError(
-                "GATE sc_seed_transfer_mismatch: bispinor mode differs between "
-                "seed artifact and target run.\n"
-                f"  got:  artifact.bispinor={bool(art_bispinor)}, "
-                f"config.bispinor={cfg_bispinor}\n"
-                "  want: matching bispinor setting\n"
-                "  why:  4-component bispinor and 2-component/scalar QSGW "
-                "Hamiltonians represent different physical theories.\n"
-                "  fix:  match the relativity / bispinor setting across geometries.")
-
-        a_old = float(old_wfn.alat) * np.asarray(old_wfn.avec, dtype=np.float64)
-        a_new = float(new_wfn.alat) * np.asarray(new_wfn.avec, dtype=np.float64)
-        lat_scale = max(1.0, float(np.max(np.abs(a_new))))
-        lat_rel = float(np.max(np.abs(a_old - a_new))) / lat_scale
-        if not np.isfinite(lat_rel) or lat_rel > LATTICE_REL_TOL:
-            raise ValueError(
-                "GATE sc_seed_transfer_mismatch: Cartesian Bravais lattice "
-                "vectors differ between source and target WFNs.\n"
-                f"  got:  max|A_old - A_new| / max(1, max|A_new|) = {lat_rel:.3e}\n"
-                f"  want: relative difference <= {LATTICE_REL_TOL:.1e}\n"
-                "  why:  exact plane-wave overlap <G_old | G_new> = delta(G_old, G_new) "
-                "holds only when reciprocal lattices coincide.\n"
-                "  fix:  use cross-geometry seeding only for fixed-cell ionic "
-                "displacements, or start from a cold DFT seed after cell changes.")
-
-        old_kgrid = tuple(int(x) for x in old_wfn.kgrid)
-        new_kgrid = tuple(int(x) for x in new_wfn.kgrid)
-        art_kgrid = tuple(int(x) for x in header["kgrid"].tolist())
-        if old_kgrid != new_kgrid or art_kgrid != old_kgrid:
-            raise ValueError(
-                "GATE sc_seed_transfer_mismatch: k-grid mismatch.\n"
-                f"  got:  old_wfn={old_kgrid}, new_wfn={new_kgrid}, "
-                f"artifact={art_kgrid}\n"
-                "  want: identical (nkx, nky, nkz) across source WFN, artifact, "
-                "and target WFN\n"
-                "  why:  cross-geometry projection maps each full-BZ k-point onto "
-                "its exact counterpart.\n"
-                "  fix:  match the k-grid across both geometries.")
-
-        old_sym = old_wfn.symmetry()
-        old_kpts_full = np.asarray(old_sym.unfolded_kpts, dtype=np.float64)
-        new_kpts_full = np.asarray(new_sym.unfolded_kpts, dtype=np.float64)
-        art_kpts_full = np.asarray(header["kpoints_crys"], dtype=np.float64)
-        if art_kpts_full.shape != old_kpts_full.shape:
-            raise ValueError(
-                "GATE sc_seed_transfer_mismatch: artifact kpoints_crys shape "
-                "disagrees with source WFN full BZ.\n"
-                f"  got:  artifact={art_kpts_full.shape}, "
-                f"old_wfn={old_kpts_full.shape}\n"
-                "  want: matching full-BZ k-point tables\n"
-                "  why:  U_mnk rows must align with the source WFN symmetry frame.\n"
-                "  fix:  pair the artifact with the WFN.h5 that generated it.")
-        dk_art = art_kpts_full - old_kpts_full
-        dk_art -= np.rint(dk_art)
-        if dk_art.size and float(np.max(np.abs(dk_art))) > KPOINT_MATCH_TOL:
-            raise ValueError(
-                "GATE sc_seed_transfer_mismatch: artifact kpoints_crys disagree "
-                "with source WFN symmetry unfolding.\n"
-                f"  got:  max periodic |dk| = {float(np.max(np.abs(dk_art))):.3e}\n"
-                f"  want: <= {KPOINT_MATCH_TOL:.1e}\n"
-                "  why:  U_mnk k-indexing must match old_wfn's full-BZ table.\n"
-                "  fix:  regenerate the rotations artifact from old_wfn.")
-
-        kf_old_for_new, g0_for_new = match_kpoints_full_bz(
-            old_kpts_full, new_kpts_full, tol=KPOINT_MATCH_TOL,
-        )
-
-        b0_old, b1_old = (int(x) for x in header["band_range"].tolist())
-        b0_new, b1_new = (int(x) for x in inputs.band_slices.sigma_range)
-        if b0_old != 0 or b0_new != 0:
-            raise ValueError(
-                "GATE sc_seed_transfer_mismatch: cross-geometry QSGW seeding "
-                "requires band_start == 0 on both source and target.\n"
-                f"  got:  old_band_range=({b0_old}, {b1_old}), "
-                f"new_band_range=({b0_new}, {b1_new})\n"
-                "  want: b0_old == 0 and b0_new == 0\n"
-                "  why:  QSGW occupation and core invariants anchor the active "
-                "window at band 0.\n"
-                "  fix:  run QSGW with the active window starting at band 0.")
-        if (b1_old <= b0_old or b1_new <= b0_new
-                or b1_old > int(old_wfn.nbands) or b1_new > int(new_wfn.nbands)):
-            raise ValueError(
-                "GATE sc_seed_transfer_mismatch: invalid active band window.\n"
-                f"  got:  old=({b0_old}, {b1_old}) vs old_wfn.nbands={old_wfn.nbands}; "
-                f"new=({b0_new}, {b1_new}) vs new_wfn.nbands={new_wfn.nbands}\n"
-                "  want: 0 < b1_old <= old_wfn.nbands and 0 < b1_new <= new_wfn.nbands\n"
-                "  why:  wavefunction coefficients must exist for every active band.\n"
-                "  fix:  adjust ncond / number_bands_protected to fit within WFN.h5.")
-
-        nb_old = b1_old - b0_old
-        nb_new = b1_new - b0_new
-        if tuple(int(s) for s in header["U_shape"][1:]) != (nb_old, nb_old):
-            raise ValueError(
-                "GATE sc_seed_transfer_mismatch: stored U_mnk band shape "
-                "disagrees with artifact band_range.\n"
-                f"  got:  U_shape={header['U_shape']}, band_range=({b0_old}, {b1_old})\n"
-                f"  want: trailing shape ({nb_old}, {nb_old})\n"
-                "  why:  corrupted rotations artifact cannot be projected safely.\n"
-                "  fix:  regenerate sc_initial_qp_rotations_file.")
-
-        e_old_qp_full = np.asarray(header["E_qp_nk_rydberg"], dtype=np.float64)
-        if (e_old_qp_full.shape != (old_kpts_full.shape[0], nb_old)
-                or not np.all(np.isfinite(e_old_qp_full))):
-            raise ValueError(
-                "GATE sc_seed_transfer_mismatch: invalid or non-finite "
-                "E_qp_nk_rydberg in seed artifact.\n"
-                f"  got:  shape={e_old_qp_full.shape}, "
-                f"finite={bool(np.all(np.isfinite(e_old_qp_full)))}\n"
-                f"  want: finite array of shape ({old_kpts_full.shape[0]}, {nb_old})\n"
-                "  why:  non-finite seed eigenvalues would poison H_new.\n"
-                "  fix:  regenerate sc_initial_qp_rotations_file.")
-
-        seed_policy = header.get("sc_seed_policy")
-        if seed_policy is not None and (
-                seed_policy["active_scissor"] is not None
-                or not np.all(seed_policy["protected_mask"])
-                or not np.all(seed_policy["in_range_mask"])):
-            raise ValueError(
-                f"SC QP seed {artifact_path} carries an active-window scissor or "
-                "a partial band partition. Both were retired: every QP-window "
-                "identity keeps its full Sigma (owner rule 2026-09-22) and "
-                "nothing reads a seeded law. Seed from a run written after that "
-                "rule.")
-
-        # ---- Kept loop k-points & uniform padded G-index matching ----
-        ks = getattr(inputs, "kstar", None)
-        if ks is not None and not ks.is_identity:
-            kf_new_rows = np.asarray(ks.rows, dtype=np.int64)
-        else:
-            kf_new_rows = np.arange(new_kpts_full.shape[0], dtype=np.int64)
-        nk_loop = int(kf_new_rows.shape[0])
-        kf_old_rows = np.asarray(
-            [int(kf_old_for_new[int(kf_n)]) for kf_n in kf_new_rows.tolist()],
-            dtype=np.int64,
-        )
-
-        old_wfn.adopt_mesh(mesh)
-        new_wfn.adopt_mesh(mesh)
-
-        g_matches: list[tuple[np.ndarray, np.ndarray]] = []
-        min_g_frac = 1.0
-        for ik in range(nk_loop):
-            kf_o = int(kf_old_rows[ik])
-            kf_n = int(kf_new_rows[ik])
-            g0_k = g0_for_new[kf_n]
-            ng_o = int(old_wfn.ngk_valid(k=[kf_o], cache=False)[0])
-            ng_n = int(new_wfn.ngk_valid(k=[kf_n], cache=False)[0])
-            g_o = np.asarray(old_wfn.gvecs(k=[kf_o], cache=False)[0, :ng_o], dtype=np.int32)
-            g_n = np.asarray(new_wfn.gvecs(k=[kf_n], cache=False)[0, :ng_n], dtype=np.int32)
-            idx_o, idx_n = match_gvecs_umklapp(g_o, g_n, g0_k)
-            n_common = int(idx_o.size)
-            if n_common == 0:
+            # ---- Pre-flight compatibility gates (before any coefficient read) ----
+            old_nspin = int(old_wfn.nspin)
+            new_nspin = int(new_wfn.nspin)
+            if old_nspin != new_nspin or old_nspin != 1:
                 raise ValueError(
-                    "GATE sc_seed_transfer_gvecs: zero common G-vectors between "
-                    "source and target WFN spheres.\n"
-                    f"  got:  ik={ik} (kf_old={kf_o}, kf_new={kf_n}, "
-                    f"G0={g0_k.tolist()}), ng_old={ng_o}, ng_new={ng_n}, n_common=0\n"
-                    "  want: n_common > 0 matching plane-wave components\n"
-                    "  why:  disjoint G-spheres yield a zero overlap matrix S(k).\n"
-                    "  fix:  verify matching lattice, k-shift, and ecutwfc in both WFNs.")
-            frac = float(n_common) / float(max(1, ng_o, ng_n))
-            min_g_frac = min(min_g_frac, frac)
-            if frac < GVEC_OVERLAP_WARN_FRACTION:
-                log.warning(
-                    f"  SC seed transfer: k-point ik={ik} (kf_old={kf_o}, kf_new={kf_n}) "
-                    f"shares only {100.0 * frac:.1f}% of G-vectors "
-                    f"({n_common}/{max(ng_o, ng_n)} < 90%)."
+                    "GATE sc_seed_transfer_mismatch: spin channel count mismatch.\n"
+                    f"  got:  old_wfn.nspin={old_nspin}, new_wfn.nspin={new_nspin}\n"
+                    "  want: old_wfn.nspin == new_wfn.nspin == 1\n"
+                    "  why:  cross-geometry QP transfer requires matching single-spin "
+                    "WFN layout.\n"
+                    "  fix:  ensure both geometries use nspin=1 WFNs.")
+
+            old_nspinor = int(old_wfn.nspinor)
+            new_nspinor = int(new_wfn.nspinor)
+            if old_nspinor != new_nspinor:
+                raise ValueError(
+                    "GATE sc_seed_transfer_mismatch: spinor component count mismatch.\n"
+                    f"  got:  old_wfn.nspinor={old_nspinor}, new_wfn.nspinor={new_nspinor}\n"
+                    "  want: old_wfn.nspinor == new_wfn.nspinor\n"
+                    "  why:  scalar (nspinor=1) and spinor (nspinor=2) wavefunctions "
+                    "cannot form an inner product.\n"
+                    "  fix:  use matching scalar/SOC WFN.h5 files for both geometries.")
+
+            art_nspinor = header.get("nspinor")
+            if art_nspinor is not None and int(art_nspinor) != old_nspinor:
+                raise ValueError(
+                    "GATE sc_seed_transfer_mismatch: rotations artifact nspinor "
+                    "provenance disagrees with source WFN.\n"
+                    f"  got:  artifact.nspinor={int(art_nspinor)}, "
+                    f"old_wfn.nspinor={old_nspinor}\n"
+                    "  want: matching nspinor provenance\n"
+                    "  why:  spinor provenance mismatch indicates incompatible artifacts.\n"
+                    "  fix:  pair the rotations file with the exact WFN.h5 that created it.")
+
+            cfg_bispinor = bool(getattr(inputs.config, "bispinor", False))
+            if cfg_bispinor and old_nspinor != 2:
+                raise ValueError(
+                    "GATE sc_seed_transfer_mismatch: bispinor run requires 2-spinor "
+                    "source WFN.\n"
+                    f"  got:  config.bispinor=True, old_wfn.nspinor={old_nspinor}\n"
+                    "  want: old_wfn.nspinor == 2\n"
+                    "  why:  4-component bispinor runs operate on 2-component Pauli WFNs.\n"
+                    "  fix:  supply a 2-spinor source WFN and rotations artifact.")
+
+            art_bispinor = header.get("bispinor")
+            if art_bispinor is not None and bool(art_bispinor) != cfg_bispinor:
+                raise ValueError(
+                    "GATE sc_seed_transfer_mismatch: bispinor mode differs between "
+                    "seed artifact and target run.\n"
+                    f"  got:  artifact.bispinor={bool(art_bispinor)}, "
+                    f"config.bispinor={cfg_bispinor}\n"
+                    "  want: matching bispinor setting\n"
+                    "  why:  4-component bispinor and 2-component/scalar QSGW "
+                    "Hamiltonians represent different physical theories.\n"
+                    "  fix:  match the relativity / bispinor setting across geometries.")
+
+            a_old = float(old_wfn.alat) * np.asarray(old_wfn.avec, dtype=np.float64)
+            a_new = float(new_wfn.alat) * np.asarray(new_wfn.avec, dtype=np.float64)
+            lat_scale = max(1.0, float(np.max(np.abs(a_new))))
+            lat_rel = float(np.max(np.abs(a_old - a_new))) / lat_scale
+            if not np.isfinite(lat_rel) or lat_rel > LATTICE_REL_TOL:
+                raise ValueError(
+                    "GATE sc_seed_transfer_mismatch: Cartesian Bravais lattice "
+                    "vectors differ between source and target WFNs.\n"
+                    f"  got:  max|A_old - A_new| / max(1, max|A_new|) = {lat_rel:.3e}\n"
+                    f"  want: relative difference <= {LATTICE_REL_TOL:.1e}\n"
+                    "  why:  exact plane-wave overlap <G_old | G_new> = delta(G_old, G_new) "
+                    "holds only when reciprocal lattices coincide.\n"
+                    "  fix:  use cross-geometry seeding only for fixed-cell ionic "
+                    "displacements, or start from a cold DFT seed after cell changes.")
+
+            old_kgrid = tuple(int(x) for x in old_wfn.kgrid)
+            new_kgrid = tuple(int(x) for x in new_wfn.kgrid)
+            art_kgrid = tuple(int(x) for x in header["kgrid"].tolist())
+            if old_kgrid != new_kgrid or art_kgrid != old_kgrid:
+                raise ValueError(
+                    "GATE sc_seed_transfer_mismatch: k-grid mismatch.\n"
+                    f"  got:  old_wfn={old_kgrid}, new_wfn={new_kgrid}, "
+                    f"artifact={art_kgrid}\n"
+                    "  want: identical (nkx, nky, nkz) across source WFN, artifact, "
+                    "and target WFN\n"
+                    "  why:  cross-geometry projection maps each full-BZ k-point onto "
+                    "its exact counterpart.\n"
+                    "  fix:  match the k-grid across both geometries.")
+
+            old_sym = old_wfn.symmetry()
+            old_kpts_full = np.asarray(old_sym.unfolded_kpts, dtype=np.float64)
+            new_kpts_full = np.asarray(new_sym.unfolded_kpts, dtype=np.float64)
+            art_kpts_full = np.asarray(header["kpoints_crys"], dtype=np.float64)
+            if art_kpts_full.shape != old_kpts_full.shape:
+                raise ValueError(
+                    "GATE sc_seed_transfer_mismatch: artifact kpoints_crys shape "
+                    "disagrees with source WFN full BZ.\n"
+                    f"  got:  artifact={art_kpts_full.shape}, "
+                    f"old_wfn={old_kpts_full.shape}\n"
+                    "  want: matching full-BZ k-point tables\n"
+                    "  why:  U_mnk rows must align with the source WFN symmetry frame.\n"
+                    "  fix:  pair the artifact with the WFN.h5 that generated it.")
+            dk_art = art_kpts_full - old_kpts_full
+            dk_art -= np.rint(dk_art)
+            if dk_art.size and (
+                    not np.all(np.isfinite(dk_art))
+                    or float(np.max(np.abs(dk_art))) > KPOINT_MATCH_TOL):
+                dk_fin = bool(np.all(np.isfinite(dk_art)))
+                dk_max = float(np.max(np.abs(dk_art))) if dk_fin else float("nan")
+                raise ValueError(
+                    "GATE sc_seed_transfer_mismatch: artifact kpoints_crys disagree "
+                    "with source WFN symmetry unfolding.\n"
+                    f"  got:  max periodic |dk| = {dk_max:.3e} (finite={dk_fin})\n"
+                    f"  want: finite kpoints_crys with max periodic |dk| <= {KPOINT_MATCH_TOL:.1e}\n"
+                    "  why:  U_mnk k-indexing must match old_wfn's full-BZ table.\n"
+                    "  fix:  regenerate the rotations artifact from old_wfn.")
+
+            art_star = header.get("star_tables")
+            if art_star is not None:
+                exp_irr, exp_sidx, exp_nsp = symmetry_maps.star_tables_of(old_sym)
+                try:
+                    art_irr_raw, art_sidx_raw, art_nsp_raw = art_star
+                    art_irr = np.asarray(art_irr_raw, dtype=np.int32)
+                    art_sidx = np.asarray(art_sidx_raw, dtype=np.int32)
+                    art_nsp = int(art_nsp_raw)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        "GATE sc_seed_transfer_mismatch: malformed star_tables in "
+                        "rotations artifact.\n"
+                        f"  got:  {exc}\n"
+                        "  want: valid (irr_idx_k, sym_idx_k, n_sym_spatial) matching old_wfn\n"
+                        "  why:  IBZ-stored U_mnk relies on star_tables to unfold to the full BZ.\n"
+                        "  fix:  regenerate sc_initial_qp_rotations_file from old_wfn."
+                    ) from exc
+                if (art_nsp != int(exp_nsp)
+                        or art_irr.shape != exp_irr.shape
+                        or art_sidx.shape != exp_sidx.shape
+                        or not np.array_equal(art_irr, exp_irr)
+                        or not np.array_equal(art_sidx, exp_sidx)):
+                    raise ValueError(
+                        "GATE sc_seed_transfer_mismatch: artifact star_tables disagree "
+                        "with source WFN symmetry tables.\n"
+                        f"  got:  n_sym_spatial={art_nsp}, irr_shape={art_irr.shape}, "
+                        f"sym_shape={art_sidx.shape}\n"
+                        f"  want: n_sym_spatial={int(exp_nsp)}, irr_shape={exp_irr.shape}, "
+                        f"sym_shape={exp_sidx.shape} matching old_wfn.symmetry()\n"
+                        "  why:  IBZ-stored U_mnk unfolding (row mapping and TRS conjugation) "
+                        "must match the source WFN's exact symmetry frame.\n"
+                        "  fix:  regenerate sc_initial_qp_rotations_file from old_wfn.")
+
+            kf_old_for_new, g0_for_new = match_kpoints_full_bz(
+                old_kpts_full, new_kpts_full, tol=KPOINT_MATCH_TOL,
+            )
+
+            b0_old, b1_old = (int(x) for x in header["band_range"].tolist())
+            b0_new, b1_new = (int(x) for x in inputs.band_slices.sigma_range)
+            if b0_old != 0 or b0_new != 0:
+                raise ValueError(
+                    "GATE sc_seed_transfer_mismatch: cross-geometry QSGW seeding "
+                    "requires band_start == 0 on both source and target.\n"
+                    f"  got:  old_band_range=({b0_old}, {b1_old}), "
+                    f"new_band_range=({b0_new}, {b1_new})\n"
+                    "  want: b0_old == 0 and b0_new == 0\n"
+                    "  why:  QSGW occupation and core invariants anchor the active "
+                    "window at band 0.\n"
+                    "  fix:  run QSGW with the active window starting at band 0.")
+            if (b1_old <= b0_old or b1_new <= b0_new
+                    or b1_old > int(old_wfn.nbands) or b1_new > int(new_wfn.nbands)):
+                raise ValueError(
+                    "GATE sc_seed_transfer_mismatch: invalid active band window.\n"
+                    f"  got:  old=({b0_old}, {b1_old}) vs old_wfn.nbands={old_wfn.nbands}; "
+                    f"new=({b0_new}, {b1_new}) vs new_wfn.nbands={new_wfn.nbands}\n"
+                    "  want: 0 < b1_old <= old_wfn.nbands and 0 < b1_new <= new_wfn.nbands\n"
+                    "  why:  wavefunction coefficients must exist for every active band.\n"
+                    "  fix:  adjust ncond / number_bands_protected to fit within WFN.h5.")
+
+            nb_old = b1_old - b0_old
+            nb_new = b1_new - b0_new
+            if tuple(int(s) for s in header["U_shape"][1:]) != (nb_old, nb_old):
+                raise ValueError(
+                    "GATE sc_seed_transfer_mismatch: stored U_mnk band shape "
+                    "disagrees with artifact band_range.\n"
+                    f"  got:  U_shape={header['U_shape']}, band_range=({b0_old}, {b1_old})\n"
+                    f"  want: trailing shape ({nb_old}, {nb_old})\n"
+                    "  why:  corrupted rotations artifact cannot be projected safely.\n"
+                    "  fix:  regenerate sc_initial_qp_rotations_file.")
+
+            e_old_qp_full = np.asarray(header["E_qp_nk_rydberg"], dtype=np.float64)
+            if (e_old_qp_full.shape != (old_kpts_full.shape[0], nb_old)
+                    or not np.all(np.isfinite(e_old_qp_full))):
+                raise ValueError(
+                    "GATE sc_seed_transfer_mismatch: invalid or non-finite "
+                    "E_qp_nk_rydberg in seed artifact.\n"
+                    f"  got:  shape={e_old_qp_full.shape}, "
+                    f"finite={bool(np.all(np.isfinite(e_old_qp_full)))}\n"
+                    f"  want: finite array of shape ({old_kpts_full.shape[0]}, {nb_old})\n"
+                    "  why:  non-finite seed eigenvalues would poison H_new.\n"
+                    "  fix:  regenerate sc_initial_qp_rotations_file.")
+
+            seed_policy = header.get("sc_seed_policy")
+            if seed_policy is not None and (
+                    seed_policy["active_scissor"] is not None
+                    or not np.all(seed_policy["protected_mask"])
+                    or not np.all(seed_policy["in_range_mask"])):
+                raise ValueError(
+                    f"SC QP seed {artifact_path} carries an active-window scissor or "
+                    "a partial band partition. Both were retired: every QP-window "
+                    "identity keeps its full Sigma (owner rule 2026-09-22) and "
+                    "nothing reads a seeded law. Seed from a run written after that "
+                    "rule.")
+
+            # ---- Kept loop k-points & batched/chunked padded G-index matching ----
+            ks = getattr(inputs, "kstar", None)
+            if ks is not None and not ks.is_identity:
+                kf_new_rows = np.asarray(ks.rows, dtype=np.int64)
+            else:
+                kf_new_rows = np.arange(new_kpts_full.shape[0], dtype=np.int64)
+            nk_loop = int(kf_new_rows.shape[0])
+            kf_old_rows = np.asarray(
+                [int(kf_old_for_new[int(kf_n)]) for kf_n in kf_new_rows.tolist()],
+                dtype=np.int64,
+            )
+
+            old_wfn.adopt_mesh(mesh)
+            new_wfn.adopt_mesh(mesh)
+
+            ng_old_all = np.asarray(
+                old_wfn.ngk_valid(k=kf_old_rows.tolist(), cache=False), dtype=np.int32,
+            )
+            ng_new_all = np.asarray(
+                new_wfn.ngk_valid(k=kf_new_rows.tolist(), cache=False), dtype=np.int32,
+            )
+
+            g_matches: list[tuple[np.ndarray, np.ndarray]] = []
+            min_g_frac = 1.0
+            for c0 in range(0, nk_loop, _GVEC_MATCH_K_CHUNK):
+                c1 = min(nk_loop, c0 + _GVEC_MATCH_K_CHUNK)
+                chunk_o = kf_old_rows[c0:c1].tolist()
+                chunk_n = kf_new_rows[c0:c1].tolist()
+                g_o_chunk = np.asarray(
+                    old_wfn.gvecs(k=chunk_o, cache=False), dtype=np.int32,
                 )
-            g_matches.append((idx_o, idx_n))
-
-        px = int(mesh.shape["x"])
-        py = int(mesh.shape["y"])
-        p_dev = px * py
-        max_n_common = max(int(io.size) for io, _ in g_matches)
-        ng_pad = int(padded_axis(max_n_common, py, name="sc_seed_transfer.ng_pad").carrier)
-        nb_old_pad = int(padded_axis(nb_old, p_dev, name="sc_seed_transfer.nb_old").carrier)
-        nb_new_pad = int(padded_axis(nb_new, p_dev, name="sc_seed_transfer.nb_new").carrier)
-
-        # Admit panel_bytes once outside loops (Bug Class 4 & 8).
-        max_nb_pad = max(nb_old_pad, nb_new_pad)
-        pb = _admit_qp_rotation_panel_bytes(
-            mesh,
-            u_bytes_per_rank=float(max_nb_pad * max_nb_pad * 16) / float(max(1, p_dev)),
-            slab_bytes_per_rank=min(
-                float(256 << 20),
-                float(max_nb_pad * old_nspinor * ng_pad * 16) / float(max(1, p_dev)),
-            ),
-        )
-
-        # Header-only DFT energy tables on full BZ (tiny, zero coefficient load).
-        e_old_dft_full, _ = get_enk_bandrange(
-            old_wfn, old_sym, (b0_old, b1_old), (b0_old, b1_old), nspinor=old_nspinor,
-        )
-        e_new_dft_full, _ = get_enk_bandrange(
-            new_wfn, new_sym, (b0_new, b1_new), (b0_new, b1_new), nspinor=new_nspinor,
-        )
-        e_old_dft_full = np.asarray(e_old_dft_full, dtype=np.float64)
-        e_new_dft_full = np.asarray(e_new_dft_full, dtype=np.float64)
-
-        # ---- Stream U_old_1k via QPRotationsSlabSource + SlabIO & project ----
-        u_src = QPRotationsSlabSource(
-            artifact_path, header=header, kirr_to_kfull=kf_old_rows,
-        )
-        fill_u_pad = _fill_unitary_pad_diag_kernel(mesh, nb_old, nb_old_pad)
-        check_u = _unitarity_check_2d_kernel(mesh, nb_old_pad, pb)
-        scale_u_cols = _scale_cols_and_mask_2d_kernel(mesh, nb_old, nb_old_pad)
-        sub_old_dft = _add_diag_and_zero_pad_2d_kernel(mesh, nb_old, nb_old_pad)
-        add_new_dft = _add_diag_and_zero_pad_2d_kernel(mesh, nb_new, nb_new_pad)
-        diff_2d = _max_abs_diff_2d_kernel(mesh)
-        conj_2d = _conj_2d_kernel(mesh)
-        set_k = _set_k_slice_2d_kernel(mesh)
-        rep_sh = NamedSharding(mesh, P())
-        rep2_sh = NamedSharding(mesh, P(None, None))
-
-        H_pad_stack = _zero_2d_face_kernel(mesh, nk_loop, nb_new_pad, nb_new_pad)()
-        worst_smin = float("inf")
-        worst_smax = 0.0
-
-        with SlabIO(u_src.rot_file, mode="r", mesh=mesh, group=u_src.group) as rot_io:
-            for ik in range(nk_loop):
-                kf_o = int(kf_old_rows[ik])
-                kf_n = int(kf_new_rows[ik])
-                idx_o, idx_n = g_matches[ik]
-
-                s_1k = compute_band_overlap_2d(
-                    old_wfn, new_wfn,
-                    kf_old=kf_o, kf_new=kf_n,
-                    idx_old=idx_o, idx_new=idx_n,
-                    ng_pad=ng_pad, nb_old=nb_old, nb_new=nb_new,
-                    mesh=mesh, panel_bytes=pb,
+                g_n_chunk = np.asarray(
+                    new_wfn.gvecs(k=chunk_n, cache=False), dtype=np.int32,
                 )
-                smin_k, smax_k = validate_overlap_singular_values(
-                    s_1k, nb_old=nb_old, nb_new=nb_new,
-                    mesh=mesh, config=inputs.config, panel_bytes=pb,
-                    print_fn=inputs.print_fn,
-                )
-                worst_smin = min(worst_smin, smin_k)
-                worst_smax = max(worst_smax, smax_k)
+                for j in range(c1 - c0):
+                    ik = c0 + j
+                    kf_o = int(kf_old_rows[ik])
+                    kf_n = int(kf_new_rows[ik])
+                    g0_k = g0_for_new[kf_n]
+                    ng_o = int(ng_old_all[ik])
+                    ng_n = int(ng_new_all[ik])
+                    g_o = g_o_chunk[j, :ng_o]
+                    g_n = g_n_chunk[j, :ng_n]
+                    idx_o, idx_n = match_gvecs_umklapp(g_o, g_n, g0_k)
+                    n_common = int(idx_o.size)
+                    if n_common == 0:
+                        raise ValueError(
+                            "GATE sc_seed_transfer_gvecs: zero common G-vectors between "
+                            "source and target WFN spheres.\n"
+                            f"  got:  ik={ik} (kf_old={kf_o}, kf_new={kf_n}, "
+                            f"G0={g0_k.tolist()}), ng_old={ng_o}, ng_new={ng_n}, n_common=0\n"
+                            "  want: n_common > 0 matching plane-wave components\n"
+                            "  why:  disjoint G-spheres yield a zero overlap matrix S(k).\n"
+                            "  fix:  verify matching lattice, k-shift, and ecutwfc in both WFNs.")
+                    frac = float(n_common) / float(max(1, ng_o, ng_n))
+                    min_g_frac = min(min_g_frac, frac)
+                    if frac < GVEC_OVERLAP_WARN_FRACTION:
+                        log.warning(
+                            f"  SC seed transfer: k-point ik={ik} (kf_old={kf_o}, kf_new={kf_n}) "
+                            f"shares only {100.0 * frac:.1f}% of G-vectors "
+                            f"({n_common}/{max(ng_o, ng_n)} < 90%)."
+                        )
+                    g_matches.append((idx_o, idx_n))
 
-                u_raw = rot_io.read_slab(
-                    "U_mnk",
-                    shape=(1, nb_old_pad, nb_old_pad),
-                    offset=(int(u_src.src_rows[ik]), 0, 0),
-                    valid_shape=(1, nb_old, nb_old),
-                    partition_spec=P(None, "x", "y"),
-                    dtype=np.complex128,
-                )
-                if bool(u_src.conj_flags[ik]):
-                    u_c = conj_2d(u_raw)
-                    _safe_delete(u_raw)
-                    u_raw = u_c
-                u_1k = fill_u_pad(u_raw)
-                if u_1k is not u_raw:
-                    _safe_delete(u_raw)
+            px = int(mesh.shape["x"])
+            py = int(mesh.shape["y"])
+            p_dev = px * py
+            max_n_common = max(int(io.size) for io, _ in g_matches)
+            ng_pad = int(padded_axis(max_n_common, py, name="sc_seed_transfer.ng_pad").carrier)
+            nb_old_pad = int(padded_axis(nb_old, p_dev, name="sc_seed_transfer.nb_old").carrier)
+            nb_new_pad = int(padded_axis(nb_new, p_dev, name="sc_seed_transfer.nb_new").carrier)
 
-                u_fin, u_err = check_u(u_1k)
-                if not (bool(jax.device_get(u_fin))
-                        and float(jax.device_get(u_err)) <= QP_WFN_UNITARITY_TOL):
+            # Admit panel_bytes and resolve overlap eigh solver ONCE outside loops (Bug Class 4 & 8).
+            max_nb_pad = max(nb_old_pad, nb_new_pad)
+            pb = _admit_qp_rotation_panel_bytes(
+                mesh,
+                u_bytes_per_rank=float(max_nb_pad * max_nb_pad * 16) / float(max(1, p_dev)),
+                slab_bytes_per_rank=min(
+                    float(256 << 20),
+                    float(max_nb_pad * old_nspinor * ng_pad * 16) / float(max(1, p_dev)),
+                ),
+            )
+            r_pad_ov = nb_new_pad if nb_new <= nb_old else nb_old_pad
+            say_ov = inputs.print_fn if inputs.print_fn is not None else (lambda *_a, **_k: None)
+            eigh_kind_ov = _resolve_sc_eigh(
+                r_pad_ov, mesh, inputs.config, print_fn=say_ov, nk=1,
+            )
+
+            # Header-only DFT energy tables on full BZ (tiny, zero coefficient load).
+            e_old_dft_full, _ = get_enk_bandrange(
+                old_wfn, old_sym, (b0_old, b1_old), (b0_old, b1_old), nspinor=old_nspinor,
+            )
+            e_new_dft_full, _ = get_enk_bandrange(
+                new_wfn, new_sym, (b0_new, b1_new), (b0_new, b1_new), nspinor=new_nspinor,
+            )
+            e_old_dft_full = np.asarray(e_old_dft_full, dtype=np.float64)
+            e_new_dft_full = np.asarray(e_new_dft_full, dtype=np.float64)
+
+            # ---- Stream U_old_1k via QPRotationsSlabSource + SlabIO & project ----
+            u_src = QPRotationsSlabSource(
+                artifact_path, header=header, kirr_to_kfull=kf_old_rows,
+            )
+            fill_u_pad = _fill_unitary_pad_diag_kernel(mesh, nb_old, nb_old_pad)
+            check_u = _unitarity_check_2d_kernel(mesh, nb_old_pad, pb)
+            scale_u_cols = _scale_cols_and_mask_2d_kernel(mesh, nb_old, nb_old_pad)
+            sub_old_dft = _add_diag_and_zero_pad_2d_kernel(mesh, nb_old, nb_old_pad)
+            add_new_dft = _add_diag_and_zero_pad_2d_kernel(mesh, nb_new, nb_new_pad)
+            diff_2d = _max_abs_diff_2d_kernel(mesh)
+            conj_2d = _conj_2d_kernel(mesh)
+            set_k = _set_k_slice_2d_kernel(mesh)
+            rep_sh = NamedSharding(mesh, P())
+            rep2_sh = NamedSharding(mesh, P(None, None))
+
+            H_pad_stack = _zero_2d_face_kernel(mesh, nk_loop, nb_new_pad, nb_new_pad)()
+            worst_smin = float("inf")
+            worst_smax = 0.0
+
+            with SlabIO(u_src.rot_file, mode="r", mesh=mesh, group=u_src.group) as rot_io:
+                for ik in range(nk_loop):
+                    kf_o = int(kf_old_rows[ik])
+                    kf_n = int(kf_new_rows[ik])
+                    idx_o, idx_n = g_matches[ik]
+
+                    s_1k = compute_band_overlap_2d(
+                        old_wfn, new_wfn,
+                        kf_old=kf_o, kf_new=kf_n,
+                        idx_old=idx_o, idx_new=idx_n,
+                        ng_pad=ng_pad, nb_old=nb_old, nb_new=nb_new,
+                        mesh=mesh, panel_bytes=pb,
+                    )
+                    smin_k, smax_k = validate_overlap_singular_values(
+                        s_1k, nb_old=nb_old, nb_new=nb_new,
+                        mesh=mesh, config=inputs.config, panel_bytes=pb,
+                        print_fn=inputs.print_fn, eigh_kind=eigh_kind_ov,
+                    )
+                    worst_smin = min(worst_smin, smin_k)
+                    worst_smax = max(worst_smax, smax_k)
+
+                    u_raw = rot_io.read_slab(
+                        "U_mnk",
+                        shape=(1, nb_old_pad, nb_old_pad),
+                        offset=(int(u_src.src_rows[ik]), 0, 0),
+                        valid_shape=(1, nb_old, nb_old),
+                        partition_spec=P(None, "x", "y"),
+                        dtype=np.complex128,
+                    )
+                    if bool(u_src.conj_flags[ik]):
+                        u_c = conj_2d(u_raw)
+                        _safe_delete(u_raw)
+                        u_raw = u_c
+                    u_1k = fill_u_pad(u_raw)
+                    if u_1k is not u_raw:
+                        _safe_delete(u_raw)
+                    u_raw = None
+
+                    u_fin, u_err = check_u(u_1k)
+                    u_fin_ok = bool(jax.device_get(u_fin))
                     err_val = float(jax.device_get(u_err))
-                    _safe_delete(u_1k, s_1k, H_pad_stack)
-                    raise ValueError(
-                        "GATE sc_seed_transfer_mismatch: seed U_mnk is non-finite "
-                        "or not unitary.\n"
-                        f"  got:  ik={ik} (kf_old={kf_o}), finite={bool(jax.device_get(u_fin))}, "
-                        f"max|U^H U - I| = {err_val:.3e}\n"
-                        f"  want: finite U_mnk with max|U^H U - I| <= {QP_WFN_UNITARITY_TOL:.1e}\n"
-                        "  why:  non-unitary seed eigenvectors corrupt H_old = U diag(E) U^H.\n"
-                        "  fix:  regenerate sc_initial_qp_rotations_file.")
+                    _safe_delete(u_fin, u_err)
+                    u_fin = u_err = None
+                    if not (u_fin_ok and err_val <= QP_WFN_UNITARITY_TOL):
+                        raise ValueError(
+                            "GATE sc_seed_transfer_mismatch: seed U_mnk is non-finite "
+                            "or not unitary.\n"
+                            f"  got:  ik={ik} (kf_old={kf_o}), finite={u_fin_ok}, "
+                            f"max|U^H U - I| = {err_val:.3e}\n"
+                            f"  want: finite U_mnk with max|U^H U - I| <= {QP_WFN_UNITARITY_TOL:.1e}\n"
+                            "  why:  non-unitary seed eigenvectors corrupt H_old = U diag(E) U^H.\n"
+                            "  fix:  regenerate sc_initial_qp_rotations_file.")
 
-                # H_old = U_old diag(E_old_QP) U_old^H; dH_old = H_old - diag(E_old_DFT)
-                e_qp_pad_h = np.zeros((1, nb_old_pad), dtype=np.float64)
-                e_qp_pad_h[0, :nb_old] = e_old_qp_full[kf_o]
-                e_dft_old_pad_h = np.zeros((1, nb_old_pad), dtype=np.float64)
-                e_dft_old_pad_h[0, :nb_old] = -e_old_dft_full[kf_o]
+                    # H_old = U_old diag(E_old_QP) U_old^H; dH_old = H_old - diag(E_old_DFT)
+                    e_qp_pad_h = np.zeros((1, nb_old_pad), dtype=np.float64)
+                    e_qp_pad_h[0, :nb_old] = e_old_qp_full[kf_o]
+                    e_dft_old_pad_h = np.zeros((1, nb_old_pad), dtype=np.float64)
+                    e_dft_old_pad_h[0, :nb_old] = -e_old_dft_full[kf_o]
 
-                ue_1k = scale_u_cols(u_1k, device_put_process_local(e_qp_pad_h, rep2_sh))
-                h_old_1k = panel_matmul(
-                    ue_1k, u_1k, mesh=mesh, panel_bytes=pb, transa="N", transb="C",
-                )
-                _safe_delete(ue_1k, u_1k)
-                dh_old_1k = sub_old_dft(
-                    h_old_1k, device_put_process_local(e_dft_old_pad_h, rep2_sh),
-                )
-                _safe_delete(h_old_1k)
+                    e_qp_dev = device_put_process_local(e_qp_pad_h, rep2_sh)
+                    ue_1k = scale_u_cols(u_1k, e_qp_dev)
+                    _safe_delete(e_qp_dev)
+                    e_qp_dev = None
 
-                # Project dH_new = S^H dH_old S
-                tmp_1k = panel_matmul(
-                    dh_old_1k, s_1k, mesh=mesh, panel_bytes=pb, transa="N", transb="N",
-                )
-                _safe_delete(dh_old_1k)
-                dh_new_1k = panel_matmul(
-                    s_1k, tmp_1k, mesh=mesh, panel_bytes=pb, transa="C", transb="N",
-                )
-                _safe_delete(s_1k, tmp_1k)
+                    h_old_1k = panel_matmul(
+                        ue_1k, u_1k, mesh=mesh, panel_bytes=pb, transa="N", transb="C",
+                    )
+                    _safe_delete(ue_1k, u_1k)
+                    ue_1k = u_1k = None
 
-                # H_new = diag(E_new_DFT) + dH_new
-                e_dft_new_pad_h = np.zeros((1, nb_new_pad), dtype=np.float64)
-                e_dft_new_pad_h[0, :nb_new] = e_new_dft_full[kf_n]
-                h_new_1k = add_new_dft(
-                    dh_new_1k, device_put_process_local(e_dft_new_pad_h, rep2_sh),
-                )
-                _safe_delete(dh_new_1k)
+                    e_dft_old_dev = device_put_process_local(e_dft_old_pad_h, rep2_sh)
+                    dh_old_1k = sub_old_dft(h_old_1k, e_dft_old_dev)
+                    _safe_delete(h_old_1k, e_dft_old_dev)
+                    h_old_1k = e_dft_old_dev = None
 
-                # Verify Hermiticity on device via distrib_la.adjoint_face, then enforce exact.
-                h_new_dag = adjoint_face(h_new_1k, mesh=mesh)
-                h_fin, h_asym = diff_2d(h_new_1k, h_new_dag)
-                _safe_delete(h_new_dag)
-                fin_ok = bool(jax.device_get(h_fin))
-                asym_ry = float(jax.device_get(h_asym))
-                if not fin_ok or asym_ry > HERMITICITY_TOL_RY:
-                    _safe_delete(h_new_1k, H_pad_stack)
-                    raise ValueError(
-                        "GATE sc_seed_transfer_hermiticity: projected H_new(k) "
-                        "failed Hermiticity check.\n"
-                        f"  got:  ik={ik} (kf_new={kf_n}), finite={fin_ok}, "
-                        f"max|H - H^H| = {asym_ry:.3e} Ry\n"
-                        f"  want: finite H_new with max|H - H^H| <= {HERMITICITY_TOL_RY:.1e} Ry\n"
-                        "  why:  a non-Hermitian projected Hamiltonian indicates "
-                        "numerical instability or corrupted inputs.\n"
-                        "  fix:  inspect both WFN.h5 files and the rotations artifact.")
+                    # Project dH_new = S^H dH_old S
+                    tmp_1k = panel_matmul(
+                        dh_old_1k, s_1k, mesh=mesh, panel_bytes=pb, transa="N", transb="N",
+                    )
+                    _safe_delete(dh_old_1k)
+                    dh_old_1k = None
+                    dh_new_1k = panel_matmul(
+                        s_1k, tmp_1k, mesh=mesh, panel_bytes=pb, transa="C", transb="N",
+                    )
+                    _safe_delete(s_1k, tmp_1k)
+                    s_1k = tmp_1k = None
 
-                h_new_herm = _hermitise_on_band_grid(h_new_1k, mesh)
-                if h_new_herm is not h_new_1k:
-                    _safe_delete(h_new_1k)
-                H_pad_stack = set_k(
-                    H_pad_stack, h_new_herm,
-                    device_put_process_local(np.int32(ik), rep_sh),
-                )
-                _safe_delete(h_new_herm)
+                    # H_new = diag(E_new_DFT) + dH_new
+                    e_dft_new_pad_h = np.zeros((1, nb_new_pad), dtype=np.float64)
+                    e_dft_new_pad_h[0, :nb_new] = e_new_dft_full[kf_n]
+                    e_dft_new_dev = device_put_process_local(e_dft_new_pad_h, rep2_sh)
+                    h_new_1k = add_new_dft(dh_new_1k, e_dft_new_dev)
+                    _safe_delete(dh_new_1k, e_dft_new_dev)
+                    dh_new_1k = e_dft_new_dev = None
 
-    # Warn if worst singular value falls in the caution band [0.1, 0.7).
-    if worst_smin < OVERLAP_SMIN_WARN:
-        msg = (
-            f"SC seed transfer: minimum overlap singular value sigma_min={worst_smin:.4f} "
-            f"< {OVERLAP_SMIN_WARN:.1f} (sigma_max={worst_smax:.4f}, "
-            f"min G-sphere overlap {100.0 * min_g_frac:.1f}%); large ionic displacement "
-            "or band-subspace drift may slow initial QSGW convergence."
+                    # Verify Hermiticity on device via distrib_la.adjoint_face, then enforce exact.
+                    h_new_dag = adjoint_face(h_new_1k, mesh=mesh)
+                    h_fin, h_asym = diff_2d(h_new_1k, h_new_dag)
+                    _safe_delete(h_new_dag)
+                    h_new_dag = None
+                    fin_ok = bool(jax.device_get(h_fin))
+                    asym_ry = float(jax.device_get(h_asym))
+                    _safe_delete(h_fin, h_asym)
+                    h_fin = h_asym = None
+                    if not fin_ok or asym_ry > HERMITICITY_TOL_RY:
+                        raise ValueError(
+                            "GATE sc_seed_transfer_hermiticity: projected H_new(k) "
+                            "failed Hermiticity check.\n"
+                            f"  got:  ik={ik} (kf_new={kf_n}), finite={fin_ok}, "
+                            f"max|H - H^H| = {asym_ry:.3e} Ry\n"
+                            f"  want: finite H_new with max|H - H^H| <= {HERMITICITY_TOL_RY:.1e} Ry\n"
+                            "  why:  a non-Hermitian projected Hamiltonian indicates "
+                            "numerical instability or corrupted inputs.\n"
+                            "  fix:  inspect both WFN.h5 files and the rotations artifact.")
+
+                    h_new_herm = _hermitise_on_band_grid(h_new_1k, mesh)
+                    if h_new_herm is not h_new_1k:
+                        _safe_delete(h_new_1k)
+                    h_new_1k = None
+                    H_pad_stack = set_k(
+                        H_pad_stack,
+                        h_new_herm,
+                        device_put_process_local_cached(np.int32(ik), rep_sh),
+                    )
+                    _safe_delete(h_new_herm)
+                    h_new_herm = None
+
+        # Warn if worst singular value falls in the caution band [0.1, 0.7).
+        if worst_smin < OVERLAP_SMIN_WARN:
+            msg = (
+                f"SC seed transfer: minimum overlap singular value sigma_min={worst_smin:.4f} "
+                f"< {OVERLAP_SMIN_WARN:.1f} (sigma_max={worst_smax:.4f}, "
+                f"min G-sphere overlap {100.0 * min_g_frac:.1f}%); large ionic displacement "
+                "or band-subspace drift may slow initial QSGW convergence."
+            )
+            log.warning(f"  {msg}")
+            sc_report.emit_row(
+                "SC seed transfer warning",
+                f"sigma_min={worst_smin:.4f} < {OVERLAP_SMIN_WARN:.1f} "
+                f"(sigma_max={worst_smax:.4f})",
+            )
+
+        # Symmetrize over the NEW geometry's little groups on P(None, 'x', 'y').
+        H_pad_stack, moved = _project_stack_on_little_groups_2d(
+            new_wfn, new_sym, H_pad_stack, ks,
+            band_start=b0_new, band_stop=b1_new, nb_pad=nb_new_pad,
+            mesh=mesh, panel_bytes=pb,
         )
-        log.warning(f"  {msg}")
-        sc_report.emit_row(
-            "SC seed transfer warning",
-            f"sigma_min={worst_smin:.4f} < {OVERLAP_SMIN_WARN:.1f} "
-            f"(sigma_max={worst_smax:.4f})",
+
+        # Diagonalize on P(None, 'x', 'y') through the canonical SC eigensolver.
+        if nb_new < nb_new_pad:
+            h_for_eigh = _eigh_pad_sentinel_kernel(
+                mesh, nb_new, donate=False,
+            )(H_pad_stack)
+            h_eigh_arg = h_for_eigh
+        else:
+            h_eigh_arg = H_pad_stack
+        eigh_kind = _resolve_sc_eigh(
+            nb_new_pad, mesh, inputs.config, print_fn=inputs.print_fn, nk=nk_loop,
         )
-
-    # Symmetrize over the NEW geometry's little groups on P(None, 'x', 'y').
-    H_pad_stack, moved = _project_stack_on_little_groups_2d(
-        new_wfn, new_sym, H_pad_stack, ks,
-        band_start=b0_new, band_stop=b1_new, nb_pad=nb_new_pad,
-        mesh=mesh, panel_bytes=pb,
-    )
-
-    # Diagonalize on P(None, 'x', 'y') through the canonical SC eigensolver.
-    if nb_new < nb_new_pad:
-        h_for_eigh = _eigh_pad_sentinel_kernel(mesh, nb_new, donate=False)(H_pad_stack)
-    else:
-        h_for_eigh = H_pad_stack
-    eigh_kind = _resolve_sc_eigh(
-        nb_new_pad, mesh, inputs.config, print_fn=inputs.print_fn, nk=nk_loop,
-    )
-    e_pad_dev, u_pad_dev = _sc_eigh_bands(
-        h_for_eigh, kind=eigh_kind, mesh_xy=mesh, config=inputs.config,
-    )
-    if h_for_eigh is not H_pad_stack:
+        e_pad_dev, u_pad_dev = _sc_eigh_bands(
+            h_eigh_arg, kind=eigh_kind, mesh_xy=mesh, config=inputs.config,
+        )
         _safe_delete(h_for_eigh)
+        h_for_eigh = None
 
-    E_loop = np.asarray(jax.device_get(e_pad_dev), dtype=np.float64)[:, :nb_new]
-    E_full = (
-        E_loop if (ks is None or ks.is_identity)
-        else np.asarray(ks.broadcast(E_loop), dtype=np.float64)
-    )
+        E_loop = np.asarray(jax.device_get(e_pad_dev), dtype=np.float64)[:, :nb_new]
+        _safe_delete(e_pad_dev)
+        e_pad_dev = None
+        E_full = (
+            E_loop if (ks is None or ks.is_identity)
+            else np.asarray(ks.broadcast(E_loop), dtype=np.float64)
+        )
 
-    # Solve initial occupations and classify partition (keeping u_pad_dev sharded!).
-    seed_enk = jnp.asarray(inputs.wfns_dft.enk).at[
-        :, inputs.band_slices.sigma].set(
-            jnp.asarray(E_full, dtype=inputs.wfns_dft.enk.dtype))
-    occ_state, head_surface_weight_kn = _solve_head_occupations(inputs, seed_enk)
-    seed_mu_ry = (
-        float(occ_state.mu_ry) if occ_state is not None
-        else float(_midgap_efermi(jnp.asarray(E_full), int(inputs.meta.nelec)))
-    )
-    transfer_inputs = _replace(
-        inputs, initial_state_role="external_qp_geometry_transfer",
-    )
-    partition, _, _, _ = _classify_sc_partition(
-        E_loop, u_pad_dev, occ_state, previous_partition=None, iteration=0,
-        inputs=transfer_inputs, current_mu_ry=seed_mu_ry,
-    )
-    _safe_delete(u_pad_dev)
+        # Solve initial occupations and classify partition (keeping u_pad_dev sharded!).
+        seed_enk = jnp.asarray(inputs.wfns_dft.enk).at[
+            :, inputs.band_slices.sigma].set(
+                jnp.asarray(E_full, dtype=inputs.wfns_dft.enk.dtype))
+        occ_state, head_surface_weight_kn = _solve_head_occupations(inputs, seed_enk)
+        seed_mu_ry = (
+            float(occ_state.mu_ry) if occ_state is not None
+            else float(_midgap_efermi(jnp.asarray(E_full), int(inputs.meta.nelec)))
+        )
+        transfer_inputs = _replace(
+            inputs, initial_state_role="external_qp_geometry_transfer",
+        )
+        partition, _, _, _ = _classify_sc_partition(
+            E_loop, u_pad_dev, occ_state, previous_partition=None, iteration=0,
+            inputs=transfer_inputs, current_mu_ry=seed_mu_ry,
+        )
+        _safe_delete(u_pad_dev)
+        u_pad_dev = None
 
-    # Slice to logical (nk_loop, nb_new, nb_new) at _carry_sharding(nb_new, mesh).
-    carry_sh = _carry_sharding(nb_new, mesh)
-    if nb_new == nb_new_pad:
-        H_carry = H_pad_stack
-    else:
-        H_carry = _slice_carry_kernel(mesh, nb_new, carry_sh)(H_pad_stack)
-        _safe_delete(H_pad_stack)
+        # Slice to logical (nk_loop, nb_new, nb_new) at _carry_sharding(nb_new, mesh).
+        carry_sh = _carry_sharding(nb_new, mesh)
+        if nb_new == nb_new_pad:
+            H_carry = H_pad_stack
+            H_pad_stack = None
+        else:
+            H_carry = _slice_carry_kernel(mesh, nb_new, carry_sh)(H_pad_stack)
+            _safe_delete(H_pad_stack)
+            H_pad_stack = None
 
-    _record_sc(
-        transfer_inputs,
-        "  SC initial Hamiltonian: cross-geometry QP transfer from "
-        f"{artifact_path} (source WFN {resolved_old_wfn}); "
-        f"bands {nb_old}->{nb_new}, overlap sigma in [{worst_smin:.4f}, {worst_smax:.4f}], "
-        f"min G-sphere overlap {100.0 * min_g_frac:.1f}%, "
-        f"little-group sym max |ΔH| {moved * RYD_TO_EV:.3e} eV. "
-        "Fresh Anderson trajectory (any sibling sc_checkpoint.h5 is skipped).")
-    sc_report.emit_row(
-        "SC seed transfer",
-        f"{os.path.basename(str(artifact_path))} via {os.path.basename(resolved_old_wfn)} "
-        f"(bands {nb_old}->{nb_new}, sigma_min={worst_smin:.4f}, sigma_max={worst_smax:.4f}, "
-        f"G-overlap {100.0 * min_g_frac:.1f}%, sym max |dH| {moved * RYD_TO_EV:.3e} eV)",
-    )
-    state = SCState(
-        H_qp_dft=H_carry,
-        iteration=0,
-        partition=partition,
-        occupation_state=occ_state,
-        head_surface_weight_kn=head_surface_weight_kn,
-    )
-    return state, "external_qp_geometry_transfer"
+        _record_sc(
+            transfer_inputs,
+            "  SC initial Hamiltonian: cross-geometry QP transfer from "
+            f"{artifact_path} (source WFN {resolved_old_wfn}); "
+            f"bands {nb_old}->{nb_new}, overlap sigma in [{worst_smin:.4f}, {worst_smax:.4f}], "
+            f"min G-sphere overlap {100.0 * min_g_frac:.1f}%, "
+            f"little-group sym max |ΔH| {moved * RYD_TO_EV:.3e} eV. "
+            "Fresh Anderson trajectory (any sibling sc_checkpoint.h5 is skipped).")
+        sc_report.emit_row(
+            "SC seed transfer",
+            f"{os.path.basename(str(artifact_path))} via {os.path.basename(resolved_old_wfn)} "
+            f"(bands {nb_old}->{nb_new}, sigma_min={worst_smin:.4f}, sigma_max={worst_smax:.4f}, "
+            f"G-overlap {100.0 * min_g_frac:.1f}%, sym max |dH| {moved * RYD_TO_EV:.3e} eV)",
+        )
+        state = SCState(
+            H_qp_dft=H_carry,
+            iteration=0,
+            partition=partition,
+            occupation_state=occ_state,
+            head_surface_weight_kn=head_surface_weight_kn,
+        )
+        H_carry = None
+        return state, "external_qp_geometry_transfer"
+    except BaseException:
+        _safe_delete(
+            H_pad_stack, s_1k, u_raw, u_1k, u_fin, u_err,
+            e_qp_dev, ue_1k, h_old_1k, e_dft_old_dev, dh_old_1k,
+            tmp_1k, dh_new_1k, e_dft_new_dev, h_new_1k, h_new_dag,
+            h_fin, h_asym, h_new_herm, h_for_eigh, e_pad_dev, u_pad_dev, H_carry,
+        )
+        raise
 
 
 def transfer_qp_hamiltonian_from_wfn(

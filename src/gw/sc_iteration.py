@@ -5819,7 +5819,8 @@ def _sc_checkpoint_identity(inputs, shape, history_depth):
     The deck digest drops comments, blank lines, the lines a leg
     rewrites (``restart``, ``sc_initial_qp_rotations_file``,
     ``sc_initial_qp_wfn_file``) and the stop
-    rule (``sc_max_iter``, ``sc_tol_ev``), which a continuation may change.
+    rule (``sc_max_iter``, ``sc_tol_ev``) — in both INI and TOML ``[gw.sc]``
+    spellings — which a continuation may change.
     Each line is read as the deck parser reads it (``=`` or ``:``, the key
     lower-cased, ``#`` comments dropped), so its spelling does not count.
     """
@@ -5834,9 +5835,16 @@ def _sc_checkpoint_identity(inputs, shape, history_depth):
                 pair = re.match(r"([^=:]*)[=:](.*)", line)
                 key = (pair.group(1) if pair else line).strip().lower()
                 if line and key not in (
-                        "restart", "sc_initial_qp_rotations_file",
+                        "restart",
+                        "sc_initial_qp_rotations_file",
                         "sc_initial_qp_wfn_file",
-                        "sc_max_iter", "sc_tol_ev"):
+                        "sc_max_iter",
+                        "sc_tol_ev",
+                        "initial_qp_rotations_file",
+                        "initial_qp_wfn_file",
+                        "max_iter",
+                        "tol_ev",
+                ):
                     lines.append(f"{key}={pair.group(2).strip()}" if pair else line)
     wfn = (wfn_fingerprint(inputs.wfn) if inputs.wfn_fingerprint_binding is None
            else fingerprint_from_binding(inputs.wfn_fingerprint_binding, inputs.wfn))

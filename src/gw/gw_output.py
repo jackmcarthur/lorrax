@@ -2895,6 +2895,7 @@ def write_results(
     write_qp_rotations: bool = True,
     qp_rotations_k_storage: str = "auto",
     qp_solver,
+    bispinor: bool | None = None,
 ):
     """Serialize all GW outputs — the unified ``punch('all')`` gateway.
 
@@ -3453,10 +3454,13 @@ def write_results(
             if getattr(wfn, "nspinor", None) is not None else None
         )
         _rot_bispinor = (
-            True
-            if (results.h_transverse is not None
-                or results.sigma_lorentz_diag_skn_ry is not None)
-            else (False if _rot_nspinor == 1 else None)
+            bool(bispinor) if bispinor is not None
+            else (
+                True
+                if (results.h_transverse is not None
+                    or results.sigma_lorentz_diag_skn_ry is not None)
+                else (False if _rot_nspinor == 1 else None)
+            )
         )
         write_qp_rotations_h5(
             _rot_path,

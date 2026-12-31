@@ -1091,18 +1091,44 @@ def test_default_mismatched_wfn_still_refused_and_same_wfn_fast_path(
         with pytest.raises(ValueError, match="different mean-field WFN"):
             make_initial_state_from_qp_rotations(inp_new, str(rot_path))
 
-    # Same-geometry fast path: old_wfn == new_wfn skips overlap computation completely!
+    # Same-geometry fast path: old_wfn == new_wfn skips overlap computation AND
+    # closes old_wfn BEFORE calling make_initial_state_from_qp_rotations!
+    from gw import sc_iteration as sc_it
+    from gw import sc_report
+    from wfn_loader import WfnLoader as _WfnLoader
+
+    assert sc_report.input_label("external_qp_geometry_transfer") == "transferred QP seed"
+
     monkeypatch.setattr(
         sst, "compute_band_overlap_2d",
         lambda *_a, **_k: (_ for _ in ()).throw(
             AssertionError("compute_band_overlap_2d must not run on same-geometry fast path")
         ),
     )
+    open_old_wfn = []
+    orig_exit = _WfnLoader.__exit__
+
+    def _tracking_exit(self, *args):
+        if str(getattr(self, "_filename", "")) == str(old_path):
+            open_old_wfn.append("closed")
+        return orig_exit(self, *args)
+
+    orig_make = sc_it.make_initial_state_from_qp_rotations
+    closed_before_make = []
+
+    def _spy_make(inp, path):
+        closed_before_make.append(len(open_old_wfn))
+        return orig_make(inp, path)
+
+    monkeypatch.setattr(_WfnLoader, "__exit__", _tracking_exit)
+    monkeypatch.setattr(sc_it, "make_initial_state_from_qp_rotations", _spy_make)
+
     with WfnLoader(str(old_path), mesh=cpu_mesh_1x1) as same_wfn:
         inp_same = _build_sc_inputs(same_wfn, cpu_mesh_1x1, input_dir=str(tmp_path), band_stop=4)
         state, role = sst._transfer_qp_hamiltonian_with_role(inp_same, str(rot_path), str(old_path))
         assert role == "external_qp_seed"
         assert state.H_qp_dft.shape == (4, 4, 4)
+        assert closed_before_make == [1]
 
 
 # ---------------------------------------------------------------------------
@@ -1506,3 +1532,618 @@ def test_checkpoint_isolation_and_identity_exclusion(tmp_path, monkeypatch, cpu_
         id_xfer = _sc_checkpoint_identity(inp_xfer, (4, 4), history_depth=4)
         id_resume = _sc_checkpoint_identity(inp_resume, (4, 4), history_depth=4)
         assert id_xfer == id_resume
+
+        # 3. TOML [gw.sc] spellings (initial_qp_rotations_file, initial_qp_wfn_file,
+        #    max_iter, tol_ev) are also excluded so TOML in-place resume matches!
+        toml_xfer = tmp_path / "lorrax_xfer.in"
+        toml_xfer.write_text(
+            "[system]\n"
+            "wfn_file = \"WFN.h5\"\n"
+            "coulomb_truncation = \"none\"\n\n"
+            "[gw]\n"
+            "calculation = \"qsgw\"\n\n"
+            "[gw.sc]\n"
+            "max_iter = 10\n"
+            "tol_ev = 1e-4\n"
+            f"initial_qp_rotations_file = \"{rot_p}\"\n"
+            f"initial_qp_wfn_file = \"{w_p}\"\n"
+        )
+        toml_resume = tmp_path / "lorrax_resume.in"
+        toml_resume.write_text(
+            "[system]\n"
+            "wfn_file = \"WFN.h5\"\n"
+            "coulomb_truncation = \"none\"\n\n"
+            "[gw]\n"
+            "calculation = \"qsgw\"\n\n"
+            "[gw.sc]\n"
+            "max_iter = 25\n"
+            "tol_ev = 5e-5\n"
+            "initial_qp_rotations_file = \"tmp/sc_seed/sigma_mnk.h5\"\n"
+        )
+        inp_toml_xfer = _build_sc_inputs(
+            wfn, cpu_mesh_1x1, input_dir=str(tmp_path), band_stop=4,
+            initial_state_role="external_qp_geometry_transfer",
+            initial_seed_path=str(rot_p),
+            initial_seed_wfn_path=str(w_p),
+            deck_file=str(toml_xfer),
+        )
+        inp_toml_resume = _build_sc_inputs(
+            wfn, cpu_mesh_1x1, input_dir=str(tmp_path), band_stop=4,
+            initial_state_role="external_qp_seed",
+            initial_seed_path=str(tmp_path / "tmp" / "sc_seed" / "sigma_mnk.h5"),
+            initial_seed_wfn_path=None,
+            deck_file=str(toml_resume),
+        )
+        assert (
+            _sc_checkpoint_identity(inp_toml_xfer, (4, 4), history_depth=4)
+            == _sc_checkpoint_identity(inp_toml_resume, (4, 4), history_depth=4)
+        )
+
+
+# ---------------------------------------------------------------------------
+# 7. Critic S2-1 regression tests (P0-1, P1-1, P1-2, P1-4, P2-3)
+# ---------------------------------------------------------------------------
+
+
+def test_trivial_view_sym_multi_k_and_gamma_little_group(tmp_path, cpu_mesh_2x2):
+    """P0-1: inputs.sym = new_wfn.symmetry().trivial_view() on Gamma-only and 2x2x1 C4v.
+
+    Verifies that _project_stack_on_little_groups_2d derives n_spatial, parents,
+    and frame from new_wfn.symmetry() (never inputs.sym), preventing both
+    multi-k IndexError and Gamma-only silent antiunitary corruption.
+    """
+    from dataclasses import replace as _replace
+    from ffi import _services
+    _services.ensure_on_path()
+    from wfn_loader import WfnLoader
+    from file_io.qp_wfn import little_group_band_representations
+    from gw.sc_seed_transfer import transfer_qp_hamiltonian_from_wfn
+
+    nb_active = 4
+    nbands = 6
+    inv_s2 = 1.0 / np.sqrt(2.0)
+
+    # --- Case 1: Gamma-only (1x1x1 C4v) with complex chiral E-doublet basis ---
+    # Under true unitary C4, D_C4 = diag(-i, +i) flips sign of H[2,3] -> drives
+    # H[2,3] to 0.  If n_spatial were wrongly 1 (from trivial_view), C4 would be
+    # treated as antiunitary (conj(D^H H D)), preserving Im(H[2,3]) != 0!
+    g_gamma = np.array(
+        [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0],
+         [1, 1, 0], [-1, 1, 0], [1, -1, 0], [-1, -1, 0], [0, 0, 1], [0, 0, -1]],
+        dtype=np.int32,
+    )
+    ng_g = g_gamma.shape[0]
+    c_g = np.zeros((nbands, 1, ng_g), dtype=np.complex128)
+    c_g[0, 0, 0] = 1.0
+    c_g[1, 0, 1:5] = 0.5
+    # Complex chiral E-doublet: b2 = (e_x + i e_y)/sqrt(2), b3 = (e_x - i e_y)/sqrt(2)
+    e_x = np.zeros(ng_g, dtype=np.complex128)
+    e_x[1], e_x[2] = inv_s2, -inv_s2
+    e_y = np.zeros(ng_g, dtype=np.complex128)
+    e_y[3], e_y[4] = inv_s2, -inv_s2
+    c_g[2, 0] = (e_x + 1j * e_y) * inv_s2
+    c_g[3, 0] = (e_x - 1j * e_y) * inv_s2
+    c_g[4, 0, 9] = 1.0
+    c_g[5, 0, 10] = 1.0
+
+    k_g = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+    e_g = np.array([[-0.5, -0.1, 0.4, 0.4, 1.0, 1.2]], dtype=np.float64)
+    w_g_old = tmp_path / "WFN_g_old.h5"
+    w_g_new = tmp_path / "WFN_g_new.h5"
+    rot_g = tmp_path / "rot_g.h5"
+    _write_bgw_wfn(
+        w_g_new, kpoints=k_g, kweights=np.array([1.0]), kgrid=(1, 1, 1),
+        nbands=nbands, gvecs_per_k=[g_gamma], coeffs_per_k=[c_g],
+        energies_kn=e_g, sym_ops=_C4V_2D_OPS, n_occ=2,
+        atom_positions=np.array([[0.0, 0.0, 0.0]]),
+    )
+    _write_bgw_wfn(
+        w_g_old, kpoints=k_g, kweights=np.array([1.0]), kgrid=(1, 1, 1),
+        nbands=nbands, gvecs_per_k=[g_gamma], coeffs_per_k=[c_g],
+        energies_kn=e_g, sym_ops=[np.eye(3, dtype=np.int32)], n_occ=2,
+        atom_positions=np.array([[0.01, 0.0, 0.0]]),
+    )
+    H_brk = np.diag([-0.6, -0.05, 0.55, 0.35]).astype(np.complex128)
+    H_brk[2, 3] = 0.05 + 0.07j
+    H_brk[3, 2] = 0.05 - 0.07j
+    E_g_old, U_g_old = np.linalg.eigh(H_brk)
+    with WfnLoader(str(w_g_old), mesh=cpu_mesh_2x2) as wo:
+        _write_rotations_from_wfn(
+            rot_g, wo, U_full=U_g_old[None, :, :], E_full_ry=E_g_old[None, :],
+            band_start=0, band_stop=nb_active, k_storage="full",
+        )
+
+    with WfnLoader(str(w_g_new), mesh=cpu_mesh_2x2) as wn:
+        inp_full = _build_sc_inputs(
+            wn, cpu_mesh_2x2, input_dir=str(tmp_path), band_stop=nb_active,
+            sc_on_ibz=True,
+        )
+        inp_triv = _replace(inp_full, sym=wn.symmetry().trivial_view(), kstar=None)
+        st_full = transfer_qp_hamiltonian_from_wfn(inp_full, str(rot_g), str(w_g_old))
+        st_triv = transfer_qp_hamiltonian_from_wfn(inp_triv, str(rot_g), str(w_g_old))
+        H_full = np.asarray(jax.device_get(st_full.H_qp_dft), dtype=np.complex128)[0]
+        H_triv = np.asarray(jax.device_get(st_triv.H_qp_dft), dtype=np.complex128)[0]
+        np.testing.assert_allclose(H_triv, H_full, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(abs(H_triv[2, 3]), 0.0, atol=1e-12)
+        np.testing.assert_allclose(H_triv[2, 2], 0.45, atol=1e-12)
+        np.testing.assert_allclose(H_triv[3, 3], 0.45, atol=1e-12)
+        for _, D, anti in little_group_band_representations(
+            wn, mesh=cpu_mesh_2x2, parents=[0], band_start=0, band_stop=nb_active,
+        )[0]:
+            img = D.conj().T @ H_triv @ D
+            if anti:
+                img = np.conj(img)
+            np.testing.assert_allclose(img, H_triv, rtol=1e-12, atol=1e-12)
+
+    # --- Case 2: Multi-k (2x2x1 C4v, 3 IBZ -> 4 full BZ) with trivial_view() ---
+    # Construct C4v-closed 4-band subspaces at all 3 IBZ k-points:
+    #   k0 = (0, 0, 0), k1 = (0.5, 0, 0), k2 = (0.5, 0.5, 0).
+    k_ibz = np.array(
+        [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.5, 0.5, 0.0]], dtype=np.float64,
+    )
+    g_x = np.array(
+        [[0, 0, 0], [-1, 0, 0],
+         [0, 1, 0], [-1, 1, 0], [0, -1, 0], [-1, -1, 0],
+         [0, 0, 1], [-1, 0, 1], [0, 0, -1], [-1, 0, -1]],
+        dtype=np.int32,
+    )
+    c_x = np.zeros((nbands, 1, g_x.shape[0]), dtype=np.complex128)
+    c_x[0, 0, [0, 1]] = inv_s2
+    c_x[1, 0, 0] = 1j * inv_s2
+    c_x[1, 0, 1] = -1j * inv_s2
+    c_x[2, 0, [2, 3, 4, 5]] = 0.5
+    c_x[3, 0, [2, 3]] = 0.5
+    c_x[3, 0, [4, 5]] = -0.5
+    c_x[4, 0, [6, 7]] = inv_s2
+    c_x[5, 0, [8, 9]] = inv_s2
+
+    g_m = np.array(
+        [[0, 0, 0], [-1, 0, 0], [0, -1, 0], [-1, -1, 0],
+         [0, 0, 1], [-1, 0, 1], [0, -1, 1], [-1, -1, 1],
+         [0, 0, -1], [-1, 0, -1], [0, -1, -1], [-1, -1, -1]],
+        dtype=np.int32,
+    )
+    c_m = np.zeros((nbands, 1, g_m.shape[0]), dtype=np.complex128)
+    c_m[0, 0, 0:4] = np.array([1, 1, 1, 1]) * 0.5
+    c_m[1, 0, 0:4] = np.array([1, -1, -1, 1]) * 0.5
+    c_m[2, 0, 0:4] = np.array([1, -1, 1, -1]) * 0.5
+    c_m[3, 0, 0:4] = np.array([1, 1, -1, -1]) * 0.5
+    c_m[4, 0, 4:8] = 0.5
+    c_m[5, 0, 8:12] = 0.5
+
+    e_ibz = np.array([
+        [-0.5, -0.1, 0.4, 0.4, 1.0, 1.2],
+        [-0.45, -0.05, 0.45, 0.55, 1.05, 1.25],
+        [-0.4, 0.0, 0.5, 0.5, 1.1, 1.3],
+    ], dtype=np.float64)
+    w_mk_new = tmp_path / "WFN_mk_new.h5"
+    w_mk_old = tmp_path / "WFN_mk_old.h5"
+    rot_mk = tmp_path / "rot_mk.h5"
+    _write_bgw_wfn(
+        w_mk_new, kpoints=k_ibz, kweights=np.array([0.25, 0.5, 0.25]),
+        kgrid=(2, 2, 1), nbands=nbands,
+        gvecs_per_k=[g_gamma, g_x, g_m], coeffs_per_k=[c_g, c_x, c_m],
+        energies_kn=e_ibz, sym_ops=_C4V_2D_OPS, n_occ=2,
+        atom_positions=np.array([[0.0, 0.0, 0.0]]),
+    )
+
+    # Extract unfolded full-BZ orbitals from w_mk_new to build broken-sym C1 old WFN
+    with WfnLoader(str(w_mk_new), mesh=cpu_mesh_2x2) as wn_ref:
+        ref_sym = wn_ref.symmetry()
+        nk_full = int(ref_sym.unfolded_kpts.shape[0])
+        assert nk_full == 4
+        k_full = np.asarray(ref_sym.unfolded_kpts, dtype=np.float64)
+        ng_full = np.asarray(wn_ref.ngk_valid(k="full_bz"), dtype=np.int32)
+        g_full = np.asarray(wn_ref.gvecs(k="full_bz"), dtype=np.int32)
+        psi_full = np.asarray(jax.device_get(wn_ref.load(bands=(0, nbands), k="full_bz")))
+        e_full_dft = e_ibz[np.asarray(ref_sym.irr_idx_k, dtype=np.int64)]
+
+    _write_bgw_wfn(
+        w_mk_old, kpoints=k_full, kweights=np.full(nk_full, 0.25),
+        kgrid=(2, 2, 1), nbands=nbands,
+        gvecs_per_k=[g_full[ik, :int(ng_full[ik])] for ik in range(nk_full)],
+        coeffs_per_k=[psi_full[ik, :nbands, :, :int(ng_full[ik])] for ik in range(nk_full)],
+        energies_kn=e_full_dft, sym_ops=[np.eye(3, dtype=np.int32)], n_occ=2,
+        atom_positions=np.array([[0.02, 0.0, 0.0]]),
+    )
+
+    # Star-consistent symmetry-breaking H_old across all 4 full-BZ k-points
+    U_mk = np.zeros((nk_full, nb_active, nb_active), dtype=np.complex128)
+    E_mk = np.zeros((nk_full, nb_active), dtype=np.float64)
+    for ik in range(nk_full):
+        H_k = np.diag([-0.55, -0.05, 0.55, 0.35]).astype(np.complex128)
+        H_k[2, 3] = 0.04 + 0.06j
+        H_k[3, 2] = 0.04 - 0.06j
+        ek, uk = np.linalg.eigh(H_k)
+        E_mk[ik], U_mk[ik] = ek, uk
+    with WfnLoader(str(w_mk_old), mesh=cpu_mesh_2x2) as wo:
+        _write_rotations_from_wfn(
+            rot_mk, wo, U_full=U_mk, E_full_ry=E_mk,
+            band_start=0, band_stop=nb_active, k_storage="full",
+        )
+
+    with WfnLoader(str(w_mk_new), mesh=cpu_mesh_2x2) as wn:
+        inp_ibz = _build_sc_inputs(
+            wn, cpu_mesh_2x2, input_dir=str(tmp_path), band_stop=nb_active,
+            sc_on_ibz=True,
+        )
+        inp_triv_mk = _replace(inp_ibz, sym=wn.symmetry().trivial_view(), kstar=None)
+        st_ibz = transfer_qp_hamiltonian_from_wfn(inp_ibz, str(rot_mk), str(w_mk_old))
+        st_triv_mk = transfer_qp_hamiltonian_from_wfn(inp_triv_mk, str(rot_mk), str(w_mk_old))
+
+        H_ibz = np.asarray(jax.device_get(st_ibz.H_qp_dft), dtype=np.complex128)
+        H_triv_mk = np.asarray(jax.device_get(st_triv_mk.H_qp_dft), dtype=np.complex128)
+        assert H_triv_mk.shape == (4, nb_active, nb_active)
+
+        # Broadcast IBZ result to full BZ and verify exact parity at all 4 k-points
+        H_ibz_full = np.asarray(inp_ibz.kstar.broadcast(H_ibz), dtype=np.complex128)
+        np.testing.assert_allclose(H_triv_mk, H_ibz_full, rtol=1e-12, atol=1e-12)
+
+        # Verify invariance under every little-group op at all 4 full-BZ k-points
+        file_sym = wn.symmetry()
+        n_sp = int(np.asarray(file_sym.sym_matrices).shape[0])
+        reps_by_p = little_group_band_representations(
+            wn, mesh=cpu_mesh_2x2, parents=[0, 1, 2],
+            band_start=0, band_stop=nb_active,
+        )
+        for kf in range(nk_full):
+            p = int(file_sym.irr_idx_k[kf])
+            anti_frame = bool(int(file_sym.sym_idx_k[kf]) >= n_sp)
+            for _, D, anti in reps_by_p[p]:
+                D_use = np.conj(D) if anti_frame else D
+                img = D_use.conj().T @ H_triv_mk[kf] @ D_use
+                if anti:
+                    img = np.conj(img)
+                np.testing.assert_allclose(img, H_triv_mk[kf], rtol=1e-12, atol=1e-12)
+
+
+def test_slice_carry_kernel_no_all_gather_hlo_and_parity_2x2(cpu_mesh_2x2):
+    """P1-1: _slice_carry_kernel with nb_new=6 < nb_pad=8 on 2x2 emits ZERO all-gather."""
+    from common.collectives import device_put_process_local
+    from gw.sc_iteration import _carry_sharding
+    from gw.sc_seed_transfer import _slice_carry_kernel
+
+    rng = np.random.default_rng(1101)
+    nb_new = 6
+    nb_pad = 8
+    nk = 2
+    H_host = (
+        rng.standard_normal((nk, nb_pad, nb_pad))
+        + 1j * rng.standard_normal((nk, nb_pad, nb_pad))
+    ).astype(np.complex128)
+    face_sh = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    H_dev = device_put_process_local(H_host, face_sh)
+
+    carry_sh = _carry_sharding(nb_new, cpu_mesh_2x2)
+    assert tuple(carry_sh.spec) == (None, "x", "y")
+
+    fn = _slice_carry_kernel(cpu_mesh_2x2, nb_new, carry_sh)
+    out = fn(H_dev)
+    assert out.shape == (nk, nb_new, nb_new)
+    assert out.sharding == carry_sh
+    np.testing.assert_array_equal(
+        np.asarray(jax.device_get(out), dtype=np.complex128),
+        H_host[:, :nb_new, :nb_new],
+    )
+
+    hlo_text = fn.lower(H_dev).compile().as_text().lower()
+    assert "all-gather" not in hlo_text, f"Unexpected all-gather in HLO:\n{hlo_text}"
+    assert "all_gather" not in hlo_text, f"Unexpected all_gather in HLO:\n{hlo_text}"
+    assert "collective-permute" in hlo_text
+
+
+def test_gw_output_write_results_stamps_bispinor_for_2c_soc(tmp_path, cpu_mesh_2x2):
+    """P1-2: serial write_results and collective write_qp_rotations_artifact stamp bispinor on 2c-SOC."""
+    from ffi import _services
+    _services.ensure_on_path()
+    from wfn_loader import WfnLoader
+    from file_io.qp_wfn import QP_ROTATIONS_GROUP, read_qp_rotations_header_with_provenance
+    from gw.gw_config import QPSolver
+    from gw.gw_output import GWResults, write_results
+    from gw.sc_iteration import write_qp_rotations_artifact
+
+    w_soc = tmp_path / "WFN_2csoc.h5"
+    _make_symmetric_2x2x1_wfn(
+        w_soc, nbands=6, nspinor=2, seed=1201, sym_ops=[np.eye(3, dtype=np.int32)],
+    )
+    rng = np.random.default_rng(1202)
+    nb = 4
+    nk = 4
+    U_full = np.stack([_random_unitary(rng, nb) for _ in range(nk)], axis=0)
+    E_full_ry = np.linspace(-0.5, 0.9, nk * nb).reshape(nk, nb)
+    zeros_3d = np.zeros((nk, nb, nb), dtype=np.complex128)
+
+    with WfnLoader(str(w_soc), mesh=cpu_mesh_2x2) as wfn:
+        sym = wfn.symmetry()
+
+        # 1. Serial gw_output.write_results with explicit bispinor=False (2c-SOC)
+        out_2c = tmp_path / "out_2c"
+        out_2c.mkdir()
+        res_2c = GWResults(
+            E_dft_ry=E_full_ry - 0.05,
+            E_qp_ry=E_full_ry,
+            U_qp=U_full,
+            sig_x=zeros_3d,
+            sig_sx=zeros_3d,
+            sig_coh=zeros_3d,
+            sig_h=zeros_3d,
+            kin_ion_ry=zeros_3d,
+            band_start=0,
+            band_stop=nb,
+            use_ppm=False,
+            sigma_omega_h5_path=None,
+        )
+        write_results(
+            res_2c,
+            str(out_2c / "sigma_diag.dat"),
+            str(out_2c / "eqp0.dat"),
+            str(out_2c / "eqp1.dat"),
+            str(out_2c),
+            (2, 2, 1),
+            sym,
+            wfn,
+            print_fn=lambda *_a: None,
+            degeneracy_policy="disabled",
+            degeneracy_tol_ry=1e-4,
+            write_qp_rotations=True,
+            qp_rotations_k_storage="full",
+            qp_solver=QPSolver.ONE_SHOT_DFT,
+            bispinor=False,
+        )
+        hdr_2c = read_qp_rotations_header_with_provenance(
+            str(out_2c / "sigma_mnk.h5"), mesh=cpu_mesh_2x2,
+        )
+        assert hdr_2c["nspinor"] == 2
+        assert hdr_2c["bispinor"] is False
+
+        # 2. Collective one-shot write_qp_rotations_artifact path (gw_jax.py:2618)
+        coll_path = tmp_path / "sigma_mnk_coll.h5"
+        write_qp_rotations_artifact(
+            str(coll_path),
+            U_mnk=U_full,
+            E_qp_ry=E_full_ry,
+            band_start=0,
+            band_stop=nb,
+            sym=sym,
+            wfn=wfn,
+            kgrid=(2, 2, 1),
+            k_storage="full",
+            print_fn=lambda *_a: None,
+            mesh=cpu_mesh_2x2,
+            qp_solver="one_shot_dft",
+            qp_energy_definition="linearized_z1",
+            sigma_eval_provenance="at_edft",
+            nspinor=int(wfn.nspinor),
+            bispinor=False,
+            group=QP_ROTATIONS_GROUP,
+        )
+        hdr_coll = read_qp_rotations_header_with_provenance(
+            str(coll_path), mesh=cpu_mesh_2x2,
+        )
+        assert hdr_coll["nspinor"] == 2
+        assert hdr_coll["bispinor"] is False
+
+
+def test_negative_control_nan_kpoints_and_tampered_star_tables(tmp_path, cpu_mesh_1x1):
+    """P1-4: NaN in artifact kpoints_crys and tampered star_tables both refuse loudly."""
+    from ffi import _services
+    _services.ensure_on_path()
+    import symmetry_maps as _sm
+    from wfn_loader import WfnLoader
+    from file_io.kin_ion import broadcast_ibz_to_full_bz
+    from gw.sc_seed_transfer import transfer_qp_hamiltonian_from_wfn
+
+    w_old = tmp_path / "WFN_p14_old.h5"
+    w_new = tmp_path / "WFN_p14_new.h5"
+    rot_nan = tmp_path / "rot_nan_k.h5"
+    rot_star_sidx = tmp_path / "rot_star_sidx.h5"
+    rot_star_nsp = tmp_path / "rot_star_nsp.h5"
+
+    _make_symmetric_2x2x1_wfn(w_old, nbands=6, seed=1301, sym_ops=_C4V_2D_OPS)
+    _make_symmetric_2x2x1_wfn(
+        w_new, nbands=6, seed=1302, sym_ops=[np.eye(3, dtype=np.int32)],
+    )
+
+    rng = np.random.default_rng(1303)
+    with WfnLoader(str(w_old), mesh=cpu_mesh_1x1) as wo:
+        sym_o = wo.symmetry()
+        star_o = _sm.star_tables_of(sym_o)
+        U_ibz = np.stack([_random_real_orthogonal(rng, 4) for _ in range(3)], axis=0)
+        E_ibz = np.stack([np.linspace(-0.5, 0.9, 4) + 0.03 * i for i in range(3)], axis=0)
+        U_full = np.asarray(broadcast_ibz_to_full_bz(U_ibz, *star_o), dtype=np.complex128)
+        E_full = np.asarray(broadcast_ibz_to_full_bz(E_ibz, *star_o), dtype=np.float64)
+        for p in (rot_nan, rot_star_sidx, rot_star_nsp):
+            stored = _write_rotations_from_wfn(
+                p, wo, U_full=U_full, E_full_ry=E_full,
+                band_start=0, band_stop=4, k_storage="ibz",
+            )
+            assert stored == "ibz"
+
+    # 1. NaN in qp_rotations/kpoints_crys must not be swallowed by max(abs(dk)) > tol
+    with h5py.File(rot_nan, "r+") as h5:
+        h5["qp_rotations/kpoints_crys"][0, 0] = np.nan
+
+    # 2. Tamper sym_idx_k (flips TRS conjugation bit relative to old_wfn.symmetry())
+    with h5py.File(rot_star_sidx, "r+") as h5:
+        sidx = np.asarray(h5["qp_rotations/sym_idx_k"][()], dtype=np.int32)
+        nsp = int(h5["qp_rotations/U_mnk"].attrs["n_sym_spatial"])
+        sidx[0] = (sidx[0] + nsp) % (2 * nsp)
+        h5["qp_rotations/sym_idx_k"][...] = sidx
+
+    # 3. Tamper n_sym_spatial on U_mnk
+    with h5py.File(rot_star_nsp, "r+") as h5:
+        nsp = int(h5["qp_rotations/U_mnk"].attrs["n_sym_spatial"])
+        h5["qp_rotations/U_mnk"].attrs["n_sym_spatial"] = np.int32(max(1, nsp - 1))
+
+    with WfnLoader(str(w_new), mesh=cpu_mesh_1x1) as wn:
+        inp = _build_sc_inputs(wn, cpu_mesh_1x1, input_dir=str(tmp_path), band_stop=4)
+        with pytest.raises(ValueError, match="GATE sc_seed_transfer_mismatch"):
+            transfer_qp_hamiltonian_from_wfn(inp, str(rot_nan), str(w_old))
+        with pytest.raises(ValueError, match="GATE sc_seed_transfer_mismatch"):
+            transfer_qp_hamiltonian_from_wfn(inp, str(rot_star_sidx), str(w_old))
+        with pytest.raises(ValueError, match="GATE sc_seed_transfer_mismatch"):
+            transfer_qp_hamiltonian_from_wfn(inp, str(rot_star_nsp), str(w_old))
+
+
+def test_non_trim_antiunitary_trs_folded_complex_u_ibz_2x2(tmp_path, cpu_mesh_2x2):
+    """P2-3: 4x1x1 TRS-folded non-TRIM (0.25,0,0)->(0.75,0,0) with genuine complex U_ibz.
+
+    Exercises QPRotationsSlabSource.conj_flags[ik] == True on a non-TRIM TRS
+    partner with large imaginary off-diagonals in H_old and verifies exact
+    complex conjugation H_new(0.75) = W^H conj(H_old(0.25)) W to < 1e-12 Ry.
+    """
+    from ffi import _services
+    _services.ensure_on_path()
+    import symmetry_maps as _sm
+    from wfn_loader import WfnLoader
+    from file_io.kin_ion import broadcast_ibz_to_full_bz
+    from file_io.qp_wfn import (
+        QPRotationsSlabSource,
+        read_qp_rotations_header_with_provenance,
+    )
+    from gw.sc_seed_transfer import transfer_qp_hamiltonian_from_wfn
+
+    nb_active = 4
+    nbands = 6
+    rng = np.random.default_rng(1401)
+    old_path = tmp_path / "WFN_4x1x1_old.h5"
+    new_path = tmp_path / "WFN_4x1x1_new.h5"
+    rot_path = tmp_path / "rot_4x1x1_ibz.h5"
+
+    # 3 IBZ k-points on 4x1x1 with C1 spatial ops: TRS folds (0.25,0,0) -> (0.75,0,0)!
+    k_ibz = np.array(
+        [[0.0, 0.0, 0.0], [0.25, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64,
+    )
+    k_weights_ibz = np.array([0.25, 0.50, 0.25], dtype=np.float64)
+
+    g_per_ibz = []
+    c_per_ibz = []
+    e_ibz_dft = np.zeros((3, nbands), dtype=np.float64)
+    for ik in range(3):
+        k = k_ibz[ik]
+        gs = []
+        for gx in range(-3, 4):
+            for gy in range(-2, 3):
+                for gz in range(-1, 2):
+                    kg = k + np.array([gx, gy, gz], dtype=np.float64)
+                    if float(np.dot(kg, kg)) <= 4.3:
+                        gs.append([gx, gy, gz])
+        g_k = np.array(gs, dtype=np.int32)
+        g_per_ibz.append(g_k)
+        c_per_ibz.append(_trs_orthonormal_bands(rng, g_k, k, nbands))
+        # Degenerate DFT energies on active bands [0..3] so arbitrary complex W
+        # commutes with diag(E_dft[:4]) and exact H_new = W^H H_old W holds!
+        e_ibz_dft[ik] = np.array([-0.2, -0.2, -0.2, -0.2, 0.9, 1.2]) + 0.03 * ik
+
+    _write_bgw_wfn(
+        old_path, kpoints=k_ibz, kweights=k_weights_ibz, kgrid=(4, 1, 1),
+        nbands=nbands, gvecs_per_k=g_per_ibz, coeffs_per_k=c_per_ibz,
+        energies_kn=e_ibz_dft, nspin=1, nspinor=1,
+        sym_ops=[np.eye(3, dtype=np.int32)], n_occ=2,
+        atom_positions=np.array([[0.0, 0.0, 0.0]]),
+    )
+
+    with WfnLoader(str(old_path), mesh=cpu_mesh_2x2) as old_wfn:
+        old_sym = old_wfn.symmetry()
+        star_o = _sm.star_tables_of(old_sym)
+        irr_o, sidx_o, nsp_o = star_o
+        nk_full = int(old_sym.unfolded_kpts.shape[0])
+        assert nk_full == 4
+        old_kpts_full = np.asarray(old_sym.unfolded_kpts, dtype=np.float64)
+
+        # Confirm (0.75, 0, 0) is strictly antiunitary TRS-folded from (0.25, 0, 0)
+        kf_pos = int(np.argmin(np.linalg.norm(
+            (old_kpts_full - np.array([0.25, 0.0, 0.0])) % 1.0, axis=1,
+        )))
+        kf_neg = int(np.argmin(np.linalg.norm(
+            (old_kpts_full - np.array([0.75, 0.0, 0.0])) % 1.0, axis=1,
+        )))
+        assert int(irr_o[kf_pos]) == 1 and int(irr_o[kf_neg]) == 1
+        assert int(sidx_o[kf_pos]) < int(nsp_o)
+        assert int(sidx_o[kf_neg]) >= int(nsp_o)
+
+        # Build genuine COMPLEX unitary U_ibz[1] at non-TRIM (0.25, 0, 0) so H_old
+        # has large imaginary off-diagonals; real-orthogonal at TRIM k=0 and k=0.5.
+        U_ibz = np.zeros((3, nb_active, nb_active), dtype=np.complex128)
+        U_ibz[0] = _random_real_orthogonal(rng, nb_active)
+        U_ibz[1] = _random_unitary(rng, nb_active)
+        U_ibz[2] = _random_real_orthogonal(rng, nb_active)
+        E_ibz_ry = np.array([
+            [-0.7, -0.2, 0.3, 1.1],
+            [-0.65, -0.1, 0.45, 1.35],
+            [-0.6, -0.05, 0.5, 1.25],
+        ], dtype=np.float64)
+        H_pos_expected = (U_ibz[1] * E_ibz_ry[1][None, :]) @ U_ibz[1].conj().T
+        assert float(np.max(np.abs(H_pos_expected.imag))) > 0.05
+
+        U_full = np.asarray(broadcast_ibz_to_full_bz(U_ibz, *star_o), dtype=np.complex128)
+        E_full_ry = np.asarray(broadcast_ibz_to_full_bz(E_ibz_ry, *star_o), dtype=np.float64)
+        stored = _write_rotations_from_wfn(
+            rot_path, old_wfn, U_full=U_full, E_full_ry=E_full_ry,
+            band_start=0, band_stop=nb_active, k_storage="ibz",
+            nspinor=1, bispinor=False,
+        )
+        assert stored == "ibz"
+
+        # Explicitly assert QPRotationsSlabSource sets conj_flags == True at kf_neg!
+        hdr = read_qp_rotations_header_with_provenance(str(rot_path), mesh=cpu_mesh_2x2)
+        src = QPRotationsSlabSource(
+            str(rot_path), header=hdr, kirr_to_kfull=np.arange(nk_full, dtype=np.int64),
+        )
+        assert not bool(src.conj_flags[kf_pos])
+        assert bool(src.conj_flags[kf_neg])
+
+        old_ngk_full = np.asarray(old_wfn.ngk_valid(k="full_bz"), dtype=np.int32)
+        old_gvecs_full = np.asarray(old_wfn.gvecs(k="full_bz"), dtype=np.int32)
+        psi_old_full = np.asarray(jax.device_get(old_wfn.load(bands=(0, nbands), k="full_bz")))
+        e_old_dft_full = e_ibz_dft[np.asarray(irr_o, dtype=np.int64)]
+
+    # Build WFN_new storing all 4 full-BZ k-points explicitly (so neither (0.25,0,0)
+    # nor (0.75,0,0) is folded), with arbitrary complex unitary gauge W(k) on non-TRIM
+    # k-points and real-orthogonal gauge on TRIM k-points.
+    W_by_k = []
+    new_gvecs = []
+    new_coeffs = []
+    for kf in range(nk_full):
+        ng_o = int(old_ngk_full[kf])
+        g_o = old_gvecs_full[kf, :ng_o]
+        c_o = psi_old_full[kf, :nbands, :, :ng_o]
+        is_trim = kf not in (kf_pos, kf_neg)
+        W = _random_real_orthogonal(rng, nb_active) if is_trim else _random_unitary(rng, nb_active)
+        W_by_k.append(W)
+        c_rot = c_o.copy()
+        c_rot[:nb_active] = np.einsum("mn,msg->nsg", W, c_o[:nb_active])
+        g_perm = rng.permutation(ng_o)
+        new_gvecs.append(g_o[g_perm])
+        new_coeffs.append(c_rot[:, :, g_perm])
+
+    _write_bgw_wfn(
+        new_path, kpoints=old_kpts_full, kweights=np.full(nk_full, 0.25),
+        kgrid=(4, 1, 1), nbands=nbands, gvecs_per_k=new_gvecs,
+        coeffs_per_k=new_coeffs, energies_kn=e_old_dft_full,
+        nspin=1, nspinor=1, sym_ops=[np.eye(3, dtype=np.int32)], n_occ=2,
+        atom_positions=np.array([[0.03, 0.0, 0.0]]),
+    )
+
+    with WfnLoader(str(new_path), mesh=cpu_mesh_2x2) as new_wfn:
+        inputs = _build_sc_inputs(
+            new_wfn, cpu_mesh_2x2, input_dir=str(tmp_path),
+            band_start=0, band_stop=nb_active, sc_on_ibz=False,
+        )
+        st = transfer_qp_hamiltonian_from_wfn(inputs, str(rot_path), str(old_path))
+        H_new = np.asarray(jax.device_get(st.H_qp_dft), dtype=np.complex128)
+        new_irr = np.asarray(new_wfn.symmetry().irr_idx_k, dtype=np.int64)
+
+        for kf_new in range(nk_full):
+            kf_old = int(new_irr[kf_new])
+            W = W_by_k[kf_old]
+            H_old_k = (U_full[kf_old] * E_full_ry[kf_old][None, :]) @ U_full[kf_old].conj().T
+            H_exp = W.conj().T @ H_old_k @ W
+            np.testing.assert_allclose(H_new[kf_new], H_exp, rtol=1e-12, atol=1e-12)
+
+            if kf_old == kf_neg:
+                # Must match W^H conj(H_old(0.25)) W, NOT unconjugated W^H H_old(0.25) W!
+                H_conj_exp = W.conj().T @ np.conj(H_pos_expected) @ W
+                H_wrong = W.conj().T @ H_pos_expected @ W
+                np.testing.assert_allclose(H_new[kf_new], H_conj_exp, rtol=1e-12, atol=1e-12)
+                assert float(np.max(np.abs(H_new[kf_new] - H_wrong))) > 0.1
