@@ -39,7 +39,7 @@ from lxkit import memory
 
 from common import collectives
 from common.fft_helpers import SphereBoxPlan
-from common.host_spill import restore_from_host, safe_delete, safe_delete_owned, spill_to_host
+from common.host_spill import safe_delete, safe_delete_owned
 from runtime.tiles import static_cap_bytes, tile_units
 
 from .. import (
@@ -52,6 +52,7 @@ from .. import (
 from ..band_tail_crystal import _ProjectorRows, _Share, everywhere, here
 from ..stage_inventory import FORCES_ATOMS_FRAC, FORCES_CLOSURE_FREE, FORCES_PASS_FRAC
 from .planewaves import Orbitals
+from .preparation import restore_aside_arrays, spill_aside_arrays
 
 #: Share of the closure's room that the fields on the atoms' spheres may take on their way to the owners.
 _SPHERE_SHARE = 0.05
@@ -105,7 +106,10 @@ class Closure:
         self.partner = put(spheres.partner) if spheres.partner is not None else None
         # The projectors of this rank's atoms and their powers, as build_crystal makes them.
         cart = np.asarray(here(ham.cart), dtype=np.float64)
-        self.share = share = _Share.of(int(setup.atom_tau.shape[0]), mesh)
+        self.share = share = _Share.of(
+            int(setup.atom_tau.shape[0]), mesh,
+            order=getattr(crystal, "atom_order", None),
+        )
         self.rows = rows = _ProjectorRows.of(setup, grid, cart, 4.0 * float(prep.wfn.ecutwfc))
         couplings = rows.all_couplings(share.n_atoms)
         proj = ham.projectors
@@ -121,8 +125,12 @@ class Closure:
         t = jnp.sum(jnp.asarray(here(ham.g_cart)) ** 2, axis=0).reshape(grid)
         self.v0 = jnp.asarray(here(ham.v_scf)) - crystal.levels.top_ry
         self.momentum = jnp.asarray(rows.g @ cart)
-        self.args = [(cells, t, jnp.asarray(at_index[a or 0]), jnp.asarray(count[a or 0]),
-                      jnp.asarray(couplings[a or 0] * float(a is not None))) for a in share.own]
+        self.args = [
+            (cells, t, jnp.asarray(at_index[s if a is not None else 0]),
+             jnp.asarray(count[s if a is not None else 0]),
+             jnp.asarray(couplings[a or 0] * float(a is not None)))
+            for s, a in zip(share.places, share.own)
+        ]
         self.powers, self.backward = _powers_program(grid)
         made = [jax.block_until_ready(self.powers(z, self.v0, *self.args[i])) for i, z in self._projectors()]
         live = np.array([a is not None for a in share.own], dtype=float)
@@ -137,6 +145,9 @@ class Closure:
             prep._local_functions_set1 = None
         safe_delete(loc)                                            # as large as all stored bands; only these are used
         prep.local_functions = None
+        self._aside_parked = False
+        if hasattr(prep, "_register_closure"):
+            prep._register_closure(self)
 
     def _projectors(self):
         """``(place, projectors)`` of the own atoms in plane waves, made for a few atoms at a time: 0.3 GB for each."""
@@ -167,16 +178,40 @@ class Closure:
 
     @contextmanager
     def aside(self):
-        """The arrays of the atoms wait on the host if another stage needs the room, as :meth:`Preparation.fields_aside`."""
-        prep, atoms = self.prep, self.crystal.atoms
-        if prep.roomy():
+        """The arrays of the atoms wait on host RAM (or scratch disk if tight) if another stage needs room."""
+        prep, atoms = self.prep, getattr(self.crystal, "atoms", None)
+        if prep.roomy() or atoms is None or getattr(atoms, "basis", None) is None or self.local is None or self.b is None:
             yield
             return
-        held = [spill_to_host(x, delete=True) for x in (atoms.basis, self.local, self.b)]
+        live_host = (
+            prep._live_host_bytes(exclude_closure=True)
+            if hasattr(prep, "_live_host_bytes")
+            else 0.0
+        )
+        mesh = getattr(prep, "mesh", None)
+        entries, _tier, host_parked = spill_aside_arrays(
+            (atoms.basis, self.local, self.b),
+            prep=prep, live_host_bytes=live_host, tag="forces_closure_aside",
+        )
+        self.local = self.b = None
+        self._aside_parked = True
+        if host_parked > 0.0 and hasattr(prep, "_closure_aside_host_bytes"):
+            prep._closure_aside_host_bytes = float(getattr(prep, "_closure_aside_host_bytes", 0.0)) + host_parked
+            if hasattr(prep, "receipt") and hasattr(prep, "stacks"):
+                aside_h = prep._aside_host_bytes() if hasattr(prep, "_aside_host_bytes") else host_parked
+                prep.receipt["host_gb_per_rank"] = round(max(
+                    prep.receipt.get("host_gb_per_rank", 0.0),
+                    (sum(s.host_bytes for s in prep.stacks) + aside_h) / 1e9,
+                ), 3)
         try:
             yield
         finally:
-            basis, self.local, self.b = (restore_from_host(x, consume=True) for x in held)
+            self._aside_parked = False
+            if host_parked > 0.0 and hasattr(prep, "_closure_aside_host_bytes"):
+                prep._closure_aside_host_bytes = max(
+                    0.0, float(getattr(prep, "_closure_aside_host_bytes", 0.0)) - host_parked,
+                )
+            basis, self.local, self.b = restore_aside_arrays(entries, mesh=mesh)
             new_atoms = replace(atoms, basis=basis)
             self.crystal = replace(self.crystal, atoms=new_atoms)
             if getattr(prep, "crystal", None) is not None:

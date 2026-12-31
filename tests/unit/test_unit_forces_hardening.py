@@ -148,6 +148,7 @@ def test_stack_on_the_host_adds_and_mixes_like_one_on_the_devices(cpu_mesh_2x2, 
         for iq, r in enumerate(real_arr):
             if r:
                 raw[:, iq] = raw[:, iq].real
+    raw = 0.5 * (raw + np.conj(np.swapaxes(raw, -1, -2)))
 
     for rows in (range(0, 1), range(1, 3)):
         for l_idx in range(4):

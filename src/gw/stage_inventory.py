@@ -706,8 +706,11 @@ def forces_plan(
         if n_line is not None
         else (12 if carriers else 0)
     )
+    px, py = _mesh_shape(p_ranks, mesh_shape)
+    herm_factor = 0.5 if (px == py and int(u["mu"]) // max(1, px) >= 2) else 1.0
     n_stacks = (2 * n_tau_eff + 2 * n_line_eff + 21) if carriers else (2 * n_tau_eff + 10)
-    moments_host = 8.0 * n_sets * QM_eff
+    # Closure + stored moments (8 or 16 Hermitian faces) are waits=True Host/Disk Stacks -> mirror-half packed.
+    moments_host = herm_factor * 8.0 * n_sets * QM_eff
     stack_pool_bytes = float(n_stacks) * QM_eff
 
     # Persistent device pools: fields (q, mu, ng_zeta)/P and stored/occupied orbitals.
@@ -757,10 +760,13 @@ def forces_plan(
         dev_stack_cap = max(0.0, eff_budget - persist_base - roomy_floor)
         stacks_dev = min(stack_pool_bytes, dev_stack_cap)
         fields_aside = (not is_cpu) and ((eff_budget - persist_base - stacks_dev) <= roomy_floor)
-    spilled_stacks_raw = max(0.0, stack_pool_bytes - stacks_dev)
+    # Non-device Stacks (Host/Disk) mirror-half pack Hermitian faces on square meshes (px == py, B >= 2).
+    spilled_stacks_raw = herm_factor * max(0.0, stack_pool_bytes - stacks_dev)
     fields_aside_host = fields_dev if fields_aside else 0.0
-    # The atoms' arrays, and the matrices of every frequency until those per time are made of them.
-    others_aside_host = (atoms_kept + (2.0 if carriers else 1.0) * float(n_nu_eff) * QM_eff) if fields_aside else 0.0
+    # The atoms' arrays, and the matrices of every frequency (also Hermitian-packed Stacks) until settled.
+    others_aside_host = (
+        atoms_kept + herm_factor * (2.0 if carriers else 1.0) * float(n_nu_eff) * QM_eff
+    ) if fields_aside else 0.0
     fields_in_matrices_dev = 0.0 if fields_aside else fields_dev
 
     finite_host = (

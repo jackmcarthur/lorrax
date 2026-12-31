@@ -163,16 +163,17 @@ def _finalize_zeta_files(
     for ch, store in zip(channels, stores):
         zeta_g = zetas[int(ch.vertex)]
         if ch.write:
+            from common.collectives import barrier
             from file_io.slab_io import SlabIO
             t_w = time.perf_counter()
             with timing.section("zeta_fit.mubatch.write_zeta"):
-                with SlabIO(ch.output_file, mode='a', mesh=mesh_xy) as zeta_io:
-                    zeta_io.create_dataset(
-                        'zeta_q_G', shape=(Q, int(meta.n_rmu), ngkmax),
-                        dtype=np.complex128)
-                    if not defer_zeta_write:
-                        zeta_g.write_file(zeta_io, print_fn=print_fn)
-                from common.collectives import barrier
+                if defer_zeta_write:
+                    with SlabIO(ch.output_file, mode='a', mesh=mesh_xy) as zeta_io:
+                        zeta_io.create_dataset(
+                            'zeta_q_G', shape=(Q, int(meta.n_rmu), ngkmax),
+                            dtype=np.complex128)
+                else:
+                    zeta_g.write_file_direct(print_fn=print_fn)
                 barrier("zeta_writes_complete", print_fn=print_fn)
             if defer_zeta_write:
                 zeta_g.pending_file = {"complete": False, "provenance": None}
