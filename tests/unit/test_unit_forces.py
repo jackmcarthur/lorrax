@@ -1096,7 +1096,9 @@ def test_matrices_that_wait(cpu_mesh_2x2, roomy):
             stack.put(at, rows, _face(x[row, rows.start:rows.stop], mesh))
         got = Joined(two, one).mixed(w, rows)
         np.testing.assert_allclose(np.stack(got), np.einsum("rl,lqmn->rqmn", w, x[:, rows.start:rows.stop]), atol=1e-14)
-    size = 3 * n * n * 16.0 / 4
+    from common.hermitian_pack import hermitian_pack_shape
+    p_shape = hermitian_pack_shape(n, mesh)
+    size = 3 * (float(np.prod(p_shape)) if p_shape is not None else float(n * n)) * 16.0 / mesh.size
     assert (two.promised, two.host_bytes, one.host_bytes) == ((0.0, 0.0, 0.0) if roomy else (0.0, 2 * size, size))
     assert Stack(prep, 1).promised == (0.0 if roomy else size) and len(prep.stacks) == 3
     for _ in range(2):                                              # a stack of one row is all of its array
