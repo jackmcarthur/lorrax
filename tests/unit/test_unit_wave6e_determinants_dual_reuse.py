@@ -5,8 +5,9 @@ Covers:
    ``block_cho_solve(..., return_logdet=True)``.
 2. ``gw.band_tail_algebra`` (auto-activates when Lane R-B merges): fixed 1-array finiteness checker.
 3. ``solvers.moment_tail`` (auto-activates when Lane R-B merges): ``_schur_cholesky`` hcat & deferred pull herm.
-4. ``gw.forces.matrices``: ``frequency_stage_both`` (both standard and Wave 7C Wall #3 F3 streaming
-   ``pull_sink``/``value_sink``/``skip_k_bar_rpa``), ``tail_stage`` ``kept`` mask, and ``closing_stage``.
+4. ``gw.forces.matrices``: ``frequency_stage`` separately for RPA and carriers (both standard and
+   Wall #3 F3 streaming ``pull_sink``/``value_sink`` + ``return_logdet=True``), ``tail_stage`` ``kept`` mask,
+   and ``closing_stage``.
 5. ``gw.forces.bands``: cached ``mir_bands``/``mir_outer`` reuse in ``StoredBands.act`` via
    ``overlaps(..., mirrored_right=True)``, ``is_real_gamma_rows`` + ``Backward.outside(..., real_gamma_partner=...)``
    0.5x float64 projection + complex fallback, and QStore ``prep.fields`` streaming in ``StoredBands._potentials``.
@@ -208,26 +209,30 @@ def test_schur_cholesky_hcat_and_deferred_pull_hermiticity(cpu_mesh_2x2, monkeyp
 
 
 # ---------------------------------------------------------------------------
-# 3. matrices.frequency_stage_both, Wave 7C streaming sinks & tail_stage kept mask
+# 3. matrices.frequency_stage (RPA & carriers), Wall #3 F3 sinks & tail_stage kept mask
 # ---------------------------------------------------------------------------
 
-def test_frequency_stage_both_streaming_sinks_and_tail_stage_kept(cpu_mesh_2x2, monkeypatch):
-    """frequency_stage_both matches local reference (< 1e-12) for both return-dict and Wall #3 F3 streaming
-    (pull_sink, value_sink, skip_k_bar_rpa=True), and uses return_logdet=True when available."""
+def test_frequency_stage_streaming_sinks_logdet_and_tail_stage_kept(cpu_mesh_2x2, monkeypatch):
+    """frequency_stage matches local reference (< 1e-12) for RPA and carriers separately (return-dict and
+    Wall #3 F3 pull_sink/value_sink), uses return_logdet=True for RPA, and tail_stage masks dropped q-points."""
     from tests.unit.test_unit_forces import EDGE, _stage
 
+    assert not hasattr(matrices, "frequency_stage_both")
     mesh = cpu_mesh_2x2
     _ = distrib_la.block_inverse
     bi = sys.modules["distrib_la.block_inverse"]
     monkeypatch.setattr(bi, "_GATHER_EXTENT", 4)
 
     n = 8
+    _, _, ops_rpa, _, _ = _stage(False, seed=651, n=n)
     _, _, ops_car, _, _ = _stage(True, seed=651, n=n)
     fops = algebra.face_ops(mesh)
-    car_face = [_face(a, mesh) for a in ops_car]
-    h_dag = fops.adj(car_face[1])
-    ref = matrices.frequency_stage_both(
-        mt.local_ops(), [jnp.asarray(a) for a in ops_car],
+
+    # (a) RPA frequency_stage: return_logdet=True + Wall #3 F3 pull_sink / value_sink parity.
+    rpa_face = [_face(a, mesh) for a in ops_rpa]
+    h_dag_rpa = fops.adj(rpa_face[1])
+    ref_rpa = matrices.frequency_stage(
+        mt.local_ops(), [jnp.asarray(a) for a in ops_rpa],
         nu=0.4 * EDGE, weight=0.7, edge=EDGE, factor=4.0 / EDGE, g_s=2.0,
     )
 
@@ -239,45 +244,87 @@ def test_frequency_stage_both_streaming_sinks_and_tail_stage_kept(cpu_mesh_2x2, 
         return fops.cho_solve(a, b, **kw)
 
     ops_spy = dataclasses.replace(fops, cho_solve=_spy_cho_solve)
-    got = matrices.frequency_stage_both(
-        ops_spy, [car_face[0], car_face[1], h_dag, *car_face[2:]],
+    got_rpa = matrices.frequency_stage(
+        ops_spy, [rpa_face[0], rpa_face[1], h_dag_rpa, *rpa_face[2:]],
         nu=0.4 * EDGE, weight=0.7, edge=EDGE, factor=4.0 / EDGE, g_s=2.0, with_h_dag=True,
     )
     if _HAS_BLOCK_LOGDET:
         assert cho_logdet_calls == [{"assume_hermitian": True, "return_logdet": True}], cho_logdet_calls
     np.testing.assert_allclose(
-        algebra.diagonal(got["rpa_value"], mesh).sum(axis=1),
-        np.trace(np.asarray(ref["rpa_value"]), axis1=1, axis2=2).real,
+        algebra.diagonal(got_rpa["value"], mesh).sum(axis=1),
+        np.trace(np.asarray(ref_rpa["value"]), axis1=1, axis2=2).real,
         atol=1e-12,
     )
-    np.testing.assert_allclose(np.asarray(got["s"]), np.asarray(ref["s"]), atol=1e-12)
-    np.testing.assert_allclose(np.asarray(got["k_bar_rpa"]), np.asarray(ref["k_bar_rpa"]), atol=1e-12)
-    np.testing.assert_allclose(np.asarray(got["k_bar_car"]), np.asarray(ref["k_bar_car"]), atol=1e-12)
+    np.testing.assert_allclose(np.asarray(got_rpa["k_bar"]), np.asarray(ref_rpa["k_bar"]), atol=1e-12)
+    for g_m, r_m in zip(got_rpa["pull"], ref_rpa["pull"], strict=True):
+        np.testing.assert_allclose(np.asarray(g_m), np.asarray(r_m), atol=1e-12)
 
-    # Wall #3 F3 streaming path: pull_sink + value_sink + skip_k_bar_rpa=True
-    streamed_pulls: dict[str, list[np.ndarray]] = {}
-    streamed_vals: list[tuple[np.ndarray, np.ndarray]] = []
-
-    def _pull_sink(tag, mats):
-        streamed_pulls[tag] = [np.asarray(m) for m in mats]
-
-    def _val_sink(car_v, rpa_v):
-        streamed_vals.append((np.asarray(car_v), np.asarray(rpa_v)))
-
-    got_stream = matrices.frequency_stage_both(
-        fops, [car_face[0], car_face[1], h_dag, *car_face[2:]],
+    rpa_pulls: dict[str, list[np.ndarray]] = {}
+    rpa_vals: list[np.ndarray] = []
+    got_rpa_stream = matrices.frequency_stage(
+        fops, [rpa_face[0], rpa_face[1], h_dag_rpa, *rpa_face[2:]],
         nu=0.4 * EDGE, weight=0.7, edge=EDGE, factor=4.0 / EDGE, g_s=2.0,
-        with_h_dag=True, pull_sink=_pull_sink, value_sink=_val_sink, skip_k_bar_rpa=True,
+        with_h_dag=True,
+        pull_sink=lambda tag, mats: rpa_pulls.__setitem__(tag, [np.asarray(m) for m in mats]),
+        value_sink=lambda v: rpa_vals.append(np.asarray(v)),
     )
-    assert "k_bar_rpa" not in got_stream
-    assert "rpa_value" not in got_stream and "car_value" not in got_stream
-    assert "pull_car" not in got_stream and "carrier_pull" not in got_stream
-    assert len(streamed_vals) == 1
-    np.testing.assert_allclose(streamed_vals[0][0], np.asarray(got["car_value"]), atol=1e-13)
-    np.testing.assert_allclose(streamed_vals[0][1], np.asarray(got["rpa_value"]), atol=1e-13)
-    for tag in ("pull_car", "carrier_pull"):
-        for g_m, r_m in zip(streamed_pulls[tag], got[tag], strict=True):
+    assert "value" not in got_rpa_stream and "pull" not in got_rpa_stream
+    assert len(rpa_vals) == 1
+    np.testing.assert_allclose(rpa_vals[0], np.asarray(got_rpa["value"]), atol=1e-13)
+    for g_m, r_m in zip(rpa_pulls["pull"], got_rpa["pull"], strict=True):
+        np.testing.assert_allclose(g_m, np.asarray(r_m), atol=1e-13)
+
+    # (b) Carrier frequency_stage: parity + Wall #3 F3 pull_sink ("pull", "carrier_pull") & value_sink.
+    car_face = [_face(a, mesh) for a in ops_car]
+    h_dag_car = fops.adj(car_face[1])
+    ref_car = matrices.frequency_stage(
+        mt.local_ops(), [jnp.asarray(a) for a in ops_car],
+        nu=0.4 * EDGE, weight=0.7, edge=EDGE, factor=4.0 / EDGE, g_s=2.0,
+    )
+    got_car = matrices.frequency_stage(
+        fops, [car_face[0], car_face[1], h_dag_car, *car_face[2:]],
+        nu=0.4 * EDGE, weight=0.7, edge=EDGE, factor=4.0 / EDGE, g_s=2.0, with_h_dag=True,
+    )
+    np.testing.assert_allclose(np.asarray(got_car["value"]), np.asarray(ref_car["value"]), atol=1e-12)
+    np.testing.assert_allclose(np.asarray(got_car["s"]), np.asarray(ref_car["s"]), atol=1e-12)
+    np.testing.assert_allclose(np.asarray(got_car["k_bar"]), np.asarray(ref_car["k_bar"]), atol=1e-12)
+
+    car_pulls: dict[str, list[np.ndarray]] = {}
+    car_vals: list[np.ndarray] = []
+    got_car_stream = matrices.frequency_stage(
+        fops, [car_face[0], car_face[1], h_dag_car, *car_face[2:]],
+        nu=0.4 * EDGE, weight=0.7, edge=EDGE, factor=4.0 / EDGE, g_s=2.0,
+        with_h_dag=True,
+        pull_sink=lambda tag, mats: car_pulls.__setitem__(tag, [np.asarray(m) for m in mats]),
+        value_sink=lambda v: car_vals.append(np.asarray(v)),
+    )
+    assert "value" not in got_car_stream and "pull" not in got_car_stream and "carrier_pull" not in got_car_stream
+    assert len(car_vals) == 1
+    np.testing.assert_allclose(car_vals[0], np.asarray(got_car["value"]), atol=1e-13)
+    for tag in ("pull", "carrier_pull"):
+        for g_m, r_m in zip(car_pulls[tag], got_car[tag], strict=True):
             np.testing.assert_allclose(g_m, np.asarray(r_m), atol=1e-13)
+
+    # (c) tail_stage kept mask zeroes dropped q-points identically (zero FMA residual).
+    rng = np.random.default_rng(652)
+    x_pts = np.linspace(1.2, 4.0, 12)
+    vecs = rng.standard_normal((2, len(x_pts), n)) + 1j * rng.standard_normal((2, len(x_pts), n))
+    closure_m = [np.einsum("qai,qa,qaj->qij", np.conj(vecs), (EDGE * x_pts)[None] ** k, vecs) for k in range(4)]
+    closure_m = [0.5 * (m + np.conj(np.swapaxes(m, 1, 2))) for m in closure_m]
+    # Make q=1 have stored == closure (zero omitted tail -> kept[1] == 0).
+    stored_m = [m.copy() for m in closure_m]
+    for k in range(4):
+        stored_m[k][0] *= 0.25
+    h_id = np.broadcast_to(np.eye(n, dtype=np.complex128)[None], (2, n, n)).copy()
+    tail_out = matrices.tail_stage(
+        fops, [*(_face(m, mesh) for m in closure_m), *(_face(m, mesh) for m in stored_m), _face(h_id, mesh)],
+        edge=EDGE, factor=4.0 / EDGE,
+    )
+    if "kept" in tail_out:
+        kept_np = np.asarray(tail_out["kept"])
+        assert kept_np[0] == 1.0 and kept_np[1] == 0.0
+        for occ_m in tail_out["occupied"]:
+            np.testing.assert_array_equal(np.asarray(occ_m)[1], 0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +372,8 @@ def test_stored_bands_overlaps_reuses_mirrored_split_real_gamma_outside_and_qsto
     table = ((0, 0, 0, 1.0),)
 
     ov_unmir: dict = {}
-    t_ref, y_ref = sb.act([h_mat], outer, f_w, g_w, table, ov_out=ov_unmir)
+    t_ref_iter, y_ref = sb.act([h_mat], outer, f_w, g_w, table, ov_out=ov_unmir)
+    t_ref = list(t_ref_iter)
 
     mir_b = pw.mirror_rows(sb.bands.split, mesh)
     mir_o = pw.mirror_rows(sb.occupied.split, mesh)
@@ -340,10 +388,11 @@ def test_stored_bands_overlaps_reuses_mirrored_split_real_gamma_outside_and_qsto
     try:
         with monkeypatch.context() as mp:
             mp.setattr(bands, "overlaps", _spy_ov)
-            t_got, y_got = sb.act(
+            t_got_iter, y_got = sb.act(
                 [h_mat], outer, f_w, g_w, table,
                 mirrored_bands=mir_b, mirrored_outer=mir_o, ov_out=ov_mir,
             )
+            list(t_got_iter)
     finally:
         mir_b.delete()
         mir_o.delete()
@@ -379,7 +428,8 @@ def test_stored_bands_overlaps_reuses_mirrored_split_real_gamma_outside_and_qsto
     qs.put_device(0, fields_dev, delete=False)
     try:
         prep.fields = qs
-        t_qs, y_qs = sb.act([h_mat], outer, f_w, g_w, table)
+        t_qs_iter, y_qs = sb.act([h_mat], outer, f_w, g_w, table)
+        t_qs = list(t_qs_iter)
         np.testing.assert_allclose(np.asarray(t_qs[0][0]), np.asarray(t_ref[0][0]), atol=1e-13)
         np.testing.assert_allclose(np.asarray(t_qs[0][1]), np.asarray(t_ref[0][1]), atol=1e-13)
         np.testing.assert_allclose(np.asarray(y_qs[0]), np.asarray(y_ref[0]), atol=1e-13)

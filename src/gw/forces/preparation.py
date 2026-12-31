@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import lru_cache
+from itertools import groupby
 from weakref import WeakSet
 
 import jax.numpy as jnp
@@ -22,7 +23,8 @@ from common.log import get_logger
 from common.units import RYD_TO_EV
 
 from .. import band_tail as bt, band_tail_algebra as algebra, band_tail_moments as btm
-from ..band_tail_crystal import build_crystal, everywhere, read_levels
+from ..band_tail_crystal import _KERNEL_TOL, build_crystal, everywhere, read_levels
+from ..stage_inventory import FORCES_FREE, FORCES_RESERVE
 from ..wave_rows import compiled as _compiled, real_rows_sharded_program
 from .planewaves import FACE, REP, ROWS, complex_rows
 
@@ -32,13 +34,6 @@ _LONG = 20.0
 #: Share of the device budget the matrices of a few samples may take, and the matrices that a stage works on
 #: beside them, the sums over the samples included: :meth:`Preparation.blocks`.
 _BLOCK, _WORK = 0.2, 30
-#: Tighter block share and workspace reserve during dual RPA + carrier screening (``both=True``).
-_BLOCK_BOTH, _WORK_BOTH = 0.12, 45
-#: What stays free where a stack is kept on the devices: this share of the budget, and room for so many matrices.
-_FREE, _RESERVE = 0.5, 80
-#: What the atomic bases may drop of the kernels, and of the weight of the orbitals.  One leg of a varied moment is off by
-#: the square root of the latter.
-_KERNEL_TOL, _ORBITAL_TOL = 1.0e-5, 1.0e-5
 #: Maximum share of per-device HBM ``prep.fields`` may occupy when ``n_q > 1`` before QStore backing.
 _FIELDS_QSTORE_SHARE = 0.12
 
@@ -285,18 +280,6 @@ def _collect_program(mesh, count: int, donate: bool = True):
     return _compiled(mesh, _stack_collect, (FACE, REP, (FACE,) * count), FACE, **kw)
 
 
-def _run_host_axpy_batch(store, spills, ops, release_fn) -> None:
-    """Pure-host worker applying queued ``HostQStore.axpy_slot`` ops and freeing temporary spills."""
-    try:
-        for i_q, slot_ops in ops:
-            src_slots = [sp.get_slot_host(i_q, agree=False) for sp in spills]
-            for dst_slot, eff_w, existed in slot_ops:
-                store.axpy_slot(dst_slot, src_slots, eff_w, add=existed)
-    finally:
-        for sp in spills:
-            release_fn(sp)
-
-
 def _is_paired_q(potentials, iq: int) -> bool:
     """Pure-CPU check whether ``q[iq] = -q[iq]`` and its G-sphere is inversion-closed (skips duplicate ``make_waves``)."""
     if not all(hasattr(potentials, a) for a in ("q", "g", "live", "plan")):
@@ -326,24 +309,27 @@ class Stack:
 
     On the devices where that leaves every stage its room, else on the host, and on disk where that is full too.
     LorraX judges the host by the memory that is available now, so it is told of what other stacks were promised
-    and have not written yet.
+    and have not written yet.  ``waits``: never on the devices, for what is read a few times in the whole pass: the largest
+    arrays come after it.  ``rows``: the only q that will be written.
     """
 
-    def __init__(self, prep: "Preparation", n: int, *, readonly_ok: bool = False):
+    waiting = ()                                                    # (weights, q, stack of parts) that are not mixed yet
+
+    def __init__(self, prep: "Preparation", n: int, *, readonly_ok: bool = False, waits: bool = False, rows=None):
         from common.q_sweep import allocate_q_spill_output
-        self.prep, self.n, self.written = prep, int(n), set()
-        self._writer = None
+        self.prep, self.n, self.written, self.waiting = prep, int(n), set(), []
         self.real = bool(prep.real.all())
         shape, kind = (self.n * prep.n_q, prep.n_mu, prep.n_mu), np.float64 if self.real else np.complex128
-        size = float(np.prod(shape, dtype=float)) * np.dtype(kind).itemsize / prep.mesh.size
+        self.slots = self.n * (prep.n_q if rows is None else len(rows))
+        size = float(self.slots) * prep.n_mu**2 * np.dtype(kind).itemsize / prep.mesh.size
         live_host = (
             prep._live_host_bytes()
             if hasattr(prep, "_live_host_bytes")
             else sum(s.promised for s in prep.stacks)
         )
         self.store = allocate_q_spill_output(
-            shape, kind, NamedSharding(prep.mesh, FACE), tag="forces", as_q_store=True,
-            live_host_bytes=live_host, tier="device" if prep.roomy(size) else None)
+            shape, kind, NamedSharding(prep.mesh, FACE), tag="forces", as_q_store=True, qm_bytes=size,
+            live_host_bytes=live_host, tier="device" if not waits and prep.roomy(size) else None)
         if readonly_ok and self.store.tier == "host" and hasattr(self.store, "readonly_ok"):
             self.store.readonly_ok = True
         self.host_bytes = size if self.store.tier == "host" else 0.0
@@ -359,40 +345,33 @@ class Stack:
         """Bytes per device of host memory that are not written yet."""
         if self.prep is None or self.store.tier != "host":
             return 0.0
-        total = max(1, self.n * self.prep.n_q)
-        return self.host_bytes * (1.0 - len(self.written) / total)
-
-    def flush(self) -> None:
-        """Drain any pending asynchronous host-RAM accumulations on this stack."""
-        writer = getattr(self, "_writer", None)
-        if writer is not None:
-            writer.flush()
+        return self.host_bytes * (1.0 - len(self.written) / max(1, self.slots))
 
     def _host_slot_ref(self, row: int, iq: int):
         """Return ``(store, slot_idx)`` if ``(row, iq)`` is host-RAM-backed, ``None`` if unwritten, else ``False``."""
-        self.flush()
         if self.store.tier != "host":
             return False
         if (row, iq) not in self.written:
             return None
         return self.store, row * self.prep.n_q + iq
 
-    def put(self, row: int, rows, x, weight=None, *, writer=None) -> None:
-        """``x`` ``(q, n, n)`` for the q in ``rows``; times ``weight[iq]``."""
-        self.flush()
-        x = algebra.in_field(x, self.prep.mesh, real=self.real)
+    def put(self, row: int, rows, x, weight=None, *, keep: bool = False, writer=None) -> None:
+        """``x`` ``(q, n, n)`` for the q in ``rows``; times ``weight[iq]``.  It is gone then, unless the caller ``keep``s it."""
+        self.settle()
+        given, x = x, algebra.in_field(x, self.prep.mesh, real=self.real)
         if weight is not None:
             w = everywhere(np.asarray(weight)[rows.start:rows.stop, None, None], self.prep.mesh)
             x = x * w
+        delete = not (keep and x is given)
         if writer is not None:
-            self.store.put_device(row * self.prep.n_q + rows.start, x, writer=writer)
+            self.store.put_device(row * self.prep.n_q + rows.start, x, delete=delete, writer=writer)
         else:
-            self.store.put_device(row * self.prep.n_q + rows.start, x)
+            self.store.put_device(row * self.prep.n_q + rows.start, x, delete=delete)
         self.written.update((row, iq) for iq in rows)
 
     def get(self, row: int, rows):
         """The same, real where all these q equal their opposites."""
-        self.flush()
+        self.settle()
         prep, first = self.prep, row * self.prep.n_q
         if (row, rows.start) not in self.written:
             return _empty(prep, rows)
@@ -405,8 +384,9 @@ class Stack:
         return self.get(row, range(self.prep.n_q))
 
     def mixed(self, weights, rows) -> list:
-        """``sum_l weights[r, l] x_l`` for every ``r``; combines host-tier rows in host RAM before one H2D."""
+        """``sum_l weights[r, l] x_l`` for every ``r``.  A single one is made in host RAM of what lies there."""
         from common.q_store import HostQStore
+        self.settle()
         w_np = np.asarray(weights)
         active = list(np.flatnonzero(np.any(w_np, axis=0)))
         if not active:
@@ -419,9 +399,8 @@ class Stack:
                 other_l.append(int(l_idx))
         out_real = bool(self.prep.real[rows.start:rows.stop].all())
         out_dtype = np.result_type(np.float64 if out_real else np.complex128, w_np.dtype)
-        # Combine host-RAM rows in host threads whenever it saves H2D transfers (len(host_l) > len(w_np)
-        # or multiple host rows mixed into <= as many outputs).
-        if len(host_l) > 1 and len(host_l) >= len(w_np):
+        # One mixture costs the host as much time as the way of its rows to the devices, several cost it as many times that.
+        if len(host_l) > 1 and len(w_np) == 1:
             slot_maps_by_q = []
             any_written = False
             for iq in rows:
@@ -472,103 +451,30 @@ class Stack:
         return total
 
     def add(self, weights, rows, parts) -> None:
-        """``x_l += (weight of q) sum_r weights[r, l] parts[r]``."""
+        """``x_l += (weight of q) sum_r weights[r, l] parts[r]``.
+
+        On the host the parts wait for :meth:`settle`: the times and powers of a stack would each go through memory for every
+        frequency, 27 matrices of 0.8 GB on each of four devices with 368 atoms, while the devices are idle.
+        """
         w_np = np.asarray(weights)
-        active = list(np.flatnonzero(np.any(w_np, axis=0)))
-        if not active or not parts:
+        if not (w_np.any() and parts):
             return
-        q = self.prep.q_weight[rows.start:rows.stop]
-        # On Tier-2 host stacks, D2H the source ``parts`` ONCE (with concurrent bounded D2H prefetch)
-        # and accumulate all ``N_tau`` rows asynchronously on ``AsyncQHostWriter``'s serialized host lane.
-        if self.store.tier == "host" and len(parts) <= 2 * len(active):
-            from common.host_spill import (
-                AsyncQHostWriter,
-                _live_pinned_burst_cap,
-                prefetch_small_shards_to_host_async,
-                release_host_spill,
-                safe_delete_owned,
-                spill_to_q_host,
-            )
-            cap = _live_pinned_burst_cap()
-            casts = []
-            spills = []
-            inflight_bytes = 0
-            next_i = 0
-
-            def _local_nbytes(arr) -> int:
-                shards = getattr(arr, "addressable_shards", None)
-                return sum(int(getattr(sh.data, "nbytes", 0)) for sh in shards) if shards else 0
-
-            def _prime_casts() -> None:
-                nonlocal inflight_bytes, next_i
-                while next_i < len(parts):
-                    p_i = parts[next_i]
-                    est = _local_nbytes(p_i)
-                    if casts and inflight_bytes + est > cap:
-                        break
-                    cast_p = algebra.in_field(p_i, self.prep.mesh, real=self.real)
-                    c_bytes = _local_nbytes(cast_p)
-                    prefetch_small_shards_to_host_async(cast_p)
-                    casts.append((cast_p, p_i, c_bytes))
-                    inflight_bytes += c_bytes
-                    next_i += 1
-
-            try:
-                _prime_casts()
-                while casts:
-                    cast_p, orig_p, c_bytes = casts.pop(0)
-                    try:
-                        spills.append(spill_to_q_host(cast_p, delete=(cast_p is not orig_p), readonly_ok=True))
-                    except BaseException:
-                        safe_delete_owned(cast_p, orig_p)
-                        raise
-                    inflight_bytes = max(0, inflight_bytes - c_bytes)
-                    _prime_casts()
-            except BaseException:
-                for cast_p, orig_p, _ in casts:
-                    safe_delete_owned(cast_p, orig_p)
-                for sp in spills:
-                    release_host_spill(sp)
-                raise
-
-            ops = []
-            newly_written = []
-            for i_q, iq in enumerate(rows):
-                q_w = float(q[i_q])
-                slot_ops = []
-                for l_idx in active:
-                    l_i = int(l_idx)
-                    eff_w = w_np[:, l_i] * q_w
-                    if not np.any(eff_w):
-                        continue
-                    existed = (l_i, iq) in self.written
-                    slot_ops.append((l_i * self.prep.n_q + iq, eff_w, existed))
-                    newly_written.append((l_i, iq))
-                if slot_ops:
-                    ops.append((i_q, slot_ops))
-            if not ops:
-                for sp in spills:
-                    release_host_spill(sp)
-                return
-            if self._writer is None:
-                self._writer = AsyncQHostWriter()
-            if hasattr(self._writer, "submit_host_work"):
-                try:
-                    self._writer.submit_host_work(
-                        _run_host_axpy_batch, self.store, spills, ops, release_host_spill, max_inflight=1,
-                    )
-                except BaseException:
-                    for sp in spills:
-                        release_host_spill(sp)
-                    raise
-            else:
-                _run_host_axpy_batch(self.store, spills, ops, release_host_spill)
-            self.written.update(newly_written)
+        if self.store.tier == "device":
+            self._add_now(w_np, rows, parts)
             return
-        parts_t = tuple(parts)
+        held = Stack(self.prep, len(parts), readonly_ok=True, waits=True, rows=rows)
+        try:
+            for r, x in enumerate(parts):
+                held.put(r, rows, x, keep=True)
+        except BaseException:
+            held.release()
+            raise
+        self.waiting.append((w_np, rows, held))
+
+    def _add_now(self, w_np, rows, parts) -> None:
+        q, parts_t = self.prep.q_weight[rows.start:rows.stop], tuple(parts)
         n_parts = len(parts_t)
-        for l_idx in active:
-            l_i = int(l_idx)
+        for l_i in (int(l_idx) for l_idx in np.flatnonzero(np.any(w_np, axis=0))):
             x = self.get(l_i, rows)
             w_mat = np.ascontiguousarray(w_np[:, l_i, None] * q[None, :])
             res_dt = jnp.result_type(x.dtype, w_mat.dtype, *(p.dtype for p in parts_t))
@@ -585,10 +491,28 @@ class Stack:
                 ),
             )
 
+    def settle(self) -> None:
+        """Mixes the parts that wait on the devices, as many at a time as there is room for, and adds them."""
+        from lxkit import memory
+        if not self.waiting:
+            return
+        room = memory.room_or_none(bucketed=True)
+        waiting, self.waiting = self.waiting, []
+        try:
+            for rows, same in groupby(waiting, key=lambda entry: entry[1]):
+                parts = [(w[r], held, r) for w, _, held in same for r in range(held.n)]
+                most = len(parts) if room is None else max(1, int(0.8 * room / self.prep.matrix(rows)) - 2)
+                for i in range(0, len(parts), most):
+                    some = parts[i:i + most]
+                    self._add_now(np.stack([w for w, *_ in some]), rows, [held.get(r, rows) for _, held, r in some])
+        finally:
+            for *_, held in waiting:
+                held.release()
+
     def release(self) -> None:
-        writer, self._writer = getattr(self, "_writer", None), None
-        if writer is not None:
-            writer.close(suppress_error=True)
+        for *_, held in self.waiting:
+            held.release()
+        self.waiting = []
         if self.store is not None:
             self.store.release()
         prep = getattr(self, "prep", None)
@@ -603,9 +527,9 @@ class Joined(Stack):
     def __init__(self, a: Stack, b: Stack, n_b: int | None = None):
         self.prep, self.n, self.parts = a.prep, a.n + (b.n if n_b is None else n_b), (a, b)
 
-    def flush(self) -> None:
+    def settle(self) -> None:
         for part in self.parts:
-            part.flush()
+            part.settle()
 
     def _host_slot_ref(self, row: int, iq: int):
         a, b = self.parts
@@ -758,16 +682,32 @@ class Preparation:
                 f"GATE forces_insulator: got: partly filled bands or a gap of {self.gap * RYD_TO_EV:.3f} "
                 "eV; want: every band full or empty; why: the times resolve transitions from the gap up, "
                 "and a Fermi surface moves with the atoms; fix: a system with a gap.")
+        from common.collectives import is_host_spill
+        from common.host_spill import safe_delete, spill_tree_to_host
         stored = reader = None
         try:
             reader = bt._zeta_reader(zeta_source, meta, mesh_xy)
             with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
                 self.crystal = build_crystal(
                     wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
-                    kernel_tol=_KERNEL_TOL, orbital_tol=_ORBITAL_TOL,
+                    kernel_tol=_KERNEL_TOL,
                 )
                 self._atoms_set0 = getattr(self.crystal, "atoms", None)
                 self._atoms_set1 = self._atoms_set0
+                # What single states need later goes before the fields come: its local functions stay for the closure,
+                # the rest waits on the host for LorraX's own Sigma.
+                singles = getattr(self.crystal, "atom_states", None)
+                if singles is not None:
+                    self.crystal = replace(self.crystal, atom_states=None)
+                    self.local_functions = singles.local
+                    self._local_functions_set0 = self.local_functions
+                    self._local_functions_set1 = self.local_functions
+                    parts = (singles.g, singles.fold, singles.c)
+                    if self._has_bt_window:
+                        self._handoff_atom_states = btm.AtomStates(
+                            singles.own, *spill_tree_to_host(parts, is_leaf=is_host_spill), singles.shift, singles.n_r)
+                    else:
+                        safe_delete(*parts)
                 if self._keep_carrier_reuse:
                     from .. import band_tail_fields as btf
                     self._carrier_reuse = {
@@ -791,7 +731,7 @@ class Preparation:
                     self.potentials.close()
                     #: Moments of the stored bands and (``closure``) of all: row ``4 set + kappa``.
                     n_moment_sets = 2 if (self.n_sets >= 2 or self._keep_carrier_reuse) else 1
-                    self.stored = Stack(self, 4 * n_moment_sets, readonly_ok=True)
+                    self.stored = Stack(self, 4 * n_moment_sets, readonly_ok=True, waits=True)
                     with AsyncQStoreWriter(self.stored.store) as writer:
                         for rows in self.groups:
                             for row in range(4 * self.n_sets):
@@ -799,24 +739,9 @@ class Preparation:
                                     row * self.n_q + rows.start, row * self.n_q + rows.stop), writer=writer)
                     stored.release()
                     stored = None
-            # Keep ShardedProjectors and ShardedAtoms distributed (Closure differentiates
-            # orbital_functions_sharded directly); spill AtomStates to host if handing off
-            # sigma_band_tail, and drop closure-moment OrbitalSetG intermediates (keeping g_tables!).
-            from common.collectives import is_host_spill
-            from common.host_spill import safe_delete, spill_tree_to_host
-            if self.crystal.atom_states is not None:
-                self.local_functions = self.crystal.atom_states.local
-            self._local_functions_set0 = self.local_functions
-            self._local_functions_set1 = self.local_functions
-            if self._has_bt_window and self.crystal.atom_states is not None:
-                ast = self.crystal.atom_states
-                ast_sp = spill_tree_to_host((ast.g, ast.fold, ast.c), is_leaf=is_host_spill)
-                self._handoff_atom_states = btm.AtomStates(ast.own, *ast_sp, ast.shift, ast.n_r)
-            elif self.crystal.atom_states is not None:
-                ast = self.crystal.atom_states
-                safe_delete(ast.g, ast.fold, ast.c)
+            # Drop closure-moment OrbitalSetG intermediates (keeping g_tables!).
             old_sets = self.crystal.sets
-            self.crystal = self.potentials.crystal = replace(self.crystal, sets=[], atom_states=None)
+            self.crystal = self.potentials.crystal = replace(self.crystal, sets=[])
             if old_sets:
                 safe_delete(*(a for s in old_sets for a in (s.theta, s.constant, s.kernel)))
             #: Whether time reversal holds AND q and -q are both in the sum (or all q are TRIM):
@@ -841,12 +766,7 @@ class Preparation:
         stack = getattr(self, attr, None)
         if stack is None:
             return None
-        try:
-            stack.flush()
-        finally:
-            writer, stack._writer = getattr(stack, "_writer", None), None
-            if writer is not None:
-                writer.close(suppress_error=True)
+        stack.settle()
         setattr(self, attr, None)
         self.stacks.discard(stack)
         stack.prep = None
@@ -1005,33 +925,44 @@ class Preparation:
         """Whether ``size`` more bytes per device leave every stage its room."""
         from lxkit import memory
         return memory.room(bucketed=False) - size > max(
-            _FREE * self.device_budget, _RESERVE * self.matrix(self.groups[0]))
+            FORCES_FREE * self.device_budget, FORCES_RESERVE * self.matrix(self.groups[0]))
 
-    def blocks(self, n: int, rows, held: int, *, both: bool = False) -> list:
+    def short(self, rows, held: int) -> bool:
+        """Whether there is no room for the work of a stage, of which ``held`` matrices of these q are there already."""
+        from lxkit import memory
+        room = memory.room_or_none(bucketed=True)
+        return room is not None and room < (_WORK - held) * self.matrix(rows)
+
+    def blocks(self, n: int, rows, held: int) -> list:
         """``n`` samples in blocks; ``held`` matrices of these q per sample may be on the devices at once."""
         from lxkit import memory
         matrix = self.matrix(rows)
-        share = _BLOCK_BOTH if both else _BLOCK
-        work = _WORK_BOTH if both else _WORK
-        room = min(share * self.device_budget, memory.room(bucketed=False) - work * matrix)
+        room = min(_BLOCK * self.device_budget, memory.room(bucketed=False) - _WORK * matrix)
         size = max(1, int(room / (held * matrix)))
         return [np.arange(i, min(i + size, n)) for i in range(0, n, size)]
 
     @contextmanager
-    def fields_aside(self):
-        """The fields, the largest array on the devices, wait on the host if the matrices need the room."""
+    def fields_aside(self, least: float = 0.0):
+        """The fields, the largest array on the devices, wait on the host if another stage needs the room.
+
+        ``least``: the part of the budget that they must take, for short stages where the way costs more than it saves.
+        """
         from common.host_spill import restore_from_host, spill_to_host
         from common.q_store import DeviceQStore, is_q_store
         if self.fields is None or (is_q_store(self.fields) and not self.fields.is_resident) or self.roomy():
             yield
             return
-        x, self.fields = self.fields, None
+        x = self.fields
         was_dev_store = is_q_store(x)
-        mesh_restore = getattr(x, "mesh_xy", None) or getattr(self, "mesh", None)
         p_sz = max(1, int(self.mesh.size)) if getattr(self, "mesh", None) is not None else 1
         parked_bytes = (
             float(x.nbytes_total()) / float(p_sz) if was_dev_store else float(x.nbytes) / float(p_sz)
         )
+        if parked_bytes < float(least) * self.device_budget:
+            yield
+            return
+        self.fields = None
+        mesh_restore = getattr(x, "mesh_xy", None) or getattr(self, "mesh", None)
         held = spill_to_host(x.raw if was_dev_store else x, delete=True)
         del x
         self._fields_aside_host_bytes = float(getattr(self, "_fields_aside_host_bytes", 0.0)) + parked_bytes
@@ -1139,7 +1070,7 @@ class Preparation:
         from common.collectives import is_host_spill
         from common.host_spill import release_spill_tree, safe_delete, safe_delete_owned
         from common.q_store import AsyncQStoreWriter, is_q_store
-        from .. import band_tail_fields as btf
+        from .. import band_tail_crystal as btc, band_tail_fields as btf
         from ..band_tail_crystal import (
             _FUNCTIONS_PER_ORBITAL,
             load_orbital_blocks,
@@ -1205,7 +1136,7 @@ class Preparation:
         for attr in ("closure", "stored"):
             st = getattr(self, attr, None)
             if st is not None and int(st.n) < 8:
-                upgraded = Stack(self, 8, readonly_ok=True)
+                upgraded = Stack(self, 8, readonly_ok=True, waits=True)
                 try:
                     with AsyncQStoreWriter(upgraded.store) as writer:
                         for rows in self.groups:
@@ -1267,32 +1198,28 @@ class Preparation:
             if share is None:
                 blocks.release_device_cache()
             if share is not None and own is not None:
+                weights_use = blocks.per_slot(np.stack([p])) / float(n_k)
+                u = btc.orbitals_by_few(
+                    u, own, blocks, weights_use, unit=self.levels.edge_ry, tol=float(_KERNEL_TOL), mesh=self.mesh,
+                )
                 orbitals = (blocks.k_crys, blocks.k_of, blocks.per_slot(self.levels.energy), u)
                 atoms_s1, k_sh, ast_1, left_out, _ = shard_atoms_and_sphere_kernels(
                     orbitals=orbitals, own=own, share=share, n_r=n_r, e_ref=self.levels.top_ry,
-                    weights=blocks.per_slot(np.stack([p])) / float(n_k),
-                    unit=self.levels.edge_ry, tol=float(_KERNEL_TOL), orbital_tol=float(_ORBITAL_TOL),
+                    weights=weights_use,
+                    unit=self.levels.edge_ry, tol=float(_KERNEL_TOL), orbital_tol=float(_KERNEL_TOL),
                     band_of=blocks.band_of, index_host=index_host, pos_host=pos_host,
                     counts_all=counts_all, grid=grid,
                     mesh_xy=self.mesh, k_star=None, gather_wyckoff_reps=False,
                 )
                 del orbitals
-                blocks.release_device_cache()
-                if hasattr(u, "close"):
-                    u.close()
-                release_spill_tree(u, is_leaf=is_host_spill)
                 u = None
+                blocks.release_device_cache()
                 if ast_1 is not None:
                     local_s1 = getattr(ast_1, "local", None)
-                    safe_delete(ast_1.g, ast_1.fold, ast_1.c)
+                    safe_delete(ast_1.g, ast_1.fold)
+                    safe_delete_owned(ast_1.c, own.c)
                     ast_1 = None
-                if not left_out <= 10.0 * float(_ORBITAL_TOL):
-                    raise ValueError(
-                        f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
-                        f"projector sphere left out; want: below {10.0 * float(_ORBITAL_TOL):g}; why: the local "
-                        "functions are too few for these orbitals; fix: add a larger number to "
-                        "band_tail_moments._LOCAL_FUNCTIONS."
-                    )
+                btc.check_orbitals(left_out, float(_KERNEL_TOL))
             else:
                 if hasattr(u, "close"):
                     u.close()
@@ -1382,7 +1309,8 @@ class Preparation:
             if local_s1 is not None and local_s1 is not getattr(self, "_local_functions_set1", None):
                 safe_delete(local_s1)
             if ast_1 is not None:
-                safe_delete(ast_1.g, ast_1.fold, ast_1.c, getattr(ast_1, "local", None))
+                safe_delete(ast_1.g, ast_1.fold, getattr(ast_1, "local", None))
+                safe_delete_owned(ast_1.c, own.c if own is not None else None)
             raise
         finally:
             if hasattr(blocks, "release_device_cache"):
@@ -1438,7 +1366,7 @@ class Preparation:
             if getattr(self, "_keep_handoff", False) and not getattr(self, "_handoff_defer_frame", False):
                 self._frame_h_inv = Stack(self, 1, readonly_ok=True)
             n_moment_sets = 2 if (self.n_sets >= 2 or getattr(self, "_keep_carrier_reuse", False)) else 1
-            self.closure = Stack(self, 4 * n_moment_sets, readonly_ok=True)
+            self.closure = Stack(self, 4 * n_moment_sets, readonly_ok=True, waits=True)
             stores = [self.frame.store, self.closure.store]
             if getattr(self, "_frame_h_inv", None) is not None:
                 stores.append(self._frame_h_inv.store)

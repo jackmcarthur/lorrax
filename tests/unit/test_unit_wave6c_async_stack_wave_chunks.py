@@ -1,4 +1,4 @@
-"""Wave 6C unit tests: async ``Stack.add`` via ``AsyncQHostWriter.submit_host_work``,
+"""Wave 6C unit tests: deferred device mixing via ``Stack.settle``, ``AsyncQHostWriter.submit_host_work``,
 blocked multi-output host DRAM linear combine, and ``Preparation`` hardening
 (prefetch priming, single-fetch ``V_q``, named closures, QStore ``fields`` slicing).
 """
@@ -295,15 +295,15 @@ def test_stack_host_add_mixed_put_parity_and_detach(cpu_mesh_2x2):
 
     p_host.frame = s_host
     detached = p_host._detach_stack_store("frame")
-    assert detached is not None and s_host._writer is None and p_host.frame is None
+    assert detached is not None and not s_host.waiting and p_host.frame is None
     detached.release()
     s_extra.release()
     s_dev.release()
 
 
-@pytest.mark.skipif(not _HAS_SUBMIT_HOST_WORK, reason="requires Lane R-A host_spill.AsyncQHostWriter.submit_host_work")
-def test_stack_async_add_overlap_drain_barriers_and_parity(cpu_mesh_2x2, monkeypatch):
-    """Host Stack.add overlaps via AsyncQHostWriter.submit_host_work and drains on get/put/mixed/detach/release."""
+def test_stack_settle_deferred_device_mixing_barriers_and_parity(cpu_mesh_2x2, monkeypatch):
+    """Host Stack.add defers parts in waiting stacks and Stack.settle mixes them on devices on get/put/mixed/detach."""
+    from lxkit import memory as lx_mem
     mesh, n_q, n_mu, n_rows = cpu_mesh_2x2, 2, 8, 5
     rng = np.random.default_rng(604)
 
@@ -312,7 +312,7 @@ def test_stack_async_add_overlap_drain_barriers_and_parity(cpu_mesh_2x2, monkeyp
 
     s_host = Stack(p_host, n_rows, readonly_ok=True)
     s_dev = Stack(p_dev, n_rows)
-    assert s_host._writer is None and s_dev._writer is None
+    assert s_host.waiting == [] and s_dev.waiting == []
 
     raw = rng.normal(size=(3, n_q, n_mu, n_mu)) + 1j * rng.normal(size=(3, n_q, n_mu, n_mu))
     w1 = rng.normal(size=(2, n_rows))
@@ -320,76 +320,84 @@ def test_stack_async_add_overlap_drain_barriers_and_parity(cpu_mesh_2x2, monkeyp
     parts_real = [_face(raw[0, 0:1].real, mesh), _face(raw[1, 0:1].real, mesh)]
     parts_cplx = [_face(raw[0, 1:2], mesh), _face(raw[1, 1:2], mesh)]
 
-    pf_calls = []
-    orig_pf = hs.prefetch_small_shards_to_host_async
+    add_now_batches: list[int] = []
+    orig_add_now = s_host._add_now
 
-    def _spy_pf(arr):
-        pf_calls.append(arr.shape)
-        return orig_pf(arr)
-
-    worker_entered = threading.Event()
-    allow_finish = threading.Event()
-    orig_axpy = s_host.store.axpy_slot
-
-    def _gated_axpy(*a, **kw):
-        worker_entered.set()
-        allow_finish.wait(timeout=5.0)
-        return orig_axpy(*a, **kw)
+    def _spy_add_now(w_np, rows, parts):
+        add_now_batches.append(len(parts))
+        return orig_add_now(w_np, rows, parts)
 
     with monkeypatch.context() as mp:
-        mp.setattr(hs, "prefetch_small_shards_to_host_async", _spy_pf)
-        mp.setattr(s_host.store, "axpy_slot", _gated_axpy)
+        mp.setattr(s_host, "_add_now", _spy_add_now)
+        mp.setattr(lx_mem, "room_or_none", lambda *_a, **_kw: 1 << 34)
 
+        # Two deferred adds on the same q-span wait without touching devices or deleting caller parts.
         s_host.add(w1, range(0, 1), parts_real)
-        assert s_host._writer is not None and s_host._writer.has_pending is True
-        assert len(pf_calls) == 2
-        assert worker_entered.wait(timeout=2.0)
-        assert all((l_i, 0) in s_host.written for l_i in range(n_rows))
+        s_host.add(w2, range(0, 1), parts_real)
+        assert len(s_host.waiting) == 2
+        assert add_now_batches == []
+        assert not s_host.written
         assert all(not p.is_deleted() for p in parts_real)
+        held_stacks = [entry[2] for entry in s_host.waiting]
+        assert all(h.store.tier == "host" and h in p_host.stacks for h in held_stacks)
 
-        t = threading.Timer(0.03, allow_finish.set)
-        t.start()
-        try:
-            got_0 = s_host.get(0, range(0, 1))
-        finally:
-            t.cancel()
-        assert allow_finish.is_set()
-        assert s_host._writer.has_pending is False
+        # Reading triggers settle(), batching all 4 parts in ONE _add_now pass and releasing held stacks.
+        got_0 = s_host.get(0, range(0, 1))
+        assert s_host.waiting == []
+        assert add_now_batches == [4]
+        assert all(h.store.is_deleted() and h not in p_host.stacks for h in held_stacks)
+
+        # Tight room chunks settle() across multiple batches while preserving exact parity.
+        add_now_batches.clear()
+        mp.setattr(lx_mem, "room_or_none", lambda *_a, **_kw: int(4 * p_host.matrix(range(1, 2))))
+        s_host.add(w1, range(1, 2), parts_cplx)
+        s_host.add(w2, range(1, 2), parts_cplx)
+        assert len(s_host.waiting) == 2
+        s_host.settle()
+        assert s_host.waiting == []
+        assert sum(add_now_batches) == 4 and len(add_now_batches) >= 2
 
     s_dev.add(w1, range(0, 1), parts_real)
-    s_host.add(w2, range(0, 1), parts_real)
     s_dev.add(w2, range(0, 1), parts_real)
-    s_host.add(w1, range(1, 2), parts_cplx)
     s_dev.add(w1, range(1, 2), parts_cplx)
+    s_dev.add(w2, range(1, 2), parts_cplx)
 
+    # Joined.mixed settles deferred host additions before combining.
+    s_host.add(0.5 * w1, range(0, 1), parts_real)
+    s_dev.add(0.5 * w1, range(0, 1), parts_real)
+    assert len(s_host.waiting) == 1
     s_extra = Stack(p_dev, 1)
     s_extra.put(0, range(0, 2), _face(raw[2], mesh))
     w_mix = rng.normal(size=(3, n_rows + 1))
     got_mixed = Joined(s_host, s_extra).mixed(w_mix, range(0, 2))
     ref_mixed = Joined(s_dev, s_extra).mixed(w_mix, range(0, 2))
+    assert s_host.waiting == []
     for gm, rm in zip(got_mixed, ref_mixed):
         np.testing.assert_allclose(np.asarray(gm), np.asarray(rm), atol=1e-13, rtol=1e-13)
-    assert s_host._writer.has_pending is False
 
+    # put() and _detach_stack_store() both settle pending additions cleanly.
+    s_host.add(0.25 * w2, range(1, 2), parts_cplx)
+    s_dev.add(0.25 * w2, range(1, 2), parts_cplx)
     s_host.put(0, range(0, 1), _face(raw[2, 0:1], mesh))
     s_dev.put(0, range(0, 1), _face(raw[2, 0:1], mesh))
+    assert s_host.waiting == []
     for l_i in range(n_rows):
         np.testing.assert_allclose(np.asarray(s_host.all_q(l_i)), np.asarray(s_dev.all_q(l_i)), atol=1e-13)
     assert np.isfinite(np.asarray(got_0)).all()
 
     p_host.frame = s_host
     s_host.add(w2, range(1, 2), parts_cplx)
+    assert len(s_host.waiting) == 1
     detached = p_host._detach_stack_store("frame")
-    assert detached is not None and s_host._writer is None and p_host.frame is None
+    assert detached is not None and s_host.waiting == [] and p_host.frame is None
     detached.release()
 
     s_extra.release()
     s_dev.release()
 
 
-@pytest.mark.skipif(not _HAS_SUBMIT_HOST_WORK, reason="requires Lane R-A host_spill.AsyncQHostWriter.submit_host_work")
-def test_stack_async_add_error_propagation_and_release_before_store(cpu_mesh_2x2, monkeypatch):
-    """Background worker errors surface cleanly, free new spills, and Stack.release closes writer first."""
+def test_stack_settle_error_cleanup_and_release_before_store(cpu_mesh_2x2, monkeypatch):
+    """Errors during Stack.settle release all waiting stacks cleanly, and Stack.release frees waiting before store."""
     mesh, n_q, n_mu, n_rows = cpu_mesh_2x2, 1, 8, 4
     rng = np.random.default_rng(605)
     p_host = _make_prep(mesh, n_q=n_q, n_mu=n_mu, real_mask=[True], roomy=False)
@@ -398,34 +406,33 @@ def test_stack_async_add_error_propagation_and_release_before_store(cpu_mesh_2x2
     parts = [_face(rng.normal(size=(1, n_mu, n_mu)), mesh), _face(rng.normal(size=(1, n_mu, n_mu)), mesh)]
     w = rng.normal(size=(2, n_rows))
 
-    released_spills = []
-    orig_release = hs.release_host_spill
-
-    def _spy_release(sp):
-        released_spills.append(sp)
-        return orig_release(sp)
+    s.add(w, range(0, 1), parts)
+    s.add(w, range(0, 1), parts)
+    held_err = [entry[2] for entry in s.waiting]
+    assert len(held_err) == 2
 
     with monkeypatch.context() as mp:
-        mp.setattr(s.store, "axpy_slot", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("axpy_boom")))
-        mp.setattr(hs, "release_host_spill", _spy_release)
-        s.add(w, range(0, 1), parts)
-        with pytest.raises(RuntimeError, match="axpy_boom"):
-            s.add(w, range(0, 1), parts)
-    assert len(released_spills) >= 4
-    assert all(sp.is_deleted() for sp in released_spills)
+        mp.setattr(s, "_add_now", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("settle_boom")))
+        with pytest.raises(RuntimeError, match="settle_boom"):
+            s.settle()
+    assert s.waiting == []
+    assert all(h.store.is_deleted() and h not in p_host.stacks for h in held_err)
 
+    s.add(w, range(0, 1), parts)
+    held_rel = s.waiting[0][2]
     events: list[str] = []
-    orig_close = s._writer.close
+    orig_held_rel = held_rel.release
     orig_store_rel = s.store.release
-    monkeypatch.setattr(s._writer, "close", lambda **kw: (events.append(f"close:{kw}"), orig_close(**kw))[1])
+    monkeypatch.setattr(held_rel, "release", lambda: (events.append("held.release"), orig_held_rel())[1])
     monkeypatch.setattr(s.store, "release", lambda: (events.append("store.release"), orig_store_rel())[1])
     s.release()
-    assert events == ["close:{'suppress_error': True}", "store.release"]
-    assert s._writer is None
+    assert events == ["held.release", "store.release"]
+    assert s.waiting == []
+    assert not p_host.stacks
 
 
 def test_stack_put_forwards_optional_writer(cpu_mesh_2x2, monkeypatch):
-    """Stack.put forwards writer= to store.put_device when provided and omits it when None."""
+    """Stack.put forwards delete= and optional writer= to store.put_device."""
     mesh = cpu_mesh_2x2
     p_host = _make_prep(mesh, n_q=2, n_mu=4, real_mask=[True, True], roomy=False)
     s = Stack(p_host, 2)
@@ -441,11 +448,12 @@ def test_stack_put_forwards_optional_writer(cpu_mesh_2x2, monkeypatch):
     x1 = _face(np.full((1, 4, 4), 2.0, dtype=np.float64), mesh)
 
     s.put(0, range(0, 1), x0)
-    assert seen_kw[-1] == {}
+    assert seen_kw[-1] == {"delete": True}
 
     with AsyncQStoreWriter(s.store) as writer:
-        s.put(1, range(1, 2), x1, writer=writer)
-    assert seen_kw[-1] == {"writer": writer}
+        s.put(1, range(1, 2), x1, keep=True, writer=writer)
+    assert seen_kw[-1] == {"delete": False, "writer": writer}
+    assert not x1.is_deleted()
     np.testing.assert_allclose(np.asarray(s.get(1, range(1, 2))), 2.0, atol=1e-15)
     s.release()
 

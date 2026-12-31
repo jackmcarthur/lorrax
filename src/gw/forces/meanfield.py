@@ -34,7 +34,8 @@ from common.fft_helpers import SphereBoxPlan
 
 from ..band_tail_crystal import _compute_density_via_qsgw, everywhere, here
 from ..wave_rows import pack_real_pairs, pair_real_rows, real_rows_sharded_program, unpack_real_pairs, unpair_rows
-from .planewaves import REP, ROWS, Orbitals, _compiled, complex_rows, project_out_rows
+from .planewaves import (
+    REP, ROWS, Orbitals, _compiled, _slice_rows_local_program, complex_rows, project_out_rows)
 
 #: Maximum share of the per-device budget that resident grid-space occupied ``MeanField.psi`` may occupy.
 #: Above this share (e.g. 500-1000 atom ``nk=4`` systems), ``self.psi`` stays ``None`` (0 B persistent HBM)
@@ -64,6 +65,17 @@ class Slope:
 # ---------------------------------------------------------------------------
 # Programs on rows
 # ---------------------------------------------------------------------------
+
+def _rows_in_parts(mesh, *arrays):
+    """The same rows of all ``arrays``, a part at a time for programs that work on ten arrays of their size."""
+    from runtime.tiles import static_cap_bytes, tile_units
+    n = int(arrays[0].shape[1]) // int(mesh.size)
+    few = tile_units(160.0 * arrays[0].shape[0] * arrays[0].shape[2], n, balanced=True, cap_bytes=static_cap_bytes(0.1))
+    for first in range(0, n, few):
+        some = min(few, n - first)
+        yield arrays if some == n else tuple(
+            _slice_rows_local_program(mesh, some)(x, everywhere(np.int32(first), mesh)) for x in arrays)
+
 
 @lru_cache(maxsize=4)
 def _hamiltonian_program(mesh, plan, cap_bytes: int = 128 << 20):
@@ -131,21 +143,60 @@ def _real_programs(mesh, plan):
         return (x * kinetic[0] + local_part.reshape(-1, x.shape[1])[:len(x)] + on.T @ projectors)[None]
 
     def _mf_real_times(psi, v, index, partner):
+        from runtime.tiles import static_cap_bytes, tile_units
         x, n = psi[0], int(psi.shape[1])
+        v_box = v.reshape(plan.fft_grid)
+        few = max(2, 2 * tile_units(16.0 * 6 * n_r, max(1, -(-n // 2)), balanced=True, cap_bytes=static_cap_bytes(0.05)))
 
         def one(a):
             z = lax.complex(a[0::2], a[1::2]).reshape(-1, *plan.fft_grid)
-            return as_rows(z * v.reshape(plan.fft_grid), index[0], partner[0])
-        return lax.map(one, _real_pair_cutter(n, n_r)(x)).reshape(-1, index.shape[1])[None, :n]
+            return as_rows(z * v_box, index[0], partner[0])
+
+        if n <= few:
+            pad = n % 2
+            x_in = jnp.pad(x, ((0, pad), (0, 0))) if pad else x
+            return one(x_in)[:n][None]
+
+        starts = lax.optimization_barrier(jnp.arange(0, n, few, dtype=jnp.int32))
+        sample = jax.eval_shape(one, lax.dynamic_slice_in_dim(x, 0, few, axis=0))
+        init = jnp.zeros((n, sample.shape[1]), sample.dtype)
+
+        def step(out, start):
+            begin = jnp.minimum(start, n - few)
+            a = lax.dynamic_slice_in_dim(x, begin, few, axis=0)
+            return lax.dynamic_update_slice_in_dim(out, one(a), begin, axis=0), None
+
+        return lax.scan(step, init, starts, unroll=1)[0][None]
 
     def _mf_real_density(psi, rows, index, partner):
-        cut = _real_pair_cutter(int(rows.shape[1]), n_r)
+        from runtime.tiles import static_cap_bytes, tile_units
+        p0, r0 = psi[0], rows[0]
+        n = int(r0.shape[0])
+        few = max(2, 2 * tile_units(16.0 * 6 * n_r, max(1, -(-n // 2)), balanced=True, cap_bytes=static_cap_bytes(0.05)))
+        if n <= few:
+            pad = n % 2
+            p_in = jnp.pad(p0, ((0, pad), (0, 0))) if pad else p0
+            r_in = jnp.pad(r0, ((0, pad), (0, 0))) if pad else r0
+            z = on_grid(r_in, index[0], partner[0]).reshape(-1, n_r)
+            total = jnp.sum(p_in[0::2] * z.real + p_in[1::2] * z.imag, axis=0)
+            return 2.0 * ordered_psum(total, ("x", "y"))
 
-        def add(total, args):
-            a, x = args
+        starts = lax.optimization_barrier(jnp.arange(0, n, few, dtype=jnp.int32))
+        row_off = jnp.arange(few, dtype=jnp.int32)
+
+        def add(total, start):
+            begin = jnp.minimum(start, n - few)
+            a = lax.dynamic_slice_in_dim(p0, begin, few, axis=0)
+            x = lax.dynamic_slice_in_dim(r0, begin, few, axis=0)
             z = on_grid(x, index[0], partner[0]).reshape(-1, n_r)
-            return total + jnp.sum(a[0::2] * z.real + a[1::2] * z.imag, axis=0), None
-        return 2.0 * ordered_psum(lax.scan(add, jnp.zeros(n_r), (cut(psi[0]), cut(rows[0])))[0], ("x", "y"))
+            keep = (begin + row_off) >= start
+            part = (
+                jnp.where(keep[0::2, None], a[0::2] * z.real, 0.0)
+                + jnp.where(keep[1::2, None], a[1::2] * z.imag, 0.0)
+            )
+            return total + jnp.sum(part, axis=0), None
+
+        return 2.0 * ordered_psum(lax.scan(add, jnp.zeros(n_r), starts, unroll=1)[0], ("x", "y"))
 
     return (
         _compiled(mesh, _mf_real_hamiltonian, (ROWS, *([REP] * 6)), ROWS),
@@ -243,20 +294,33 @@ def _grid_programs(mesh, plan):
 
     def density(left, right, index):
         """``w`` with ``sum_n 2 Re <left_n|V|right_n> = sum_r w V``; rows, or values on the grid."""
-        n, spins = right.shape[1], right.shape[2] // index.shape[1]
+        n, spins = int(right.shape[1]), int(right.shape[2]) // int(index.shape[1])
         few = tile_units(16.0 * 4 * spins * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.1))
 
-        def cut(a):
-            a = jnp.pad(a, ((0, 0), (0, -n % few), (0, 0)))
-            return a.reshape(-1, few, a.shape[2])
+        def add_k(total_k, args_k):
+            lk, rk, ix = args_k
+            if n <= few:
+                a = lk if lk.shape[1] == spins * n_r else grid_of(lk, ix)
+                b = rk if rk.shape[1] == spins * n_r else grid_of(rk, ix)
+                prod = (a * b.real) if (not jnp.iscomplexobj(a)) else (a.real * b.real + a.imag * b.imag)
+                return total_k + jnp.sum(prod.reshape(-1, n_r), axis=0), None
 
-        def add(total, args):
-            a, b, ix = args
-            a, b = (x if x.shape[1] == spins * n_r else grid_of(x, ix) for x in (a, b))
-            prod = (a * b.real) if (not jnp.iscomplexobj(a)) else (a.real * b.real + a.imag * b.imag)
-            return total + jnp.sum(prod.reshape(-1, n_r), axis=0), None
-        total, _ = lax.scan(add, jnp.zeros(n_r), (
-            cut(left), cut(right), jnp.repeat(index, -(-n // few), axis=0)), unroll=1)
+            starts = lax.optimization_barrier(jnp.arange(0, n, few, dtype=jnp.int32))
+            row_off = jnp.arange(few, dtype=jnp.int32)
+
+            def add_chunk(total, start):
+                begin = jnp.minimum(start, n - few)
+                a = lax.dynamic_slice_in_dim(lk, begin, few, axis=0)
+                b = lax.dynamic_slice_in_dim(rk, begin, few, axis=0)
+                a = a if a.shape[1] == spins * n_r else grid_of(a, ix)
+                b = b if b.shape[1] == spins * n_r else grid_of(b, ix)
+                prod = (a * b.real) if (not jnp.iscomplexobj(a)) else (a.real * b.real + a.imag * b.imag)
+                keep = ((begin + row_off) >= start)[:, None, None]
+                return total + jnp.sum(jnp.where(keep, prod.reshape(few, spins, n_r), 0.0), axis=(0, 1)), None
+
+            return lax.scan(add_chunk, total_k, starts, unroll=1)[0], None
+
+        total, _ = lax.scan(add_k, jnp.zeros(n_r), (left, right, index), unroll=1)
         return 2.0 * ordered_psum(total, ("x", "y"))
     return (_compiled(mesh, to_grid, (ROWS, REP), ROWS), _compiled(mesh, times, (ROWS, REP, REP), ROWS),
             _compiled(mesh, density, (ROWS, ROWS, REP), REP))
@@ -674,17 +738,27 @@ class MeanField:
             or float(dev_budget) <= 0.0
             or occ_psi_grid_bytes <= _OCC_PSI_GRID_SHARE * float(dev_budget)
         )
-        if keep_psi:
-            self.psi = (
-                _to_grid_real_gamma_program(prep.mesh, self.plan)(self.occupied.rows, self.index)
-                if self._real_gamma
-                else self.to_grid(self.occupied.rows, self.index)
-            )
-        else:
-            self.psi = None
+        self._psi_resident = keep_psi
+        self._psi = None
         self.inverse = _inverse_program(prep.mesh)(self.occupied.rows, self.kinetic, self.live)
         self._projectors = None
         self._real_proj_checked = False
+
+    @property
+    def psi(self):
+        """The occupied orbitals on the grid, until :meth:`rest` (``None`` when above ``_OCC_PSI_GRID_SHARE``)."""
+        if not getattr(self, "_psi_resident", True):
+            return None
+        cached = getattr(self, "_psi", None)
+        if cached is None or (isinstance(cached, jax.Array) and cached.is_deleted()):
+            to_grid = _to_grid_real_gamma_program(self.mesh, self.plan) if self._real_gamma else self.to_grid
+            self._psi = to_grid(self.occupied.rows, self.index)
+        return self._psi
+
+    @psi.setter
+    def psi(self, value) -> None:
+        self._psi = value
+        self._psi_resident = value is not None
 
     # -- Rows of real functions ------------------------------------------------
 
@@ -777,13 +851,14 @@ class MeanField:
         return z_dev
 
     def rest(self) -> None:
-        """Delete transient device-only dense ``Z`` caches while keeping compact ``vnl_pack`` resident."""
+        """Delete transient device-only dense ``Z``, real projectors, and grid ``psi`` caches while keeping ``vnl_pack``."""
         from common.host_spill import safe_delete
         z_dev, self._z_dense_cache = getattr(self, "_z_dense_cache", None), None
         z_real, self._projectors = getattr(self, "_projectors", None), None
+        psi, self._psi = getattr(self, "_psi", None), None
         self._real_proj_checked = False
         self._vnl_stage_plan = None
-        safe_delete(z_dev, z_real)
+        safe_delete(z_dev, z_real, psi)
 
     def release(self) -> None:
         """Release transient dense ``Z`` and ``vnl_pack`` device leaves cleanly."""
@@ -824,16 +899,18 @@ class MeanField:
         return self.hamiltonian(rows) - rows * energy_dev
 
     def _density_dev(self, orbitals: Orbitals, chi, *, occ_real=None) -> jax.Array:
-        if orbitals is self.occupied and not jnp.iscomplexobj(chi):
-            if self.psi is not None:
-                return _real_programs(self.mesh, self.plan)[2](self.psi, chi, self.index, self._partner)
-            if occ_real is None:
-                occ_real = getattr(self.occupied, "split", None)
+        if orbitals is self.occupied:
+            psi = self.psi
+            if not jnp.iscomplexobj(chi):
+                if psi is not None:
+                    return _real_programs(self.mesh, self.plan)[2](psi, chi, self.index, self._partner)
                 if occ_real is None:
-                    occ_real = self.real(self.occupied.rows)
-            return _real_density_rows_program(self.mesh, self.plan)(occ_real, chi, self.index, self._partner)
-        if orbitals is self.occupied and self.psi is not None:
-            return self._density(self.psi, chi, self.index)
+                    occ_real = getattr(self.occupied, "split", None)
+                    if occ_real is None:
+                        occ_real = self.real(self.occupied.rows)
+                return _real_density_rows_program(self.mesh, self.plan)(occ_real, chi, self.index, self._partner)
+            if psi is not None:
+                return self._density(psi, chi, self.index)
         return _density_rows_program(self.mesh, self.plan)(orbitals.rows, chi, self.index)
 
     def density(self, orbitals: Orbitals, chi) -> np.ndarray:
@@ -897,10 +974,11 @@ class MeanField:
             and not is_cplx_v
         )
         v_dev = self._v_to_rep(v, cast_real=use_rg)
-        if orbitals is self.occupied and self.psi is not None:
+        occ_psi = self.psi if orbitals is self.occupied else None
+        if occ_psi is not None:
             if use_rg:
-                return _times_real_gamma_program(self.mesh, self.plan)(self.psi, v_dev, self.index, self._partner)
-            return self.times(self.psi, v_dev, self.index)
+                return _times_real_gamma_program(self.mesh, self.plan)(occ_psi, v_dev, self.index, self._partner)
+            return self.times(occ_psi, v_dev, self.index)
         # Lazy/chunked grid path: avoids materializing full (n_k, n_b, spins, n_r) when self.psi is None
         # or when an external orbital block exceeds _OCC_PSI_GRID_SHARE of the device budget.
         dev_budget = getattr(self.prep, "device_budget", None)
@@ -912,7 +990,7 @@ class MeanField:
             * float(spins) * float(n_r) / max(1, int(self.mesh.size))
         )
         use_chunked = (
-            (orbitals is self.occupied and self.psi is None)
+            (orbitals is self.occupied and occ_psi is None)
             or (dev_budget is not None and float(dev_budget) > 0.0
                 and orb_grid_bytes > _OCC_PSI_GRID_SHARE * float(dev_budget))
         )
@@ -1006,7 +1084,7 @@ class MeanField:
         ``{"local_ionic_nlcc", "nonlocal", "nonlocal_explicit"}`` (linearly symmetrized
         alongside ``grad`` so ``grad == local_ionic_nlcc + nonlocal`` at zero extra GPU work).
         """
-        from common.host_spill import safe_delete
+        from common.host_spill import safe_delete, safe_delete_owned
         from psp.ionic_gspace import ionic_gradient
         wfn, n_r = self.prep.wfn, int(np.prod(self.grid))
         local = np.zeros(n_r) + slope.local
@@ -1057,8 +1135,13 @@ class MeanField:
                 _, cap = self._resolve_vnl_stage_plan()
                 grad_vnl = vnl_projector_gradient_streamed_program(self.mesh, mode="vnl", cap_bytes=cap)
                 for orbitals, chi, _ in merged_all:
-                    nonlocal_sp = nonlocal_sp + np.asarray(here(grad_vnl(
-                        orbitals.rows, chi, self.g, self.k_crys, self.live, self.vnl_pack)))
+                    for left, right in _rows_in_parts(self.mesh, orbitals.rows, chi):
+                        try:
+                            nonlocal_sp = nonlocal_sp + np.asarray(here(grad_vnl(
+                                left, right, self.g, self.k_crys, self.live, self.vnl_pack)))
+                        finally:
+                            safe_delete_owned(left, orbitals.rows)
+                            safe_delete_owned(right, chi)
             # Projector tables run by species, inside a species as the WFN.
             nonlocal_grad = np.zeros_like(local_grad)
             nonlocal_explicit_grad = np.zeros_like(local_grad)

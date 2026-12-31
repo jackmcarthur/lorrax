@@ -15,10 +15,9 @@ stationary in the trial vectors ``t``,
     F[m; t] = int dmu x / (x^2 + nu^2)  =  t^+ (2 g - B t),   g = (m0, m1),   B = x + nu^2 / x  in {1, x},
 
 :func:`functional`.  ``B`` needs ``int dmu / x``: the same functional at ``nu = 0``.  At fixed ``t`` both are
-linear in the moments, so the derivative is four matrices, :func:`pull`.  The carriers reuse the trial vectors
-``t_occ`` of the occupied states: because ``F[m_car; t]`` is evaluated at ``t_occ`` rather than its own stationary
-point ``t_car``, the error is second order in ``t_car - t_occ`` in the energy (by stationarity at ``t_car``) and
-first order in the force (from omitting ``(dF/dt)|_{t_occ} dt_occ/dR``).
+linear in the moments, so the derivative is four matrices, :func:`pull`.  For carriers the trial vectors are
+those of the occupied states and the carriers together: for each of the two the energy misses a term of second
+order in the difference and the slope one of first order.  RPA has its own ones.
 
 One stage handles one frequency.  All of them run on whole matrices or on faces
 (:func:`gw.band_tail_algebra.run_stage`), whose energies are arguments, so each is compiled once.
@@ -219,19 +218,30 @@ def closing_stage(ops: DenseOps, operands) -> list:
     return [ops.herm(ops.lin((1.0, x), (1.0, y))) for x, y in zip(p, dp)]
 
 
-def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
-                     logarithm: bool = True, with_h_dag: bool = False, both: bool = False,
-                     symmetrize_pull: bool = True, hermitian_moments: bool = False,
-                     pack_mm: bool | None = None, pull_sink=None, value_sink=None,
-                     skip_k_bar_rpa: bool = False) -> dict:
-    """Shared frequency stage for RPA-only, carrier/attraction-only, or combined (``both=True``) screening."""
+def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
+                    logarithm: bool = True, with_h_dag: bool = False, symmetrize_pull: bool = True,
+                    hermitian_moments: bool = False, pack_mm: bool | None = None,
+                    pull_sink=None, value_sink=None) -> dict:
+    """One imaginary frequency (Ry).
+
+    ``operands``: the stored bands' ``X`` between points, ``K = 2 g_s X + tail``; ``h`` (and ``h^H`` if
+    ``with_h_dag``); ``trial`` (5) and the occupied set (5) of :func:`tail_stage`; for carriers the stored part
+    of ``L`` and their set (5); for the attraction of electron and hole, which has no internal bands, ``L`` alone.
+
+    ``value``: its diagonal sums to the integrand of ``E_c``, all its elements to ``Tr[S L]``, or to the attraction
+    ``-Tr[(1 + K)^-1 L]``; ``k_bar``: ``dE = Tr[k_bar dK]``; ``pull``: :func:`pull` for the occupied set; ``s`` and
+    ``carrier_pull``.
+
+    ``cell``: the tables of :class:`gw.forces.head.Cell`, whose wings are then the last operand and whose energy has
+    the weight ``share``.  ``fold`` is ``w^+ (1 + K)^-1 w``, ``potential`` ``h (1 + K)^-1 w``.
+    """
     if with_h_dag:
         x, h, h_dag, *rest = operands
         own_h_dag = False
     else:
         x, h, *rest = operands
-        h_dag = ops.adj(h)
-        own_h_dag = True
+        h_dag = ops.adj(h) if ops.adj is not None else None
+        own_h_dag = h_dag is not None
     operands.clear()                                                # on faces every matrix goes after its last use
     wings = rest.pop() if cell else None
     trial, occupied, rest = rest[:5], rest[5:10], rest[10:]
@@ -242,7 +252,7 @@ def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g
     else:
         _, t = dynamic_value_and_vectors(ops, trial[:4], trial[4], n, need_value=False)
     del trial
-    t_dag = (ops.adj(t[0]), ops.adj(t[1]))
+    t_dag = (ops.adj(t[0]), ops.adj(t[1])) if ops.adj is not None else None
     x_f = _framed(ops, h, x, h_dag=h_dag)
     del x
     occ_f = (
@@ -256,9 +266,10 @@ def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g
     # S = (1 + K)^-1 K, without the cancellation of 1 - (1 + K)^-1.
     one_plus_k = ops.lin((1.0, k), one=1.0)
     out, mine, has_rest = {}, [], bool(rest)
-    want_rpa = both or not has_rest
-    if want_rpa:
+    if not has_rest:
         try:
+            if ops.cho_solve is None:
+                raise TypeError("no cho_solve")
             s_raw, logdet = ops.cho_solve(one_plus_k, k, assume_hermitian=True, return_logdet=True)
         except TypeError:
             low, y = (
@@ -272,7 +283,7 @@ def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g
             s = ops.herm(s_raw)
             _free_if_distinct(s, s_raw)
             logs = 2.0 * jnp.log(jnp.where(low != 0.0, jnp.abs(low), 1.0))   # NaN if 1 + K is not positive
-            rpa_value = weight * (logs - k)
+            val = weight * (logs - k)
             _free_device(k, low, logs)
         else:
             _free_device(one_plus_k)
@@ -283,44 +294,52 @@ def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g
                 ok_w = jnp.where(jnp.isfinite(logdet), -weight, jnp.asarray(jnp.nan, logdet.dtype))
                 one_ld = weight * (logdet / float(n_dim))
                 try:
-                    rpa_value = ops.lin((ok_w, k), one=one_ld, donate_first=True)
+                    val = ops.lin((ok_w, k), one=one_ld, donate_first=True)
                 except TypeError:
-                    rpa_value = ops.lin((ok_w, k), one=one_ld)
+                    val = ops.lin((ok_w, k), one=one_ld)
             else:
-                rpa_value = ops.lin((-weight, k))
-            _free_if_distinct(rpa_value, k)
+                val = ops.lin((-weight, k))
+            _free_if_distinct(val, k)
             del k, logdet
-        k_bar_rpa = None if (both and skip_k_bar_rpa and not cell) else ops.lin((-weight, s))
+        k_bar = ops.lin((-weight, s))
     else:
-        try:
-            s_raw = ops.cho_solve(one_plus_k, k, assume_hermitian=True)
-        except TypeError:
-            s_raw = ops.cho_solve(one_plus_k, k)
-        _free_device(one_plus_k, k)
+        if ops.cho_solve is not None:
+            try:
+                s_raw = ops.cho_solve(one_plus_k, k, assume_hermitian=True)
+            except TypeError:
+                s_raw = ops.cho_solve(one_plus_k, k)
+            _free_device(one_plus_k, k)
+        else:
+            low, y = (
+                cho_solve_fwd(ops, one_plus_k, k, return_factor=True, assume_hermitian=True)
+                if _HAS_MT_PACK
+                else cho_solve_fwd(ops, one_plus_k, k, return_factor=True)
+            )
+            _free_device(one_plus_k, k)
+            s_raw = ops.tri_solve(low, y, trans="C")
+            _free_device(low, y)
         s = ops.herm(s_raw)
         _free_if_distinct(s, s_raw)
+    pull_handled = False
+    pending_head_k_bar = None
     if cell:
         head_k_bar, fold, potential, s_3, slope = _cell_head_cotangent(
             ops, h, h_dag, s, wings, cell, share=share, logarithm=logarithm)
         out.update(fold=fold, potential=potential)
-        if both:
-            k_bar_rpa_new = ops.lin((1.0, k_bar_rpa), (1.0, head_k_bar))
-            _free_device(k_bar_rpa, head_k_bar)
-            k_bar_rpa = k_bar_rpa_new
+        if not has_rest and not isinstance(weight, jax.core.Tracer) and weight == 0.0:
+            _free_device(k_bar)
+            k_bar = head_k_bar
             head_pull = pull_low_rank(ops, s_3, slope, t, n * n, alpha=factor * share)
             if pull_sink is not None:
-                pull_sink("head", head_pull)
+                pull_sink("pull", head_pull)
                 del head_pull
             else:
-                out["head_pull"] = head_pull
-        elif not has_rest and not isinstance(weight, jax.core.Tracer) and weight == 0.0:
-            _free_device(k_bar_rpa)
-            k_bar_rpa = head_k_bar
-            out["pull"] = pull_low_rank(ops, s_3, slope, t, n * n, alpha=factor * share)
+                out["pull"] = head_pull
+            pull_handled = True
         elif not has_rest:
-            k_bar_rpa_new = ops.lin((1.0, k_bar_rpa), (1.0, head_k_bar))
-            _free_device(k_bar_rpa, head_k_bar)
-            k_bar_rpa = k_bar_rpa_new
+            k_bar_new = ops.lin((1.0, k_bar), (1.0, head_k_bar))
+            _free_device(k_bar, head_k_bar)
+            k_bar = k_bar_new
         else:
             pending_head_k_bar = head_k_bar
         _free_device(s_3, slope)
@@ -344,143 +363,85 @@ def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g
             _free_device(line_f, mine_f)
             line_f = ops.herm(line_sum)
             _free_if_distinct(line_f, line_sum)
-            car_value = jnp.conj(s) * line_f
+            val = jnp.conj(s) * line_f
             has_mine = True
         else:
-            car_value = -jnp.conj(inverse) * line_f
+            val = -jnp.conj(inverse) * line_f
             has_mine = False
         li = ops.mm(line_f, inverse)
         _free_device(line_f)
-        k_bar_car_raw = ops.mm(inverse, li)
+        k_bar_raw = ops.mm(inverse, li)
         _free_device(inverse, li)
-        k_bar_car = ops.herm(k_bar_car_raw)
-        _free_if_distinct(k_bar_car, k_bar_car_raw)
-        if cell and not both:
-            k_bar_car_new = ops.lin((1.0, k_bar_car), (1.0, pending_head_k_bar))
-            _free_device(k_bar_car, pending_head_k_bar)
-            k_bar_car = k_bar_car_new
+        k_bar = ops.herm(k_bar_raw)
+        _free_if_distinct(k_bar, k_bar_raw)
+        if pending_head_k_bar is not None:
+            k_bar_new = ops.lin((1.0, k_bar), (1.0, pending_head_k_bar))
+            _free_device(k_bar, pending_head_k_bar)
+            k_bar = k_bar_new
     else:
         has_mine = False
         if own_h_dag:
             _free_device(h_dag)
             own_h_dag = False
-    if both:
-        if value_sink is not None:
-            value_sink(car_value, rpa_value)
-            _free_device(car_value, rpa_value)
-        else:
-            out["rpa_value"] = rpa_value
-            out["car_value"] = car_value
-        if k_bar_rpa is not None:
-            out["k_bar_rpa"] = k_bar_rpa
-        out["k_bar_car"] = k_bar_car
-        out["s"] = s
-        w_car = ops.lin((factor, k_bar_car))
-        if _HAS_MT_PACK and _can_pack_mm(
-            ops, w_car, pack_mm=pack_mm, need_vcat=True, need_hcat=True,
-            min_matrices=_PACK_MM_DUAL_MIN_MATRICES,
-        ):
-            w_own = ops.lin((-2.0 * weight / edge, s))
-            p_car, p_own = pull_dual(
-                ops, w_car, w_own, t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=True)
-            _free_device(w_car, w_own, t[0], t[1], t_dag[0], t_dag[1])
-            if pull_sink is not None:
-                pull_sink("pull_car", p_car)
-                del p_car
-                pull_sink("carrier_pull", p_own)
-                del p_own
-            else:
-                out["pull_car"] = p_car
-                out["carrier_pull"] = p_own
-        else:
-            p_car = (
-                pull(ops, w_car, t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=False)
-                if _HAS_MT_PACK
-                else pull(ops, w_car, t, n * n, t_dag=t_dag)
-            )
-            _free_device(w_car)
-            if pull_sink is not None:
-                pull_sink("pull_car", p_car)
-                del p_car
-            else:
-                out["pull_car"] = p_car
-            w_own = ops.lin((-2.0 * weight / edge, s))
-            p_own = (
-                pull(ops, w_own, t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=False)
-                if _HAS_MT_PACK
-                else pull(ops, w_own, t, n * n, t_dag=t_dag)
-            )
-            _free_device(w_own, t[0], t[1], t_dag[0], t_dag[1])
-            if pull_sink is not None:
-                pull_sink("carrier_pull", p_own)
-                del p_own
-            else:
-                out["carrier_pull"] = p_own
+    if value_sink is not None:
+        value_sink(val)
+        _free_device(val)
     else:
-        k_bar = k_bar_car if has_rest else k_bar_rpa
-        out.update(value=car_value if has_rest else rpa_value, k_bar=k_bar)
-        if not has_mine:
-            _free_device(s)
-        if "pull" not in out:
+        out["value"] = val
+    out["k_bar"] = k_bar
+    if not has_mine:
+        _free_device(s)
+    if has_mine and not pull_handled and _HAS_MT_PACK and _can_pack_mm(
+        ops, k_bar, pack_mm=pack_mm, need_vcat=True, need_hcat=True,
+        min_matrices=_PACK_MM_DUAL_MIN_MATRICES,
+    ):
+        w_kb = ops.lin((factor, k_bar))
+        w_s = ops.lin((-2.0 * weight / edge, s))
+        p_occ, p_own = pull_dual(
+            ops, w_kb, w_s, t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=True)
+        _free_device(w_kb, w_s)
+        out["s"] = s
+        if pull_sink is not None:
+            pull_sink("pull", p_occ)
+            del p_occ
+            pull_sink("carrier_pull", p_own)
+            del p_own
+        else:
+            out["pull"] = p_occ
+            out["carrier_pull"] = p_own
+    else:
+        if not pull_handled:
             w_kb = ops.lin((factor, k_bar))
-            out["pull"] = (
+            p_occ = (
                 pull(ops, w_kb, t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=pack_mm)
                 if _HAS_MT_PACK
                 else pull(ops, w_kb, t, n * n, t_dag=t_dag)
             )
             _free_device(w_kb)
+            if pull_sink is not None:
+                pull_sink("pull", p_occ)
+                del p_occ
+            else:
+                out["pull"] = p_occ
         if has_mine:
             w_s = ops.lin((-2.0 * weight / edge, s))
-            out.update(s=s, carrier_pull=(
+            p_own = (
                 pull(ops, w_s, t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=pack_mm)
                 if _HAS_MT_PACK
                 else pull(ops, w_s, t, n * n, t_dag=t_dag)
-            ))
+            )
             _free_device(w_s)
-        _free_device(t[0], t[1], t_dag[0], t_dag[1])
+            out["s"] = s
+            if pull_sink is not None:
+                pull_sink("carrier_pull", p_own)
+                del p_own
+            else:
+                out["carrier_pull"] = p_own
+    _free_device(t[0], t[1])
+    if t_dag is not None:
+        _free_device(t_dag[0], t_dag[1])
     del t_dag
     return out
-
-
-def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
-                    logarithm: bool = True, with_h_dag: bool = False, symmetrize_pull: bool = True,
-                    hermitian_moments: bool = False, pack_mm: bool | None = None) -> dict:
-    """One imaginary frequency (Ry).
-
-    ``operands``: the stored bands' ``X`` between points, ``K = 2 g_s X + tail``; ``h`` (and ``h^H`` if
-    ``with_h_dag``); ``trial`` (5) and the occupied set (5) of :func:`tail_stage`; for carriers the stored part
-    of ``L`` and their set (5); for the attraction of electron and hole, which has no internal bands, ``L`` alone.
-
-    ``value``: its diagonal sums to the integrand of ``E_c``, all its elements to ``Tr[S L]``, or to the attraction
-    ``-Tr[(1 + K)^-1 L]``; ``k_bar``: ``dE = Tr[k_bar dK]``; ``pull``: :func:`pull` for the occupied set; ``s`` and
-    ``carrier_pull``.
-
-    ``cell``: the tables of :class:`gw.forces.head.Cell`, whose wings are then the last operand and whose energy has
-    the weight ``share``.  ``fold`` is ``w^+ (1 + K)^-1 w``, ``potential`` ``h (1 + K)^-1 w``.
-    """
-    return _frequency_stage(ops, operands, *cell, nu=nu, weight=weight, edge=edge, factor=factor,
-                            g_s=g_s, share=share, logarithm=logarithm, with_h_dag=with_h_dag, both=False,
-                            symmetrize_pull=symmetrize_pull, hermitian_moments=hermitian_moments,
-                            pack_mm=pack_mm)
-
-
-def frequency_stage_both(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
-                         logarithm: bool = True, with_h_dag: bool = False,
-                         symmetrize_pull: bool = True, hermitian_moments: bool = False,
-                         pack_mm: bool | None = None, pull_sink=None, value_sink=None,
-                         skip_k_bar_rpa: bool = False) -> dict:
-    """One imaginary frequency (Ry) for RPA correlation and carriers together, sharing ``t``, ``K``, ``L``, ``S``.
-
-    ``operands``: ``[x, h, (h_dag if with_h_dag), *trial (5), *occupied (5), line, *mine (5), (wings if cell)]``;
-    emptied.  ``cell`` (when present) belongs to RPA (``head_correction = full`` at Gamma) and adds its cotangent
-    only to ``k_bar_rpa`` and ``head_pull`` (never to ``k_bar_car``).  Off-Gamma (no ``cell``), RPA's occupied-state
-    tail pull equals ``g_s * carrier_pull`` by exact linearity of :func:`pull`, saving all 5 ``N_mu^3`` GEMMs.
-    """
-    return _frequency_stage(ops, operands, *cell, nu=nu, weight=weight, edge=edge, factor=factor,
-                            g_s=g_s, share=share, logarithm=logarithm, with_h_dag=with_h_dag, both=True,
-                            symmetrize_pull=symmetrize_pull, hermitian_moments=hermitian_moments,
-                            pack_mm=pack_mm, pull_sink=pull_sink, value_sink=value_sink,
-                            skip_k_bar_rpa=skip_k_bar_rpa)
 
 
 def near_axis_stage(ops: DenseOps, operands, *, angle, factor, g_s, with_h_dag: bool = False) -> dict:

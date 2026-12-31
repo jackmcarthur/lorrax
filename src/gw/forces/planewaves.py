@@ -61,6 +61,18 @@ def zeros(shape, spec, mesh):
     return jnp.zeros(shape, jnp.complex128, device=NamedSharding(mesh, spec))
 
 
+def device_face(matrix, mesh):
+    """A matrix ``(k, m, n)`` that every host has, as a face."""
+    from common.collectives import device_put_process_local
+    return device_put_process_local(np.ascontiguousarray(np.asarray(matrix, np.complex128)), NamedSharding(mesh, FACE))
+
+
+def device_rows(rows, mesh):
+    """Rows ``(k, n, n_G)`` that every host has, split over the ranks."""
+    from common.collectives import device_put_process_local
+    return device_put_process_local(np.ascontiguousarray(rows), NamedSharding(mesh, ROWS))
+
+
 # ---------------------------------------------------------------------------
 # Products with matrices
 # ---------------------------------------------------------------------------
@@ -186,7 +198,7 @@ def _overlap_program(mesh, mirrored_right: bool = False):
 
     def _pw_overlap(left, right):
         if not mirrored_right:
-            return lax.map(lambda args: _wave_rows_product(jnp.conj(args[0]), args[1], p), (left, right))
+            return lax.map(lambda both: _wave_rows_product(*both, p, conj=True), (left, right))
         _, n_l, n_g = left.shape
         n_r_cols = int(right.shape[1])
         out_dtype = jnp.result_type(left.dtype, right.dtype)
@@ -770,6 +782,12 @@ def _symmetrize_real_gamma_program(mesh):
     )
 
 
+def imaginary_part(rows, spheres: Spheres, count: int, mesh) -> float:
+    """``max |c(G) - c(-G)^*|`` over the first ``count`` rows at Gamma: zero for functions that are real on the grid."""
+    return float(here(_real_gamma_error_program(mesh)(
+        rows, everywhere(spheres.partner, mesh), everywhere(spheres.live, mesh), everywhere(np.int32(count), mesh))))
+
+
 def build_real_gamma_gauge(
     rows,
     energy,
@@ -841,9 +859,7 @@ def build_real_gamma_gauge(
     rows_rot = _apply_real_gamma_gauge_program(mesh, cross_rank, False)(
         rows, partner_dev, everywhere(slot_idx, mesh), everywhere(m_slots, mesh),
     )
-    err = float(here(_real_gamma_error_program(mesh)(
-        rows_rot, partner_dev, everywhere(spheres.live, mesh), everywhere(np.int32(count_i), mesh),
-    )))
+    err = imaginary_part(rows_rot, spheres, count_i, mesh)
     if not (np.isfinite(err) and err <= float(real_tol)):
         safe_delete(rows_rot)
         return None
@@ -1123,7 +1139,7 @@ def _convolution_program(
         # The functions on the grid of every k, one result, and the work space of the transforms.
         n_orb = (len(inner) if need_t else 0) + len(outer)
         each = 16.0 * (2 * (len(fields) + active_pairs * n_orb) + active_pairs) * n_k * n_r
-        few = many * tile_units(each, -(-n // many), balanced=True, cap_bytes=static_cap_bytes(0.1))
+        few = many * tile_units(each, -(-n // many), balanced=True, cap_bytes=static_cap_bytes(0.05))
 
         def on_lattice(c, tables, plan, is_gamma: bool):
             """Bloch functions ``(k, point, G)`` on the grid points of all cells of the supercell."""
@@ -1175,16 +1191,26 @@ def _convolution_program(
                 return (psi.reshape(len(psi), -1, 2, n_r) * a.real[:, :, None]).reshape(psi.shape)
             return (psi.reshape(len(psi), -1, pairs, n_r) * (jnp.conj(a) if conj else a)[:, :, None]).reshape(psi.shape)
 
-        def cut(x):                                                 # all functions of a few points
-            x = jnp.pad(x.reshape(len(x), n, -1), ((0, 0), (0, -n % few), (0, 0)))
-            return jnp.moveaxis(x.reshape(x.shape[0], -1, few, x.shape[2]), 1, 0)
-
-        def _finish(tree):
-            return jax.tree.map(
-                lambda x: jnp.moveaxis(x, 0, 1).reshape(x.shape[1], -1, x.shape[3])[:, :n].reshape(
-                    x.shape[1], n * spins, -1),
+        def for_all(make, tree):
+            """``make`` of all functions of a few points at a time, in place: stacked or padded results are second copies."""
+            pad = max(few - n, 0)
+            tree = jax.tree.map(
+                lambda x: (
+                    jnp.pad(x.reshape(len(x), n, -1), ((0, 0), (0, pad), (0, 0)))
+                    if pad else x.reshape(len(x), n, -1)
+                ),
                 tree,
             )
+            total = max(n, few)
+
+            def some(start):
+                return make(jax.tree.map(lambda x: lax.dynamic_slice_in_dim(x, start, few, axis=1), tree))
+
+            def step(out, start):
+                return jax.tree.map(lambda a, x: lax.dynamic_update_slice_in_dim(a, x, start, axis=1), out, some(start)), None
+            starts = lax.optimization_barrier(jnp.minimum(jnp.arange(0, total, few, dtype=jnp.int32), total - few))
+            out = jax.tree.map(lambda x: jnp.zeros((x.shape[0], total, x.shape[2]), x.dtype), jax.eval_shape(some, starts[0]))
+            return jax.tree.map(lambda x: x[:, :n].reshape(x.shape[0], n * spins, -1), lax.scan(step, out, starts, unroll=1)[0])
 
         if not need_t:
             def one_y(args):
@@ -1192,7 +1218,7 @@ def _convolution_program(
                 g = [on_lattice(x, spheres, orbital_plan, orb_gamma) for x in args[1]]
                 return [back(sum(w * times(g[j], a[c], True) for c, to, j, w in table if to == i))
                         for i in range(n_y_only)]
-            return _finish(lax.map(one_y, jax.tree.map(cut, (fields, outer))))
+            return for_all(one_y, (fields, outer))
 
         def one(args):
             a = [on_lattice(x, waves, field_plan, field_gamma) for x in args[0]]
@@ -1201,7 +1227,7 @@ def _convolution_program(
                      for j in range(len(g))],
                     [back(sum(w * times(g[j], a[c], True) for c, to, j, w in table if to == i))
                      for i in range(len(v))])
-        return _finish(lax.map(one, jax.tree.map(cut, (fields, inner, outer))))
+        return for_all(one, (fields, inner, outer))
 
     if not need_t:
         def _pw_conv_y_only(fields, outer, waves, spheres, trs_tables):
@@ -1211,6 +1237,82 @@ def _convolution_program(
     def _pw_conv_ty(fields, inner, outer, waves, spheres, trs_tables):
         return _run_common(fields, inner, outer, waves, spheres, trs_tables)
     return _compiled(mesh, _pw_conv_ty, (ROWS, ROWS, ROWS, REP, REP, REP), (ROWS, ROWS))
+
+
+@lru_cache(maxsize=4)
+def _one_state_program(mesh, orbital_plan, field_plan, add_up: bool):
+    """Fields ``F_nu`` times one state at Gamma, all real functions as real rows: ``psi F_nu`` for every ``nu``, or
+    (``add_up``) ``sum_nu F_nu theta_nu``.
+
+    ``(fields (1, nu, n_G), state (1, 1, n_G) or theta (1, nu, n_G), waves, spheres)``; on the sphere of the orbitals.
+    """
+    from lxkit import ordered_psum
+    from runtime.tiles import static_cap_bytes, tile_units
+    n_r = int(np.prod(orbital_plan.fft_grid))
+
+    def on_grid(c, tables, plan):
+        index, _, _, partner = tables
+        return plan.compact_to_rbox(plan.scatter_to_compact(_pair_real(c, partner[0]), index[0], compact_index=True), norm="forward")
+
+    def on_sphere(u, spheres):
+        index, _, _, partner = spheres
+        box = orbital_plan.rbox_to_compact(u, norm="forward")
+        return _unpair(orbital_plan.gather_from_compact(box, index[0], compact_index=True), partner[0])
+
+    def _pw_one_state(fields, other, waves, spheres):
+        f0 = fields[0]
+        n = int(f0.shape[0])
+        few = max(2, 2 * tile_units(16.0 * 6 * n_r, max(1, -(-n // 2)), balanced=True, cap_bytes=static_cap_bytes(0.05)))
+        if add_up:
+            o0 = other[0]
+            if n <= few:
+                pad = n % 2
+                f_in = jnp.pad(f0, ((0, pad), (0, 0))) if pad else f0
+                o_in = jnp.pad(o0, ((0, pad), (0, 0))) if pad else o0
+                a = on_grid(f_in, waves, field_plan)
+                b = on_grid(o_in, spheres, orbital_plan)
+                total = jnp.sum(a.real * b.real + a.imag * b.imag, axis=0)
+            else:
+                starts = lax.optimization_barrier(jnp.arange(0, n, few, dtype=jnp.int32))
+                row_off = jnp.arange(few, dtype=jnp.int32)
+
+                def add_chunk(total, start):
+                    begin = jnp.minimum(start, n - few)
+                    f_blk = lax.dynamic_slice_in_dim(f0, begin, few, axis=0)
+                    o_blk = lax.dynamic_slice_in_dim(o0, begin, few, axis=0)
+                    a = on_grid(f_blk, waves, field_plan)
+                    b = on_grid(o_blk, spheres, orbital_plan)
+                    keep = (begin + row_off) >= start
+                    part_re = jnp.where(keep[0::2, None, None, None], a.real * b.real, 0.0)
+                    part_im = jnp.where(keep[1::2, None, None, None], a.imag * b.imag, 0.0)
+                    return total + jnp.sum(part_re + part_im, axis=0), None
+
+                total, _ = lax.scan(add_chunk, jnp.zeros(orbital_plan.fft_grid), starts, unroll=1)
+            return on_sphere(ordered_psum(total, ("x", "y"))[None] + 0.0j, spheres)[None, :1]
+
+        psi = on_grid(jnp.concatenate([other[0], jnp.zeros_like(other[0])]), spheres, orbital_plan)[0].real
+        if n <= few:
+            pad = n % 2
+            f_in = jnp.pad(f0, ((0, pad), (0, 0))) if pad else f0
+            out = on_sphere(psi * on_grid(f_in, waves, field_plan), spheres)[:n]
+            return out[None]
+
+        starts = lax.optimization_barrier(jnp.arange(0, n, few, dtype=jnp.int32))
+
+        def make_chunk(f_blk):
+            return on_sphere(psi * on_grid(f_blk, waves, field_plan), spheres)
+
+        sample = jax.eval_shape(make_chunk, lax.dynamic_slice_in_dim(f0, 0, few, axis=0))
+        init = jnp.zeros((n, sample.shape[1]), sample.dtype)
+
+        def step_chunk(out, start):
+            begin = jnp.minimum(start, n - few)
+            f_blk = lax.dynamic_slice_in_dim(f0, begin, few, axis=0)
+            return lax.dynamic_update_slice_in_dim(out, make_chunk(f_blk), begin, axis=0), None
+
+        out, _ = lax.scan(step_chunk, init, starts, unroll=1)
+        return out[None]
+    return _compiled(mesh, _pw_one_state, (ROWS, ROWS if add_up else REP, REP, REP), REP if add_up else ROWS)
 
 
 class Convolution:
@@ -1266,10 +1368,19 @@ class Convolution:
         in_box = bool((not np.any(spheres.live)) or np.all((neg_index[spheres.live] >= 0) & (neg_index[spheres.live] < vol)))
         self.trs_ready = bool(spheres.spins == 2 and k_closed and in_box)
         self.trs_tables = (put(k_neg_idx), put(neg_index))
+        self.one_state = partial(_one_state_program, mesh, orbital_plan, field_plan)
         self.program = partial(
             _convolution_program, mesh, orbital_plan, field_plan, spheres.kgrid, spheres.spins,
             orb_gamma=orb_gamma, field_gamma=field_gamma,
         )
+
+    def with_state(self, fields, state):
+        """``F_nu psi`` ``(1, nu, n_G)`` for one state ``(1, 1, n_G)`` at Gamma, both real rows."""
+        return self.one_state(False)(fields, state, self.waves, self.spheres)
+
+    def added_up(self, fields, theta):
+        """``sum_nu F_nu theta_nu`` ``(1, 1, n_G)`` of real rows at Gamma, on every rank."""
+        return self.one_state(True)(fields, theta, self.waves, self.spheres)
 
     def __call__(self, fields, inner, outer, table, *, trs_spinor: bool = False, need_t: bool = True) -> tuple:
         """The lists ``(T, Y)`` from those of ``A, V, G`` (or ``([], Y)`` when ``need_t=False``)."""
