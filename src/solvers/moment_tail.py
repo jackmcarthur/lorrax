@@ -48,6 +48,11 @@ COMMON_POLES = (1.09, 2.465, 6.939)
 #: extrapolating past ``COMMON_POLES[0]``.
 TRIAL_NODES = (0.0, *COMMON_POLES)
 COMMON_NODES = (0.0, 0.62, 2.675)
+#: The same with one more pole, for five moments.  Chosen for the smallest error of the quasiparticle energies in
+#: SiC, Si, C and MgO with omitted bands from 21 to 63 eV on: 0.08 meV rms (three poles 4.2).  With few bands both
+#: partners of an omitted pair reach 5 to 15 edges, where three poles are off by +5 to -28 %; four stay within 1 %.
+WIDE_POLES = (1.116, 2.117, 4.442, 10.049)
+WIDE_NODES = (0.0, 0.733, 2.509, 12.321)
 
 
 @dataclass(frozen=True)
@@ -157,6 +162,11 @@ def _local_norm_bound(a):
 
 def _local_col_scale(a, vec):
     return a * vec[:, None, :]
+
+
+def _ops_col_scale(ops: DenseOps, a, vec):
+    """Scale columns of ``a`` by ``vec`` through ``ops.col_scale`` (compat helper)."""
+    return ops.col_scale(a, vec)
 
 
 def _local_conj_mul_add(a0, b0, a1, b1):

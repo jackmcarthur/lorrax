@@ -689,4 +689,247 @@ def test_a_later_try_gets_back_what_the_first_one_gave_up(cpu_mesh_2x2, real, sc
         np.testing.assert_allclose(np.asarray(y), x, atol=1e-8 * np.abs(x).max())
 
 
+def _two_point_rule_ref(m):
+    """Exact two-point matrix Gauss quadrature ``f(z) = int dmu / (x + z)`` matching ``M_0 .. M_3``."""
+    root = np.linalg.cholesky(m[0])
+    to = np.linalg.inv(root).conj().T
+    m1, m2, m3 = (to.conj().T @ x @ to for x in m[1:4])
+    step = np.linalg.cholesky(m2 - m1 @ m1).conj().T
+    back = np.linalg.inv(step)
+    last = back.conj().T @ (m3 - m1 @ m2 - m2 @ m1 + m1 @ m1 @ m1) @ back
+    n = len(m1)
+    jacobi = np.block([[m1, step.conj().T], [step, last]])
+    return lambda z: root @ np.linalg.inv(jacobi + z * np.eye(2 * n))[:n, :n] @ root.conj().T
+
+
+@pytest.mark.parametrize("real", [True, False])
+def test_five_moment_upper_bounds_and_response_mean_local_and_mesh(cpu_mesh_2x2, monkeypatch, real):
+    """``upper_moments`` brackets exact sums state-by-state and ``response_mean`` matches the
+    analytic two-bound mean at ``WIDE_NODES`` with exact parity between ``local_ops`` and
+    blocked-2D ``face_ops``."""
+    import distrib_la  # noqa: F401
+    from solvers.moment_tail import WIDE_NODES, WIDE_POLES, ritz_vectors, stationary_moments
+
+    _ = distrib_la.block_inverse
+    monkeypatch.setattr(sys.modules["distrib_la.block_inverse"], "_GATHER_EXTENT", 8)
+
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    rep = NamedSharding(cpu_mesh_2x2, P())
+    lops, fops = local_ops(), algebra.face_ops(cpu_mesh_2x2)
+    put = lambda a: jax.device_put(jnp.asarray(a), face)
+    put_r = lambda a: jax.device_put(jnp.asarray(a), rep)
+
+    # 1. upper_moments bracketing + face_ops parity (n = 12 > _GATHER_EXTENT = 8).
+    rng, n, n_states, n_j = np.random.default_rng(15 + int(real)), 12, 5, 300
+    draw = lambda *sh: rng.standard_normal(sh) + (0.0 if real else 1j * rng.standard_normal(sh))
+    x = 1.0 + 3.0 * rng.gamma(1.5, 1.0, (n_states, n_j))
+    b = draw(n_states, n_j, n) * np.exp(-0.25 * x)[..., None] / np.sqrt(n)
+    moments = np.stack([np.einsum("sj,sjm,sjn->smn", x**p, b.conj(), b) for p in range(5)])
+    v = draw(n, 4) / np.sqrt(n)
+    w = np.array([0.6, 1.7, 3.1, 5.2])
+    d = [y @ y.conj().T / n for y in (draw(n, n) for _ in WIDE_POLES)]
+
+    def interaction(y):
+        return (sum(np.outer(v[:, p], v[:, p].conj()) / (2 * w[p] * (y + w[p])) for p in range(len(w)))
+                + sum(g * a / (2 * (y + g)) for g, a in zip(WIDE_POLES, d)))
+
+    exact = np.array([
+        sum(np.einsum("m,nm,n->", b[s, j].conj(), interaction(x[s, j]), b[s, j]).real for j in range(n_j))
+        for s in range(n_states)
+    ])
+    win_l = [jnp.asarray(m.mean(axis=0))[None] for m in moments]
+    win_f = [put(m.mean(axis=0)[None]) for m in moments]
+    nodes = (0.0, *WIDE_POLES)
+    vec_l, en_l, res_l = jnp.asarray(v)[None], jnp.asarray(w)[None], [jnp.asarray(a)[None] for a in d]
+    vec_f, en_f, res_f = put(v[None]), put_r(w[None]), [put(a[None]) for a in d]
+
+    low_l = stationary_moments(
+        lops, [ritz_vectors(lops, win_l[:4], g) for g in nodes], nodes,
+        vectors=vec_l, energies=en_l, residues=res_l, residue_nodes=WIDE_POLES,
+    )
+    high_l = algebra.upper_moments(lops, win_l, vec_l, en_l, res_l, first=1.0)
+    high_f = algebra.upper_moments(fops, win_f, vec_f, en_f, res_f, first=1.0)
+    assert len(high_l) == 5 and len(high_f) == 5
+    for hl, hf in zip(high_l, high_f):
+        np.testing.assert_allclose(
+            np.asarray(hf), np.asarray(hl), atol=1e-7 * max(1.0, float(np.abs(hl).max())),
+        )
+
+    read = lambda s: sum(np.einsum("nm,smn->s", np.asarray(a[0]), moments[l]).real for l, a in enumerate(s))
+    low_v, high_v = read(low_l), read(high_l)
+    assert np.all(low_v < exact) and np.all(exact < high_v), (low_v, exact, high_v)
+    mean_v = 0.5 * (low_v + high_v)
+    assert np.abs(mean_v - exact).max() < 0.45 * max((exact - low_v).max(), (high_v - exact).max())
+
+    # 2. response_mean analytic two-bound mean + face_ops parity across all WIDE_NODES.
+    rng2, n2, n_j2 = np.random.default_rng(28 + int(real)), 12, 1600
+    x2 = 1.0 + 4.0 * rng2.gamma(1.2, 1.0, n_j2)
+    b2 = (rng2.standard_normal((n_j2, n2)) + (0.0 if real else 1j * rng2.standard_normal((n_j2, n2))))
+    b2 = b2 * (np.exp(-0.2 * x2)[:, None] * (1.0 + 0.15 * np.arange(n2) * np.sqrt(x2)[:, None])) / np.sqrt(n2)
+    moms2 = [np.einsum("j,jm,jn->mn", x2**p, b2.conj(), b2) for p in range(5)]
+    m_l = [jnp.asarray(y)[None] for y in moms2]
+    m_f = [put(y[None]) for y in moms2]
+    rm_l = algebra.response_mean(lops, m_l, 0.0 * m_l[0])
+    rm_f = algebra.response_mean(fops, m_f, put(np.zeros_like(moms2[0])[None]))
+    assert len(rm_l) == len(WIDE_NODES) == 4
+    a_lo = algebra._LOWEST[0][0]
+    low_fn = _two_point_rule_ref(moms2)
+    rest_fn = _two_point_rule_ref([moms2[p + 1] - a_lo * moms2[p] for p in range(4)])
+    for yl, yf, nu in zip(rm_l, rm_f, WIDE_NODES):
+        yl_np, yf_np = np.asarray(yl[0]), np.asarray(yf[0])
+        np.testing.assert_allclose(yf_np, yl_np, atol=1e-7 * max(1.0, float(np.abs(yl_np).max())))
+        z = 1j * nu
+        want = 0.5 * (low_fn(z) + (moms2[0] - rest_fn(z)) / (a_lo + z))
+        want = 0.5 * (want + want.conj().T)
+        assert np.linalg.norm(yl_np - want) < 2.5e-3 * np.linalg.norm(want)
+
+
+@pytest.mark.parametrize("real", [True, False])
+def test_moments_above_lifts_and_fourth_moment_kept_guard(cpu_mesh_2x2, real):
+    """``moments_above`` recovers from indefinite ``[M_0 M_1; M_1 M_2]`` via ``_LIFTS`` and lifts
+    an under-estimated ``M_4``; ``fourth_moment`` zeros out dropped rows while keeping live ones."""
+    rng, n = np.random.default_rng(77 + int(real)), 12
+    draw = lambda *sh: rng.standard_normal(sh) + (0.0 if real else 1j * rng.standard_normal(sh))
+    dag = lambda a: np.conj(np.swapaxes(a, -1, -2))
+    x = 1.0 + 2.5 * rng.gamma(1.5, 1.0, 200)
+    b_arr = draw(2, 200, n) * np.exp(-0.25 * x)[None, :, None] / np.sqrt(n)
+    m = [np.einsum("j,qjm,qjn->qmn", x**p, b_arr.conj(), b_arr) for p in range(5)]
+    # Row 1: make Schur complement M_0 - M_1 M_2^-1 M_1 slightly indefinite so lift 0.0 fails and
+    # _LIFTS recovers cleanly; also under-shoot M_4 so moments_above lifts it to the two-point bound.
+    schur1 = m[0][1] - m[1][1] @ np.linalg.solve(m[2][1], m[1][1])
+    w_s, v_s = np.linalg.eigh(0.5 * (schur1 + schur1.conj().T))
+    m[0][1] = m[0][1] - (w_s[0] + 5.0e-4 * float(np.linalg.norm(m[0][1], 2))) * np.outer(v_s[:, 0], v_s[:, 0].conj())
+    m[4][1] = 0.25 * m[4][1]
+
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    lops, fops = local_ops(), algebra.face_ops(cpu_mesh_2x2)
+    put = lambda a: jax.device_put(jnp.asarray(a), face)
+
+    # Confirm lift=0.0 indeed fails on row 1 while succeeding on row 0.
+    val0, _ = algebra._schur_cholesky(
+        lops, [jnp.asarray(m[0]), jnp.asarray(m[1]), jnp.asarray(m[2])],
+        jnp.asarray(m[2]), jnp.asarray(m[3]), need_value=True, need_vectors=False, assume_hermitian=True,
+    )
+    assert np.isfinite(np.asarray(val0)[0]).all() and not np.isfinite(np.asarray(val0)[1]).all()
+
+    sh_l = algebra.moments_above(lops, [jnp.asarray(a) for a in m], 0.98)
+    sh_f = algebra.moments_above(fops, [put(a) for a in m], 0.98)
+    assert len(sh_l) == 4 and len(sh_f) == 4
+    for a_l, a_f in zip(sh_l, sh_f):
+        al, af = np.asarray(a_l), np.asarray(a_f)
+        assert np.isfinite(al).all() and np.isfinite(af).all()
+        np.testing.assert_allclose(af, al, atol=1e-7 * max(1.0, float(np.abs(al).max())))
+        for qi in range(2):
+            assert np.linalg.eigvalsh(al[qi]).min() >= -1e-10
+
+    # fourth_moment: row 0 keeps closure4 - h^+ stored4 h, row 1 has moments[3] == _REG_S3 * regular -> dropped.
+    h_raw = draw(2, n, 2 * n)
+    h = np.linalg.cholesky((h_raw @ dag(h_raw)) / n + 0.5 * np.eye(n))
+    reg_raw = draw(2, n, 2 * n)
+    regular = (reg_raw @ dag(reg_raw)) / (10.0 * n)
+    moms4 = [m[k].copy() for k in range(4)]
+    moms4[3][1] = algebra._REG_S3 * regular[1]
+    s4_raw = draw(2, n, n)
+    stored4 = (s4_raw @ dag(s4_raw)) / (20.0 * n)
+    closure4 = m[4] + dag(h) @ stored4 @ h
+
+    f4_l = np.asarray(algebra.fourth_moment(
+        lops, [jnp.asarray(a) for a in moms4], jnp.asarray(regular), jnp.asarray(h),
+        jnp.asarray(closure4), jnp.asarray(stored4), EDGE,
+    ))
+    f4_f = np.asarray(algebra.fourth_moment(
+        fops, [put(a) for a in moms4], put(regular), put(h),
+        put(closure4), put(stored4), EDGE,
+    ))
+    np.testing.assert_allclose(f4_f, f4_l, atol=1e-10 * max(1.0, float(np.abs(f4_l).max())))
+    want0 = EDGE**-4 * m[4][0] + algebra._REG_S4 * regular[0]
+    want1 = algebra._REG_S4 * regular[1]
+    np.testing.assert_allclose(f4_l[0], want0, atol=1e-10 * max(1.0, float(np.abs(want0).max())))
+    np.testing.assert_allclose(f4_l[1], want1, atol=1e-12 * max(1.0, float(np.abs(want1).max())))
+
+
+@pytest.mark.parametrize("real", [True, False])
+def test_five_moment_static_and_pole_stage_parity(cpu_mesh_2x2, monkeypatch, real):
+    """5-moment ``static_stage`` (3 ``change``, 5 ``window``) + ``pole_stage(..., first=...)``
+    (4 ``WIDE_POLES`` residues, 5 ``pull``/``low``) match across ``local_ops``, blocked-2D
+    ``face_ops``, and ``run_stage(..., whole=True)``."""
+    import distrib_la  # noqa: F401
+    from solvers.moment_tail import WIDE_POLES
+
+    _ = distrib_la.block_inverse
+    monkeypatch.setattr(sys.modules["distrib_la.block_inverse"], "_GATHER_EXTENT", 8)
+
+    rng, b, n, m = np.random.default_rng(103 + int(real)), 2, 24, 12
+    draw = lambda *sh: rng.standard_normal(sh) + (0.0 if real else 1j * rng.standard_normal(sh))
+    dag = lambda a: np.conj(np.swapaxes(a, 1, 2))
+    raw_v = draw(b, n, 2 * n)
+    v = (raw_v @ dag(raw_v)) / n
+    h = np.linalg.cholesky(v)
+    closure, stored, closure4, stored4 = [], [], [], []
+    for _ in range(2):
+        x = 1.0 + rng.gamma(2.0, 0.5, 220)
+        low = draw(b, n, 30)
+        f = draw(b, n, 220) * np.exp(-0.3 * x) / 8.0
+        closure += [((f * (EDGE * x) ** k) @ dag(f)
+                     + dag(h) @ (low @ dag(low)) * 0.02**k @ h) for k in range(4)]
+        stored += [(low @ dag(low)) * 0.02**k for k in range(4)]
+        closure4.append((f * (EDGE * x) ** 4) @ dag(f) + dag(h) @ (low @ dag(low)) * 0.02**4 @ h)
+        stored4.append((low @ dag(low)) * 0.02**4)
+    vectors = np.einsum("bij,bjk->bik", h, draw(b, n, m)) * 0.4
+    poles2 = rng.uniform(0.5, 6.0, (b, m)) ** 2
+    static_ops5 = [*closure, *stored, h, v, *closure4, *stored4]
+
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    rep = NamedSharding(cpu_mesh_2x2, P())
+    lops, fops = local_ops(), algebra.face_ops(cpu_mesh_2x2)
+    put = lambda a: jax.device_put(jnp.asarray(a), face)
+    put_r = lambda a: jax.device_put(jnp.asarray(a), rep)
+    kw = dict(n_sets=2, g_s=G_S, edge=EDGE, first=0.8, return_trials=False)
+
+    st_l = algebra.static_stage(lops, [jnp.asarray(a) for a in static_ops5], **kw)
+    st_f = algebra.static_stage(fops, [put(a) for a in static_ops5], **kw)
+    st_w = algebra.run_stage(algebra.static_stage, cpu_mesh_2x2, [put(a) for a in static_ops5], whole=True, **kw)
+
+    assert len(st_l["change"]) == 3 and len(st_l["window"]) == 5
+    for st_x in (st_f, st_w):
+        assert len(st_x["change"]) == 3 and len(st_x["window"]) == 5
+        for a, b_arr in zip(jax.tree.leaves(st_l), jax.tree.leaves(st_x)):
+            np.testing.assert_allclose(
+                np.asarray(b_arr), np.asarray(a), atol=1e-7 * max(1.0, float(np.abs(a).max())),
+            )
+
+    weak = np.asarray(st_f["weak"])
+    dks = [np.asarray(c) for c in st_f["change"]]
+    for qi in range(b):
+        ev_c = np.linalg.eigvalsh(weak[qi])
+        assert ev_c.min() > 0.0 and ev_c.max() <= 1.0 + 1e-12
+        assert np.linalg.eigvalsh(dks[0][qi]).max() <= 1e-12
+        assert np.linalg.eigvalsh(dks[1][qi] - dks[0][qi]).max() <= 1e-12
+        assert np.linalg.eigvalsh(dks[2][qi] - dks[1][qi]).max() <= 1e-12
+
+    h_inv = np.linalg.inv(h)
+    po_l = algebra.pole_stage(
+        lops, [jnp.asarray(h), jnp.asarray(h_inv), st_l["weak"], *st_l["change"], jnp.asarray(vectors), *st_l["window"]],
+        jnp.asarray(poles2), edge=EDGE, first=0.8,
+    )
+    po_f = algebra.pole_stage(
+        fops, [put(h), put(h_inv), st_f["weak"], *st_f["change"], put(vectors), *st_f["window"]],
+        put_r(poles2), edge=EDGE, first=0.8,
+    )
+    po_w = algebra.run_stage(
+        algebra.pole_stage, cpu_mesh_2x2,
+        [put(h), put(h_inv), st_w["weak"], *st_w["change"], put(vectors), *st_w["window"]],
+        put_r(poles2), whole=True, edge=EDGE, first=0.8,
+    )
+    assert len(po_l["residues"]) == 4 and len(po_l["pull"]) == 5 and len(po_l["low"]) == 5
+    for po_x in (po_f, po_w):
+        assert len(po_x["residues"]) == 4 and len(po_x["pull"]) == 5 and len(po_x["low"]) == 5
+        for a, b_arr in zip(jax.tree.leaves(po_l), jax.tree.leaves(po_x)):
+            np.testing.assert_allclose(
+                np.asarray(b_arr), np.asarray(a), atol=1e-7 * max(1.0, float(np.abs(a).max())),
+            )
+    total = sum(2.0 * np.asarray(r) / (g * EDGE) for r, g in zip(po_f["residues"], WIDE_POLES))
+    np.testing.assert_allclose(total, h @ (np.eye(n) - weak) @ dag(h), atol=1e-8)
+
+
 

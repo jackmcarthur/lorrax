@@ -60,7 +60,9 @@ _GW_TOML_KEYS = frozenset({
     "number_bands_chi", "number_bands_sigma",
     "nval", "ncond", "number_bands_protected",
     "sigma_omega_range",
-    "broadening", "band_extrapolation", "w_band_tail", "sigma_band_tail", "head_correction",
+    "broadening", "band_extrapolation", "w_band_tail", "sigma_band_tail",
+    "band_tail_outside", "band_tail_moments", "band_tail_exact",
+    "head_correction",
     "rpa_forces", "gw_density_file", "gw_density_state", "force_frequencies", "forces_only", "energy_pseudo_dir",
     "level_shift", "nlcc", "smearing", "restart",
     "screening", "relativity", "bispinor_route",
@@ -856,10 +858,19 @@ def flatten_gw_bse_toml(
                 "want an integer >= 1, a range string like '1-3', or a list of integers."
             )
         _set_unique(flat, "gw_density_state", val_ds, "[gw] gw_density_state", origins)
+    if "band_tail_moments" in gw_tbl:
+        raw_btm = gw_tbl["band_tail_moments"]
+        if isinstance(raw_btm, bool) or not isinstance(raw_btm, int):
+            raise ValueError(
+                f"GATE toml_invalid_value: [gw] band_tail_moments = {raw_btm!r}; "
+                "want an integer (4 or 5)."
+            )
+        _set_unique(flat, "band_tail_moments", int(raw_btm), "[gw] band_tail_moments", origins)
     for name, kind in (("force_frequencies", int), ("energy_pseudo_dir", str), ("level_shift", str)):
         if name in gw_tbl:
             _set_unique(flat, name, kind(gw_tbl[name]), f"[gw] {name}", origins)
-    for bk in ("w_band_tail", "sigma_band_tail", "rpa_forces", "forces_only", "nlcc"):
+    for bk in ("w_band_tail", "sigma_band_tail", "band_tail_outside", "band_tail_exact",
+               "rpa_forces", "forces_only", "nlcc"):
         if bk in gw_tbl:
             if not isinstance(gw_tbl[bk], bool):
                 raise ValueError(

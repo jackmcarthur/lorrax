@@ -605,14 +605,27 @@ def memory_budget_table_lines(
     include_hartree: bool = False,
     screening_diagrams: str = "w_rpa",
     band_tail_sets: int = 0,
+    band_tail_moments: int = 4,
+    band_tail_outside: bool = False,
+    band_tail_exact: bool = False,
     forces_rpa: bool = False,
     forces_carriers: bool = False,
     forces_only: bool = False,
     force_frequencies: int = 0,
 ) -> tuple[list[str], list[dict]]:
     """Build decimal-GB MEMORY & ROUTING PLAN tables (<= 92 cols) via ``common.memory_plan``."""
+    import inspect
     from common.memory_plan import build_gw_memory_plan, memory_plan_lines
 
+    _plan_params = inspect.signature(build_gw_memory_plan).parameters
+    _bt_extra = {
+        k: v for k, v in (
+            ("band_tail_moments", int(band_tail_moments)),
+            ("band_tail_outside", bool(band_tail_outside)),
+            ("band_tail_exact", bool(band_tail_exact)),
+        )
+        if k in _plan_params
+    }
     plan = build_gw_memory_plan(
         nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
         n_mu=n_mu, nspinor=nspinor, mesh_shape=mesh_shape,
@@ -625,6 +638,7 @@ def memory_budget_table_lines(
         include_hartree=include_hartree,
         screening_diagrams=screening_diagrams,
         band_tail_sets=band_tail_sets,
+        **_bt_extra,
         forces_rpa=forces_rpa,
         forces_carriers=forces_carriers,
         forces_only=forces_only,
@@ -2800,7 +2814,7 @@ class GWProductionReport(ProductionReport):
                             or "production").strip().lower()
                 frac = float(rec.get("pole_budget_fraction", 0.0) if isinstance(rec, dict) else 0.0)
                 if frac <= 0.0:
-                    frac = 0.5 if w_acc == "relaxed" else 1.0
+                    frac = {"relaxed": 0.5, "fine": 3.0}.get(w_acc, 1.0)
                 n_pole_est = max(1, int(round(frac * n_mu)))
         _host_node_tot = None
         _ranks_per_node = None
@@ -2824,6 +2838,17 @@ class GWProductionReport(ProductionReport):
         _force_freqs = int(getattr(_forces_cfg, "frequencies", 0) or 0)
         if _forces_only:
             stream_samples = 0
+        import inspect as _inspect
+        _sig_cfg = getattr(config, "sigma", None)
+        _plan_params = _inspect.signature(build_gw_memory_plan).parameters
+        _bt_extra = {
+            k: v for k, v in (
+                ("band_tail_moments", int(getattr(_sig_cfg, "band_tail_moments", 4) or 4)),
+                ("band_tail_outside", bool(getattr(_sig_cfg, "band_tail_outside", False))),
+                ("band_tail_exact", bool(getattr(_sig_cfg, "band_tail_exact", False))),
+            )
+            if k in _plan_params
+        }
         plan = build_gw_memory_plan(
             nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
@@ -2846,7 +2871,8 @@ class GWProductionReport(ProductionReport):
             tangential_recipe=(rec or None),
             band_tail_sets=(
                 0 if not bool(getattr(getattr(config, "screening", None), "w_band_tail", False))
-                else 2 if bool(getattr(getattr(config, "sigma", None), "band_tail", False)) else 1),
+                else 2 if bool(getattr(_sig_cfg, "band_tail", False)) else 1),
+            **_bt_extra,
             forces_rpa=_forces_rpa,
             forces_carriers=_forces_carriers,
             forces_only=_forces_only,
