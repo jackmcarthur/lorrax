@@ -1550,6 +1550,7 @@ def _build_set1_crystal_from_handoff(
         nk_norm = k_star.nk_full if k_star is not None else n_k
         alias_free = is_alias_free_wfn_grid(
             blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
+        weights_use, orbital_tol = blocks.per_slot(np.stack([window_use])) / nk_norm, float(kernel_tol)
         table, _, u = blocks.tables(
             [window_use], ham_use, n_at_padded=n_padded, return_diag=False,
             nk_norm=nk_norm, g_grid=g_grid_use, g_tables=g_tables_use, alias_free=alias_free,
@@ -1565,26 +1566,23 @@ def _build_set1_crystal_from_handoff(
                 safe_delete(table)
             table = table_sym
         if share is None:
-            blocks.release_device_cache()           # else after sphere_kernels, which sweeps over psi_G again
+            blocks.release_device_cache()
+        elif not btc.by_orbits(k_star):
+            u = btc.orbitals_by_few(u, own, blocks, weights_use, unit=levels.edge_ry, tol=orbital_tol, mesh=mesh_xy)
 
         if share is not None:
             orbitals = (blocks.k_crys, blocks.k_of, blocks.per_slot(energy_use), u)
             atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps = btc.shard_atoms_and_sphere_kernels(
                 orbitals=orbitals, own=own, share=share, n_r=n_r, e_ref=levels.top_ry,
-                weights=blocks.per_slot(np.stack([window_use])) / nk_norm,
-                unit=levels.edge_ry, tol=float(kernel_tol),
+                weights=weights_use,
+                unit=levels.edge_ry, tol=float(kernel_tol), orbital_tol=orbital_tol,
                 band_of=blocks.band_of, index_host=index_host, pos_host=pos_host,
                 counts_all=counts_all, grid=grid,
                 mesh_xy=mesh_xy, k_star=k_star,
             )
             del u
             receipt.update(sphere_rank=int(atoms_sh.rank), orbital_weight_left_out=left_out)
-            if not left_out <= 10.0 * float(kernel_tol):
-                raise ValueError(
-                    f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
-                    f"projector sphere left out; want: below {10.0 * float(kernel_tol):g}; why: the local "
-                    "basis is too small for these orbitals; fix: add a larger set to "
-                    "band_tail_moments._SIZES.")
+            btc.check_orbitals(left_out, orbital_tol)
 
         sets1 = build_orbital_sets_g(
             table, k_sh, atoms_sh, g_grid_use, g_tables_use,

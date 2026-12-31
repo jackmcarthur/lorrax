@@ -1142,9 +1142,10 @@ def test_band_tail_orbital_tables_rbox_and_forces_plan_monotonicity():
     fp_gs = forces_plan(d_gs, 4, budget_bytes=32.0e9, host_budget_bytes=60.0e9)
     fp_car = forces_plan(d_car, 4, budget_bytes=32.0e9, host_budget_bytes=60.0e9)
     qm_eff = 8.0 * 4 * 2048 * 2048 / 4.0  # real TRIM (kgrid <= 2 -> float64)
-    assert fp_gs["n_stacks"] == 2 * fp_gs["n_tau"] + 18
+    assert fp_gs["n_stacks"] == 2 * fp_gs["n_tau"] + 10
     assert fp_gs["stack_pool_bytes"] == pytest.approx(fp_gs["n_stacks"] * qm_eff)
-    assert fp_car["n_stacks"] == 2 * fp_car["n_tau"] + 2 * fp_car["n_line"] + 37
+    assert fp_car["n_stacks"] == 2 * fp_car["n_tau"] + 2 * fp_car["n_line"] + 21
+    assert (fp_gs["moments_host_bytes"], fp_car["moments_host_bytes"]) == pytest.approx((8 * qm_eff, 16 * qm_eff))
     assert fp_car["stack_pool_bytes"] == pytest.approx(fp_car["n_stacks"] * qm_eff)
     assert fp_car["stack_pool_bytes"] > fp_gs["stack_pool_bytes"]
     assert set(fp_gs["substages"].keys()) == {
@@ -1152,7 +1153,8 @@ def test_band_tail_orbital_tables_rbox_and_forces_plan_monotonicity():
     }
     assert fp_gs["hbm_bytes"] == pytest.approx(max(fp_gs["substages"].values()))
     assert fp_gs["host_bytes"] == pytest.approx(
-        fp_gs["spilled_stacks_host_bytes"] + fp_gs["fields_aside_host_bytes"] + fp_gs["z_host_bytes"]
+        fp_gs["spilled_stacks_host_bytes"] + fp_gs["moments_host_bytes"] + fp_gs["fields_aside_host_bytes"]
+        + fp_gs["others_aside_host_bytes"]
     )
     assert fp_gs["fields_dev_bytes"] > 0.0 and fp_gs["orbitals_dev_bytes"] > 0.0
 

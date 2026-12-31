@@ -1810,8 +1810,12 @@ def empty_pull_for_crystal(mesh, crystal, *, plan=None) -> PulledG:
 @lru_cache(maxsize=16)
 def _pull_program_pg_jit(
     mesh, plan, g_grid: S2ZetaGrid, block: int, paired: bool, n_rows: int, n_pg: int, n_blk: int, slab_cap: int,
+    turned: bool = False,
 ):
-    """Compiled Arch P-G ``pull_program`` donating ONLY the accumulated table (never ``g_tables``)."""
+    """Compiled Arch P-G ``pull_program`` donating ONLY the accumulated table (never ``g_tables``).
+
+    ``turned``: the rows ``[F, y_0, .., y_3]`` of :func:`turned_rows_program` in place of the fields, ``s`` and ``start``.
+    """
     from lxkit import ordered_psum_scatter
     p, many = int(mesh.shape["x"]), (2 if paired else 1)
     slab_cap_eff = _plane_slab_cap_bytes(slab_cap)
@@ -1821,8 +1825,12 @@ def _pull_program_pg_jit(
     ctx = _pg_plane_setup(mesh, plan, g_grid, n_pg, n_blk, for_moment=False)
 
     def local(acc_tab, field, s, waves, g_tables, start):
-        f, y = field[0], _turned_rows(field[0], s, start, n_rows, p, paired)
+        return add(acc_tab, field[0], _turned_rows(field[0], s, start, n_rows, p, paired), start, waves, g_tables)
 
+    def local_turned(acc_tab, rows, waves, g_tables):
+        return add(acc_tab, rows[0], rows[1:], 0, waves, g_tables)
+
+    def add(acc_tab, f, y, start, waves, g_tables):
         def blocks_of(b: int):
             """``(i of every block of b fields, i -> its fields x (b, n_G) and y (4, b, n_G))``."""
             rows = many * b
@@ -1860,7 +1868,7 @@ def _pull_program_pg_jit(
             perm4 = (0, 1 + ctx.fwd_perm[0], 1 + ctx.fwd_perm[1], 1 + ctx.fwd_perm[2])
             sec14_box_full = jnp.transpose(s14, perm4)
             first_box_full = jnp.transpose(_first_box_from_sec14(s14), perm4)
-        turned = _box_order(waves.index, plan, ctx.fwd_perm)        # planes first: no box is turned
+        order = _box_order(waves.index, plan, ctx.fwd_perm)         # planes first: no box is turned
         k_abc = tuple(plan.bbox_shape[a] for a in ctx.fwd_perm)
         few = _channel_tile((ACC_G_ROWS + 1) // 2, n_pts_slab)
 
@@ -1868,10 +1876,10 @@ def _pull_program_pg_jit(
             ei_p = lax.dynamic_slice_in_dim(e_inv_z, p_i * n_pg, n_pg, axis=2)
             ef2z_p = lax.dynamic_slice_in_dim(e_fwd_2z, p_i * n_pg, n_pg, axis=0)
 
-            def add(acc_p, i):
+            def add_block(acc_p, i):
                 # The boxes are made anew for every block of planes: kept for all of them, they were the peak.
                 x_i, y_i = block_of(i)
-                box = plan.scatter_to_compact(jnp.concatenate([x_i[None], y_i], axis=0), turned, compact_index=True)
+                box = plan.scatter_to_compact(jnp.concatenate([x_i[None], y_i], axis=0), order, compact_index=True)
                 box = box.reshape(5, b_slab, *k_abc)
                 first = partial(_derivatives, ei_p=ei_p, coeffs=p_first, full_box=first_box_full, has_nyq_a=ctx.has_nyq_a)
                 both = ctx.ifft_z(jnp.concatenate([
@@ -1879,7 +1887,7 @@ def _pull_program_pg_jit(
                     jnp.einsum("mnabc,ap->pnmbc", box[1:3], ei_p[0]), first(box[3]), first(box[4])], axis=2))
                 return acc_p + _pull_products(both), None
 
-            acc_p, _ = lax.scan(add, jnp.zeros((n_pg, ACC_G_ROWS, n_b, n_c), dtype=jnp.float64), every)
+            acc_p, _ = lax.scan(add_block, jnp.zeros((n_pg, ACC_G_ROWS, n_b, n_c), dtype=jnp.float64), every)
 
             def channels(cyl, first):                               # two real ones share a transform, the last has none
                 at = lax.dynamic_slice_in_dim(jnp.asarray([*_PULL_PLACE, ACC_G_ROWS]), 2 * first, 2 * few)
@@ -1900,6 +1908,8 @@ def _pull_program_pg_jit(
         tab_delta = _paired_complex_to_real_rows(z_loc, g_tables.partner_loc, ACC_G_ROWS)
         return acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
 
+    if turned:
+        return _compiled(mesh, local_turned, (_G_SHARD, _BY_ROW, P(), _G_TABLES_SPEC), _G_SHARD, donate_argnums=(0,))
     return _compiled(mesh, local, (_G_SHARD, _BY_ROW, _FACE, P(), _G_TABLES_SPEC, P()), _G_SHARD, donate_argnums=(0,))
 
 
@@ -1917,7 +1927,7 @@ def _turned_rows(f, s, start, n_rows: int, p: int, paired: bool):
 
 @lru_cache(maxsize=8)
 def turned_rows_program(mesh, paired: bool, n_rows: int):
-    """``[F, y_1, y_2, y_3]`` ``(4, nu, n_G)`` of ``n_rows`` fields of every rank, from ``start`` on; ``s`` ``(3, nu, mu)``."""
+    """``[F, y_1, y_2, ..]`` ``(1 + k, nu, n_G)`` of ``n_rows`` fields of every rank, from ``start`` on; ``s`` ``(k, nu, mu)``."""
     p = int(mesh.shape["x"])
 
     def local(field, s, start):
@@ -1927,24 +1937,36 @@ def turned_rows_program(mesh, paired: bool, n_rows: int):
     return _compiled(mesh, local, (_BY_ROW, _FACE, P()), _BY_ROW)
 
 
+def _pull_of(mesh, plan, block: int, paired: bool, acc, n_rows: int, turned: bool):
+    if not isinstance(acc, PulledG):
+        raise TypeError(f"pull_program requires Arch P-G PulledG accumulator, got {type(acc).__name__}")
+    slab_cap, g_grid = int(_PLANE_SLAB_BYTES), acc.g_grid
+    _, n_pg, n_blk = choose_plane_blocks(g_grid.grid, 2, axis=g_grid.axis, cap_bytes=slab_cap, n_channels=ACC_G_ROWS)
+    return _pull_program_pg_jit(
+        mesh, plan, g_grid, int(block), bool(paired), int(n_rows), int(n_pg), int(n_blk), slab_cap, turned)
+
+
 @lru_cache(maxsize=32)
 def pull_program(mesh, plan, block: int, paired: bool, n_rows: int):
     """Add ``n_rows`` fields of every rank, from ``start`` on, to the table of the Arch P-G :class:`PulledG` accumulator.
 
     ``s`` ``(4, nu, mu)`` are Hermitian faces.  The atoms come on top (:func:`atom_pulls_program`).
     """
-    slab_cap = int(_PLANE_SLAB_BYTES)
-
     def _dispatch(acc, field, s, waves, start):
-        if not isinstance(acc, PulledG):
-            raise TypeError(f"pull_program requires Arch P-G PulledG accumulator, got {type(acc).__name__}")
-        g_grid = acc.g_grid
-        _, n_pg, n_blk = choose_plane_blocks(
-            g_grid.grid, 2, axis=g_grid.axis, cap_bytes=slab_cap, n_channels=ACC_G_ROWS)
-        fn = _pull_program_pg_jit(
-            mesh, plan, g_grid, int(block), bool(paired), int(n_rows), int(n_pg), int(n_blk), slab_cap)
+        fn = _pull_of(mesh, plan, block, paired, acc, n_rows, False)
         return replace(acc, table=fn(acc.table, field, s, waves, acc.g_tables, start))
+    return _dispatch
 
+
+@lru_cache(maxsize=32)
+def turned_pull_program(mesh, plan, block: int, paired: bool):
+    """The same from rows that are there already: ``(acc, turned, waves) -> acc``.
+
+    ``turned``: ``[F, y_0, .., y_3]`` of :func:`turned_rows_program`, which :func:`half_pull_program` takes as well.
+    """
+    def _dispatch(acc, turned, waves):
+        fn = _pull_of(mesh, plan, block, paired, acc, -(-int(turned.shape[1]) // int(mesh.size)), True)
+        return replace(acc, table=fn(acc.table, turned, waves, acc.g_tables))
     return _dispatch
 
 
@@ -1953,7 +1975,7 @@ def half_pull_program(mesh, plan, block: int, many: int, paired: bool, count: in
     """Add one q to ``half[atom, s, kappa, r] = Re sum_nu y_kappa(s)^* [basis^T F_nu](r)`` of ``count`` atoms of each rank.
 
     ``(half, fields, waves, index, basis, first) -> half``, atoms ``first ..`` of the rank.  As :func:`pull_block` for its
-    atomic part, without the basis on the first leg.  Every rank transforms its own ``fields`` ``[F, y_1, y_2, y_3]``,
+    atomic part, without the basis on the first leg.  Every rank transforms its own ``fields`` ``[F, .., y_1, y_2, y_3]``,
     ``block`` functions at a time, and sends their values on the spheres to the owners of the atoms; ``many`` such blocks
     of all ranks are the inner dimension of the products.  A constant field is taken out afterwards
     (:func:`gw.band_tail_electrons.atom_matrices_program`).
@@ -1975,6 +1997,7 @@ def half_pull_program(mesh, plan, block: int, many: int, paired: bool, count: in
             begin = jnp.minimum(start, n - rows)
             new = (begin + jnp.arange(rows) >= start)[:, None]
             x = lax.dynamic_slice_in_dim(fields, begin, rows, axis=1) * new
+            x = jnp.concatenate([x[:1], x[-3:]])                    # F and what belongs to the three upper matrices
             x = (_pair_real(x, waves.partner) if is_real else _pair(x)) if paired else x
             on = plan.to_rbox(x, waves.index, norm="forward",
                               compact_index=True).reshape(4, block, -1)[..., index] * weight

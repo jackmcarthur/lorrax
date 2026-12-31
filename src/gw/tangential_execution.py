@@ -1699,12 +1699,13 @@ def even_gram_action_program(mesh, keep_budget, width):
                                 width=int(width), matrix_sharding=ms), mesh)
 
 
-#: The Gram matrix's kept subspace by iteration (``face_kept_subspace``): from this side on (below it a
-#: whole eigensolve takes seconds), the columns carried over the kept number, and the products with G
+#: The kept subspace of the Gram matrix, and of W at the imaginary supports and infinity, by iteration
+#: (``face_kept_subspace``): from this side on (a whole eigensolve of 12,800 takes 3 s, and a fit makes five of
+#: them one after the other; the iteration 1 s), the columns carried over the kept number, and the products
 #: before the first check. The columns decide the convergence: on a 368-atom cell (20,000 centroids,
 #: side 52,736, kept 15,000) the Gram eigenvalue at 1.1 times the kept number is 0.47 of the last kept
 #: one, at 1.4 times 0.06, and every product gains that factor.
-SUBSPACE_MIN_SIDE = 16384
+SUBSPACE_MIN_SIDE = 12288
 SUBSPACE_OVERSAMPLING = 1.4
 SUBSPACE_PRODUCTS = 5
 #: A check costs as much as three products or more (its eigenproblem), so the first one tells how many

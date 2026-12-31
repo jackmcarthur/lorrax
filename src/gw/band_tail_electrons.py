@@ -480,7 +480,8 @@ def _own_part(x, first, count: int):
 def atom_matrices_program(mesh, n_r: int, count: int):
     """The closure on ``count`` of each rank's atoms with one leg in the local functions: matrices for all orbitals alike.
 
-    ``(first, half, constant, index, basis, b, c, local, rho) -> (x, b_bar, c_bar, value)``, atoms ``first ..``, for
+    ``(first, at, half, constant, index, basis, b, c, local, rho) -> (x, b_bar, c_bar, value)``, atoms ``first ..`` of the
+    rank, at ``at ..`` in ``half``, for
 
         value = sum_n w_n sum_(kappa m) D_(kappa m)(e_n) <phi_n b_x| half_kappa basis^T |b_y phi_n> C^m_xy / n_r^2 .
 
@@ -531,14 +532,14 @@ def atom_matrices_program(mesh, n_r: int, count: int):
         c_bar = scale * jnp.sum(c_bar, axis=0)
         return 2.0 * scale * x, 2.0 * scale * b_bar.reshape(-1, n_x)[:n_s].T, c_bar, jnp.sum(c * c_bar)
 
-    def local(first, half, constant, index, basis, b, c, local_f, rho):
+    def local(first, at, half, constant, index, basis, b, c, local_f, rho):
         c0 = constant[0] if constant.ndim == 3 else constant
         own = tuple(_own_part(a, first, count) for a in (index, basis, b, c, local_f))
-        return lax.map(lambda a: one_atom(a[0], c0, *a[1:]), (half, *own, rho))
+        return lax.map(lambda a: one_atom(a[0], c0, *a[1:]), (_own_part(half, at, count), *own, rho))
 
     def per_atom(ndim):
         return P(("x", "y"), *(None,) * (ndim - 1))
-    return compiled(mesh, local, (P(), per_atom(4), P(), *(per_atom(n) for n in (2, 3, 3, 6, 3, 6))),
+    return compiled(mesh, local, (P(), P(), per_atom(4), P(), *(per_atom(n) for n in (2, 3, 3, 6, 3, 6))),
                     tuple(per_atom(n) for n in (6, 3, 6, 1)))
 
 
@@ -761,19 +762,18 @@ def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, real_
             cell_all = lax.all_gather(g_tables.compact_cell, ("x", "y"), axis=0, tiled=True)
             schedule = (tg, *lax.optimization_barrier(tuple(jnp.asarray(a) for a in channels)))
 
-        def table_value(g, w):
-            if table_mode == "full80":
-                return jnp.sum(w * btm.table_values(table[None], g)[0])
-            return jnp.sum(w * btm.table_values_compressed(table[None], g, mode=table_mode)[0])
-
         _dg_src_idx = jnp.asarray((0, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0), dtype=jnp.int32)
         _dg_src_sc = jnp.asarray(
             (0.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.5),
             dtype=jnp.float64,
         )
 
-        def table_value_and_slope(g, w, *, with_de: bool = False):
-            """The same from a table in plane waves, a few channels at a time: ``(value, d/dg[, d/dg_dot])``."""
+        def value_and_slope(g, w, *, with_de: bool = False):
+            """``(value, d/dg[, d/dg_dot])`` of the table on the grid, or in plane waves, then a few channels at a time."""
+            if table_mode == "full80":
+                return jax.value_and_grad(lambda u: jnp.sum(w * btm.table_values(table[None], u)[0]))(g)
+            if not is_stream:
+                return btm.table_value_and_slope(table, g, w, mode=table_mode)
             is_c = jnp.iscomplexobj(g)
             one_s = jnp.asarray(1.0, dtype=jnp.float64)
 
@@ -824,12 +824,11 @@ def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, real_
                 )
                 g, back = jax.vjp(_eval_ckpt, coeff, v_scf, beta_init)
                 if is_stream:
-                    value, gb, gb_dot = table_value_and_slope(g, w, with_de=True)
+                    value, gb, gb_dot = value_and_slope(g, w, with_de=True)
                 else:
                     @jax.checkpoint
                     def _loc_vg(g_in):
-                        v_l, vjp_l = jax.vjp(lambda u: table_value(u, w), g_in)
-                        return v_l, vjp_l(jnp.asarray(1.0, dtype=jnp.float64))[0]
+                        return value_and_slope(g_in, w)
 
                     value, gb = _loc_vg(g)
                     _, gb_dot = _loc_vg(_dg_de(g))
@@ -845,12 +844,10 @@ def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, real_
                 return jax.tree.map(jnp.add, total, (*parts, value)), (_as_ket(opened, partner), _as_ket(slope, partner))
 
             def gradient(e_in):
-                def forward(c_in, v_in, beta_in):
-                    g = phi_of(c_in.reshape(few, spins, n_g), index[k_i], k, e_in, (g_cart, cart), v_in, proj_t,
-                               hoisted, beta_in)
-                    return g if is_stream else table_value(g, w)
-                out, back = jax.vjp(forward, coeff, v_scf, beta_init)
-                value, slope = table_value_and_slope(out, w) if is_stream else (out, jnp.ones_like(out))
+                functions, back = jax.vjp(lambda c, v, beta: phi_of(
+                    c.reshape(few, spins, n_g), index[k_i], k, e_in, (g_cart, cart), v, proj_t, hoisted, beta),
+                    coeff, v_scf, beta_init)
+                value, slope = value_and_slope(functions, w)
                 opened, *parts = back(slope)
                 return lax.stop_gradient(value), (opened, *lax.stop_gradient(tuple(parts)))
 

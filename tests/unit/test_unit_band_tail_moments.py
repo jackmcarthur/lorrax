@@ -20,7 +20,8 @@ jax.config.update("jax_enable_x64", True)
 from common.fft_helpers import SphereBoxPlan                     # noqa: E402
 from gw import band_tail_fields as btf                           # noqa: E402
 from gw import band_tail_moments as btm                          # noqa: E402
-from tests._band_tail_tools import clear_programs, closure_moments, electron_pull  # noqa: E402
+from tests import _closure_tools as tools                        # noqa: E402
+from tests._band_tail_tools import clear_programs                # noqa: E402
 
 N = 16
 AVEC = np.array([[8.0, 0.0, 0.0], [1.0, 8.4, 0.0], [0.0, 0.7, 7.8]])
@@ -427,30 +428,9 @@ def test_orbitals_of_a_small_sphere_count_as_eigenstates(ns):
     assert abs(float(spill[0]) - want) < 1e-3 * want
 
 
-def test_all_ranks_cut_the_bases_of_their_atoms_alike(monkeypatch):
-    """Another rank's atom needs more functions: this one keeps as many, or the ranks would compile different programs."""
-    toy, widths, cut = _toy(1), [], btm._cut_kernels_program
-    ham, points = _hamiltonian(toy, 3.3, True)
-    n, atoms = len(toy.f), []
-    u = np.moveaxis(np.concatenate([np.asarray(jnp.stack([g[0], btm.remainder(g)])[..., ham.projectors.index])
-                                    for g in _functions(toy, ham)], axis=1), 3, 0)
-    for a, (idx, pos) in enumerate(points):
-        b, c = btm.nonlocal_powers(_beta_g(np.zeros(3), a).reshape(4, -1), np.arange(N**3),
-                                   toy.e[a], jnp.asarray(toy.v - E_REF), cart=CART, index=idx)
-        atoms.append((a, idx, pos, b, c))
-        u[a, ..., len(idx):] = 0.0
-    monkeypatch.setattr(btm, "_cut_kernels_program", lambda rank: widths.append(rank) or cut(rank))
-    btm.sphere_kernels(
-        (np.array(toy.kpts), np.repeat(np.arange(len(toy.kpts)), n), np.concatenate([st[4] for st in toy.states]), u),
-        _own_atoms(atoms, u.shape[-1]), n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=u.shape[-1],
-        weights=np.broadcast_to(toy.f, (2, n)).reshape(1, -1) / len(toy.states), band_of=np.tile(np.arange(n), len(toy.kpts)),
-        reduce=lambda value, op: max(value, 150) if op == "max" and isinstance(value, int) else value)
-    assert widths == [192, 192, 152, 152]                       # atom by atom, then all of them to one size
-
-
 def test_both_routes_to_the_atomic_kernels_reach_equally_far():
     """A crystal must not be refused at the tolerance of the band tail because its k points form a wedge."""
-    assert (btm._SIZES[-1][0], btm._SIZES[-1][2]) == (btm._LOCAL_FUNCTIONS[-1], btm._COLUMNS[-1])
+    assert (btm._SIZES[-1][0], btm._SIZES[-1][2]) == (btm._SUMS, btm._COLUMNS[-1])
     assert all(a[0] < b[0] and a[1] <= b[1] and a[2] <= b[2] for a, b in zip(btm._SIZES, btm._SIZES[1:]))
 
 
@@ -528,19 +508,13 @@ def test_streamed_sphere_kernels_parity_mp_weights_p_invariance_and_nan_refusal(
     with monkeypatch.context() as mp:
         mp.setattr(distrib_la, "eigh_local",
                    lambda a: (jnp.full(a.shape[:-1], jnp.nan), jnp.full_like(a, jnp.nan)))
-        btm._local_orth_program.cache_clear()
-        btm._atom_kernel_program.cache_clear()
         btm._atom_kernels_program.cache_clear()
-        btm._sphere_tier_batched_program.cache_clear()
         with pytest.raises(ValueError, match="GATE w_band_tail_orbitals: got: non-finite"):
             btm.sphere_kernels(orbitals, own, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
                                weights=weights, band_of=band_of)
-    btm._local_orth_program.cache_clear()
-    btm._atom_kernel_program.cache_clear()
     btm._atom_kernels_program.cache_clear()
-    btm._sphere_tier_batched_program.cache_clear()
 
-    # Final-tier saturation must refuse with GATE w_band_tail_orbitals (never silently truncate).
+    # Too few columns for the kernels must be refused, never cut silently.
     with monkeypatch.context() as mp:
         mp.setattr(btm, "_SIZES", ((4, 4, 4),))
         mp.setattr(btm, "_COLUMNS", (4,))
@@ -621,7 +595,7 @@ def test_moment_program_multi_row_tile_and_make_waves_edge_cases(cpu_mesh_2x2, m
     g_tables = g_grid.device_tables(cpu_mesh_2x2)
     atoms_sh = btf.build_sharded_atoms(
         index, basis_np, np.full(n_at, n_s, dtype=np.int32),
-        cpu_mesh_2x2, grid=grid, n_atoms=n_at
+        cpu_mesh_2x2, grid=grid, n_atoms=n_at,
     )
     sets_g = tuple(btf.build_orbital_sets_g(
         theta_np[None], kmat_sym[None], atoms_sh, g_grid, g_tables,
@@ -636,8 +610,8 @@ def test_moment_program_multi_row_tile_and_make_waves_edge_cases(cpu_mesh_2x2, m
     clear_programs()
     with monkeypatch.context() as mp:
         mp.setattr(btf, "_R_SUPER_TILE_BYTES", 1)
-        got = closure_moments(cpu_mesh_2x2, plan, block, paired, field, w_on, sets_g, atoms_sh)
-    clear_programs()
+        got = tools.moments(cpu_mesh_2x2, plan, block, paired, field, w_on, sets_g, atoms_sh)
+    btf.moment_program.cache_clear()
     np.testing.assert_allclose(np.asarray(got), want, rtol=1e-9, atol=1e-9 * np.abs(want).max())
 
     # Traced long_waves: calling with two distinct cutoffs reuses 1 cache entry (no recompile).
@@ -655,98 +629,44 @@ def test_moment_program_multi_row_tile_and_make_waves_edge_cases(cpu_mesh_2x2, m
     assert not paired_empty and w_empty.partner.shape == (len(g),)
 
 
-def test_atom_kernel_program_cuda_hlo_has_no_vmap_unconditional_jacobi_or_callback(monkeypatch):
-    """Critic 2 P0: batched eigh_local in _atom_kernel_program keeps lax.cond as HLO conditional
-    with zero unconditional Jacobi eigensolves or debug_callbacks in ENTRY main."""
+def test_programs_of_an_atom_on_a_gpu_solve_no_eigenproblem_twice(monkeypatch):
+    """CUDA HLO: the kernels of an atom need one QR decomposition and one eigenproblem, with its repeat behind a condition, not
+    beside it as a batch would have it; its local functions need neither.  Neither calls back to the host."""
     import re
     import distrib_la._result_check as rc
     import distrib_la.local_eigh as le
 
-    n_local, n_probe, rank = 8, 8, 12
-    n_s, n_i, ns, n_sets, n_b3 = 16, 6, 1, 2, 12
-    args = (
-        jax.ShapeDtypeStruct((n_local, n_s), jnp.float64),
-        jax.ShapeDtypeStruct((2, n_i, ns, n_local), jnp.complex128),
-        jax.ShapeDtypeStruct((n_sets, n_i), jnp.float64),
-        jax.ShapeDtypeStruct((n_i,), jnp.float64),
-        jax.ShapeDtypeStruct((n_b3, n_s), jnp.float64),
-        jax.ShapeDtypeStruct((3, ns, ns, n_b3, n_b3), jnp.complex128),
-        jax.ShapeDtypeStruct((), jnp.float64),
-    )
+    def shape(*dims, kind=jnp.float64):
+        return jax.ShapeDtypeStruct(dims, kind)
 
+    n_local, n_s, n_i, n_x, n_sets = 8, 128, 6, 12, 2
     with monkeypatch.context() as mp:
         mp.setattr(le, "_process_leg_key", lambda: "CUDA")
         mp.setattr(rc, "_traced_notice_callback_safe", lambda: False)
-        btm._atom_kernel_program.cache_clear()
-        hlo_cuda = btm._atom_kernel_program(n_local, n_probe, rank).trace(*args).lower(
+        btm._atom_kernels_program.cache_clear()
+        kernels = btm._atom_kernels_program(24).trace(
+            None, shape(kind=jnp.int32), shape(kind=jnp.int32), shape(1, n_local, n_s),
+            shape(1, 2, n_i, 1, n_local, kind=jnp.complex128), shape(1, n_x, n_s),
+            shape(1, 3, 1, 1, n_x, n_x, kind=jnp.complex128), shape(n_sets, n_i), shape(n_i), shape()).lower(
             lowering_platforms=("cuda",)).as_text("hlo")
-    btm._atom_kernel_program.cache_clear()
-    entry_cuda = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_cuda, re.S).group(1)
-    # 3 conditionals in ENTRY main for n_s=16 (k_v=16): 2 batched_chol_qr2 (v0, pl) + 1 eigh_local retry.
-    assert entry_cuda.count("conditional(") == 3
-    # Non-dilationary single eigh_local: only 1 primary syevd + 1 Jacobi retry on (1, 16, 16) (no 76x76 dil).
-    assert hlo_cuda.count("cusolver_syevd_ffi") == 2
-    assert "f64[1,16,16]" in hlo_cuda and "f64[1,76,76]" not in hlo_cuda
-    for tok in ("syevj", "heevj", "jacobi", "callback", "gesvd", "geqrf"):
-        assert tok not in entry_cuda.lower(), f"unexpected {tok} in ENTRY main"
-
-    # For production-like n_s=128 >= n_cols=60 (k_v=60), 3 conditionals in ENTRY main
-    # (2 batched_chol_qr2 + 1 eigh_local retry), single non-dilationary (1, 60, 60) syevd.
-    args_128 = (
-        jax.ShapeDtypeStruct((n_local, 128), jnp.float64),
-        jax.ShapeDtypeStruct((2, n_i, ns, n_local), jnp.complex128),
-        jax.ShapeDtypeStruct((n_sets, n_i), jnp.float64),
-        jax.ShapeDtypeStruct((n_i,), jnp.float64),
-        jax.ShapeDtypeStruct((n_b3, 128), jnp.float64),
-        jax.ShapeDtypeStruct((3, ns, ns, n_b3, n_b3), jnp.complex128),
-        jax.ShapeDtypeStruct((), jnp.float64),
-    )
-    with monkeypatch.context() as mp:
-        mp.setattr(le, "_process_leg_key", lambda: "CUDA")
-        mp.setattr(rc, "_traced_notice_callback_safe", lambda: False)
-        btm._atom_kernel_program.cache_clear()
-        hlo_128 = btm._atom_kernel_program(n_local, n_probe, rank).trace(*args_128).lower(
+        btm._local_functions_batched_program.cache_clear()
+        local = btm._local_functions_batched_program(n_local, True).trace(
+            shape(1, 2, n_i, 1, n_s), shape(1, n_s, 3), shape(1, 3), shape(n_i, kind=jnp.int32), shape(n_i),
+            shape(n_i, kind=jnp.int32), shape(1, n_x, n_s), shape(), jax.ShapeDtypeStruct((), jax.random.key(0).dtype)).lower(
             lowering_platforms=("cuda",)).as_text("hlo")
-    btm._atom_kernel_program.cache_clear()
-    entry_128 = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_128, re.S).group(1)
-    assert entry_128.count("conditional(") == 3
-    assert hlo_128.count("cusolver_syevd_ffi") == 2
-    assert "f64[1,60,60]" in hlo_128 and "f64[1,120,120]" not in hlo_128
-    for tok in ("syevj", "heevj", "jacobi", "callback", "gesvd", "geqrf"):
-        assert tok not in entry_128.lower(), f"unexpected {tok} in ENTRY main (n_s=128)"
-
-    with monkeypatch.context() as mp:
-        mp.setattr(le, "_process_leg_key", lambda: "CUDA")
-        mp.setattr(rc, "_traced_notice_callback_safe", lambda: True)
-        mp.setattr(le, "eigh_local_jacobi", lambda a: jnp.linalg.eigh(a))
-        btm._atom_kernel_program.cache_clear()
-        hlo_cb = btm._atom_kernel_program(n_local, n_probe, rank).lower(*args).as_text("hlo")
-    btm._atom_kernel_program.cache_clear()
-    entry_cb = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_cb, re.S).group(1)
-    assert entry_cb.count("conditional(") == 3
-    assert "callback" not in entry_cb.lower()
-
-    # _local_functions_batched_program uses batched_chol_qr2 (2 conditionals: power loop + final;
-    # zero unconditional geqrf in ENTRY main, zero eigh anywhere).
-    loc_args = (
-        jax.ShapeDtypeStruct((4, 2, n_i, ns, n_s), jnp.float64),
-        jax.ShapeDtypeStruct((4, n_s, 3), jnp.float64),
-        jax.ShapeDtypeStruct((1, 3), jnp.float64),
-        jax.ShapeDtypeStruct((n_i,), jnp.int32),
-        jax.ShapeDtypeStruct((n_i,), jnp.float64),
-        jax.ShapeDtypeStruct((n_i,), jnp.int32),
-        jax.ShapeDtypeStruct((4, n_b3, n_s), jnp.float64),
-        jax.ShapeDtypeStruct((), jnp.float64),
-        jax.ShapeDtypeStruct((), jax.random.key(0).dtype),
-    )
+    btm._atom_kernels_program.cache_clear()
     btm._local_functions_batched_program.cache_clear()
-    hlo_loc = btm._local_functions_batched_program(n_local, True).trace(*loc_args).lower(
-        lowering_platforms=("cuda",)).as_text("hlo")
-    btm._local_functions_batched_program.cache_clear()
-    entry_loc = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_loc, re.S).group(1)
-    assert hlo_loc.count("conditional(") == 2 and entry_loc.count("conditional(") == 1
-    assert "geqrf" not in entry_loc.lower()
-    assert "syev" not in hlo_loc.lower() and "eigh" not in hlo_loc.lower()
+    main = {name: re.search(r"ENTRY main[^\n]*\n(.*?\n\})", text, re.S).group(1).lower()
+            for name, text in (("kernels", kernels), ("local", local))}
+    # The eigenproblem in a function of its own, and its repeat in a branch.
+    assert kernels.count("cusolver_syevd_ffi") == 2 and "syevd" not in main["kernels"]
+    assert main["kernels"].count("to_apply=eigh") == 1 and main["kernels"].count("conditional(") == 1
+    assert kernels.lower().count("geqrf_ffi") == 1 and "geqrf" not in main["local"]
+    assert "syev" not in local.lower() and "eigh" not in local.lower()
+    assert local.count("conditional(") == 2 and main["local"].count("conditional(") == 1        # orthonormal rows, twice
+    for name, text in main.items():
+        for word in ("syevj", "heevj", "jacobi", "callback", "gesvd"):
+            assert word not in text, (name, word)
 
 
 def test_sphere_kernels_with_local_only_atom_alongside_nonlocal_atom():
@@ -1050,7 +970,7 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
     g_tables = g_grid.device_tables(cpu_mesh_2x2)
     atoms_sh = btf.build_sharded_atoms(
         at_idx, at_basis, np.full(n_at, n_s, dtype=np.int32),
-        cpu_mesh_2x2, grid=grid, n_atoms=n_at
+        cpu_mesh_2x2, grid=grid, n_atoms=n_at,
     )
     sets_g = tuple(btf.build_orbital_sets_g(
         thetas_np, kers_np, atoms_sh, g_grid, g_tables,
@@ -1073,7 +993,7 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
         f = (rng.standard_normal((n_mu, n_g + pad)) + 1j * rng.standard_normal((n_mu, n_g + pad))) * live
         if paired:
             f = 0.5 * (f + np.conj(f[:, waves_np.partner]))
-        s_mat = rng.standard_normal((4, n_mu, n_mu)) + (0.0 if paired else 1j * rng.standard_normal((4, n_mu, n_mu)))
+        s_mat = tools.hermitian(rng, (4, n_mu, n_mu), paired)
         y_ref = np.einsum("kmn,ng->kmg", np.conj(s_mat), f)
 
         # Untiled vs multi-chunk tiled right_factors & pull_block (with atoms and without atoms)
@@ -1131,7 +1051,7 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
                     mp.setattr(btf, "_R_SUPER_TILE_BYTES", 1)
                     import runtime.tiles as _lxt
                     mp.setattr(_lxt, "TILE_BYTES", cap_val)
-                    got_m = closure_moments(cpu_mesh_2x2, plan, block, paired, f_dev, w_on, sets_g, atoms_sh)
+                    got_m = tools.moments(cpu_mesh_2x2, plan, block, paired, f_dev, w_on, sets_g, atoms_sh)
                 np.testing.assert_allclose(
                     np.asarray(got_m), want_m, rtol=1e-11, atol=1e-11 * np.abs(want_m).max())
 
@@ -1144,9 +1064,8 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
         ref_t, ref_k = _fold_constant_ref(*btf.pulled_tables(acc_ref), atoms, g_cart, grid, cut)
         s_dev = put(s_mat, P(None, "x", "y"))
         for f_dev in f_inputs:
-            clear_programs()
-            acc_g = btf.empty_pull_for_crystal(cpu_mesh_2x2, crys_stub, plan=plan)
-            acc_g = electron_pull(cpu_mesh_2x2, plan, block, paired, acc_g, f_dev, s_dev, w_on, atoms_sh)
+            btf.pull_program.cache_clear()
+            acc_g = tools.pulls(cpu_mesh_2x2, plan, block, paired, f_dev, s_dev, w_on, crys_stub)
             tab_g, ker_g = btf.finish_and_fold_pull_g_program(cpu_mesh_2x2, g_grid, True)(
                 acc_g, atoms_sh, cut)
             got_t = np.asarray(btf.expand_table_g_to_rbox_program(cpu_mesh_2x2, g_grid)(tab_g, g_tables))
@@ -1337,9 +1256,9 @@ def test_r2_lane5_sphere_kernels_own_atoms_p4_vs_p1_and_dummy_ranks():
                 (None,), idx_pad[:1], pos_pad[:1],
                 jnp.asarray(b_zero[None]), jnp.asarray(c_zero[None]))
             u_r = jnp.asarray(u_zero[None])
-        # Simulate cross-rank agreed max(need) == p1_rank (while preserving real finiteness/left_out checks).
+        # The ranks agree on max(need) == p1_rank; each has one atom (1), and the other checks are its own.
         def _sim_reduce(val, op):
-            if op == "max" and isinstance(val, int):
+            if op == "max" and isinstance(val, int) and val > 1:
                 return max(val, p1_rank)
             return val
         br, kr, _, lor = btm.sphere_kernels(
@@ -1362,48 +1281,217 @@ def test_r2_lane5_sphere_kernels_own_atoms_p4_vs_p1_and_dummy_ranks():
             assert np.linalg.norm(m_p4 - m_p1) <= 2.0e-9 * np.linalg.norm(m_p1)
 
 
-def test_r3_lane3_ill_conditioned_atom_kernel_qr_overlap_cap_and_nan_metrics(monkeypatch, cpu_mesh_2x2):
-    """Verify P1-1 QR range-finder on kappa(f)~1e7, P1-2 overlap block HBM cap,
-    NaN-safe _sphere_tier_metrics_body, non-donated _reduce_sum_vec_program, and dev_cap a_batch."""
+def _spheres_with_orbitals(amounts, *, ns: int = 1, n_s: int = 220, n_i: int = 160, n_x: int = 6, seed: int = 8):
+    """Orbitals of two k, ``phi = exp(i k x) u``, on the spheres of ``len(amounts)`` atoms: on sphere ``a`` sums of
+    ``len(amounts[a])`` functions with these typical amounts.  Two sets of weights."""
+    from types import SimpleNamespace
+    rng, n_at, n_r, e_ref = np.random.default_rng(seed), len(amounts), 1000, 1.1
+    k, k_of = np.array([[0.0, 0.0, 0.0], [0.2, -0.1, 0.3]]), np.arange(n_i) % 2
+    index = np.stack([rng.choice(n_r, n_s, replace=False) for _ in range(n_at)]).astype(np.int32)
+    position = rng.uniform(-0.4, 0.4, (n_at, n_s, 3))
+    phi = np.zeros((n_at, 2, n_i, ns, n_s), complex)
+    for a, amount in enumerate(amounts):
+        c = rng.standard_normal((2, n_i, ns, len(amount))) + 1j * rng.standard_normal((2, n_i, ns, len(amount)))
+        phi[a] = (c * amount) @ rng.standard_normal((len(amount), n_s))
+    phase = np.exp(2j * np.pi * np.einsum("kc,asc->aks", k, position))[:, k_of]
+    b, c = 0.3 * rng.standard_normal((n_at, n_x, n_s)), tools._coupling(rng, (n_at, 3), ns, n_x)
+    eps, weights = rng.uniform(-0.5, 0.9, n_i), rng.uniform(0.2, 1.0, (2, n_i))
+    return SimpleNamespace(phi=phi, b=b, c=c, eps=eps, weights=weights, position=position, index=index, shift=e_ref - eps,
+                           orbitals=(k, k_of, eps, jnp.asarray(phi / phase[:, None, :, None])), n_r=n_r,
+                           sizes=dict(n_atoms=n_at, n_r=n_r, e_ref=e_ref, n_s=n_s, weights=weights,
+                                      band_of=np.arange(n_i) // 2))
+
+
+def _own(sp, kind=()):
+    return btm.OwnAtoms(tuple(range(len(sp.b))), sp.index, sp.position, jnp.asarray(sp.b), jnp.asarray(sp.c), kind=kind)
+
+
+def _kernels_from_the_definition(sp):
+    """``K_kappa(s, s') = Re sum_i w_i sum_m sum_uv D_(kappa m)^uv(e_ref - e_i) conj(phi_u b_x)(s) C^m_xy (b_y phi_v)(s')
+    / n_r^2`` for all pairs of points, ``(set, kappa, atom, s, s')``."""
+    out = 0.0
+    for (kappa, m), of_energy in tools.POWERS:
+        d = [np.broadcast_to(x, sp.shift.shape) for x in of_energy(sp.shift)]
+        d = np.array([[d[0], d[1]], [d[1], d[2]]])
+        both = np.einsum("ti,uvi,auips,aviqr->atpqsr", sp.weights, d, np.conj(sp.phi), sp.phi, optimize=True)
+        between = np.einsum("axs,apqxy,ayr->apqsr", sp.b, sp.c[:, m - 1], sp.b, optimize=True)
+        part = np.einsum("atpqsr,apqsr->tasr", both, between).real / sp.n_r**2
+        out = out + np.eye(3)[kappa - 1][None, :, None, None, None] * part[:, None]
+    return out
+
+
+def _operators(basis, kernels):
+    """``basis k basis^T`` ``(set, kappa, atom, s, s')``."""
+    return np.einsum("asr,tkarq,apq->tkasp", basis, np.asarray(kernels), basis, optimize=True)
+
+
+def _difference(got, want):
+    return np.linalg.norm(got - want, axis=(-2, -1)) / np.linalg.norm(want, axis=(-2, -1))
+
+
+@pytest.mark.parametrize("ns", [1, 2])
+def test_kernels_of_the_spheres_equal_their_definition(monkeypatch, ns):
+    """``basis k basis^T`` of every set, power and atom is ``K_kappa`` written out for all pairs of points, within
+    ``tol``, and ``states`` holds the orbitals.
+
+    The third atom needs more local functions and more columns than the others.  All atoms then get as many, also if it is
+    taken for one of the same kind as the first, which is tried alone."""
+    falling, even = np.geomspace(1.0, 1.0e-4, 40), np.ones(100)
+    sp, tol, asked, program = _spheres_with_orbitals([falling, falling, even], ns=ns), 1.0e-6, [], btm._atom_kernels_program
+    want = _kernels_from_the_definition(sp)
+    monkeypatch.setattr(btm, "_COLUMNS", (96, 192, 384))
+    monkeypatch.setattr(btm, "_atom_kernels_program", lambda n: (asked.append(n), program(n))[1])
+    for kind in ((), (0, 0, 0)):
+        asked.clear()
+        basis, kernels, states, left_out = btm.sphere_kernels(sp.orbitals, _own(sp, kind), tol=tol, **sp.sizes)
+        assert asked[0] == 96 and asked[-1] == 384, (kind, asked)
+        basis = np.asarray(basis.basis)
+        error = _difference(_operators(basis, kernels), want)
+        assert error.max() < 10 * tol, (kind, error)
+        gram = np.einsum("asr,asq->arq", basis, basis)
+        np.testing.assert_allclose(gram @ gram, gram, atol=1e-10)   # orthonormal functions, zeros behind them
+        assert np.trace(gram[2]) > 192                              # the second number of columns would not do
+
+        assert left_out <= tol and states.local.shape[1] >= 100
+        weighted = sp.phi * np.asarray(btm._envelope_weights(jnp.asarray(sp.b)))[:, None, None, None]
+        np.testing.assert_allclose(np.asarray(states.g), np.einsum("auips,als->auipl", weighted, states.local), atol=1e-9)
+        np.testing.assert_allclose(np.einsum("auipl,als->auips", states.g, states.local), weighted, atol=1e-7)
+
+
+def test_rank_of_the_kernels_follows_the_tolerance():
+    """Where the orbitals on a sphere fall off so do the kernels, and fewer functions than points hold each of them
+    within the tolerance of its own size: the fewer, the larger the tolerance."""
+    sp, ranks = _spheres_with_orbitals([np.geomspace(1.0, 1.0e-4, 40)] * 2), []
+    want = _kernels_from_the_definition(sp)
+    for tol in (1.0e-3, 1.0e-5):
+        basis, kernels, _, _ = btm.sphere_kernels(sp.orbitals, _own(sp), tol=tol, orbital_tol=1e-8, **sp.sizes)
+        basis = np.asarray(basis.basis)
+        error = _difference(_operators(basis, kernels), want)
+        assert error.max() < 10 * tol, (tol, error)
+        ranks.append(basis.shape[2])
+    assert ranks[0] < ranks[1] < sp.phi.shape[-1], ranks
+
+
+def test_number_of_local_functions():
+    """No more than ``orbital_tol`` of the orbitals' weight on a sphere is left out, ``tol`` without it, and the number
+    returned is the largest share left out.  The atom that needs the most functions gets them, whether or not it is taken
+    for one of the same kind as the first; a larger tolerance takes fewer."""
+    strong, weak = np.geomspace(1.0, 1.0e-4, 40), np.r_[np.ones(70), np.full(30, 1.0e-2)]
+    sp = _spheres_with_orbitals([strong, strong, weak])
+    x = sp.phi * np.asarray(btm._envelope_weights(jnp.asarray(sp.b)))[:, None, None, None]
+    w = np.max(sp.weights / sp.weights.sum(axis=1, keepdims=True), axis=0)
+
+    def run(kind=(), **tolerance):
+        basis, kernels, states, left_out = btm.sphere_kernels(sp.orbitals, _own(sp, kind), tol=1e-6, **tolerance, **sp.sizes)
+        kept = np.einsum("auips,als->auipl", x, states.local)
+        lost = 1.0 - np.einsum("i,auipl->a", w, np.abs(kept) ** 2) / np.einsum("i,auips->a", w, np.abs(x) ** 2)
+        assert left_out == pytest.approx(lost.max(), rel=1e-6, abs=1e-12)
+        return _operators(np.asarray(basis.basis), kernels), left_out, states.local.shape[1]
+
+    exact, lost, many = run()
+    assert lost < 1e-6 and many >= 100
+    same, lost, n = run((0, 0, 0))
+    assert lost < 1e-6 and n == many
+    np.testing.assert_allclose(same, exact, rtol=0.0, atol=1e-9 * np.abs(exact).max())
+    fewer, lost, few = run(orbital_tol=1e-4)
+    assert 1e-6 < lost < 1e-4 and 70 <= few < 100
+    error = _difference(fewer, exact)
+    assert error[:, :, 2].min() > 1e-5 and error.max() < 0.1        # the number matters
+
+
+@pytest.mark.parametrize("ns", [1, 2])
+def test_functions_from_two_passes_over_parts_of_the_orbitals(monkeypatch, ns):
+    """:class:`LocalFunctions` sees the orbitals of two k twice, in parts of any order with empty places, whose contents
+    must not matter.  Its functions leave out as little of the weight as the leading singular vectors of all weighted
+    orbitals on a sphere do, and are as few as ``tol`` allows, in steps of 16; fewer sums than the orbitals have
+    dimensions cost less than twice that.  :func:`sphere_kernels` takes the result in the place of the orbitals."""
+    unit, tol, rng = 0.7, 1.0e-5, np.random.default_rng(3)
+    sp = _spheres_with_orbitals([np.geomspace(1.0, 1.0e-4, 100), np.geomspace(1.0, 1.0e-3, 100)], ns=ns)
+    (k, k_of, eps, u), own, band_of = sp.orbitals, _own(sp), sp.sizes["band_of"]
+    u, n_i = np.asarray(u), len(eps)
+    x = sp.phi * np.asarray(btm._envelope_weights(jnp.asarray(sp.b)))[:, None, None, None]
+    w = np.max(sp.weights / sp.weights.sum(axis=1, keepdims=True), axis=0)
+    rows = (x * np.sqrt(w)[:, None, None] * np.array([1.0, 1.0 / unit])[:, None, None, None]).reshape(2, -1, x.shape[-1])
+    size = np.linalg.svd(np.concatenate([rows.real, rows.imag], axis=1), compute_uv=False) ** 2
+    best = 1.0 - np.cumsum(size, axis=1) / size.sum(axis=1, keepdims=True)
+
+    def two_passes(tol):
+        local = btm.LocalFunctions(own, k, k_of, sp.weights, band_of, unit=unit)
+        for step in (local.sketch, local.project):
+            order = rng.permutation(n_i)
+            for at in np.split(order, np.arange(37, n_i, 37)):
+                slots = np.full(41, -1)
+                slots[rng.choice(41, len(at), replace=False)] = at
+                part = np.where((slots >= 0)[:, None, None], u[:, :, slots], 1.0e3)
+                step(jnp.asarray(part), slots)
+        return local.finish(tol, lambda value: value)
+
+    def left_out(functions):
+        kept = np.sum(np.abs(np.einsum("ais,als->ail", rows, functions)) ** 2, axis=1).sum(axis=1)
+        return 1.0 - kept / size.sum(axis=1)
+    found = two_passes(tol)
+    functions, n = np.asarray(found.functions), found.functions.shape[1]
+    assert n % 16 == 0 and best[:, n - 1].min() > 1e-12 and best[:, n - 1].max() <= tol < best[:, n - 17].max()
+    np.testing.assert_allclose(left_out(functions), best[:, n - 1], rtol=1e-6)
+    assert found.left_out == pytest.approx(best[:, n - 1].max(), rel=1e-6)
+    np.testing.assert_allclose(np.einsum("als,ams->alm", functions, functions), np.tile(np.eye(n), (2, 1, 1)), atol=1e-10)
+    np.testing.assert_allclose(np.asarray(found.g), np.einsum("auips,als->auipl", x, functions), atol=1e-9)
+
+    made = [btm.sphere_kernels((k, k_of, eps, orbitals), own, tol=1e-6, orbital_tol=tol, unit=unit, **sp.sizes)
+            for orbitals in (found, jnp.asarray(u))]
+    (one, two), (states, states_2) = ([_operators(np.asarray(m[0].basis), m[1]) for m in made], [m[2] for m in made])
+    np.testing.assert_allclose(one, two, rtol=0.0, atol=1e-9 * np.abs(two).max())
+    assert made[0][3] == pytest.approx(made[1][3], rel=1e-6)
+    np.testing.assert_allclose(np.einsum("auipl,als->auips", states.g, states.local),
+                               np.einsum("auipl,als->auips", states_2.g, states_2.local), atol=1e-8)
+
+    monkeypatch.setattr(btm, "_SUMS", 80)
+    few = two_passes(1.0e-2)
+    n = few.functions.shape[1]
+    lost = left_out(np.asarray(few.functions))
+    assert few.left_out == pytest.approx(lost.max(), rel=1e-6) and lost.max() <= 1.0e-2
+    assert (lost < 2.0 * best[:, n - 1]).all(), (lost, best[:, n - 1])
+
+
+def test_orthonormal_functions_of_directions_over_ten_decades():
+    """Columns that are sums of 20 directions with sizes from 1 to 1e-10: orthonormal functions that hold each direction as
+    well as rounding allows.  Zeros in the places that are left over if there are more columns than points."""
+    rng = np.random.default_rng(12)
+    u, v = (np.linalg.qr(rng.standard_normal((n, 20)))[0] for n in (90, 32))
+    size = np.geomspace(1.0, 1.0e-10, 20)
+    q = np.asarray(btm._orthonormal_range(jnp.asarray((u * size) @ v.T)))
+    np.testing.assert_allclose(q.T @ q, np.eye(32), atol=1e-12)
+    lost = np.linalg.norm(u - q @ (q.T @ u), axis=0)
+    assert (lost < 1.0e-14 / size).all(), lost
+    q = np.asarray(btm._orthonormal_range(jnp.asarray(rng.standard_normal((8, 12)))))
+    np.testing.assert_allclose(q @ q.T, np.eye(8), atol=1e-12)
+    assert q.shape == (8, 12) and not q[:, 8:].any()
+
+
+def test_a_second_set_takes_no_functions_from_the_first():
+    """The kernels of the first set need 30 functions, those of the second lie in 5 of them: 36 random ones hold all."""
+    rng, n_l, n_x, n_s, n_i, n_columns = np.random.default_rng(31), 6, 5, 60, 9, 36
+    tilde = np.linalg.qr(rng.standard_normal((n_s, n_l)))[0].T
+    b, c = rng.standard_normal((n_x, n_s)), rng.standard_normal((3, 1, 1, n_x, n_x))
+    g, w = rng.standard_normal((2, n_i, 1, n_l)), np.zeros((2, n_i))
+    g[:, -1, :, 1:] = 0.0                                           # the only orbital of the second set
+    w[0, :-1], w[1, -1] = 0.125, 1.0
+    made = btm._atom_kernels_program(n_columns)(
+        None, 0, 0, *(jnp.asarray(x)[None] for x in (tilde, g, b, 0.5 * (c + np.swapaxes(c, -1, -2)))),
+        jnp.asarray(w), jnp.asarray(rng.uniform(-1.0, 0.0, n_i)), 1.0)
+    assert int(np.sum(np.asarray(made["weight"]) > 1e-20 * float(made["weight"][0]))) == n_l * n_x
+    assert float(made["error"]) < 1e-10
+
+
+def test_projector_overlap_in_blocks_sums_over_ranks_and_values_of_states(monkeypatch, cpu_mesh_2x2):
+    """The overlap of projectors in several blocks, a sum over the ranks that keeps its operand, and
+    :func:`atom_state_values` for real and complex orbitals of one and two components against a loop."""
     import runtime.tiles as tiles
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     rng = np.random.default_rng(909)
 
-    # 1. P1-1: Ill-conditioned f (kappa ~ 1e7) in BOTH n_s > m_dim and n_s <= m_dim branches
-    #    must produce strictly finite, accurate basis & kernel (normal-equation Cholesky would NaN).
-    for n_s_ic, n_local_ic, n_b_ic in ((96, 4, 6), (20, 4, 6)):
-        n_i_ic, n_sets_ic, rank_ic = 6, 2, 12
-        # Build phi and b so f = (phi * b_tilde) has condition number ~ 1e7.
-        q_s, _ = np.linalg.qr(rng.standard_normal((n_s_ic, max(n_local_ic, n_b_ic))))
-        phi_ic = (q_s[:, :n_local_ic] * np.geomspace(1.0, 1.0e-7, n_local_ic)).T.copy()
-        b_ic = (q_s[:, :n_b_ic] * np.geomspace(1.0, 1.0e-3, n_b_ic)).T.copy()
-        g_ic = rng.standard_normal((2, n_i_ic, 1, n_local_ic))
-        c_raw = rng.standard_normal((3, 1, 1, n_b_ic, n_b_ic))
-        c_ic = (0.5 * (c_raw + np.swapaxes(c_raw, -1, -2))).astype(np.complex128)
-        w_ic = rng.uniform(0.1, 1.0, size=(n_sets_ic, n_i_ic))
-        sh_ic = rng.uniform(0.5, 2.0, size=(n_i_ic,))
-        out = btm._atom_kernel_body(
-            jnp.asarray(phi_ic[None]), jnp.asarray(g_ic[None]),
-            jnp.asarray(w_ic), jnp.asarray(sh_ic),
-            jnp.asarray(b_ic[None]), jnp.asarray(c_ic[None]),
-            jnp.asarray(float(N**3)),
-            n_local=n_local_ic, n_probe=16, rank=rank_ic, phi_is_weighted=False,
-        )
-        for key_name in ("basis", "kernel", "weight", "fold", "kernel_err"):
-            arr = np.asarray(out[key_name])
-            assert np.isfinite(arr).all(), f"non-finite {key_name} for n_s={n_s_ic}"
-        assert float(out["kernel_err"][0]) < 1.0e-6
-
-    # Verify dead custom helpers were deleted and rank-deficient _orth_tilde_qr stays finite.
-    for dead_name in ("_chol_whiten_branchless", "_orth_tilde_chol", "_inverse_root"):
-        assert not hasattr(btm, dead_name), f"dead helper {dead_name} should be removed"
-    rank_def = jnp.zeros((2, 16, 64), dtype=jnp.float64).at[:, :3, :16].set(
-        jnp.asarray(rng.standard_normal((2, 3, 16))))
-    orth_q = btm._orth_tilde_qr(rank_def, 16)
-    assert np.isfinite(np.asarray(orth_q)).all()
-
-    # 2. P1-2: _max_atom_projector_overlap_device caps blocks accounting for n_beta (ua/ub + part).
+    # 1. The blocks of the overlap count what the projectors take.
     n_at_ov, n_beta_ov, n_s_ov, n_r_ov = 12, 24, 32, 128
     idx_ov = np.stack([(np.arange(n_s_ov) + 4 * a) % n_r_ov for a in range(n_at_ov)]).astype(np.int32)
     beta_ov = rng.standard_normal((n_at_ov, n_beta_ov, n_s_ov))
@@ -1432,74 +1520,14 @@ def test_r3_lane3_ill_conditioned_atom_kernel_qr_overlap_cap_and_nan_metrics(mon
     assert got_ov == pytest.approx(ref_ov, rel=1e-12)
     assert len(call_shapes) >= 2 and all(sh[0] <= 16 for sh in call_shapes), call_shapes
 
-    # 3. Critic P1: _sphere_tier_metrics_body keeps metrics[1:4] finite when NaN appears.
-    w_nan = jnp.array([[1.0, 0.5, jnp.nan], [1.0, 0.2, 0.1]])
-    b_ok = jnp.ones((2, 4, 3))
-    k_ok = jnp.ones((2, 1, 3, 3, 3))
-    lo_nan = jnp.array([jnp.nan, 0.01])
-    ke_nan = jnp.array([0.02, jnp.nan])
-    # Live atom 0 has NaN -> not_finite == 1.0 AND metrics[1:4] strictly finite.
-    m_live_nan = np.asarray(btm._sphere_tier_metrics_body(
-        jnp.array([True, True]), w_nan, b_ok, k_ok, lo_nan, ke_nan, jnp.asarray(1e-3)))
-    assert m_live_nan[0] == 1.0 and np.isfinite(m_live_nan[1:]).all()
-    # Padded atom 0 has NaN, live atom 1 is clean -> not_finite == 0.0 AND metrics[1:4] finite.
-    m_pad_nan = np.asarray(btm._sphere_tier_metrics_body(
-        jnp.array([False, True]), w_nan, b_ok, k_ok,
-        jnp.array([jnp.nan, 0.01]), jnp.array([jnp.nan, 0.02]), jnp.asarray(1e-3)))
-    assert m_pad_nan[0] == 0.0 and m_pad_nan[2] == pytest.approx(0.01) and m_pad_nan[3] == pytest.approx(0.02)
-
-    # 4. Critic P1: _reduce_sum_vec_program does NOT donate/delete input buffer.
+    # 2. The sum over the ranks does not take its operand.
     vec = jax.device_put(jnp.arange(12, dtype=jnp.float64).reshape(4, 3),
                          NamedSharding(cpu_mesh_2x2, P(("x", "y"), None)))
     summed = btm._reduce_sum_vec_program(cpu_mesh_2x2)(vec)
     assert not vec.is_deleted()
     np.testing.assert_allclose(np.asarray(summed), np.arange(12, dtype=np.float64).reshape(4, 3).sum(axis=0))
 
-    # 5. Finding A: dev_cap allows a_batch == n_own fused call even when work_per_atom > TILE_BYTES.
-    toy = _toy(1)
-    ham, points = _hamiltonian(toy, 3.3, True)
-    n = len(toy.f)
-    weights = np.broadcast_to(toy.f, (2, n)).reshape(1, -1) / len(toy.states)
-    u_list = [np.asarray(jnp.stack([g[0], btm.remainder(g)])[..., ham.projectors.index])
-              for g in _functions(toy, ham)]
-    u = np.moveaxis(np.concatenate(u_list, axis=1), 3, 0)
-    n_s = u.shape[-1]
-    idx_pad = np.zeros((2, n_s), dtype=np.int32)
-    pos_pad = np.zeros((2, n_s, 3), dtype=np.float64)
-    b_list, c_list = [], []
-    for a, (idx, pos) in enumerate(points):
-        b, c = btm.nonlocal_powers(_beta_g(np.zeros(3), a).reshape(4, -1), np.arange(N**3),
-                                   toy.e[a], jnp.asarray(toy.v - E_REF), cart=CART, index=idx)
-        pad = n_s - len(idx)
-        idx_pad[a, :len(idx)] = idx
-        pos_pad[a, :len(idx)] = pos
-        b_list.append(np.pad(b.real, ((0, 0), (0, pad))))
-        c_list.append(c)
-        u[a, ..., len(idx):] = 0.0
-    own_dev = btm.OwnAtoms((0, 1), idx_pad, pos_pad,
-                           jnp.asarray(np.stack(b_list)), jnp.asarray(np.stack(c_list)))
-    k_of = np.repeat(np.arange(len(toy.kpts)), n)
-    band_of = np.tile(np.arange(n), len(toy.kpts))
-    eps = np.concatenate([st[4] for st in toy.states])
-    seen_n_cols = []
-    real_atom_prog = btm._atom_kernels_program
-
-    def _spy_atom_prog(n_columns):
-        seen_n_cols.append(int(n_columns))
-        return real_atom_prog(n_columns)
-
-    with monkeypatch.context() as mp:
-        # Shrink TILE_BYTES tiny while keeping static_cap_bytes large: device u routes cleanly through _atom_kernels_program.
-        mp.setattr(tiles, "TILE_BYTES", 1024)
-        mp.setattr(tiles, "static_cap_bytes", lambda _frac, default=0: 512 << 20)
-        mp.setattr(btm, "_atom_kernels_program", _spy_atom_prog)
-        b_sp, k_sp, _, lo_sp = btm.sphere_kernels(
-            (np.array(toy.kpts), k_of, eps, jnp.asarray(u)), own_dev,
-            n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s, weights=weights, band_of=band_of,
-            gathered_index_pos=(idx_pad, pos_pad))
-    assert seen_n_cols and np.isfinite(b_sp.basis).all() and np.isfinite(k_sp).all() and np.isfinite(lo_sp)
-
-    # 6. atom_state_values parity for real g (real_gamma) and complex g (ns=1, 2) with None padding.
+    # 3. Values of the states; the place behind the last atom does not count.
     for g_cplx, ns_v in ((False, 1), (True, 1), (True, 2)):
         n_at_v, n_i_v, n_loc_v, n_bv, r_v, n_ev = 3, 10, 5, 6, 4, 2
         pull_v = rng.standard_normal((n_ev, 3, n_at_v, r_v, r_v))
@@ -1600,54 +1628,9 @@ def test_r4_orth_tilde_qr_uses_batched_chol_qr2_and_matches_exact_qr(monkeypatch
     assert len(calls) == 6 and all(kw.get("return_r") is False for _, kw in calls)
 
 
-def test_r4_atom_kernel_body_batch_parity_and_edge_cases(monkeypatch):
-    """Non-dilationary single-eigh_local direct Rayleigh-Ritz eliminates Jordan-Wielandt dilation
-    and 10^4x normal-equation amplification: a_batch=1 vs a_batch=2 parity (< 1e-12) across
-    n_s > m_dim and n_s <= m_dim, Toy P=4 vs P=1 parity (< 1e-12), n_s < rank (k_v < rank),
-    rank-deficient / local-only (c == 0) zero padding, and NaN propagation."""
-    import distrib_la
-
-    assert not hasattr(btm, "_masked_chol_orth"), "_masked_chol_orth should be removed"
-    rng = np.random.default_rng(20261229)
-
-    # 1. a_batch=1 vs a_batch=2 parity on ill-conditioned spectrum crossing old 3.16e-7 cliff,
-    #    in BOTH n_s > m_dim and n_s <= m_dim regimes.
-    for label, n_s_c, n_loc_c, n_b_c, rank_c in (
-        ("n_s>m_dim", 128, 6, 9, 32),    # m_dim = 54 < n_s = 128
-        ("n_s<=m_dim", 48, 8, 9, 32),    # m_dim = 72 >= n_s = 48
-    ):
-        n_i_c, n_sets_c = 6, 2
-        phi = np.zeros((2, n_loc_c, n_s_c))
-        b_arr = np.zeros((2, n_b_c, n_s_c))
-        for a in range(2):
-            qp, _ = np.linalg.qr(rng.standard_normal((n_s_c, n_loc_c)))
-            qb, _ = np.linalg.qr(rng.standard_normal((n_s_c, n_b_c)))
-            # Deliberately place modes spanning 1.0 .. 1e-7 across old ev/ev[0] ~ 1e-13 cliff!
-            phi[a] = (qp * np.geomspace(1.0, 1.0e-7, n_loc_c)).T
-            b_arr[a] = (qb * np.geomspace(1.0, 1.0e-4, n_b_c)).T
-        g_arr = (rng.standard_normal((2, 2, n_i_c, 1, n_loc_c))
-                 + 1j * rng.standard_normal((2, 2, n_i_c, 1, n_loc_c)))
-        c_raw = rng.standard_normal((2, 3, 1, 1, n_b_c, n_b_c))
-        c_arr = (0.5 * (c_raw + np.swapaxes(c_raw, -1, -2))).astype(np.complex128)
-        w_arr = rng.uniform(0.1, 1.0, size=(n_sets_c, n_i_c))
-        sh_arr = rng.uniform(0.5, 2.0, size=(n_i_c,))
-        nr = jnp.asarray(float(N**3))
-
-        fn = btm._atom_kernel_program(n_loc_c, 16, rank_c, phi_is_weighted=False)
-        o2 = fn(jnp.asarray(phi), jnp.asarray(g_arr), jnp.asarray(w_arr),
-                jnp.asarray(sh_arr), jnp.asarray(b_arr), jnp.asarray(c_arr), nr)
-        for a in range(2):
-            o1 = fn(jnp.asarray(phi[a:a + 1]), jnp.asarray(g_arr[a:a + 1]),
-                    jnp.asarray(w_arr), jnp.asarray(sh_arr),
-                    jnp.asarray(b_arr[a:a + 1]), jnp.asarray(c_arr[a:a + 1]), nr)
-            for p in range(n_sets_c):
-                for kap in range(3):
-                    m2 = np.asarray(o2["basis"][a] @ o2["kernel"][a, p, kap] @ o2["basis"][a].T)
-                    m1 = np.asarray(o1["basis"][0] @ o1["kernel"][0, p, kap] @ o1["basis"][0].T)
-                    rel = np.linalg.norm(m2 - m1) / max(np.linalg.norm(m2), 1.0e-30)
-                    assert rel < 1.0e-12, f"{label} atom={a} set={p} kap={kap}: rel={rel:.3e}"
-
-    # 2. Toy crystal P=4 (a_batch=1) vs P=1 (a_batch=2) parity must be < 1e-12 (was ~6.4e-10).
+def test_kernels_of_an_atom_do_not_depend_on_the_rank_that_has_it():
+    """Both atoms on one rank and each on its own give the same operators to rounding, which the weak local functions
+    amplify (measured: 2e-11)."""
     toy = _toy(1)
     ham, points = _hamiltonian(toy, 3.3, True)
     n = len(toy.f)
@@ -1684,107 +1667,14 @@ def test_r4_atom_kernel_body_batch_parity_and_edge_cases(monkeypatch):
         br, kr, _, _ = btm.sphere_kernels(
             (np.array(toy.kpts), k_of, eps, jnp.asarray(u[a:a + 1])), own_r,
             n_atoms=1, n_r=N**3, e_ref=E_REF, n_s=n_s, weights=weights, band_of=band_of,
-            reduce=lambda val, op: max(val, p1_rank) if (op == "max" and isinstance(val, int)) else val,
+            reduce=lambda val, op: max(val, p1_rank) if (op == "max" and isinstance(val, int) and val > 1) else val,
             gather=lambda vals, _nums: np.stack(vals),
             gathered_index_pos=(idx_pad[:1], pos_pad[:1]))
         for kap in range(3):
             m_p1 = b_p1.basis[a] @ k_p1[0, kap, a] @ b_p1.basis[a].T
             m_p4 = br.basis[0] @ kr[0, kap, 0] @ br.basis[0].T
             rel = np.linalg.norm(m_p4 - m_p1) / np.linalg.norm(m_p1)
-            assert rel < 1.0e-12, f"Toy P=4 vs P=1 atom={a} kap={kap}: rel={rel:.3e}"
-
-    # 3. Single non-dilationary eigh_local spy + n_s < rank (k_v < rank) + local-only (c == 0).
-    n_s_e, n_loc_e, n_b_e, rank_e, n_i_e, n_sets_e = 10, 4, 6, 24, 5, 2
-    phi_e = rng.standard_normal((2, n_loc_e, n_s_e))
-    b_e = rng.standard_normal((2, n_b_e, n_s_e))
-    g_e = rng.standard_normal((2, 2, n_i_e, 1, n_loc_e)) + 1j * rng.standard_normal((2, 2, n_i_e, 1, n_loc_e))
-    c_raw_e = rng.standard_normal((2, 3, 1, 1, n_b_e, n_b_e))
-    c_e = (0.5 * (c_raw_e + np.swapaxes(c_raw_e, -1, -2))).astype(np.complex128)
-    c_e[1] = 0.0  # atom 1 is local-only (c == 0, non-zero b/phi)
-    w_e = rng.uniform(0.1, 1.0, size=(n_sets_e, n_i_e))
-    sh_e = rng.uniform(0.5, 2.0, size=(n_i_e,))
-    eigh_shapes = []
-    real_eigh = distrib_la.eigh_local
-
-    def _spy_eigh(mat):
-        eigh_shapes.append(tuple(int(d) for d in mat.shape))
-        assert bool(jnp.all(jnp.isfinite(mat))), "eigh_local must never receive NaN"
-        return real_eigh(mat)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(distrib_la, "eigh_local", _spy_eigh)
-        out_e = btm._atom_kernel_body(
-            jnp.asarray(phi_e), jnp.asarray(g_e), jnp.asarray(w_e), jnp.asarray(sh_e),
-            jnp.asarray(b_e), jnp.asarray(c_e), jnp.asarray(float(N**3)),
-            n_local=n_loc_e, n_probe=8, rank=rank_e, phi_is_weighted=False,
-        )
-    # Exactly ONE eigh_local call of non-dilationary shape (2, k_v=10, k_v=10).
-    assert eigh_shapes == [(2, n_s_e, n_s_e)], eigh_shapes
-    assert out_e["basis"].shape == (2, n_s_e, rank_e)
-    assert out_e["kernel"].shape == (2, n_sets_e, 3, rank_e, rank_e)
-    assert out_e["weight"].shape == (2, rank_e)
-    assert out_e["fold"].shape == (2, n_loc_e, n_b_e, rank_e)
-    for k_name in ("basis", "kernel", "weight", "fold", "kernel_err"):
-        assert np.isfinite(np.asarray(out_e[k_name])).all(), f"non-finite {k_name}"
-    # Atom 0 has at most k_v = n_s_e = 10 active modes; trailing columns are exact zero.
-    np.testing.assert_allclose(np.asarray(out_e["basis"][0, :, :n_s_e]).T
-                               @ np.asarray(out_e["basis"][0, :, :n_s_e]), np.eye(n_s_e), atol=1e-12)
-    np.testing.assert_array_equal(np.asarray(out_e["basis"][0, :, n_s_e:]), 0.0)
-    np.testing.assert_array_equal(np.asarray(out_e["weight"][0, n_s_e:]), 0.0)
-    np.testing.assert_array_equal(np.asarray(out_e["kernel"][0, :, :, n_s_e:, :]), 0.0)
-    np.testing.assert_array_equal(np.asarray(out_e["kernel"][0, :, :, :, n_s_e:]), 0.0)
-    np.testing.assert_array_equal(np.asarray(out_e["fold"][0, :, :, n_s_e:]), 0.0)
-    # Atom 1 (c == 0) has strictly zero basis, kernel, weight, fold, and kernel_err.
-    np.testing.assert_array_equal(np.asarray(out_e["basis"][1]), 0.0)
-    np.testing.assert_array_equal(np.asarray(out_e["kernel"][1]), 0.0)
-    np.testing.assert_array_equal(np.asarray(out_e["weight"][1]), 0.0)
-    np.testing.assert_array_equal(np.asarray(out_e["fold"][1]), 0.0)
-    assert float(out_e["kernel_err"][1]) == 0.0
-
-    # 4. Rank-deficient active subspace (n_s=48 >= rank=24, exact low rank <= 3) + NaN propagation
-    #    (NaN on atom 1 poisons all 5 outputs on atom 1 without passing NaN into eigh_local
-    #    or contaminating healthy atom 0).
-    n_s_rd, n_loc_rd, n_b_rd, rank_rd = 48, 6, 6, 24
-    phi_rd = rng.standard_normal((2, n_loc_rd, n_s_rd))
-    b_rd = rng.standard_normal((2, n_b_rd, n_s_rd))
-    g_rd = (rng.standard_normal((2, 2, n_i_e, 1, n_loc_rd))
-            + 1j * rng.standard_normal((2, 2, n_i_e, 1, n_loc_rd)))
-    # Rank-1 projector coupling c (so K has exact low rank <= 6 < rank_rd=24).
-    u_c = rng.standard_normal((2, 3, n_b_rd, 1))
-    c_rd = (u_c @ np.swapaxes(u_c, -1, -2))[:, :, None, None, :, :].astype(np.complex128)
-    eigh_shapes.clear()
-    with monkeypatch.context() as mp:
-        mp.setattr(distrib_la, "eigh_local", _spy_eigh)
-        out_rd = btm._atom_kernel_body(
-            jnp.asarray(phi_rd), jnp.asarray(g_rd), jnp.asarray(w_e), jnp.asarray(sh_e),
-            jnp.asarray(b_rd), jnp.asarray(c_rd), jnp.asarray(float(N**3)),
-            n_local=n_loc_rd, n_probe=8, rank=rank_rd, phi_is_weighted=False,
-        )
-    assert len(eigh_shapes) == 1 and eigh_shapes[0] == (2, n_s_rd, n_s_rd), eigh_shapes
-    assert float(out_rd["kernel_err"][0]) < 1.0e-12
-    # Active basis columns are orthonormal and inactive columns are exact zero -> B^T B is idempotent.
-    b_rd0 = np.asarray(out_rd["basis"][0])
-    gram_b0 = b_rd0.T @ b_rd0
-    np.testing.assert_allclose(gram_b0 @ gram_b0, gram_b0, atol=1e-12)
-
-    # Inject NaN into atom 1's phi: eigh_local still sees strictly finite inputs, atom 0 stays
-    # finite and matches out_rd, and all 5 outputs on atom 1 are NaN.
-    phi_nan = phi_rd.copy()
-    phi_nan[1, 0, 0] = np.nan
-    eigh_shapes.clear()
-    with monkeypatch.context() as mp:
-        mp.setattr(distrib_la, "eigh_local", _spy_eigh)
-        out_nan = btm._atom_kernel_body(
-            jnp.asarray(phi_nan), jnp.asarray(g_rd), jnp.asarray(w_e), jnp.asarray(sh_e),
-            jnp.asarray(b_rd), jnp.asarray(c_rd), jnp.asarray(float(N**3)),
-            n_local=n_loc_rd, n_probe=8, rank=rank_rd, phi_is_weighted=False,
-        )
-    assert len(eigh_shapes) == 1
-    for k_name in ("basis", "kernel", "weight", "fold", "kernel_err"):
-        arr_n = np.asarray(out_nan[k_name])
-        assert np.isfinite(arr_n[0]).all(), f"atom 0 contaminated on {k_name}"
-        assert np.isnan(arr_n[1]).all(), f"atom 1 NaN not propagated on {k_name}"
-    np.testing.assert_allclose(np.asarray(out_nan["weight"][0]), np.asarray(out_rd["weight"][0]), atol=1e-12)
+            assert rel < 1.0e-9, f"Toy P=4 vs P=1 atom={a} kap={kap}: rel={rel:.3e}"
 
 
 def test_r4_atom_state_values_tile_units_equal_width_chunking(monkeypatch):
@@ -2447,6 +2337,102 @@ def test_sphere_kernels_canonical_slot_order_bit_exact():
     val_s = np.asarray(btm.atom_state_values(pull_test, st_s))
     np.testing.assert_allclose(val_s[:, live_pos], val_c[:, perm], rtol=1e-14, atol=1e-14)
     assert np.all(val_s[:, b_shuf < 0] == 0.0)
+
+
+def test_batched_projector_f_of_f_back_overlapping_pairs_and_scan_ffts_parity(monkeypatch):
+    """Verify: (1) 179a4a6b4 batched-projector ``f_of``/``f_back`` inside ``c6a2d435a`` ``_atom_kernels_program``
+    is algebraically identical to untiled dense ``f`` when ``some < n_x`` with tail padding,
+    (2) ``overlapping_atom_pairs`` matches ``max_atom_projector_overlap`` without an ``O(N_r)`` cover table,
+    (3) ``scan_ffts=True`` in ``orbital_functions`` matches batched FFTs for real and complex paths."""
+    import runtime.tiles as tiles
+
+    # 1. Batched-projector f_of / f_back parity inside _atom_kernels_program (some=2 vs some=n_x=9).
+    rng = np.random.default_rng(20261231)
+    n_l, n_s, n_x, n_sets, n_i, ns, n_cols = 10, 32, 9, 2, 14, 1, 16
+    q_l, _ = np.linalg.qr(rng.standard_normal((n_s, n_l)))
+    tilde = jnp.asarray(q_l.T[None])                                # (1, n_l, n_s)
+    g = jnp.asarray(rng.standard_normal((1, 2, n_i, ns, n_l)) + 1j * rng.standard_normal((1, 2, n_i, ns, n_l)))
+    b = jnp.asarray(rng.standard_normal((1, n_x, n_s)))
+    c_raw = rng.standard_normal((1, 3, ns, ns, n_x, n_x))
+    c = jnp.asarray(0.5 * (c_raw + np.swapaxes(c_raw, -1, -2)))
+    w = jnp.asarray(rng.uniform(0.1, 1.0, size=(n_sets, n_i)))
+    shift = jnp.asarray(rng.uniform(0.5, 2.5, size=(n_i,)))
+    n_r = jnp.asarray(64.0)
+    operands = (tilde, g, b, c, w, shift, n_r)
+
+    btm._atom_kernels_program.cache_clear()
+    prog_full = btm._atom_kernels_program(n_cols)
+    ref = {k: np.asarray(v) for k, v in prog_full(None, jnp.int32(0), jnp.int32(0), *operands).items()}
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(tiles, "tile_units", lambda *_a, **_k: 2)
+            btm._atom_kernels_program.cache_clear()
+            prog_tiled = btm._atom_kernels_program(n_cols)
+            got = {k: np.asarray(v) for k, v in prog_tiled(None, jnp.int32(0), jnp.int32(0), *operands).items()}
+    finally:
+        btm._atom_kernels_program.cache_clear()
+
+    for key in ("basis", "weight", "fold", "kernel", "error"):
+        scale = max(1.0, float(np.max(np.abs(ref[key]))))
+        np.testing.assert_allclose(got[key], ref[key], rtol=1e-12, atol=1e-12 * scale, err_msg=key)
+
+    # Verify exact operator match against dense f = phi * b_eff.
+    density_km, f_dense = btm._density_and_factors(tilde, g, w, shift, b, w_env=btm._envelope_weights(b[0])[None])
+    f0 = np.asarray(f_dense[0])
+    v_probe = rng.standard_normal((n_s, 4))
+    h_dense = np.asarray(btm._kernel_action_batched(
+        density_km, c, jnp.asarray((f0 @ v_probe).reshape(1, n_l, n_x, 4)))).reshape(n_sets, 3, n_l * n_x, 4)
+    k_dense_v = np.einsum("xs,pkxm->pksm", f0, h_dense) / float(n_r) ** 2
+    k_basis_v = np.einsum("sr,pkrq,tq,tm->pksm", got["basis"], got["kernel"], got["basis"], v_probe)
+    # Every operator action lies in the span if n_cols >= rank; check symmetric consistency on basis vectors.
+    q_test = got["basis"]
+    h_q = np.asarray(btm._kernel_action_batched(
+        density_km, c, jnp.asarray((f0 @ q_test).reshape(1, n_l, n_x, n_cols)))).reshape(n_sets, 3, n_l * n_x, n_cols)
+    k_small_dense = np.einsum("xr,pkxq->pkrq", f0 @ q_test, h_q) / float(n_r) ** 2
+    np.testing.assert_allclose(got["kernel"], 0.5 * (k_small_dense + np.swapaxes(k_small_dense, -1, -2)),
+                               rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(k_small_dense).max())))
+    assert np.isfinite(k_dense_v).all() and np.isfinite(k_basis_v).all()
+
+    # 2. overlapping_atom_pairs: disjoint -> empty, overlapping with variable counts & 3-way point overlap.
+    idx_sep = np.array([[0, 1, 2, 3], [10, 11, 12, 13]], dtype=np.int32)
+    assert all(a.size == 0 and a.dtype == np.int32 for a in btm.overlapping_atom_pairs(idx_sep, [4, 4]))
+
+    idx_ov = np.array([[0, 1, 2, 3, 4, 99], [2, 3, 4, 5, 6, 99], [3, 4, 7, 8, 99, 99]], dtype=np.int32)
+    cnt_ov = np.array([5, 5, 4], dtype=np.int32)                    # slot 99 is padded and must be ignored!
+    pair_a, pair_b, lo_s, hi_s, starts, ends = btm.overlapping_atom_pairs(idx_ov, cnt_ov)
+    np.testing.assert_array_equal(pair_a, [0, 0, 1])
+    np.testing.assert_array_equal(pair_b, [1, 2, 2])
+    beta_ov = rng.standard_normal((3, 2, 6))
+    for a, c_a in enumerate(cnt_ov):
+        beta_ov[a, :, c_a:] = 0.0
+    norms = np.sqrt(np.einsum("abs,abs->ab", beta_ov, beta_ov))
+    unit_flat = (beta_ov / norms[:, :, None]).transpose(0, 2, 1).reshape(-1, 2)
+    mats = np.stack([unit_flat[lo_s[st:en]].T @ unit_flat[hi_s[st:en]] for st, en in zip(starts, ends)], axis=0)
+    proj_ov = btm.Projectors(
+        jnp.asarray(idx_ov), jnp.zeros((3, 6, 3)), jnp.asarray(beta_ov),
+        jnp.zeros((3, 1, 1, 2, 2)), jnp.asarray(btm.cover_table(idx_ov, cnt_ov, 16)),
+    )
+    assert float(np.linalg.svd(mats, compute_uv=False).max()) == pytest.approx(
+        btm.max_atom_projector_overlap(proj_ov), rel=1e-12)
+
+    # 3. scan_ffts=True parity on orbital_functions (with and without projectors, complex and real_gamma).
+    toy = _toy(1)
+    ham_vnl, _ = _hamiltonian(toy, 3.3, True)
+    ham_loc = btm.Hamiltonian(ham_vnl.g_cart, ham_vnl.cart, ham_vnl.v_scf, None)
+    c_k, idx_k, k_k, _, eps_k = toy.states[0]
+    for ham_in in (ham_vnl, ham_loc):
+        ref_c = np.asarray(btm.orbital_functions(c_k, idx_k, k_k, eps_k, ham_in, scan_ffts=False))
+        got_c = np.asarray(btm.orbital_functions(c_k, idx_k, k_k, eps_k, ham_in, scan_ffts=True))
+        np.testing.assert_allclose(got_c, ref_c, rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(ref_c).max())))
+    c_real_g = jnp.asarray(
+        np.fft.fftn(rng.standard_normal((int(c_k.shape[0]), 1, N, N, N)), axes=(-3, -2, -1))
+        .reshape(int(c_k.shape[0]), 1, -1)[..., np.asarray(idx_k)]
+    )
+    for ham_in in (ham_vnl, ham_loc):
+        ref_r = np.asarray(btm.orbital_functions(c_real_g, idx_k, None, eps_k, ham_in, real_gamma=True, scan_ffts=False))
+        got_r = np.asarray(btm.orbital_functions(c_real_g, idx_k, None, eps_k, ham_in, real_gamma=True, scan_ffts=True))
+        np.testing.assert_allclose(got_r, ref_r, rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(ref_r).max())))
 
 
 
