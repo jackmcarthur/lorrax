@@ -40,4 +40,5 @@ def electron_pull(mesh, plan, block: int, paired: bool, acc, f, s, waves, atoms=
     if atoms is None:
         return acc
     on_atoms = _on_atoms(mesh, plan, block, paired, f, waves, atoms)
-    return replace(acc, kernel=btf.atom_pulls_program(mesh)(acc.kernel, on_atoms, s[1:]))
+    of_atoms = s[1: 1 + int(acc.kernel.shape[1])]                  # behind them: for the local Hamiltonian only
+    return replace(acc, kernel=btf.atom_pulls_program(mesh)(acc.kernel, on_atoms, of_atoms))

@@ -1062,26 +1062,81 @@ def nonlocal_powers(z, cells, coupling, v_loc, *, cart, index, t=None, z_is_real
 _SIZES = ((40, 64, 192), (80, 128, 384), (160, 256, 768), (320, 512, 1536), (640, 512, 1536))
 #: Independent test probes used to verify the kernel range residual.
 _PROBE_TEST = 16
-#: ``K_kappa = sum_m D_(kappa, m) N_m``: the pairs (kappa, m) in the order of ``D``.
+#: ``K_kappa = sum_m D_(kappa, m) N_m``: the 6 pairs (kappa, m) for 3 kernels (and 10 in ``_POWERS_FOUR`` for 4).
 _POWERS = ((1, 1), (2, 1), (2, 2), (3, 1), (3, 2), (3, 3))
+_POWERS_FOUR = (*_POWERS, (4, 1), (4, 2), (4, 3), (4, 4))
+#: Powers of :func:`long_waves` ``(i, j, k)`` with ``i + j + k <= 6``.  A wave of 1 Ry has a phase of 5 at
+#: the surface of a sphere of 5 bohr, and polynomials of degree 6 represent it to a few per cent; the
+#: error enters squared.
+_LONG_POWERS = np.array([(i, j, k) for i in range(7) for j in range(7 - i) for k in range(7 - i - j)])
+N_LONG = len(_LONG_POWERS)
 
 
-def _pair_coefficients(s):
-    """``D_(kappa, m)`` in ``(psi* psi, r* psi + psi* r, r* r)`` for ``s = e_ref - eps``: ``(6, 3, i)``."""
+def long_waves(position, b):
+    """Orthonormal polynomials on the points of a sphere: ``(a, n_s, min(N_LONG, n_s))``.
+
+    For long waves ``M_3`` and ``M_4`` are small differences of large terms, and what a compressed kernel
+    leaves out is not small against them.  With these functions in its basis long waves miss nothing.
+    ``position`` ``(a, n_s, 3)``, ``b`` ``(a, x, n_s)`` vanishes on padded points.
+    Uses ``jnp.linalg.qr`` (never ``batched_chol_qr2``) and handles ``n_s < N_LONG`` or rank-deficient
+    padded spheres without NaNs.
+    """
+    on = jnp.any(b != 0.0, axis=1)[..., None]                                        # (a, n_s, 1)
+    count = jnp.maximum(jnp.sum(on, axis=1, keepdims=True), 1)
+    x = jnp.where(on, position - jnp.sum(jnp.where(on, position, 0.0), axis=1, keepdims=True) / count, 0.0)
+    x = x / jnp.maximum(jnp.max(jnp.abs(x), axis=1, keepdims=True), 1.0e-30)
+    p = [jnp.ones_like(x), x]                                                         # Legendre
+    for n in range(1, int(_LONG_POWERS.max())):
+        p.append(((2 * n + 1) * x * p[n] - n * p[n - 1]) / (n + 1))
+    p = jnp.stack(p)
+    i, j, k = _LONG_POWERS.T
+    out = jnp.moveaxis(p[i, ..., 0] * p[j, ..., 1] * p[k, ..., 2], 0, -1) * on        # (a, n_s, N_LONG)
+    n_s = int(out.shape[1])
+    k_eff = min(N_LONG, n_s)
+    out = out[..., :k_eff]
+    live = jnp.any(on, axis=1, keepdims=True)                                         # (a, 1, 1)
+
+    def _qr_one(mat, on_a, live_a):
+        q, r = jnp.linalg.qr(mat, mode="reduced")                                     # (n_s, k_eff), (k_eff, k_eff)
+        diag = jnp.abs(jnp.diagonal(r, axis1=-2, axis2=-1))
+        tol = 1.0e-12 * jnp.maximum(jnp.max(diag), 1.0e-30)
+        q_live = jnp.where((diag > tol)[None, :], q, 0.0) * on_a
+        return jnp.where(live_a, q_live, 0.0)
+
+    return jax.vmap(_qr_one)(out, on, live)
+
+
+def kept_first(gram, inside, above: float):
+    """``gram`` ``(..., k, k)`` split into the space of the orthonormal columns ``inside``, at ``above``, and the rest."""
+    back = jnp.swapaxes(inside, -1, -2)
+    left = gram @ inside
+    middle = back @ left
+    return (gram - left @ back - inside @ jnp.swapaxes(left, -1, -2)
+            + inside @ (middle + above * jnp.eye(middle.shape[-1], dtype=gram.dtype)) @ back)
+
+
+def _pair_coefficients(s, n_kernels: int = 3):
+    """``D_(kappa, m)`` in ``(psi* psi, r* psi + psi* r, r* r)`` for ``s = e_ref - eps``: ``(pairs, 3, i)``.
+
+    ``kappa`` up to ``n_kernels``, 3 or 4, in the order of :data:`_POWERS`.
+    """
     one, zero = jnp.ones_like(s), jnp.zeros_like(s)
-    return jnp.stack([jnp.stack(x) for x in (
+    rows = [
         (one, zero, zero),
         (2.0 * s, -one, zero), (one, zero, zero),
-        (3.0 * s * s, -2.0 * s, one), (3.0 * s, -one, zero), (one, zero, zero))])
+        (3.0 * s * s, -2.0 * s, one), (3.0 * s, -one, zero), (one, zero, zero),
+        (4.0 * s * s * s, -3.0 * s * s, 2.0 * s), (6.0 * s * s, -3.0 * s, one), (4.0 * s, -one, zero), (one, zero, zero),
+    ]
+    return jnp.stack([jnp.stack(x) for x in rows[: n_kernels * (n_kernels + 1) // 2]])
 
 
 def _density_to_km(density):
-    """Pack lower-triangular ``(kappa, m)`` pairs ``(A, set, 6, ...)`` -> ``(A, set, 3, 3, ...)``."""
+    """Pack lower-triangular ``(kappa, m)`` pairs ``(A, set, 6 or 10, ...)`` -> ``(A, set, 3 or 4, 3 or 4, ...)``."""
+    n = {6: 3, 10: 4}[int(density.shape[2])]
     z = jnp.zeros_like(density[:, :, 0])
     return jnp.stack([
-        jnp.stack([density[:, :, 0], z, z], axis=2),
-        jnp.stack([density[:, :, 1], density[:, :, 2], z], axis=2),
-        jnp.stack([density[:, :, 3], density[:, :, 4], density[:, :, 5]], axis=2),
+        jnp.stack([density[:, :, k * (k + 1) // 2 + m] if m <= k else z for m in range(n)], axis=2)
+        for k in range(n)
     ], axis=2)
 
 
@@ -1277,13 +1332,13 @@ def _stream_local_functions(values, slots, n_slots: int, phase_dev, k_of_np, w_b
     return tilde_phi, jnp.concatenate(g_blocks, axis=1)[:, :len(slots)], left_out
 
 
-def _density_and_factors(phi, g, w, shift, b, *, w_env=None, joined: bool = True):
-    """Build lower-triangular ``density_km (A, set, 3, 3, ns, ns, a, b)`` and ``f (A, m_dim, n_s)``.
+def _density_and_factors(phi, g, w, shift, b, *, w_env=None, n_kernels: int = 3, joined: bool = True):
+    """Build lower-triangular ``density_km (A, set, n_kernels, n_kernels, ns, ns, a, b)`` and ``f (A, m_dim, n_s)``.
 
     Not ``joined`` (one atom): in place of ``f`` its factors, local functions ``(a, n_s)`` and projector powers ``(x, n_s)``.
     """
     a_cnt, n_s = int(phi.shape[0]), int(phi.shape[-1])
-    d = _pair_coefficients(shift)
+    d = _pair_coefficients(shift, n_kernels)
     mixed = d[None, :, 0, :, None, None] * g[:, 0, None] + d[None, :, 1, :, None, None] * g[:, 1, None]
     rest = d[None, :, 1, :, None, None] * g[:, 0, None] + d[None, :, 2, :, None, None] * g[:, 1, None]
     g0c = jnp.conj(g[:, 0]) if jnp.iscomplexobj(g) else g[:, 0]
@@ -2167,26 +2222,29 @@ def _orthonormal_range(y):
 
 
 @lru_cache(maxsize=8)
-def _atom_kernels_program(n_columns: int):
+def _atom_kernels_program(n_columns: int, n_kernels: int = 3, keep_long: bool = False):
     """``K_kappa`` of one atom in a basis of its own: a dict of what :func:`sphere_kernels` returns, at ``place`` of ``held``.
 
-    ``(held, place, i, tilde, g, b, c, w, shift, n_r) -> held`` for the own atom ``i``; ``held`` None gives its shapes.
+    ``(held, place, i, tilde, g, b, c, w, shift, n_r[, position]) -> held`` for the own atom ``i``; ``held`` None gives its shapes.
 
     ``K = f^T core f`` with the products ``f`` of local functions and projector powers, made for some projectors at a
     time: all of them would take 5 GB for 320 functions, 52 projector powers and 40,000 points.  ``n_columns`` random
     functions, each under its own random mixture of all kernels, span the range of them together.  With functions for
     each kernel by itself that of the occupied states lacks some as soon as a second set takes half of them.  The
     eigenvectors of the sum of the squares, each kernel with its own scale, order it.  ``weight``: the eigenvalues;
-    ``error``: what random functions lose, the worst kernel.
+    ``error``: what random functions lose, the worst kernel.  ``n_kernels``: 3, or 4 for five moments.
+    ``keep_long``: the basis contains :func:`long_waves` (concatenated FIRST before QR and preserved even when
+    kernel rank ``<= N_LONG``).
     """
     from distrib_la import eigh_local
     from runtime.tiles import tile_units
 
-    def one(tilde, g, b, c, w, shift, n_r):
+    def one(tilde, g, b, c, w, shift, n_r, position=None):
         n_l, n_s, n_x, n_sets = int(tilde.shape[0]), int(tilde.shape[1]), int(b.shape[0]), int(w.shape[0])
         density_km, factors = _density_and_factors(
-            tilde[None], g[None], w, shift, b[None], w_env=_envelope_weights(b)[None], joined=False)
-        (phi, b_x), n_ops = factors, 3 * n_sets
+            tilde[None], g[None], w, shift, b[None], w_env=_envelope_weights(b)[None],
+            n_kernels=n_kernels, joined=False)
+        (phi, b_x), n_ops = factors, n_kernels * n_sets
         some = tile_units(8.0 * n_l * n_s, n_x, cap_bytes=1 << 30, balanced=True)       # projectors at a time
         b_x = jnp.pad(b_x, ((0, -n_x % some), (0, 0))).reshape(-1, some, n_s)
 
@@ -2211,29 +2269,57 @@ def _atom_kernels_program(n_columns: int):
         h = core(f_of(random))
         size = jnp.sqrt(jnp.sum(h[..., :n_columns] ** 2, axis=(1, 2), keepdims=True))
         h = h / jnp.where(size > 0.0, size, 1.0)
-        q = _orthonormal_range(f_back(jnp.sum(mixture * h[..., :n_columns], axis=0)))
+        y = f_back(jnp.sum(mixture * h[..., :n_columns], axis=0))
+        waves = None
+        if keep_long:
+            waves = long_waves(position[None], b[None])[0]          # (n_s, min(N_LONG, n_s))
+            scale_y = jnp.maximum(jnp.sqrt(jnp.max(jnp.sum(y * y, axis=0))), 1.0)
+            y = jnp.concatenate([waves * scale_y, y], axis=1)       # waves FIRST so QR keeps them to 1e-16
+        q = _orthonormal_range(y)
         fold = f_of(q)
         small = jnp.einsum("xr,kxq->krq", fold, core(fold))
         small = 0.5 * (small + jnp.swapaxes(small, -1, -2))
         scale = jnp.sqrt(jnp.sum(small ** 2, axis=(1, 2), keepdims=True))
         scaled = small / jnp.where(scale > 0.0, scale, 1.0)
-        ev, u = eigh_local(jnp.sum(jnp.matmul(scaled, scaled), axis=0))
+        squares = jnp.sum(jnp.matmul(scaled, scaled), axis=0)
+        if keep_long:                                               # each kernel adds at most 1 to an eigenvalue
+            squares = kept_first(squares, q.T @ waves, 2.0 * n_ops)
+        ev, u = eigh_local(squares)
         ev, u = jnp.maximum(ev[::-1], 0.0), u[:, ::-1]
-        basis = (q @ u) * (ev > 0.0)                                # nothing for an atom without projectors
+        # Compute live_cols BEFORE clamping ev so rank <= N_LONG never wipes out the atom basis!
+        live_cols = ev > 0.0
+        if keep_long:
+            n_kept = jnp.sum((jnp.sum(waves * waves, axis=0) > 0.5).astype(jnp.int32))
+            ev_rest_max = jnp.max(jnp.where(jnp.arange(ev.shape[0]) >= n_kept, ev, 0.0))
+            top = jnp.where(ev_rest_max > 0.0, ev_rest_max, jnp.maximum(ev[0] - 2.0 * n_ops, 0.0))
+            ev = jnp.minimum(ev, top)
+        basis = (q @ u) * live_cols                                 # nothing for an atom without projectors
         exact = f_back(jnp.moveaxis(h[..., n_columns:], 0, 1).reshape(n_l * n_x, -1)).reshape(n_s, n_ops, _PROBE_TEST)
         exact = jnp.moveaxis(exact, 1, 0)
         lost = exact - jnp.einsum("sr,krm->ksm", basis, jnp.einsum("sr,ksm->krm", basis, exact))
         norm = jnp.sum(exact ** 2, axis=(1, 2))
         return dict(
             basis=basis, weight=ev, fold=(fold @ u).reshape(n_l, n_x, -1),
-            kernel=jnp.einsum("ra,krq,qb->kab", u, small, u).reshape(n_sets, 3, u.shape[0], u.shape[0]) / n_r ** 2,
+            kernel=jnp.einsum("ra,krq,qb->kab", u, small, u).reshape(n_sets, n_kernels, u.shape[0], u.shape[0]) / n_r ** 2,
             error=jnp.sqrt(jnp.max(jnp.where(norm > 0.0, jnp.sum(lost ** 2, axis=(1, 2)) / jnp.where(norm > 0.0, norm, 1.0), 0.0))))
 
     # Written in place: results that stay between the work space of one atom and the next leave the memory in pieces.
-    def into(held, place, i, tilde, g, b, c, w, shift, n_r):
-        made = one(tilde[i], g[i], b[i], c[i], w, shift, n_r)
+    def into(held, place, i, tilde, g, b, c, w, shift, n_r, position=None):
+        made = one(tilde[i], g[i], b[i], c[i], w, shift, n_r, None if position is None else position[i])
         return made if held is None else jax.tree.map(lambda a, x: a.at[place].set(x), held, made)
     return jax.jit(into, donate_argnums=(0,))
+
+
+@lru_cache(maxsize=32)
+def _cut_kernels_program(rank: int):
+    """The leading ``rank`` functions of stacked ``(basis, fold, kernel)``, zeros behind the last one."""
+    def cut(a, axes):
+        for axis in axes:
+            n = int(a.shape[axis])
+            a = jax.lax.slice_in_dim(a, 0, min(rank, n), axis=axis)
+            a = jnp.pad(a, [(0, max(rank - n, 0) if i == axis else 0) for i in range(a.ndim)])
+        return a
+    return jax.jit(lambda basis, fold, kernel: (cut(basis, (-1,)), cut(fold, (-1,)), cut(kernel, (-2, -1))))
 
 
 def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
@@ -2248,15 +2334,22 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
     agree = largest_of_ranks(ctx.mesh) if use_mesh_reduce else lambda x: type(x)(reduce_fn(x, "max"))
 
     tilde, g, left_out = ctx.u if isinstance(ctx.u, LocalOrbitals) else ctx.local_orbitals(agree)
+    n_kernels = int(ctx.c_all_dev.shape[1])
+    keep_long = bool(getattr(ctx, "keep_long", False))
+    position = jnp.asarray(ctx.pos_padded_np, jnp.float64) if keep_long else None
 
     def kernels(atoms, n_columns: int):
         """``(the kernels of these own atoms, columns that count, largest error)``, the last two of all ranks."""
-        program, operands = _atom_kernels_program(n_columns), (tilde, g, ctx.b_all_dev, ctx.c_all_dev, *kernel_args)
-        made = jax.tree.map(lambda a: jnp.zeros((ctx.n_own, *a.shape), a.dtype, device=tilde.sharding),
+        program = (_atom_kernels_program(n_columns)
+                   if (n_kernels == 3 and not keep_long)
+                   else _atom_kernels_program(n_columns, n_kernels, keep_long))
+        operands = (tilde, g, ctx.b_all_dev, ctx.c_all_dev, *kernel_args,
+                    *(() if position is None else (position,)))
+        made = jax.tree.map(lambda a: jnp.zeros((len(atoms), *a.shape), a.dtype, device=tilde.sharding),
                             jax.eval_shape(program, None, 0, 0, *operands))
         for place, i in enumerate(atoms):
             made = program(made, jnp.int32(place), jnp.int32(i), *operands)
-        weight, error = (np.asarray(made[k])[:len(atoms)][live[atoms]] for k in ("weight", "error"))
+        weight, error = (np.asarray(made[k])[live[atoms]] for k in ("weight", "error"))
         if agree(float(not (np.isfinite(weight).all() and np.isfinite(error).all()))) > 0.5:
             _raise_nonfinite_kernel()
         return made, agree(int((weight > ctx.tol ** 2 * weight[:, :1]).sum(axis=1).max(initial=1))), agree(float(error.max(initial=0.0)))
@@ -2267,15 +2360,17 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
         while True:
             made, n_columns = None, _COLUMNS[at]                    # frees the last ones first
             made, need, error = kernels(atoms, n_columns)
-            if at == len(_COLUMNS) - 1 or (need < n_columns - n_columns // 8 and error <= 10.0 * ctx.tol):
+            width = int(made["basis"].shape[2])
+            if at == len(_COLUMNS) - 1 or (need < width - n_columns // 8 and error <= 10.0 * ctx.tol):
                 break
             at += 1
-    _check_tier_saturation(need < n_columns and error <= 10.0 * ctx.tol, need, n_columns, error, left_out, ctx.tol)
-    r, on = min(-(-max(need, 1) // 8) * 8, int(made["basis"].shape[2])), jnp.asarray(live * 1.0)
-    basis_dev = made.pop("basis")[:, :, :r] * on[:, None, None]
-    kernel_dev = made.pop("kernel")[..., :r, :r] * on[:, None, None, None, None]
-    fold_dev = made.pop("fold")[..., :r]
-    del made
+    width = int(made["basis"].shape[2])
+    _check_tier_saturation(need < width and error <= 10.0 * ctx.tol, need, width, error, left_out, ctx.tol)
+    r, on = min(-(-max(need, 1) // 8) * 8, width), jnp.asarray(live * 1.0)
+    b_cut, fold_dev, k_cut = _cut_kernels_program(r)(made.pop("basis"), made.pop("fold"), made.pop("kernel"))
+    basis_dev = b_cut * on[:, None, None]
+    kernel_dev = k_cut * on[:, None, None, None, None]
+    del made, b_cut, k_cut
     if ctx.gathered_index_pos is not None:
         idx_g, pos_g = ctx.gathered_index_pos
     else:
@@ -2297,11 +2392,13 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
 def sphere_kernels(orbitals, atoms: OwnAtoms, *, n_atoms: int, n_r: int, e_ref: float, weights,
                    n_s: int, unit: float = 1.0, tol: float = 1.0e-6, reduce=None, gather=None,
                    gather_device=None, band_of=None, gathered_index_pos=None, mesh=None,
-                   sym_spheres=None, orbits=None, orbital_tol=None):
+                   sym_spheres=None, orbits=None, orbital_tol=None, keep_long: bool = False):
     """``K_kappa`` of every atom for each orbital set, and what single states need.
 
     ``orbitals``: ``(k_crys, k_of, eps, u)``, ``u`` the :class:`LocalOrbitals`, or the values as in :class:`_OwnValues`.
+    ``atoms`` with four projector powers give four kernels.
     ``orbital_tol``: weight that the local functions of an atom may leave out, ``tol`` if None.
+    ``keep_long``: the bases contain :func:`long_waves` (not for symmetry orbits of atoms).
     """
     from lxkit import memory
     from runtime.tiles import static_cap_bytes, tile_units
@@ -2389,8 +2486,10 @@ def sphere_kernels(orbitals, atoms: OwnAtoms, *, n_atoms: int, n_r: int, e_ref: 
         single_chunk=(block >= n_i), block=block, elem_bytes=elem_bytes, dev_cap=dev_cap,
         mesh=mesh, gather_device=gather_device, gathered_index_pos=gathered_index_pos,
         kind=tuple(atoms.kind), orbital_tol=float(tol if orbital_tol is None else orbital_tol),
-        local_orbitals=local_orbitals,
+        local_orbitals=local_orbitals, keep_long=bool(keep_long),
     )
+    if keep_long and use_wyckoff:
+        raise ValueError("sphere_kernels: keep_long works atom by atom, without symmetry orbits")
     ctx.room = memory.room_or_none(bucketed=True)
     try:
         basis_out, kernels_out, idx_g, pos_g, fold_dev, g_loc, g_owner, c_states_dev, left_out, local_dev = (
@@ -2461,6 +2560,31 @@ def _atom_values_batched_program():
     return jax.jit(_run_batch)
 
 
+@lru_cache(maxsize=4)
+def _atom_values_four_program():
+    """:func:`_atom_values_batched_program` for the four kernels of five moments."""
+    def _run_batch(pull_all, idx_own, fold_own, c_own, g_own, shift, live_mask, inv_nr2):
+        pull_own = jnp.moveaxis(pull_all[:, :, idx_own], 2, 0)
+        p_sym = 0.5 * (pull_own + jnp.swapaxes(pull_own, -1, -2))                       # (a, e, kappa, r, q)
+        c_eff = c_own.real if (not jnp.iscomplexobj(g_own) and jnp.iscomplexobj(c_own)) else c_own
+        g0, g1 = g_own[:, 0], g_own[:, 1]
+        d, half, total = _pair_coefficients(shift, 4), jnp.einsum("aAxr,aekrq->aekAxq", fold_own, p_sym), 0.0
+
+        def between(left, right):
+            return jnp.einsum("aisA,aekisA->aeki", jnp.conj(left), right).real
+        for m in range(4):                                                              # N_m in K_kappa, kappa >= m
+            core = jnp.einsum("aekAxq,astBxq->aekstAB", half[:, :, m:],
+                              jnp.einsum("astxy,aByq->astBxq", c_eff[:, m], fold_own))
+            k0, k1 = (jnp.einsum("aekstAB,aitB->aekisA", core, g) for g in (g0, g1))
+            at = jnp.asarray([k * (k + 1) // 2 + m for k in range(m, 4)])
+            total = (total + jnp.einsum("ki,aeki->aei", d[at, 0], between(g0, k0))
+                     + jnp.einsum("ki,aeki->aei", d[at, 1], between(g0, k1) + between(g1, k0))
+                     + jnp.einsum("ki,aeki->aei", d[at, 2], between(g1, k1)))
+        return jnp.sum(total * live_mask[:, None, None], axis=0) * inv_nr2
+
+    return jax.jit(_run_batch)
+
+
 def _slice_state_seq(seq, lo: int, hi: int, n_own: int):
     """Return ``(hi - lo, ...)`` device array from stacked device/host array or legacy list."""
     if isinstance(seq, jax.Array):
@@ -2492,26 +2616,26 @@ def atom_state_values(pull, states: AtomStates, *, mesh_xy=None):
     idx_own = np.array([a or 0 for a in states.own], dtype=np.int32)
     live_own = np.array([1.0 if a is not None else 0.0 for a in states.own], dtype=np.float64)
 
-    n_e = int(pull_dev.shape[0])
+    n_e, n_k = int(pull_dev.shape[0]), int(pull_dev.shape[1])
     (n_loc, n_b, r), _ = _state_item_meta(states.fold)
     (_, n_i_st, ns, _), g_cplx = _state_item_meta(states.g)
     _, c_cplx = _state_item_meta(states.c)
     c_mat_elem = 16.0 if (g_cplx and c_cplx) else 8.0
     c_arr_elem, g_elem = (16.0 if c_cplx else 8.0), (16.0 if g_cplx else 8.0)
     bytes_per_atom = (
-        16.0 * n_e * 3 * (r * r) + 8.0 * n_e * 3 * n_loc * n_b * r
-        + c_mat_elem * 3 * (ns * ns) * n_loc * n_b * r
-        + c_mat_elem * n_e * 6 * (ns * ns) * (n_loc * n_loc)
-        + g_elem * n_e * 5 * n_i_st * ns * n_loc + c_arr_elem * 3 * (ns * ns) * (n_b * n_b)
+        16.0 * n_e * n_k * (r * r) + 8.0 * n_e * n_k * n_loc * n_b * r
+        + c_mat_elem * n_k * (ns * ns) * n_loc * n_b * r
+        + c_mat_elem * n_e * n_k * (n_k + 1) / 2 * (ns * ns) * (n_loc * n_loc)
+        + g_elem * n_e * 5 * n_i_st * ns * n_loc + c_arr_elem * n_k * (ns * ns) * (n_b * n_b)
     )
     chunk = tile_units(bytes_per_atom, n_own, cap_bytes=TILE_BYTES, balanced=True)
     if not isinstance(states.g, jax.Array):
         h2d_per_atom = (g_elem * 2 * n_i_st * ns * n_loc + 8.0 * n_loc * n_b * r
-                        + c_arr_elem * 3 * (ns * ns) * (n_b * n_b))
+                        + c_arr_elem * n_k * (ns * ns) * (n_b * n_b))
         chunk = min(chunk, tile_units(h2d_per_atom, n_own, cap_bytes=PJRT_DOUBLE_BUF_BYTES, balanced=True))
     chunk = max(1, chunk)
 
-    batched_fn = _atom_values_batched_program()
+    batched_fn = _atom_values_batched_program() if n_k == 3 else _atom_values_four_program()
     total_dev = None
     for lo, hi, skip in _equal_chunks(n_own, chunk):
         mask_ch = live_own[lo:hi].copy() if skip > 0 else np.ascontiguousarray(live_own[lo:hi], dtype=np.float64)

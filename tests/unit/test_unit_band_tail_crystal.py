@@ -292,6 +292,14 @@ def test_read_levels_sigma_edge_and_mesh_padding_gates(monkeypatch):
     with pytest.raises(ValueError, match="GATE sigma_band_tail_edge: got: lowest gap"):
         read_levels(wfns, wfn, SimpleNamespace(b_id_4_sigma_user=6), n_external=6)
 
+    # With five moments the end of the support counts from the lowest empty level, not from the window's highest state.
+    e_wide = base_e.copy()
+    e_wide[:, :n_logical] = np.array([-0.5, -0.3, -0.1, 0.0, 0.4, 0.9, 1.6, 2.0, 2.5, 3.0])
+    _mock(e_wide, base_f, stop=n_logical)
+    four, five = (read_levels(wfns, wfn, SimpleNamespace(b_id_4_sigma_user=8), n_external=6, five=x) for x in (False, True))
+    assert four.first_ry == pytest.approx(2.0 - 0.9) and five.first_ry == pytest.approx(2.0 - 0.4)
+    assert np.array_equal(four.window, five.window)
+
     # 3. Empty trial window (near.any() == False) refused cleanly instead of 0/0 NaN.
     e_deep = base_e.copy()
     e_deep[:, 0] = -5.0                 # > 10 eV below top = 0.0
