@@ -160,8 +160,13 @@ shared_real_pole_v1_r3b["relaxed"]["pole_budget_fraction"] = 1.0
 # The widths are fractions of the number of centroids.  With few of them (about 100 per atom and less) the response of
 # many bands fills the whole space, and the production widths cost 1 to 5 meV: Si, 34 bands, 282 centroids: 4.2 meV mean
 # error near the gap, 2.6 with three times the poles, 0.4 with twice the directions per imaginary frequency as well.
+# Line sites and their height come from the relative error ``line_resolution`` that a resonance read at ``eta`` may
+# have (:func:`resolved_line`); directions that respond weaker than the floor carry only the error of the samples.
+# Gram entries of a site ``x + i h`` and its conjugate divide the error of the samples by ``4 x h``, ten times less than on the
+# production line: with a time rule of 1e-8 the smallest eigenvalue was -2e-7 (Si, 20 bands, refused), with 1e-10 it is -3e-10.
 shared_real_pole_v1_r3b["fine"] = dict(
-    shared_real_pole_v1_r3b["production"], imaginary_width_fraction=0.5, pole_budget_fraction=3.0)
+    shared_real_pole_v1_r3b["production"], imaginary_width_fraction=0.5, pole_budget_fraction=3.0,
+    line_resolution=0.04, line_site_cap=18, imaginary_direction_floor=1.0e-6, bank_rule_tolerance=1.0e-10)
 _FINE_HASH = table_hash(dict(base=RECIPE_HASH, fine=shared_real_pole_v1_r3b["fine"]))
 #: Pad (eV) of the W line reads around each requested state (``qp_support.requested_reads_ev``).
 SUPPORT_READ_PAD_EV = shared_real_pole_v1_r3b["support_read_pad_ev"]
@@ -1269,6 +1274,32 @@ def support_line_count(reads_ev, height_ev, imaginary_count, held_count,
     return count, dict(reach_ev=reach, strip=int(strip), floor=floor, cap=cap, count=count)
 
 
+def resolved_line(reach_ev, eta_ev, resolution, gram_keep, cap):
+    """``(sites, height, receipt)`` of the damped line, eV, for a relative error ``resolution`` of resonances read at ``eta``.
+
+    A state sampled at ``x + i h`` is the propagation ``int_0^inf dt exp(i (x - S) t - h t)``.  Sites at a spacing ``d`` tell times
+    apart up to ``2 pi / d``; at the time ``t`` their Gram matrix has eigenvalues ``exp(-2 h t)``, and those below ``gram_keep`` are
+    dropped.  What a read at ``x + i eta`` needs from times beyond ``T`` is ``exp(-2 eta T)`` of the resonance, so
+
+        T = ln(1 / resolution) / (2 eta),   d = 2 pi / T,   h = ln(1 / gram_keep) / (2 T) .
+
+    More sites at a larger height, or the same sites closer to the axis, add nothing.  Beyond ``cap`` sites the spacing grows
+    with the energy, ``x = x_0 sinh(j d / x_0)``.
+    """
+    window = math.log(1.0 / float(resolution)) / (2.0 * float(eta_ev))
+    d, height = 2.0 * math.pi / window, math.log(1.0 / float(gram_keep)) / (2.0 * window)
+    n = max(2, math.ceil(max(float(reach_ev), 0.0) / d))
+    steps = d * (np.arange(min(n, int(cap))) + 0.5)
+    if n > int(cap):
+        lo, hi = steps[-1] / 700.0, 1.0e6
+        for _ in range(200):
+            mid = math.sqrt(lo * hi)
+            lo, hi = (mid, hi) if mid * math.sinh(steps[-1] / mid) > reach_ev else (lo, mid)
+        steps = hi * np.sinh(steps / hi)
+    return steps, height, dict(reach_ev=float(reach_ev), window_per_ev=window, spacing_ev=d, height_ev=height,
+                               strip=int(n), floor=2, cap=int(cap), count=int(steps.size))
+
+
 def _compact_hermite_line(line, height, fraction, tolerance, *, budget=None):
     """Retain the endpoints and resolve the largest remaining Cauchy-kernel error.
 
@@ -1642,11 +1673,19 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
             reach = max(float(np.max(np.abs(placement_reads))), physical_reach, max(design_reach))
         line_count, line_count_rule = support_line_count(
             [reach], height, count, held_count, recipe, tier)
+        def sites_for(n):
+            return _support_sites(arms, eta, height, placement_reads, n, recipe, 4001, exact_edge=extend)
+        if 'line_resolution' in policy:
+            if getattr(config.sigma, 'w_qp_window_given', False):       # only these states are wanted accurately
+                reach = max(abs(float(e)) for e in config.sigma.w_qp_window_ev)
+            rule = (eta, policy['line_resolution'],
+                    shared_real_pole_gates_v1_r3b['normalized_gram_keep']['threshold'], policy['line_site_cap'])
+            _, height, line_count_rule = resolved_line(reach, *rule)
+            line_count = line_count_rule['count']
+            def sites_for(n, spacing=line_count_rule['spacing_ev']):    # a held count n >= the rule's keeps the spacing
+                return resolved_line(max(reach, (n - 0.5) * spacing), *rule)[0]
         line, line_count_rule = _held_line_sites(
-            lambda n: _support_sites(arms, eta, height, placement_reads, n, recipe, 4001,
-                                     exact_edge=extend),
-            line_count, line_count_rule, support_receipt, support_session,
-            minimum_top_ev=physical_reach)
+            sites_for, line_count, line_count_rule, support_receipt, support_session, minimum_top_ev=physical_reach)
         if 'line_retained_fraction' in policy:
             # A retained SC line stays wide when the instantaneous transfer range shrinks.
             wide = not narrow and len(line) >= line_count_rule['cap']
@@ -1745,7 +1784,10 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     n = int(meta.n_rmu)
     # A compact restart authenticates the actual window and any retained SC row.
     # Existing tiers keep their R5 restart identities.
-    version, table = (RECIPE_VERSION + '+fine', _FINE_HASH) if tier == 'fine' else (RECIPE_VERSION, RECIPE_HASH)
+    version, table = RECIPE_VERSION, RECIPE_HASH
+    if tier == 'fine':
+        version, table = version + '+fine', table_hash(dict(policy=_FINE_HASH, line_ev=line.tolist(),
+                                                            imaginary_ev=imaginary.tolist(), height_ev=height))
     if compact:
         version = _COMPACT_VERSION + '+' + tier
         table = table_hash(dict(policy=policy_hash, line_ev=line.tolist(),
@@ -1812,6 +1854,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         'infinity_width': nom_inf,
         'line_direction_cap': nom_line,
         'pole_budget': nom_pole,
+        'imaginary_direction_floor': policy.get('imaginary_direction_floor'),
         'multiplet_relative_tolerance': recipe['multiplet_relative_tolerance'],
         'bank_rule_tolerance': policy['bank_rule_tolerance'],
         'moment_convention': recipe['moment_convention'], 'census': dict(census),

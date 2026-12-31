@@ -1294,7 +1294,8 @@ def leading_response_directions(matrix, width, **kwargs):
     herm_sign = float(kwargs.pop("herm_sign", 0.0))
     herm_fallback = kwargs.pop("_herm_fallback", None)
     min_extent = kwargs.pop("min_extent", None)
-    rcond = matrix.shape[-1] * np.finfo(np.float64).eps
+    floor = kwargs.pop("floor", None)
+    rcond = matrix.shape[-1] * np.finfo(np.float64).eps if floor is None else float(floor)
 
     def fallback():
         fb_kwargs = dict(kwargs)
@@ -1368,7 +1369,7 @@ def leading_response_directions(matrix, width, **kwargs):
                         sub_kw["_herm_fallback"] = herm_fallback
                     if min_extent is not None:
                         sub_kw["min_extent"] = min_extent
-                    return leading_response_directions(sub_m, sub_w, **sub_kw)
+                    return leading_response_directions(sub_m, sub_w, floor=floor, **sub_kw)
                 return _slice_and_pad_face_real(matrix, real_f, _run_face_real, mesh=mesh)
         n = int(matrix.shape[-1])
         leading = tuple(int(d) for d in matrix.shape[:-2])
@@ -3578,7 +3579,7 @@ def _select(k, W, entries, kind, index, recipe, *, real, eigh_plan, column_exten
         stack, width, eigh_plan=eigh_plan, column_extent=column_extent,
         multiplet_tol=tol, real_rows=spectral_rows,
         herm_sign=-1.0, _herm_fallback=k.negative_hermitian,
-        min_extent=int(column_extent(width)))
+        min_extent=int(column_extent(width)), floor=recipe.get("imaginary_direction_floor"))
 
 
 def is_face_stack(array):

@@ -432,11 +432,11 @@ have random signs and add up to about $10^{-6}$ eV.
 
 ### 5d Settings for errors of about 1 meV {#settings}
 
-One number of bands for $W$ and $\Sigma$, up to about 60 eV above the occupied states\*, the three options of
-sections 5a to 5c, and a wider search space of the pole model of $W$ ([small sets](tangential-w-model.md#small-sets)):
+One number of bands for $W$ and $\Sigma$, about six per occupied band\*, the three options of sections 5a to 5c, and
+`sigma_w_accuracy = fine` for the pole model of $W$ ([sampling](tangential-w-model.md#small-sets)):
 
 ```toml
-number_bands = 64              # Si: first omitted band 66 eV above the occupied states
+number_bands = 59              # GaAs: 9 occupied bands with Ga 3d
 w_band_tail = true
 sigma_band_tail = true
 band_tail_outside = true
@@ -445,30 +445,32 @@ band_tail_exact = true
 sigma_w_accuracy = "fine"
 ```
 
-Interpolation points come from `python -m centroid.kmeans_cli auto --tolerance 10`, or 5. Scalar PBE starts at 80 Ry; diagonal
-quasiparticle energies within 2.5 eV of the gap against runs with 2 to 4 times as many bands and 2 to 5 times as many points; meV:
+Every occupied band counts, semicore bands too. The volume of the cell cancels: for free electrons six bands per occupied band end at
+$6^{2/3}=3.3$ Fermi energies of the electrons in the calculation, wherever that is in eV. A cutoff in eV instead gives a number of bands
+proportional to the volume, twice as many in Si as in SiC.
 
-| | bands | up to, eV | points, 10 meV | mean / largest | points, 5 meV | mean / largest | gap |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Si | 64 | 66 | 374 | 0.9 / 1.3 | 430 | 0.7 / 1.0 | −0.5 |
-| SiC | 35 | 63 | 288 | 0.3 / 0.4 | 312 | 0.3 / 0.4 | +0.6 |
-| GaAs, Ga 3d | 73 | 63 | 473 | 1.6 / 2.3 | 539 | 1.2 / 1.6 | +0.2 |
-| MgO | 32 | 62 | 308 | 1.3 / 1.6 | 352 | 1.3 / 1.6 | +2.4 |
-| NaCl, Na 2s 2p | 64 | 63 | 440 | 2.0 / 2.6 | 500 | 0.8 / 1.1 | −1.1 |
-| TiO$_2$ rutile, Ti 3s 3p | 108 | 60 | 906 | 1.7 / 2.7 | 1032 | 1.8 / 2.6 | −1.0 |
-| MoS$_2$ monolayer, Mo 4s 4p | 140 | 56 | 652 | 1.0 / 2.8 | 748 | 1.1 / 2.6 | −0.8 |
+Interpolation points come from `python -m centroid.kmeans_cli auto --tolerance 5`, or 10. Scalar PBE starts at 80 Ry; diagonal
+quasiparticle energies within 2.5 eV of the gap or the Fermi level against runs with 1.6 to 6 times as many bands and 2 to 6 times
+as many points; meV:
 
-The average of the crystals is 1.3 meV with the points for 10 meV and 1.0 with those for 5; 80 and 93 % of the levels are off by less
-than 2 meV, all by less than 3. Without a shift common to all levels of a crystal 0.4 and 0.3 meV are left. The four moments
-alone, without the options, are off by 35 to 78 meV with bands to 40 or 50 eV, mostly from [products outside the interpolation space](#outside).
+| | occupied | bands | per occupied band | points | mean / largest | gap |
+|---|---:|---:|---:|---:|---:|---:|
+| Si | 4 | 34 | 8.5 | 324 | 0.6 / 1.0 | −0.9 |
+| SiC | 4 | 23 | 5.8 | 258 | 0.6 / 0.8 | +1.5 |
+| MgO | 4 | 24 | 6.0 | 318 | 1.2 / 2.2 | −0.3 |
+| NaCl, Na 2s 2p | 8 | 49 | 6.1 | 441 | 1.1 / 1.6 | −1.9 |
+| GaAs, Ga 3d | 9 | 59 | 6.6 | 489 | 0.8 / 1.3 | −0.6 |
+| MoS$_2$ monolayer, Mo 4s 4p | 13 | 89 | 6.8 | 642 | 1.4 / 3.6 | −0.8 |
+| TiO$_2$ rutile, Ti 3s 3p | 24 | 146 | 6.1 | 1168 | 0.6 / 0.9 | 0.0 |
+| Na, $4^3$ k, 2s 2p | 4.5 | 23 | 5.1 | 520 | 0.2 / 0.5 | |
 
-Hackmanite, 46 atoms on four k points: 907 bands (58 eV) and 6304 points (for 10 meV) agree with 7213 points within 0.3 meV
-near the gap and 2 meV for states more than 10 eV below, in 7 min on four A100. With 450 bands (31 eV) and 4748 points the levels near
-the gap are off by 3 meV, the deep ones by 30.
+Silicon has no gap in the bands at all k points between 20 and 34. The average over the seven crystals with a gap is 4.3 meV with 3 to 3.5 bands
+per occupied band, 1.7 with 4.5 to 5.6, 0.9 with the numbers in the table, and 0.9 with 8. The four moments alone, without the options, are
+off by 35 to 78 meV with bands to 40 or 50 eV, mostly from [products outside the interpolation space](#outside).
 
-Metals: sodium on $4^3$ k points, 23 bands and 520 points, is within 1.6 meV on average (|E − E_F| < 2 eV, against 125 bands and
-998 points) with 1 eV of broadening and `sigma_w_accuracy = optical`. With 0.25 eV, single states sit on sharp low-energy poles of $W$
-that belong to the coarse mesh, and differ by 20 to 50 meV between two pole models; states at $E_F$ do not.
+Hackmanite, 46 atoms on four k points: 907 bands (6.7 per occupied band) and 6304 points (for 10 meV) agree with 7213 points within 0.4 meV
+near the gap, in 5 min on four A100 with `sigma_w_qp_window_ev = -2.5:2.5`. States more than 10 eV below the gap then scatter by 28 meV. With samples for
+all states they agree within 4 meV, in 8 min. With 450 bands (3.3 per occupied band) and 4748 points the levels near the gap are off by 3 meV, the deep ones by 30.
 
 \* The number of bands in $W$ alone can be lowered (`number_bands_chi`) where the states near the gap have s and p character: with bands up to
 40 eV in $W$ the errors do not grow in Si, SiC, GaAs, MgO and NaCl. They roughly double in MoS$_2$ and TiO$_2$, and in hackmanite 450 bands

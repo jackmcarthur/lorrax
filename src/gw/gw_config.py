@@ -2426,9 +2426,9 @@ def _resolve_tangential_inputs(params):
             "GATE tangential_applicability: sigma_w_accuracy got: "
             f"{params['sigma_w_accuracy']!r} with compute_mode={mode!r}; "
             "want: compute_mode=tangential; why: tier has no other consumer")
-    if "sigma_w_qp_window_ev" in named and params["sigma_w_accuracy"] not in ("optical", "ordered_optical"):
-        raise ValueError("sigma_w_qp_window_ev requires sigma_w_accuracy = optical")
-    if params["sigma_w_accuracy"] in ("optical", "ordered_optical"):
+    if "sigma_w_qp_window_ev" in named and params["sigma_w_accuracy"] not in ("fine", "optical", "ordered_optical"):
+        raise ValueError("sigma_w_qp_window_ev requires sigma_w_accuracy = fine or optical")
+    if params["sigma_w_accuracy"] in ("optical", "ordered_optical") or "sigma_w_qp_window_ev" in named:
         parse_w_qp_window_ev(params["sigma_w_qp_window_ev"])
     if params["sigma_w_accuracy"] == "ordered_optical":
         solver = str(params.get("qp_solver") or "auto").strip().lower()
@@ -2667,6 +2667,7 @@ def _input_response(
         w_model=sigma_w_model_of(params["compute_mode"]),
         w_accuracy=str(params["sigma_w_accuracy"]),
         w_qp_window_ev=parse_w_qp_window_ev(params["sigma_w_qp_window_ev"]),
+        w_qp_window_given=bool(str(params["sigma_w_qp_window_ev"]).strip()),
         frequency_integration=("contour_deformation" if _is_cd_mode else "pole_model"),
         cd_imaginary_nodes=int(params["cd_imaginary_nodes"]),
         cd_knot_step_ev=float(params["cd_knot_step_ev"]),
@@ -4240,6 +4241,7 @@ class DynamicSigmaConfig:
     w_model: str = "tangential"
     w_accuracy: str = "production"
     w_qp_window_ev: tuple[float, float] = field(default=(-2.5, 2.5), kw_only=True)
+    w_qp_window_given: bool = field(default=False, kw_only=True)
     #: ``frequency_integration``: derived from ``compute_mode`` (``contour_deformation``
     #: for ``ComputeMode.CD``, else ``pole_model``), plus the CD sub-keys.
     frequency_integration: str = "pole_model"
