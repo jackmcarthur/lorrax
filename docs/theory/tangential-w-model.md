@@ -698,6 +698,60 @@ the gap converges at lower $K$ than individual QP energies, and a wide
 ($\pm5$ eV) window needs more. A pole count quoted without its observable is not
 a convergence statement.
 
+### 8.4 Sampling for a given error: `sigma_w_accuracy = fine` {#small-sets}
+
+Between functions orthonormal with respect to the Coulomb interaction, $F(z)=\Phi(z^2-S)^{-1}\Phi^\dagger$, and the model $F_K$ is the
+Galerkin approximation on the sampled states $(z_a^2-S)^{-1}\Phi^\dagger Q_a$. With the residual $R$ of the projected linear system
+
+$$
+F(z)-F_K(z)=R(\bar z)^\dagger\,(z^2-S)^{-1}R(z).
+\tag{W 33a}
+$$
+
+**Imaginary axis.** $S+u^2$ is positive, so $p^\dagger(F_K-F)p\ge0$ is the distance of $(S+u^2)^{-1}\Phi^\dagger p$ from the space, squared.
+More states always reduce it. A direction that is missing in all $Q_a$ loses its whole screening. One with excitation energies far above
+$u$ needs a single frequency. The production widths are fractions of $N_\mu$: with about 100 points per atom they miss directions that
+matter, and levels near the gap move by 1 to 6 meV. `fine` takes $N_\mu/2$ instead of $N_\mu/4$ directions per imaginary frequency, without
+those whose response is below $10^{-6}$ of the largest one, and keeps up to $3N_\mu$ poles.
+
+**Near the real axis.** A state sampled at $x_a+ih$ is $\int_0^\infty dt\,e^{ix_at-ht}e^{-iS^{1/2}t}\Phi^\dagger Q_a$. Samples at the spacing $d$ resolve
+times up to $2\pi/d$. The Gram eigenvalues at the time $t$ are $e^{-2ht}$, and those below $\gamma=10^{-8}$ are dropped. A resonance that $\Sigma$
+reads at the distance $\eta$ from the axis therefore has the relative error
+
+$$
+\delta\simeq e^{-2\eta T},\qquad T=\min\Big[\frac{2\pi}{d},\ \frac{\ln(1/\gamma)}{2h}\Big].
+\tag{W 33b}
+$$
+
+More samples at the same height, or the same samples closer to the axis, do not help. Both terms are equal for
+
+$$
+d=\frac{4\pi\eta}{\ln(1/\delta)},\qquad h=\eta\,\frac{\ln(1/\gamma)}{\ln(1/\delta)} .
+\tag{W 33c}
+$$
+
+`fine` uses $\delta=0.04$: $d=0.98$ and $h=1.43$ eV for $\eta=0.25$ eV, at $x=d/2,3d/2,\dots$ up to the largest energy difference at which $\Sigma$ reads $W$. There are at
+most 18 samples; beyond 17 eV (7 eV for $\eta=0.1$) their spacing and height grow together with the energy. The production height, 2.6 eV, limits $\delta$ to 0.17 whatever the number of
+samples, and its lowest sample is at 2.6 eV, above the transitions of a metal that matter most. Samples this close to the axis and to
+each other need more digits: `fine` integrates $\chi_0$ over time with a tolerance of $10^{-10}$ instead of $10^{-8}$.
+`sigma_w_qp_window_ev = -2.5:2.5` ends the samples at 2.5 eV: enough for states up to 2.5 eV from a band edge or the Fermi level, not for deep ones.
+
+Mean and largest error against the exact $\Sigma_c$ of the RPA with the same orbitals, bands and points, levels within 2.5 eV of the gap or
+the Fermi level, no band tail, in meV:
+
+| | bands | $N_\mu$ | `production` | `fine` | `fine`, −2.5:2.5 |
+|---|---:|---:|---:|---:|---:|
+| Si | 34 | 282 | 1.55 / 2.9 | 0.03 / 0.05 | 0.03 / 0.03 |
+| GaAs | 59 | 489 | 1.13 / 1.4 | 0.04 / 0.06 | 0.08 / 0.10 |
+| NaCl | 49 | 441 | 0.50 / 0.7 | 0.02 / 0.04 | 0.06 / 0.10 |
+| TiO$_2$ | 146 | 1168 | 1.33 / 1.7 | 0.09 / 0.14 | 0.16 / 0.25 |
+| MoS$_2$ | 140 | 652 | 3.98 / 9.0 | 0.15 / 0.35 | 0.25 / 0.60 |
+| Na, $4^3$ k | 38 | 636 | 5.84 / 9.9 | 0.01 / 0.01 | 0.03 / 0.07 |
+| frequencies | | | 18 to 27 | 16 to 22 | 5 to 7 |
+
+Over all 34 bands of silicon the mean error falls from 12.9 to 1.1 meV and the largest one from 130 to 5.5; with the window it stays at 12. The pole fit grows with the cube of
+the number of sampled states, in silicon $4.4N_\mu$ with `fine`, $3N_\mu$ with `production` and $2.6N_\mu$ with the window.
+
 ## 9 Signed interactions: the photon sectors
 
 The four-current route (`bispinor_gw = full_tangential`) builds the same model

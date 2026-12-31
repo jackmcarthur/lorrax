@@ -578,6 +578,29 @@ With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 15
 1.20 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. In an MoS₂ sheet, 61 points per occupied band instead of 121 change
 the $E_c$ force by 1.6 % and that of $E_x-E_{xc}$ by 0.15 %. [Carriers](exciton-forces.md#accuracy) are 0.5 % off in the median.
 
+**Localized atoms need many points and bands.** The crystals above have 100 to 300 interpolation points per occupied band and stored bands up to 42 to 87 eV. Large cells
+get far less, and the oxygen atoms suffer first. In an MgO cell with the oxygen displaced by 0.15 bohr ($2\times2\times2$ k points, 30 Ry for the orbitals and the Coulomb
+interaction, 14 stored bands) the exact $E_c$ force on each atom alone is known, 0.031 eV/Å on O. The error is
+
+| interpolation points per occupied band | on O, eV/Å | on Mg, eV/Å |
+|---|---|---|
+| 35 | 0.018 | 0.003 |
+| 75 | 0.005 | 0.005 |
+| 250 | 0.004 | 0.004 |
+
+Three other sets of 35 points per band, chosen for pairs of an occupied and an empty band, are 0.016 to 0.032 off, and energies with points that move with their atoms have no
+better slopes. In 184 atoms of hackmanite with 543 occupied bands, where the $E_c$ force on O is 0.58 eV/Å (rms), nothing is exact, but the changes tell how far
+it is from converged:
+
+| change | rms of the change on O, eV/Å | Na | S | Al and Si |
+|---|---|---|---|---|
+| 12,800 → 25,600 points, 1,814 bands (up to 32 eV) | 0.037 | 0.033 | 0.028 | 0.005 |
+| 1,814 → 3,628 bands (up to 58 eV), 12,800 points | 0.052 | 0.035 | 0.031 | 0.007 |
+| the same with 25,600 points | 0.036 | 0.012 | 0.009 | 0.002 |
+
+Points and bands have to grow together. The interpolation is fitted to pairs with all stored bands, and with twice the bands on the same 12,800 points $E_x$ is off by 10 eV instead of 0.4.
+With 25,600 points the step takes 293 s on 16 A100, with 12,800 it takes 240 s on 4. One node with 256 GB of memory does not hold 25,600.
+
 **Trial-vector derivative and sensitivity to the regular part.** Earlier revisions held the trial vectors $t$ fixed,
 dropping a term of first order in the [regular part](band-tail.md#regular) weight $w$ (1 % by default). With the exact
 $dt=\hat K^{-1}(d\tilde g-d\tilde K\,t)$ and $d({\rm regular})$ pullback of [section 4](#functional) included (holding

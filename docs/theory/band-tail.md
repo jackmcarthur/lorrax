@@ -9,7 +9,8 @@ Code: `gw.band_tail` (the two stages around the W model), `gw.band_tail_crystal`
 projectors, orbital tables), `gw.band_tail_moments` and `gw.band_tail_fields` (closure
 moments), `gw.band_tail_algebra` and `solvers.moment_tail` (matrix algebra),
 `gw.band_tail_electrons` (Σ_c from the bands $j>P$), `gw._bank_moments.stored_band_moments`
-(the subtraction). Deck keys and refusals: [input reference](../input_reference.md).
+(the subtraction). Optional: `gw.band_tail_outside` ([5a](#outside)), `gw.band_tail_fifth` ([5b](#bounds)),
+`gw.band_tail_exact` ([5c](#exact)). Deck keys and refusals: [input reference](../input_reference.md).
 
 Notation, one meaning each:
 
@@ -292,7 +293,7 @@ midgap; meV, against a run with all 1276 bands stored and closed:
 
 W needs fewer bands than G here. States of Ga 4s character are the hard ones: with 39 bands in
 G those about 7 eV below the gap are off by 29 meV, with 77 all states within 10 eV are within
-7 meV. Bands in G alone are cheap; set `number_bands_sigma` above `number_bands_chi`.
+7 meV. Bands in G alone are cheap; `number_bands_sigma` may exceed `number_bands_chi`. The [settings](#settings) below use one number for both.
 
 Monolayer MoS$_2$ with spin–orbit coupling, two-component orbitals, 50 Ry, $6\times6$, slab truncation,
 1145 interpolation vectors, states within 5 eV of midgap; meV, against 600 bands and the
@@ -316,12 +317,182 @@ $\vert{\rm Im}\,\Sigma_c\vert<0.02$ eV: 40 bands (42 eV) −1.5 ± 1.2, 24 bands
 sums cut at 58 bands +220. States with a larger imaginary part scatter by 5 to 27 meV between any
 two of these runs, because on this coarse grid they sit on single poles of W.
 
+### 5a Products outside of the interpolation space {#outside}
+
+`band_tail_outside = true`. The closures of this page are taken between the interpolation vectors.
+Products of two omitted states are not fitted, and part of their Coulomb interaction lies outside of
+the space $\mathcal P$ of these vectors. Beyond it the screening is a few per cent, and second order in
+$v$ is enough,
+
+$$
+\Sigma^{\rm out}_n=-\frac{g_s}{N_k^2}\sum_q\sum_{j,\,ia}
+\frac{\vert\langle nj\vert v\vert ia\rangle\vert^2-\vert\langle nj\vert v^{1/2}\mathcal P v^{1/2}\vert ia\rangle\vert^2}
+{s},\qquad s=(\varepsilon_j-E_n)+(\varepsilon_a-\varepsilon_i).
+\tag{BT 12}
+$$
+
+The numerator is zero when $j$ or $a$ is stored and fitted, so both sums run over all states. Completeness
+turns the moments of the pair energy into traces of closures, $A_l$ of the external state and $C_m$ of
+the occupied ones,
+
+$$
+t_p(n)=\sum_q\sum_{l+m=p}\binom pl\big\{{\rm Tr}[A_lC_m]-{\rm Tr}[\mathcal PA_l\mathcal PC_m]\big\},\qquad p=0,1,2,
+\tag{BT 13}
+$$
+
+which for the local part of the Hamiltonian contain only the density and the kinetic-energy density.
+$\Sigma^{\rm out}_n=-g_s(c_0t_0+c_1t_1+c_2t_2)/(1+r)$, where $c_0+c_1s+c_2s^2$ has the mean of $1/s$ for the
+distribution of nearly free electrons: mean energies $\propto q^{-3/2}$ between the boundary $a$ of the
+space, taken from the traces themselves, and the largest wave vector of the fields, each broadened by the
+momenta of the orbitals (variance $\tfrac23(T_n+T_{\rm occ})\,q$). $r$ is the ratio of the third to the
+second order for the single-pole response. Nothing is fitted.
+
+The term needs no loop of its own over the fields. ${\rm Tr}[A_lC_m]$ over all plane waves is a convolution on
+the FFT grid and gives a local operator, read together with the tables of (BT 11). $A_l$ and $C_m$ between
+the interpolation vectors are the closure moments $M_0\ldots M_2$ without the terms of the nonlocal potential.
+The loop of the closures returns the $C_m$ with 6 more transforms per pair of fields, and
+$-{\rm Tr}[\mathcal PA_l\mathcal PC_m]$ joins the pull of (BT 11) as a change of its matrices,
+
+$$
+S_0\to S_0-\sum_pk_pC_p,\qquad S_1\to S_1-k_1C_0-2k_2C_1,\qquad S_2\to S_2-k_2C_0,\qquad k_p=g_sc_p/(1+r),
+$$
+
+which is read with the local terms only (6 more transforms).
+
+### 5b A fifth moment: two bounds {#bounds}
+
+`band_tail_moments = 5`. (BT 10) is a lower bound for every state, and with one trial for all states its
+error is the largest one of the closure: 3 to 9 meV per level at 20 to 34 bands per two atoms. States differ
+in the directions of $b_{jn}$, not in their energies; a trial that depends on $E_n$ removes less than a
+third of it.
+
+With the lowest omitted energy $a$,
+
+$$
+\frac1{X+\omega}=\frac1{a+\omega}\Big[1-\frac{X-a}{X+\omega}\Big],
+\tag{BT 14}
+$$
+
+and $(X-a)\,d\mu$ is again a positive measure. Its lower bound (BT 10), from the moments $M_{l+1}-aM_l$, gives
+an **upper bound** for the original sum. It needs $M_0\ldots M_4$, one more than before,
+
+$$
+M_4=\langle c\vert(H-\varepsilon)^2\vert c\rangle,\qquad c=[H,F]\psi ,
+$$
+
+105 more tables and a fourth kernel for every atom, in the same basis as the other three (`gw.band_tail_fifth`). The
+14 derivatives of a field that $M_3$ needs serve $M_4$ as well, so all moments come out of one loop. Both bounds hold state by state, their
+errors are of the same size and nearly cancel, and the mean of the two is used. Half their distance bounds
+the error that is left.
+
+The response of section 3 gets the same treatment. Its two bounds are formed at six real shifts $z\ge0$, and
+their mean is carried to the imaginary frequencies of the common poles. With
+$r=(\sqrt{z+a}-\sqrt{z+b})/(\sqrt{z+a}+\sqrt{z+b})$ and the Chebyshev polynomials $T_k$ on $[a,b]$,
+
+$$
+\frac1{x+z}=\frac{1+2\sum_kr^k\,T_k(x)}{\sqrt{(z+a)(z+b)}} ,
+$$
+
+so $M_0\ldots M_3$ give the terms up to $r^3$, and only the rest is interpolated between the shifts
+(`band_tail_algebra.response_mean`). The error is below 0.3 % of the static contribution of a transition up to
+12 edges.
+
+With few bands both partners of an omitted pair reach 5 to 15 edges, where the three common poles of section 3
+are off by $+5$ to $-28$ %. Five moments therefore use four poles, at 1.116, 2.117, 4.442 and 10.049 edges, from
+the frequencies 0, 0.733, 2.509 and 12.321. They were chosen for the smallest error of $\Sigma_c$ against the
+frequency integral in SiC, Si, C and MgO with omitted bands from 21 to 63 eV on: 0.08 meV rms, 0.3 meV in crystals
+that were left out of the fit, against 4.2 meV for the three poles.
+
+The limit $a$ of the internal electrons is counted from the lowest empty level. Counted from the highest state for
+which $\Sigma$ is wanted, it is up to 10 eV too low for the states near the gap; their upper bound is then loose and
+the mean 2 to 5 meV too low.
+
+For the response the mean of the two bounds is good as long as the omitted bands resemble plane waves. With $d$
+electrons it needs more stored bands: in rutile TiO$_2$ with bands up to 23 eV above the gap in $W$ the response is
+3 % too large and the gap 13 meV too small; with bands up to 60 eV the levels near the gap are within 1 to 3 meV.
+
+Both bounds need accurate moments. For long waves $M_3$ and $M_4$ are small differences of large terms, so
+the atomic matrices of section 2 are built more carefully than for four moments: the tolerance of their basis is
+$10^{-5}$ instead of $10^{-3}$, the basis always contains the polynomials up to degree 6, which represent long waves
+inside a sphere, and the projector spheres reach 5 instead of 8/3 wavelengths beyond the core. A sphere that is
+wider than the cell is built in a multiple of it and then holds grid points more than once.
+
+### 5c One exact product {#exact}
+
+`band_tail_exact = true`. The stored bands enter $\Sigma_x$, $\Sigma_c$ and the subtraction in (BT 11) through
+fitted charges $\tilde c$. For any interaction $K$ between the interpolation vectors
+
+$$
+\langle c\vert K\vert c\rangle=2\,{\rm Re}\langle c\vert K\vert\tilde c\rangle-\langle\tilde c\vert K\vert\tilde c\rangle
++\langle c-\tilde c\vert K\vert c-\tilde c\rangle ,
+$$
+
+and without the last term the error of the fit enters squared. The mixed product costs no second fit,
+
+$$
+\sum_jw_j\langle c_{nj}\vert K\vert\tilde c_{nj}\rangle=\sum_\mu\psi_n^*(r_\mu)\int\!dr\,\psi_n(r)\sum_q\Xi^q_\mu(r)\,D_{k+q}(r_\mu,r),
+\quad \Xi_\mu=\sum_\nu F_\nu\,(KH)_{\nu\mu},\quad D(r_\mu,r)=\sum_jw_j\psi_j(r_\mu)\psi_j^*(r),
+$$
+
+matrix products on the plane-wave spheres and one transform per point, matrix and k (`gw.band_tail_exact`).
+The transforms use a grid that is just large enough for the projection on $\psi_n$, three quarters of the FFT
+grid in each direction. $K$ is $-V$ for exchange; for $\Sigma_c$ the energy dependence $B(\varepsilon_j-E_n)$ is replaced
+by a parabola in $\varepsilon_j-E_n$, separately for filled and empty $j$, which is accurate enough for the small
+difference between the two products. The mixed products are formed in single precision: their rounding errors
+have random signs and add up to about $10^{-6}$ eV.
+
+### 5d Settings for errors of about 1 meV {#settings}
+
+One number of bands for $W$ and $\Sigma$, about six per occupied band\*, the three options of sections 5a to 5c, and
+`sigma_w_accuracy = fine` for the pole model of $W$ ([sampling](tangential-w-model.md#small-sets)):
+
+```toml
+number_bands = 59              # GaAs: 9 occupied bands with Ga 3d
+w_band_tail = true
+sigma_band_tail = true
+band_tail_outside = true
+band_tail_moments = 5
+band_tail_exact = true
+sigma_w_accuracy = "fine"
+```
+
+Every occupied band counts, semicore bands too. The volume of the cell cancels: for free electrons six bands per occupied band end at
+$6^{2/3}=3.3$ Fermi energies of the electrons in the calculation, wherever that is in eV. A cutoff in eV instead gives a number of bands
+proportional to the volume, twice as many in Si as in SiC.
+
+Interpolation points come from `python -m centroid.kmeans_cli auto --tolerance 5`, or 10. Scalar PBE starts at 80 Ry; diagonal
+quasiparticle energies within 2.5 eV of the gap or the Fermi level against runs with 1.6 to 6 times as many bands and 2 to 6 times
+as many points; meV:
+
+| | occupied | bands | per occupied band | points | mean / largest | gap |
+|---|---:|---:|---:|---:|---:|---:|
+| Si | 4 | 34 | 8.5 | 324 | 0.6 / 1.0 | −0.9 |
+| SiC | 4 | 23 | 5.8 | 258 | 0.6 / 0.8 | +1.5 |
+| MgO | 4 | 24 | 6.0 | 318 | 1.2 / 2.0 | +0.8 |
+| NaCl, Na 2s 2p | 8 | 49 | 6.1 | 441 | 1.1 / 1.5 | −1.7 |
+| GaAs, Ga 3d | 9 | 59 | 6.6 | 489 | 0.8 / 1.3 | −0.6 |
+| MoS$_2$ monolayer, Mo 4s 4p | 13 | 89 | 6.8 | 642 | 1.4 / 3.6 | −0.8 |
+| TiO$_2$ rutile, Ti 3s 3p | 24 | 146 | 6.1 | 1168 | 0.6 / 0.9 | 0.0 |
+| Na, $4^3$ k, 2s 2p | 4.5 | 23 | 5.1 | 520 | 0.2 / 0.5 | |
+
+Silicon has no gap in the bands at all k points between 20 and 34. The average over the seven crystals with a gap is 4.3 meV with 3 to 3.5 bands
+per occupied band, 1.7 with 4.5 to 5.6, 0.9 with the numbers in the table, and 0.9 with 8. The four moments alone, without the options, are
+off by 35 to 78 meV with bands to 40 or 50 eV, mostly from [products outside the interpolation space](#outside).
+
+Hackmanite, 46 atoms on four k points: 907 bands (6.7 per occupied band) and 6304 points (for 10 meV) agree with 7213 points within 0.4 meV
+near the gap, in 5 min on four A100 with `sigma_w_qp_window_ev = -2.5:2.5`. States more than 10 eV below the gap then scatter by 28 meV. With samples for
+all states they agree within 4 meV, in 8 min. With 450 bands (3.3 per occupied band) and 4748 points the levels near the gap are off by 3 meV, the deep ones by 30.
+
+\* The number of bands in $W$ alone can be lowered (`number_bands_chi`) where the states near the gap have s and p character: with bands up to
+40 eV in $W$ the errors do not grow in Si, SiC, GaAs, MgO and NaCl. They roughly double in MoS$_2$ and TiO$_2$, and in hackmanite 450 bands
+(31 eV) in $W$ shift the filled states by 6 meV.
+
 ## 6 Scaling and execution {#scaling}
 
 | step | work | k grid |
 |---|---|---|
 | tables and atom matrices of the occupied (and external) orbitals | $N_{\rm occ}N_G\log N_G$ per k; per atom | once |
-| 27 FFTs per interpolation vector, 66 with the internal electrons | $N_\mu N_G\log N_G$ | per q |
+| 27 FFTs per interpolation vector, 66 with the internal electrons, 108 with five moments, 12 more for (BT 12) | $N_\mu N_G\log N_G$ | per q |
 | four overlaps (BT 2), 12 with the internal electrons | $N_\mu^2N_G$ | per q |
 | stored bands | $N_\mu^2P$ per k, then k-FFT | $N_k\log N_k$ |
 | frame, (BT 4)–(BT 7) | $N_\mu^3$ | per q |
@@ -407,7 +578,7 @@ supporting `full80`, `ch65`, and alias-free `ch42` layouts) averages
 $$
 F_s(\mathbf{G})=e^{-2\pi i\,\mathbf{G}\cdot\boldsymbol{\tau}_s^{\rm exact}}\,
 M_L(O_s)\,F\big((\mathbf{G}\,R_{\rm inv}[s])\bmod N\big)\,M(O_s)^T
-\tag{BT 12}
+\tag{BT 15}
 $$
 
 over $s=0,\ldots,n_{\rm spatial}-1$. Its exact Frobenius adjoint under the Euclidean real-row inner
@@ -416,7 +587,7 @@ product is the Stage-2 electron-pull symmetrizer (`symmetry_maps.symmetrize_band
 $$
 F_s^{\rm dual}(\mathbf{G})=e^{+2\pi i\,\mathbf{G}'\cdot\boldsymbol{\tau}_s^{\rm exact}}\,
 M_L(O_s)^T\,F(\mathbf{G}')\,M(O_s),\qquad \mathbf{G}'=(\mathbf{G}\,S_s)\bmod N,
-\tag{BT 13}
+\tag{BT 16}
 $$
 
 averaged over $s=0,\ldots,n_{\rm spatial}-1$, allowing `gw.band_tail_electrons._closure_part` to
@@ -451,6 +622,19 @@ The first stage peaks at 16 GB per GPU, the χ₀ sweep of the same run at 71 GB
 Small cells with a k grid pay more, because matrices are complex at a general q and the tables
 do not get cheaper. Second runs on 4 GPUs: GaAs $4^3$ 27 s on top of 105, silicon $4^3$ 13 on 47,
 MoS$_2$ $6\times6$ with spin–orbit coupling 15 on 33.
+
+**The additions of 5a to 5c.** Hackmanite with 46 atoms, $2\times2\times1$ k, four 40 GB A100, complete
+run without compilation. The error is the largest mean deviation of $\Sigma_x+\Sigma_c$ among four groups
+of states (upper 10 eV of the valence bands, S$_2$ level, cage state, lowest 8 eV of the empty bands):
+
+| bands | $N_\mu$ | additions | wall (s) | GB per GPU | error (meV) |
+|---|---|---|---|---|---|
+| 450 | 4000 | none | 96 | 12 | 114 |
+| 450 | 4000 | outside | 99 | 12 | 32 |
+| 450 | 2700 | all | 101 | 16 | 14 |
+| 450 | 4000 | all | 138 | 23 | 5 |
+| 907 | 7213 | none | 276 | 22 | 56 |
+| 907 | 7213 | all | 356 | 22 | reference |
 
 ## 7 Limits
 

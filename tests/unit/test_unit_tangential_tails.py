@@ -1029,6 +1029,79 @@ def test_native_r5_identity_and_fermi_step_endpoint(monkeypatch, tier, line_top)
     assert native["line_ev"][-1] == pytest.approx(line_top)
 
 
+def test_fine_takes_spacing_and_height_of_the_line_from_the_broadening(monkeypatch):
+    """Wider search space, a line from :func:`resolved_line`, and a restart identity that contains it."""
+    from gw.tangential_recipe import resolved_line
+    levels, f = [-5., -1., 1., 37.], [1., 1., 0., 0.]
+    ref, fine, half = (resolve(monkeypatch, levels, f, tier=t, eta=eta, reads=(-8., 6.)) for t, eta in (
+        ("production", .25), ("fine", .25), ("fine", .125)))
+    n = ref["n"]
+    assert (ref["imaginary_width"], fine["imaginary_width"]) == (-(-n // 4), -(-n // 2))
+    assert (ref["pole_budget"], fine["pole_budget"]) == (n, 3 * n)
+    assert (ref["bank_rule_tolerance"], fine["bank_rule_tolerance"]) == (1e-8, 1e-10)      # sites this close share more digits
+    assert fine["imaginary_direction_floor"] == pytest.approx(1e-6)
+    assert ref["imaginary_direction_floor"] is None
+    np.testing.assert_array_equal(fine["imaginary_ev"], ref["imaginary_ev"])
+    spacing, height = 4.0 * np.pi * .25 / np.log(25.0), .25 * np.log(1e8) / np.log(25.0)
+    np.testing.assert_allclose(np.diff(fine["line_ev"]), spacing)
+    assert fine["line_ev"][0] == pytest.approx(spacing / 2) and fine["height_ev"] == pytest.approx(height)
+    z = np.asarray(fine["z_ry"])[:len(fine["line_ev"])] * RYD_TO_EV
+    np.testing.assert_allclose(z.imag, height)
+    # Half the broadening: twice as many sites at half the height.
+    assert len(half["line_ev"]) in (2 * len(fine["line_ev"]), 2 * len(fine["line_ev"]) - 1)
+    assert half["height_ev"] == pytest.approx(height / 2)
+    assert len({r["recipe_hash"] for r in (ref, fine, half)}) == 3 and fine["recipe_version"] == ref["recipe_version"] + "+fine"
+    sites, _, rule = resolved_line(60.0, .25, .04, 1e-8, 18)            # more than 18 sites: the spacing grows with the energy
+    assert len(sites) == 18 and sites[-1] == pytest.approx(60.0) and np.all(np.diff(sites, 2) > 0.0)
+    assert sites[1] - sites[0] == pytest.approx(rule["spacing_ev"], rel=.1)
+    # There the height follows the spacing.
+    far = resolve(monkeypatch, levels, f, tier="fine", reads=(-60., 6.))
+    x, z = np.asarray(far["line_ev"]), np.asarray(far["z_ry"])[:18] * RYD_TO_EV
+    assert len(x) == 18 and x[-1] == pytest.approx(60.0)
+    np.testing.assert_allclose(z.real, x)
+    np.testing.assert_allclose(z.imag[1:-1] / height, np.gradient(x)[1:-1] / spacing, rtol=.01)
+
+
+def test_fine_keeps_its_sites_between_self_consistent_maps(monkeypatch):
+    """The sites are multiples of one spacing: a wider range of reads appends sites, a narrower one keeps them all."""
+    session, sites = {}, []
+    for reads in ((-8., 6.), (-8., 6.), (-4., 3.), (-12., 6.)):
+        sites.append(np.asarray(resolve(monkeypatch, [-5., -1., 1., 37.], [1., 1., 0., 0.], tier="fine", reads=reads,
+                                        session=session)["line_ev"]))
+    np.testing.assert_array_equal(sites[1], sites[0])
+    np.testing.assert_array_equal(sites[2], sites[0])
+    assert len(sites[3]) > len(sites[0])
+    np.testing.assert_allclose(sites[3][:len(sites[0])], sites[0])
+
+
+@pytest.mark.parametrize("eta", [.1, .25, .5])
+def test_error_of_a_resonance_follows_the_time_window_of_the_line(eta):
+    """Galerkin model of a dense spectrum: the error is about ``2 exp(-2 eta T)``, whatever sets the window ``T``."""
+    from gw.tangential_recipe import resolved_line
+    omega = np.linspace(0.0, 40.0, 6001)
+    weight = np.full(omega.size, omega[1] - omega[0])
+
+    def error(sites, height, keep):
+        x = np.sqrt(weight)[:, None] / (np.r_[sites + 1j * height, sites - 1j * height][None] - omega[:, None])
+        x = x / np.linalg.norm(x, axis=0)
+        g, u = np.linalg.eigh(x.conj().T @ x)
+        z = x @ (u[:, g > keep * g[-1]] / np.sqrt(g[g > keep * g[-1]]))
+        theta, y = np.linalg.eigh(z.conj().T @ (omega[:, None] * z))
+        b = np.abs(np.sqrt(weight) @ (z @ y)) ** 2
+        read = np.linspace(8.0, 12.0, 41) + 1j * eta
+        exact = np.array([np.sum(weight / (r - omega)) for r in read])
+        return np.abs(np.array([np.sum(b / (r - theta)) for r in read]) - exact).mean() / np.pi
+
+    sites, height, rule = resolved_line(20.0, eta, .04, 1e-8, 1000)
+    good = error(sites, height, 1e-8)
+    assert .04 < good < 4.0 * .04
+    # Four times the sites at the same height, or the same sites at half the height, change little; both together do.
+    many = np.arange(.125, 20.0 / rule["spacing_ev"], .25) * rule["spacing_ev"]
+    assert error(many, height, 1e-8) > .5 * good and error(sites, height / 2, 1e-8) > .5 * good
+    better, lower, _ = resolved_line(20.0, eta, .04**2, 1e-8, 1000)
+    assert .04**2 < error(better, lower, 1e-8) < 4.0 * .04**2
+
+
 def test_large_explicit_window_keeps_the_core_count_budget_and_the_outer_endpoint(monkeypatch):
     from gw import tangential_recipe
     options = dict(reads=(-14., 20.), required_reads=(-100., 50.))

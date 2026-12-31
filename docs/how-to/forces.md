@@ -26,6 +26,8 @@ write_zeta           = true    # keeps tmp/zeta.h5, which a restart with the ban
    in a solid and per 6 to 7 in a sheet with its vacuum, and twice that for spinors. Let the NSCF run make a few more, then count them in the WFN.
 2. **Interpolation points by tolerance, for exactly these bands:** `lorrax interp-points` with `p_tolerance = 5.0` (meV) and the `number_bands` of the run. Never raise
    `number_bands` with old points: with 1 to 2 points per band the $E_c$ force of silicon was 1 to 11 % off, although more bands were stored.
+   Oxygen needs this more than other atoms. In 184 atoms of an aluminosilicate, with 12,800 of the 21,890 points that `interp-points` predicts and bands up to 32 eV, twice the points change
+   the $E_c$ force on O by 6 % (0.04 eV/Å, rms), and so do twice the bands with these points ([numbers](../theory/rpa-forces.md#accuracy)).
 3. **Everything else stays at its default.** Frequencies and times follow from the gap.
 4. **Look at what the run says about itself:** the edge of the stored bands, and the sum of each force over the atoms, which should vanish. The run warns below
    45 eV and when the per-atom RMS net-force error ($|\sum F|/\sqrt{3}\,N_{\rm at}$) exceeds 5 % of the RMS force. Symmetry can make the sum zero, and a small sum does not prove the $E_c$ part.

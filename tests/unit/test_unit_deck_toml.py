@@ -1052,3 +1052,78 @@ def test_compact_kpath_and_qpath_syntax_and_bandstructure_header(tmp_path):
     table = np.loadtxt(bs_path)
     assert table.shape == (4, 7)
 
+
+def test_band_tail_five_outside_exact_and_fine_toml_roundtrip(tmp_path):
+    """[gw] band_tail_exact, band_tail_outside, band_tail_moments=5 and [expert] fine tier round-trip cleanly."""
+    from gw.gw_config import band_tail_identity
+
+    deck = tmp_path / "tail5.in"
+    deck.write_text(
+        '[system]\ncoulomb_truncation = "none"\n'
+        '[gw]\n'
+        'calculation = "g0w0"\n'
+        'frequency_dependence = "tangential"\n'
+        'number_bands = 60\n'
+        'nval = 4\n'
+        'ncond = 4\n'
+        'w_band_tail = true\n'
+        'sigma_band_tail = true\n'
+        'band_tail_outside = true\n'
+        'band_tail_moments = 5\n'
+        'band_tail_exact = true\n'
+        '[expert]\n'
+        'sigma_w_accuracy = "fine"\n'
+        'sigma_w_qp_window_ev = "-3.0:4.0"\n',
+        encoding="utf-8",
+    )
+    flat = read_lorrax_input(str(deck))
+    assert flat["w_band_tail"] is True
+    assert flat["sigma_band_tail"] is True
+    assert flat["band_tail_outside"] is True
+    assert flat["band_tail_exact"] is True
+    assert flat["band_tail_moments"] == 5
+    assert flat["sigma_w_accuracy"] == "fine"
+    assert flat["sigma_w_qp_window_ev"] == "-3.0:4.0"
+
+    cfg = LorraxConfig.from_input_file(str(deck), resolve_hardware=False, print_fn=lambda *a: None)
+    assert cfg.screening.w_band_tail is True
+    assert cfg.sigma.band_tail is True
+    assert cfg.sigma.band_tail_outside is True
+    assert cfg.sigma.band_tail_exact is True
+    assert cfg.sigma.band_tail_moments == 5
+    assert cfg.sigma.w_accuracy == "fine"
+    assert cfg.sigma.w_qp_window_ev == (-3.0, 4.0)
+    assert cfg.sigma.w_qp_window_given is True
+    ident = band_tail_identity(cfg)
+    assert ident["band_tail_outside"] is True
+    assert ident["band_tail_exact"] is True
+    assert ident["band_tail_moments"] == 5
+    assert band_tail_identity(cfg, sigma_sum=False)["band_tail_moments"] == 5
+
+    # Reject bool/non-int for band_tail_moments and non-bool for band_tail_exact / band_tail_outside.
+    for snippet, pat in (
+        ("band_tail_moments = true", "GATE toml_invalid_value"),
+        ('band_tail_moments = "5"', "GATE toml_invalid_value"),
+        ('band_tail_exact = "yes"', "GATE toml_invalid_value"),
+        ("band_tail_outside = 1", "GATE toml_invalid_value"),
+    ):
+        bad = tmp_path / "bad_toml.in"
+        bad.write_text(
+            '[system]\ncoulomb_truncation = "none"\n'
+            f'[gw]\nnumber_bands = 60\n{snippet}\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match=pat):
+            read_lorrax_input(str(bad))
+
+    # Reject unsupported moment counts and 5 moments without both closures at gw_config parse.
+    for extra in ("band_tail_moments = 6\n", "w_band_tail = true\nband_tail_moments = 5\n"):
+        bad_cfg = tmp_path / "bad_cfg.in"
+        bad_cfg.write_text(
+            '[system]\ncoulomb_truncation = "none"\n'
+            f'[gw]\ncalculation = "g0w0"\nfrequency_dependence = "tangential"\nnumber_bands = 60\n{extra}',
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="GATE band_tail_moments"):
+            LorraxConfig.from_input_file(str(bad_cfg), resolve_hardware=False, print_fn=lambda *a: None)
+
