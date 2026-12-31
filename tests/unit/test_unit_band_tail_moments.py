@@ -629,8 +629,8 @@ def test_moment_program_multi_row_tile_and_make_waves_edge_cases(cpu_mesh_2x2, m
 
 
 def test_programs_of_an_atom_on_a_gpu_solve_no_eigenproblem_twice(monkeypatch):
-    """CUDA HLO: the kernels of an atom need two eigenproblems, each with its repeat behind a condition, not beside it
-    as a batch would have it; its local functions need none.  Neither calls back to the host."""
+    """CUDA HLO: the kernels of an atom need one QR decomposition and one eigenproblem, with its repeat behind a condition, not
+    beside it as a batch would have it; its local functions need neither.  Neither calls back to the host."""
     import re
     import distrib_la._result_check as rc
     import distrib_la.local_eigh as le
@@ -657,13 +657,14 @@ def test_programs_of_an_atom_on_a_gpu_solve_no_eigenproblem_twice(monkeypatch):
     btm._local_functions_batched_program.cache_clear()
     main = {name: re.search(r"ENTRY main[^\n]*\n(.*?\n\})", text, re.S).group(1).lower()
             for name, text in (("kernels", kernels), ("local", local))}
-    # One function for both eigenproblems, called twice, and a repeat of each in a branch.
-    assert kernels.count("cusolver_syevd_ffi") == 3 and "syevd" not in main["kernels"]
-    assert main["kernels"].count("to_apply=eigh") == 2 and main["kernels"].count("conditional(") == 2
+    # The eigenproblem in a function of its own, and its repeat in a branch.
+    assert kernels.count("cusolver_syevd_ffi") == 2 and "syevd" not in main["kernels"]
+    assert main["kernels"].count("to_apply=eigh") == 1 and main["kernels"].count("conditional(") == 1
+    assert kernels.lower().count("geqrf_ffi") == 1 and "geqrf" not in main["local"]
     assert "syev" not in local.lower() and "eigh" not in local.lower()
     assert local.count("conditional(") == 2 and main["local"].count("conditional(") == 1        # orthonormal rows, twice
     for name, text in main.items():
-        for word in ("syevj", "heevj", "jacobi", "callback", "gesvd", "geqrf"):
+        for word in ("syevj", "heevj", "jacobi", "callback", "gesvd"):
             assert word not in text, (name, word)
 
 
@@ -1451,17 +1452,34 @@ def test_functions_from_two_passes_over_parts_of_the_orbitals(monkeypatch, ns):
     assert (lost < 2.0 * best[:, n - 1]).all(), (lost, best[:, n - 1])
 
 
-def test_orthonormal_functions_of_dependent_columns():
-    """Of columns with sizes over seven decades, some of them sums of others: orthonormal functions that hold them all,
-    zeros in the places that are left over."""
+def test_orthonormal_functions_of_directions_over_ten_decades():
+    """Columns that are sums of 20 directions with sizes from 1 to 1e-10: orthonormal functions that hold each direction as
+    well as rounding allows.  Zeros in the places that are left over if there are more columns than points."""
     rng = np.random.default_rng(12)
-    y = np.linalg.qr(rng.standard_normal((90, 20)))[0] * np.geomspace(1.0, 1.0e-6, 20)
-    y = np.concatenate([y, y @ rng.standard_normal((20, 12))], axis=1)
-    q = np.asarray(btm._orthonormal_range(jnp.asarray(y)))
-    size = np.linalg.norm(q, axis=0)
-    assert q.shape == y.shape and np.sum(size > 0.5) == 20 and np.sum(size == 0.0) == 12
-    np.testing.assert_allclose(q.T @ q, np.diag(size > 0.5), atol=1e-12)
-    np.testing.assert_allclose(q @ (q.T @ y), y, atol=1e-12)
+    u, v = (np.linalg.qr(rng.standard_normal((n, 20)))[0] for n in (90, 32))
+    size = np.geomspace(1.0, 1.0e-10, 20)
+    q = np.asarray(btm._orthonormal_range(jnp.asarray((u * size) @ v.T)))
+    np.testing.assert_allclose(q.T @ q, np.eye(32), atol=1e-12)
+    lost = np.linalg.norm(u - q @ (q.T @ u), axis=0)
+    assert (lost < 1.0e-14 / size).all(), lost
+    q = np.asarray(btm._orthonormal_range(jnp.asarray(rng.standard_normal((8, 12)))))
+    np.testing.assert_allclose(q @ q.T, np.eye(8), atol=1e-12)
+    assert q.shape == (8, 12) and not q[:, 8:].any()
+
+
+def test_a_second_set_takes_no_functions_from_the_first():
+    """The kernels of the first set need 30 functions, those of the second lie in 5 of them: 36 random ones hold all."""
+    rng, n_l, n_x, n_s, n_i, n_columns = np.random.default_rng(31), 6, 5, 60, 9, 36
+    tilde = np.linalg.qr(rng.standard_normal((n_s, n_l)))[0].T
+    b, c = rng.standard_normal((n_x, n_s)), rng.standard_normal((3, 1, 1, n_x, n_x))
+    g, w = rng.standard_normal((2, n_i, 1, n_l)), np.zeros((2, n_i))
+    g[:, -1, :, 1:] = 0.0                                           # the only orbital of the second set
+    w[0, :-1], w[1, -1] = 0.125, 1.0
+    made = btm._atom_kernels_program(n_columns)(
+        None, 0, 0, *(jnp.asarray(x)[None] for x in (tilde, g, b, 0.5 * (c + np.swapaxes(c, -1, -2)))),
+        jnp.asarray(w), jnp.asarray(rng.uniform(-1.0, 0.0, n_i)), 1.0)
+    assert int(np.sum(np.asarray(made["weight"]) > 1e-20 * float(made["weight"][0]))) == n_l * n_x
+    assert float(made["error"]) < 1e-10
 
 
 def test_projector_overlap_in_blocks_sums_over_ranks_and_values_of_states(monkeypatch, cpu_mesh_2x2):

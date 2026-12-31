@@ -91,9 +91,7 @@ restart         = true
 `gw_density_forces.dat` is then minus the gradient of the exciton energy, [exchange and attraction
 included](../theory/exciton-forces.md#kernel). Rank 0 prints that energy next to the one of the BSE run; they differ by some
 meV in small cells and by 0.02 to 0.06 eV for defects in hackmanite with 184 and 368 atoms. With both `rpa_forces = true` and `gw_density_file` one run writes both
-files (`rpa_forces.dat` and `gw_density_forces.dat`) and prepares orbitals, fields, and closure once. The RPA forces of this version are
-off on oxygen atoms: in a cell of 184 atoms by up to 0.006 eV/Å without an exciton (rms 0.0016 over all atoms) and 0.009 with one (0.0024). The functions on the
-atoms lose what is below 3e-7 of the largest (`band_tail_moments._orthonormal_range`); a repair is being tested. For other excitons repeat steps 2 and 3. Keep `restart`: without it
+files (`rpa_forces.dat` and `gw_density_forces.dat`) and prepares orbitals, fields, and closure once. For other excitons repeat steps 2 and 3. Keep `restart`: without it
 step 3 replaces `tmp/interactions.h5` by one without $W$, and step 2 stops.
 
 ### Quasiparticle states instead of DFT bands {#quasiparticle}

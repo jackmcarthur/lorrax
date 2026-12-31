@@ -2088,13 +2088,13 @@ def _orthonormal_functions(sums):
 
 
 def _orthonormal_range(y):
-    """Orthonormal functions for the columns of ``y`` ``(n_s, n)`` as far as they are independent, zeros behind them."""
-    from distrib_la import eigh_local
-    ev, v = eigh_local(y.T @ y)
-    keep = ev > 1.0e-13 * ev[-1]
-    q = y @ (v * jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, ev, 1.0)), 0.0))
-    low = jnp.linalg.cholesky(q.T @ q + jnp.diag(jnp.where(keep, 0.0, 1.0)))        # the weak ones are not quite orthogonal
-    return jax.lax.linalg.triangular_solve(low, q, left_side=False, lower=True, transpose_a=True)
+    """Orthonormal functions that hold the columns of ``y`` ``(n_s, n)``, zeros behind them if there are fewer points.
+
+    Not through ``y^T y``: it squares the sizes, so that all below 3e-7 of the largest is lost in its rounding.  The third
+    moment of oxygen has that much, and the slope of the RPA energy in it: 0.01 eV/A in 184 atoms.
+    """
+    q = jnp.linalg.qr(y)[0]
+    return jnp.pad(q, ((0, 0), (0, y.shape[1] - q.shape[1])))
 
 
 @lru_cache(maxsize=8)
@@ -2103,9 +2103,11 @@ def _atom_kernels_program(n_columns: int):
 
     ``(held, place, i, tilde, g, b, c, w, shift, n_r) -> held`` for the own atom ``i``; ``held`` None gives its shapes.
 
-    ``K = f^T core f`` with the products ``f`` of local functions and projector powers.  All kernels applied to random
-    functions span their range, ``n_columns`` functions in all; the eigenvectors of the sum of their squares, each kernel
-    with its own scale, order it.  ``weight``: the eigenvalues; ``error``: what random functions lose, the worst kernel.
+    ``K = f^T core f`` with the products ``f`` of local functions and projector powers.  ``n_columns`` random functions, each
+    under its own random mixture of all kernels, span the range of them together.  With functions for each kernel by itself
+    that of the occupied states lacks some as soon as a second set takes half of them.  The eigenvectors of the sum of the
+    squares, each kernel with its own scale, order it.  ``weight``: the eigenvalues; ``error``: what random functions lose,
+    the worst kernel.
     """
     from distrib_la import eigh_local
 
@@ -2113,16 +2115,16 @@ def _atom_kernels_program(n_columns: int):
         n_l, n_s, n_x, n_sets = int(tilde.shape[0]), int(tilde.shape[1]), int(b.shape[0]), int(w.shape[0])
         density_km, f = _density_and_factors(tilde[None], g[None], w, shift, b[None], w_env=_envelope_weights(b)[None])
         f, n_ops = f[0], 3 * n_sets
-        n_random = -(-n_columns // n_ops)
 
         def core(v):                                                # (l x, m) -> (kernel, l x, m)
             m = int(v.shape[1])
             return _kernel_action_batched(density_km, c[None], v.reshape(1, n_l, n_x, m)).reshape(n_ops, n_l * n_x, m)
-        random = jax.random.normal(jax.random.key(7), (n_s, n_random + _PROBE_TEST), jnp.float64)
+        random = jax.random.normal(jax.random.key(7), (n_s, n_columns + _PROBE_TEST), jnp.float64)
+        mixture = jax.random.normal(jax.random.key(8), (n_ops, 1, n_columns), jnp.float64)
         h = core(f @ random)
-        size = jnp.sqrt(jnp.sum(h[..., :n_random] ** 2, axis=(1, 2), keepdims=True))
+        size = jnp.sqrt(jnp.sum(h[..., :n_columns] ** 2, axis=(1, 2), keepdims=True))
         h = h / jnp.where(size > 0.0, size, 1.0)
-        q = _orthonormal_range(f.T @ jnp.moveaxis(h[..., :n_random], 0, 1).reshape(n_l * n_x, -1))
+        q = _orthonormal_range(f.T @ jnp.sum(mixture * h[..., :n_columns], axis=0))
         fold = f @ q
         small = jnp.einsum("xr,kxq->krq", fold, core(fold))
         small = 0.5 * (small + jnp.swapaxes(small, -1, -2))
@@ -2130,8 +2132,8 @@ def _atom_kernels_program(n_columns: int):
         scaled = small / jnp.where(scale > 0.0, scale, 1.0)
         ev, u = eigh_local(jnp.sum(jnp.matmul(scaled, scaled), axis=0))
         ev, u = jnp.maximum(ev[::-1], 0.0), u[:, ::-1]
-        basis = q @ u
-        exact = jnp.einsum("xs,kxm->ksm", f, h[..., n_random:])
+        basis = (q @ u) * (ev > 0.0)                                # nothing for an atom without projectors
+        exact = jnp.einsum("xs,kxm->ksm", f, h[..., n_columns:])
         lost = exact - jnp.einsum("sr,krm->ksm", basis, jnp.einsum("sr,ksm->krm", basis, exact))
         norm = jnp.sum(exact ** 2, axis=(1, 2))
         return dict(

@@ -328,6 +328,10 @@ $10^{-4}$ (`GATE w_band_tail_orbitals`). With these functions the part of an ato
 
 A moment is off by about the orbital weight that the basis drops, its derivative by the square root of that weight.
 So the basis may drop only $10^{-5}$, in the forces as in the band tail of $W$ (`band_tail_crystal._KERNEL_TOL`).
+Rounding must not drop more. The random functions behind both bases are made orthonormal by a QR decomposition (`band_tail_moments._orthonormal_range`). Their
+products with each other would square the sizes and lose what is below $3\cdot10^{-7}$ of the largest. $M_3$ is large, and the trial vectors of section 4 divide
+by what is left of it after the stored bands. In a cell of 184 atoms (hackmanite) this moved the RPA forces on the oxygen atoms by up to 0.006 eV/Å, and by 0.009 in a run with an
+exciton. A sharper tolerance alone does not show it. With QR the tolerances $10^{-5}$ and $10^{-7}$ agree within 0.0007 eV/Å.
 The value that JAX differentiates and the one the energy is made of come from two programs. They agree to about
 $10^{-7}$, and the run refuses above 1 % (`GATE forces_closure`).
 
