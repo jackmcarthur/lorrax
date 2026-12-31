@@ -929,9 +929,109 @@ def test_keep_long_small_ns_and_low_rank_no_nan_or_wipeout():
     assert np.isfinite(np.asarray(out_z["basis"])).all()
     assert float(np.max(np.abs(np.asarray(out_z["basis"])))) == 0.0
 
+    # 4. Critic W2-A P1-1: smooth atom whose kernel lies strictly inside span(long_waves) (n_s > N_LONG):
+    #    ev_rest_max is ~1e-16 noise -> top = max(ev_rest_max, ev[0] - 2*n_ops) keeps weight[0] = O(1),
+    #    avoiding false tier saturation where all modes appear above tol^2 * weight[0]!
+    n_s_sm = 160
+    r_sm = rng.standard_normal((n_s_sm, 3)) * 0.25
+    ones_mask = np.ones((1, n_s_sm), dtype=np.float64)
+    lw_sm = np.asarray(btm.long_waves(jnp.asarray(r_sm[None]), jnp.asarray(ones_mask[None]))[0])  # (160, 84)
+    # Build smooth tilde = w_env * poly(deg <= 1) and b = poly(deg <= 1) so phi = tilde / w_env
+    # and ALL products phi_l * b_x have degree <= 2 <= 6 and lie strictly inside span(long_waves)!
+    b_sm = np.stack([np.ones(n_s_sm), r_sm[:, 0] - 0.5 * r_sm[:, 2]], axis=0)
+    w_env_sm = np.asarray(btm._envelope_weights(jnp.asarray(b_sm)))
+    phi_sm = w_env_sm[None, :] * np.stack([np.ones(n_s_sm), r_sm[:, 0], r_sm[:, 1], r_sm[:, 2]], axis=0)
+    g_sm = rng.standard_normal((2, n_i, 1, 4)) + 1j * rng.standard_normal((2, n_i, 1, 4))
+    c_sm = rng.standard_normal((4, 1, 1, 2, 2)) + 0j
+    c_sm = c_sm + np.swapaxes(c_sm, -1, -2)
+    out_sm = btm._atom_kernels_program(120, 4, True)(
+        None, 0, 0, jnp.asarray(phi_sm[None]), jnp.asarray(g_sm[None]), jnp.asarray(b_sm[None]),
+        jnp.asarray(c_sm[None]), jnp.asarray(rng.random((2, n_i))), jnp.asarray(rng.random(n_i)),
+        jnp.float64(1.0), jnp.asarray(r_sm[None]),
+    )
+    w_sm = np.asarray(out_sm["weight"])
+    assert np.isfinite(w_sm).all()
+    assert float(w_sm[0]) > 0.1, f"expected O(1) top weight, got {w_sm[0]:.3e}"
+    # No spurious modes beyond N_LONG pass the 1e-5^2 threshold!
+    need_sm = int(np.sum(w_sm > (1.0e-5 ** 2) * w_sm[0]))
+    assert need_sm <= btm.N_LONG, (need_sm, w_sm[0], w_sm[btm.N_LONG:btm.N_LONG + 5])
+    # Also confirm span(long_waves) is preserved inside the first N_LONG basis columns.
+    b_sm_out = np.asarray(out_sm["basis"])
+    np.testing.assert_allclose(b_sm_out[:, :btm.N_LONG] @ (b_sm_out[:, :btm.N_LONG].T @ lw_sm), lw_sm, atol=1e-10)
+
+
+def test_exact_polynomial_interactions_and_result_stores_hardening(cpu_mesh_2x2):
+    """Critic W2-A P0-1, P0-2, P1-3: replicated polynomial/interactions, _slice_1q_tile_program, and exact.stores waits=True."""
+    from common.collectives import device_put_process_local_cached
+    from gw import band_tail_algebra as alg
+
+    mesh = cpu_mesh_2x2
+    rep = NamedSharding(mesh, P())
+    face = NamedSharding(mesh, P(None, "x", "y"))
+
+    # 1. P0-1: polynomial on pure NumPy vs NamedSharding(mesh, P()) JAX array matches to < 1e-13.
+    e_np = np.array([[0.5, 1.2, 2.5, 4.0]], dtype=np.float64)
+    p_np = bte.polynomial(e_np, 1.7)
+    assert isinstance(p_np, np.ndarray) and p_np.shape == (bte.N_POWER, 1, 4)
+    e_dev = jax.device_put(jnp.asarray(e_np), rep)
+    p_dev = bte.polynomial(e_dev, 1.7)
+    assert isinstance(p_dev, jax.Array) and p_dev.sharding.spec == P()
+    np.testing.assert_allclose(np.asarray(p_dev), p_np, rtol=1e-13, atol=1e-14)
+
+    # 2. P0-1: interactions() runs on face_ops(mesh) using ops.col_scale without SingleDeviceSharding errors.
+    rng = np.random.default_rng(2026)
+    n = 4
+    h_np = rng.standard_normal((1, n, n)) + 1j * rng.standard_normal((1, n, n))
+    v_np = rng.standard_normal((1, n, 4)) + 1j * rng.standard_normal((1, n, 4))
+    res_np = [rng.standard_normal((1, n, n)) + 1j * rng.standard_normal((1, n, n)) for _ in range(3)]
+    res_np = [0.5 * (r + np.conj(np.swapaxes(r, -1, -2))) for r in res_np]
+    pull_np = [rng.standard_normal((1, n, n)) + 1j * rng.standard_normal((1, n, n)) for _ in range(bte.N_POWER)]
+    pull_np = [0.5 * (p + np.conj(np.swapaxes(p, -1, -2))) for p in pull_np]
+    dressed, between = bte.interactions(
+        alg.face_ops(mesh),
+        jax.device_put(jnp.asarray(h_np), face),
+        jax.device_put(jnp.asarray(v_np), face),
+        e_dev,
+        [jax.device_put(jnp.asarray(r), face) for r in res_np],
+        (1.0, 2.5, 6.0),
+        [jax.device_put(jnp.asarray(p), face) for p in pull_np],
+        edge=2.0, filled=0.8, empty=1.2,
+    )
+    assert len(dressed) == bte.N_MATRIX and len(between) == bte.N_MATRIX
+    for a, b in zip(dressed, between):
+        assert np.isfinite(np.asarray(a)).all() and np.isfinite(np.asarray(b)).all()
+
+    # 3. P0-2: _slice_1q_tile_program indexes mirror_all[iq_dev] inside shard_map with replicated cached scalars.
+    n_mu, n_g = 4, 8
+    rows_q = jax.device_put(jnp.asarray(rng.standard_normal((bte.N_MATRIX, n_mu, n_g)).astype(np.float32)),
+                            NamedSharding(mesh, btf._BY_ROW))
+    mirror_all = jax.device_put(jnp.broadcast_to(jnp.arange(n_g, dtype=jnp.int32)[None, :], (2, n_g)), rep)
+    at_dev = device_put_process_local_cached(np.int32(0), rep)
+    cnt_dev = device_put_process_local_cached(np.int32(0), rep)
+    iq_dev = device_put_process_local_cached(np.int32(1), rep)
+    sliced = bte._slice_1q_tile_program(mesh, 1, True)(rows_q, at_dev, cnt_dev, mirror_all, iq_dev)
+    assert sliced.shape == (bte.N_MATRIX, 4, n_g) and sliced.dtype == jnp.complex64
+    assert np.isfinite(np.asarray(sliced)).all()
+
+    # 4. P1-3: _result_stores allocates exact_stores with waits=True (never GPU-resident even with huge device_bytes).
+    residues, low, exact_st = [], [], []
+    bt._result_stores(
+        residues, low, n_q=2, n=8, mesh_xy=mesh, line=True,
+        host_bytes=0.0, device_bytes=1e12, n_poles=3, n_low=4,
+        exact_stores=exact_st, n_exact=bte.N_MATRIX,
+    )
+    try:
+        assert len(residues) == 3 and len(low) == 4 and len(exact_st) == bte.N_MATRIX
+        assert all(st.tier != "device" for st in residues)
+        assert all(st.tier == "device" for st in low)
+        assert all(st.tier != "device" for st in exact_st)
+    finally:
+        for st in (*residues, *low, *exact_st):
+            st.release()
+
 
 def test_stage_inventory_band_tail_five_outside_exact():
-    """ARCH_B §1.3: stage_inventory.band_tail_plan preserves 4-moment defaults and prices 5-moment, outside, and exact."""
+    """ARCH_B §1.3 & Critic W2-A P1-2: stage_inventory.band_tail_plan preserves 4-moment defaults and prices 5-moment, outside, and exact."""
     from dataclasses import replace as dc_replace
     from gw.stage_inventory import Deck, band_tail_plan
 
@@ -959,6 +1059,8 @@ def test_stage_inventory_band_tail_five_outside_exact():
     )
     assert est_out["s1_hbm_bytes"] > est4["s1_hbm_bytes"]
     assert est_out["s2_hbm_bytes"] > est4["s2_hbm_bytes"]
+    # outside_s1_hbm is in s1_closure, NOT s1_orbitals!
+    assert est_out["s1_orbitals_hbm_bytes"] == est4["s1_orbitals_hbm_bytes"]
     assert est_out["n_held"] > est4["n_held"]
     assert est_out["park_bytes"] > est4["park_bytes"]
 
@@ -967,6 +1069,16 @@ def test_stage_inventory_band_tail_five_outside_exact():
     )
     assert est_ex["s2_hbm_bytes"] > est4["s2_hbm_bytes"]
     assert est_ex["s2_host_bytes"] + est_ex["disk_bytes"] > est4["s2_host_bytes"] + est4["disk_bytes"]
+    # Critic W2-A P1-2: exact_finish_hbm scales with full-BZ d.nk (not reduced d.n_parent)!
+    est_ex_sym = band_tail_plan(
+        dc_replace(base, nk=8, n_parent=2, band_tail_exact=True),
+        4, budget_bytes=32e9, host_budget_bytes=64e9,
+    )
+    est_ex_small = band_tail_plan(
+        dc_replace(base, nk=2, n_parent=2, band_tail_exact=True),
+        4, budget_bytes=32e9, host_budget_bytes=64e9,
+    )
+    assert est_ex_sym["s2_hbm_bytes"] > est_ex_small["s2_hbm_bytes"]
 
 
 def test_stack_settle_releases_held_chunks_incrementally(monkeypatch):

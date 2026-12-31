@@ -158,7 +158,7 @@ def _to_waves_program(mesh, g_grid, n_sets: int):
 
     return jax.jit(shard_map(
         local, mesh=mesh, in_specs=(P(("x", "y"), None, None, None), btf._G_TABLES_SPEC),
-        out_specs=P(("x", "y"), None, None), check_vma=False))
+        out_specs=P(("x", "y"), None, None), check_vma=False), donate_argnums=(0,))
 
 
 @lru_cache(maxsize=16)
@@ -529,33 +529,37 @@ def stored_moment(wfns, meta, config, levels, qids, mesh, *, store) -> object:
     from ._bank_moments import stored_band_products
     from ._bank_quadrature import response_weights
     from .response_bank import _bank_execution
-    receipt = dict(seconds={}, memory=[], compiled=[])
-    energy, f, u, reference, _ = response_weights(wfns, meta)
-    dft = levels.band_energy
-    e = np.concatenate([dft, energy[:, dft.shape[1]:]], axis=1) - reference
-    window = np.zeros_like(f)
-    window[:, : levels.window.shape[1]] = levels.window
-    sets = ((f, np.where(f + u > 0.0, 1.0, 0.0)),
-            (window, np.broadcast_to((np.arange(e.shape[1]) < levels.n_internal) * 1.0, e.shape)))
-    execute, n_q = _bank_execution(meta, mesh, receipt, config), len(qids)
-    for i, (first, final) in enumerate(sets):
-        for iq in range(n_q):
-            total = None
-            for terms in ((0, 1, 2, 3), (4,)):
-                left, right = np.zeros((4, *e.shape)), np.zeros((4, *e.shape))
-                for j, m in enumerate(terms):
-                    left[j], right[j] = comb(4, m) * (-e) ** (4 - m) * first, final * e**m
-                x = stored_band_products(wfns, meta, left, right, waves=False, mesh_xy=mesh,
-                                         q_ids=(int(qids[iq]),), execute=execute)
-                part = jnp.sum(x, axis=0)
-                safe_delete(x)
-                if total is None:
-                    total = part
-                else:
-                    prev = total
-                    total = prev + part
-                    safe_delete(prev, part)
-            store.put_device(i * n_q + iq, total, delete=True)
-    if not store.is_resident:
-        store.flush(agree=True)
-    return store
+    try:
+        receipt = dict(seconds={}, memory=[], compiled=[])
+        energy, f, u, reference, _ = response_weights(wfns, meta)
+        dft = levels.band_energy
+        e = np.concatenate([dft, energy[:, dft.shape[1]:]], axis=1) - reference
+        window = np.zeros_like(f)
+        window[:, : levels.window.shape[1]] = levels.window
+        sets = ((f, np.where(f + u > 0.0, 1.0, 0.0)),
+                (window, np.broadcast_to((np.arange(e.shape[1]) < levels.n_internal) * 1.0, e.shape)))
+        execute, n_q = _bank_execution(meta, mesh, receipt, config), len(qids)
+        for i, (first, final) in enumerate(sets):
+            for iq in range(n_q):
+                total = None
+                for terms in ((0, 1, 2, 3), (4,)):
+                    left, right = np.zeros((4, *e.shape)), np.zeros((4, *e.shape))
+                    for j, m in enumerate(terms):
+                        left[j], right[j] = comb(4, m) * (-e) ** (4 - m) * first, final * e**m
+                    x = stored_band_products(wfns, meta, left, right, waves=False, mesh_xy=mesh,
+                                             q_ids=(int(qids[iq]),), execute=execute)
+                    part = jnp.sum(x, axis=0)
+                    safe_delete(x)
+                    if total is None:
+                        total = part
+                    else:
+                        prev = total
+                        total = prev + part
+                        safe_delete(prev, part)
+                store.put_device(i * n_q + iq, total, delete=True)
+        if not store.is_resident:
+            store.flush(agree=True)
+        return store
+    except BaseException:
+        store.release()
+        raise

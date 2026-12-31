@@ -587,16 +587,15 @@ def band_tail_plan(
     s1_dense = max(steps["matrices"], 5.0 * M)
     sym_g_ws = min(float(128 << 20), 16.0 * n_2zeta * 18.0) if spatial_sym else 0.0
     outside_s1_hbm = 480.0 * n_r if use_outside else 0.0
-    outside_grids_b = 48.0 * n_r if use_outside else 0.0
+    outside_grids_b = 64.0 * n_r if use_outside else 0.0
     s1_orbitals = (
         max(orbital_tables_rbox, theta_g_bytes if spatial_sym else 0.0)
         + theta_g_bytes
         + fifth_carry_g
         + sym_g_ws
-        + outside_s1_hbm
     )
     # V~ gets its place when it is made, at the end of the matrix stage; the tables stay for the q that follow.
-    s1_closure = stored_dev + outside_grids_b + max(
+    s1_closure = stored_dev + outside_s1_hbm + max(
         fft_tables + max(steps["fields"], steps["moments"]),
         s1_dense + (fft_tables if int(d.nq) > 1 else 0.0),
     )
@@ -615,12 +614,15 @@ def band_tail_plan(
     exact_finish_hbm = 0.0
     if use_exact:
         n_grid_exact = 0.422 * n_r
-        n_loc = max(1, -(-int(d.nk) // int(P)))
-        psi_c64 = 8.0 * float(d.n_parent) * float(u["nb_g"]) * float(d.ns) * float(d.ng) / float(P)
-        at_mu_c64 = 8.0 * float(d.nq) * mu * float(ng_z) / float(P)
-        ext_c64 = 8.0 * float(d.n_parent) * float(d.nb_qp) * float(d.ns) * float(d.ng) / float(P)
-        ext_mu_c64 = 8.0 * float(d.nq) * float(d.nb_qp) * float(d.ns) * mu / float(P)
-        size_b1 = 8.0 * (6.0 * float(d.ns * d.ns) + 14.0) * n_grid_exact
+        n_loc = max(1, -(-int(mu) // int(P)))
+        psi_c64 = 8.0 * float(d.nk) * float(u["nb_g"]) * float(d.ns) * float(d.ng) / float(P)
+        at_mu_c64 = 8.0 * float(d.nk) * float(u["nb_g"]) * float(d.ns) * mu / float(P)
+        ext_c64 = 8.0 * float(d.nk) * float(d.nb_qp) * float(d.ns) * float(d.ng)
+        ext_mu_c64 = 16.0 * float(d.nk) * float(d.nb_qp) * float(d.ns) * mu / float(P)
+        size_b1 = 8.0 * (
+            float(d.ns * d.ns) * (6.0 + 12.0)
+            + float(d.nq) * 8.0 * (0.5 if real < 1.0 else 1.0)
+        ) * n_grid_exact
         exact_work_cap = float(static_cap_bytes(
             0.15, floor=1 << 30, ceil=6 << 30, budget_bytes=eff_budget,
         ))

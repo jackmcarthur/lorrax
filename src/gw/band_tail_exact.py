@@ -55,7 +55,14 @@ def polynomial(energies, reach):
     r = max(float(reach), _MIN_REACH)
     y = 0.5 * r * (1.0 - np.cos(np.pi * (np.arange(N_POWER) + 0.5) / N_POWER))
     inverse = np.linalg.inv(np.stack([y**p for p in range(N_POWER)], axis=1))
-    return jnp.tensordot(inverse, 1.0 / (y.reshape(-1, *([1] * jnp.ndim(energies))) + energies), axes=1)
+    if not isinstance(energies, jax.Array):
+        e_np = np.asarray(energies, dtype=np.float64)
+        return np.tensordot(inverse, 1.0 / (y.reshape(-1, *([1] * e_np.ndim)) + e_np), axes=1)
+    inv_e = [1.0 / (float(yk) + energies) for yk in y]
+    return jnp.stack([
+        sum(float(inverse[p, k]) * inv_e[k] for k in range(N_POWER))
+        for p in range(N_POWER)
+    ])
 
 
 def interactions(ops, h, v, energies, residues, nodes, pull, *, edge: float, filled: float, empty: float) -> tuple:
@@ -66,16 +73,15 @@ def interactions(ops, h, v, energies, residues, nodes, pull, *, edge: float, fil
     What belongs to ``x^t``: ``-V`` for exchange; ``B`` minus nothing for filled bands, ``-B`` for empty ones, and
     ``S_t`` for both, because the closures count all bands.
     """
-    from solvers.moment_tail import _ops_col_scale
     live = energies > 0.0
     w = jnp.where(live, energies, 1.0)
     out, dressed = [ops.mm(h, h, tb="C", alpha=-1.0)], [ops.lin((-1.0, h))]
     for reach, sign in ((filled, 1.0), (empty, -1.0)):
         a = polynomial(w, reach)
-        g = [polynomial(jnp.asarray(x), reach) for x in nodes]
+        g = [polynomial(float(x), reach) for x in nodes]
         for t in range(N_POWER):
-            k = ops.herm(ops.mm(_ops_col_scale(ops, v, jnp.where(live, 0.5 / w * a[t], 0.0)), v, tb="C"))
-            k = ops.lin((1.0, k), *((0.5 * x * g[i][t], d) for i, (x, d) in enumerate(zip(nodes, residues))))
+            k = ops.herm(ops.mm(ops.col_scale(v, jnp.where(live, 0.5 / w * a[t], 0.0)), v, tb="C"))
+            k = ops.lin((1.0, k), *((0.5 * x * float(g[i][t]), d) for i, (x, d) in enumerate(zip(nodes, residues))))
             # x = -|x| for filled bands.
             k = ops.lin((sign * (-1.0) ** (t if sign > 0 else 0) * edge**-t, k), (1.0, pull[t]))
             hk = ops.mm(h, k)
@@ -181,15 +187,15 @@ def _ext_mu_and_cast_program(mesh, n_ext: int):
 @lru_cache(maxsize=8)
 def _slice_1q_tile_program(mesh, b: int, to_complex: bool):
     """Slice ``b`` rank-local rows from one disk-restored q-point ``(N_MATRIX, n_mu, n_G)`` on ``_BY_ROW``."""
-    def local(rows, first, counted, mirror):
+    def local(rows, first, counted, mirror_all, iq):
         part = lax.dynamic_slice_in_dim(rows, first, int(b), axis=1)
         if to_complex and not jnp.iscomplexobj(part):
-            part = from_real_rows(part, mirror)
+            part = from_real_rows(part, mirror_all[iq])
         return jnp.where((jnp.arange(int(b)) >= counted)[:, None], part, 0)
 
     rep = P()
     return jax.jit(shard_map(
-        local, mesh=mesh, in_specs=(_BY_ROW, rep, rep, rep), out_specs=_BY_ROW, check_vma=False))
+        local, mesh=mesh, in_specs=(_BY_ROW, rep, rep, rep, rep), out_specs=_BY_ROW, check_vma=False))
 
 
 def _phase(g, grid):
@@ -376,10 +382,11 @@ class ExactProduct:
             self.on_device = bool(reduce_scalar_processes(local_on_dev, "and"))
             if not self.on_device:
                 host_avail = host_bytes_per_process()
+                n_loc_devs = max(1, len(self.mesh.local_devices))
                 tight_host = (
                     host_avail is not None
                     and math.isfinite(float(host_avail))
-                    and est_bytes > 0.5 * float(host_avail)
+                    and (est_bytes * float(n_loc_devs)) > 0.5 * float(host_avail)
                 )
                 local_disk = bool(getattr(self.tail, "_park_to_disk", False) or tight_host)
                 self._rows_to_disk = bool(reduce_scalar_processes(local_disk, "or"))
@@ -395,7 +402,9 @@ class ExactProduct:
 
     def finish(self, wfns, sym, *, room_bytes=None, force_stream_dens: bool | None = None) -> dict:
         """``2 (mixed - fitted)`` of every external state ``(k, n)`` in Ry: exchange and ``Sigma_c``."""
-        from common.collectives import device_put_process_local, device_put_process_tiles
+        from common.collectives import (
+            device_put_process_local, device_put_process_local_cached, device_put_process_tiles,
+        )
         from runtime.tiles import static_cap_bytes
         from . import cohsex_sigma
         from .band_tail_electrons import symmetrized
@@ -485,8 +494,17 @@ class ExactProduct:
             n_mu_glob, n_g_row = int(self._row_shape[1]), int(self._row_shape[2])
             n_loc = n_mu_glob // int(mesh.size)
             real = all(self.real)                                       # else all rows are made complex
-            waves = [fields.waves(iq)[0].partner for iq in range(self.n_q)] if any(self.real) else None
-            mirror = np.zeros(g_z[:, 0].shape, np.int32) if waves is None else np.stack([np.asarray(x) for x in waves])
+            if any(self.real):
+                partner_rows = []
+                for iq in range(self.n_q):
+                    w_iq = fields.waves(iq)[0]
+                    try:
+                        partner_rows.append(np.asarray(w_iq.partner, dtype=np.int32))
+                    finally:
+                        safe_delete(*jax.tree.leaves(w_iq))
+                mirror = np.stack(partner_rows)
+            else:
+                mirror = np.zeros(g_z[:, 0].shape, np.int32)
             n_grid = float(np.prod(grid))
             dens_all_bytes = 8.0 * n_grid * ns * ns * len(w) * n_k
             stream_dens = (bool(force_stream_dens) if force_stream_dens is not None
@@ -519,9 +537,11 @@ class ExactProduct:
             for done in range(0, n_loc, b):
                 at = min(done, n_loc - b)                # the last tile overlaps: what was counted is set to zero
                 counted = done - at
+                at_dev = device_put_process_local_cached(np.int32(at), rep)
+                cnt_dev = device_put_process_local_cached(np.int32(counted), rep)
                 if self.on_device:
                     xi = _tile_program(mesh, b, len(self.rows), real)(
-                        tuple(self.rows), np.int32(at), np.int32(counted), fixed[3])
+                        tuple(self.rows), at_dev, cnt_dev, fixed[3])
                 elif not self._rows_to_disk:
                     def tile(ix, at=at, counted=counted):
                         dev_i = first.index(ix[2].start or 0)
@@ -534,14 +554,14 @@ class ExactProduct:
                     xi = device_put_process_tiles(shape, spec, tile)
                 else:
                     parts_q = []
-                    at_i32, cnt_i32 = np.int32(at), np.int32(counted)
                     try:
                         for iq, (kind, q_slot) in enumerate(self.rows):
                             st = self._rows_real_store if kind == "real_disk" else self._rows_cplx_store
                             full_q = st.get_device(q_slot * N_MATRIX, (q_slot + 1) * N_MATRIX)
+                            iq_dev = device_put_process_local_cached(np.int32(iq), rep)
                             try:
                                 part_q = _slice_1q_tile_program(mesh, b, not real)(
-                                    full_q, at_i32, cnt_i32, fixed[3][iq])
+                                    full_q, at_dev, cnt_dev, fixed[3], iq_dev)
                             finally:
                                 safe_delete(full_q)
                             parts_q.append(part_q)
@@ -549,7 +569,7 @@ class ExactProduct:
                     finally:
                         safe_delete(*parts_q)
                 try:
-                    step_val = run(psi, at_mu, weights_dev, xi, ext, ext_mu, np.int32(at), *fixed)
+                    step_val = run(psi, at_mu, weights_dev, xi, ext, ext_mu, at_dev, *fixed)
                 finally:
                     safe_delete(xi)
                 if isinstance(total, jax.Array):

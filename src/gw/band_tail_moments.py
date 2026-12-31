@@ -2282,6 +2282,7 @@ def _atom_kernels_program(n_columns: int, n_kernels: int = 3, keep_long: bool = 
         scale = jnp.sqrt(jnp.sum(small ** 2, axis=(1, 2), keepdims=True))
         scaled = small / jnp.where(scale > 0.0, scale, 1.0)
         squares = jnp.sum(jnp.matmul(scaled, scaled), axis=0)
+        sq_top = (jnp.sum(squares * squares) / jnp.maximum(jnp.trace(squares), 1.0e-30)) if keep_long else 0.0
         if keep_long:                                               # each kernel adds at most 1 to an eigenvalue
             squares = kept_first(squares, q.T @ waves, 2.0 * n_ops)
         ev, u = eigh_local(squares)
@@ -2289,9 +2290,12 @@ def _atom_kernels_program(n_columns: int, n_kernels: int = 3, keep_long: bool = 
         # Compute live_cols BEFORE clamping ev so rank <= N_LONG never wipes out the atom basis!
         live_cols = ev > 0.0
         if keep_long:
+            # kept_first replaces P*squares*P with (2*n_ops)*P, so ev[0] - 2*n_ops == 0 when the kernel lies
+            # inside span(waves).  Use sq_top = ||squares||_F^2 / tr(squares) <= lambda_max(squares) so smooth
+            # atoms keep O(1) top weight and never tier-saturate on ~1e-14 noise outside span(waves).
             n_kept = jnp.sum((jnp.sum(waves * waves, axis=0) > 0.5).astype(jnp.int32))
             ev_rest_max = jnp.max(jnp.where(jnp.arange(ev.shape[0]) >= n_kept, ev, 0.0))
-            top = jnp.where(ev_rest_max > 0.0, ev_rest_max, jnp.maximum(ev[0] - 2.0 * n_ops, 0.0))
+            top = jnp.maximum(ev_rest_max, sq_top)
             ev = jnp.minimum(ev, top)
         basis = (q @ u) * live_cols                                 # nothing for an atom without projectors
         exact = f_back(jnp.moveaxis(h[..., n_columns:], 0, 1).reshape(n_l * n_x, -1)).reshape(n_s, n_ops, _PROBE_TEST)

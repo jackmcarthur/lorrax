@@ -1101,13 +1101,19 @@ def _finish_first_stage_group(
         whole=(False if defer_set1 else whole), n_sets=(1 if defer_set1 else n_sets),
         g_s=g_s, edge=tail.edge_ry, first=first, return_trials=False)
     operands.clear()
+    if fourth_stage:
+        safe_delete(*fourth_stage)
     if defer_set1:
         closure1_ops, stored1_ops = load_set1_fn()
         fourth1 = fourth[1::2] or None
         tr_kw = dict(fourth=fourth1) if fourth1 is not None else {}
-        tr = algebra.trial_stage(
-            algebra.face_ops(mesh), closure1_ops, stored1_ops, h_sub,
-            edge=tail.edge_ry, first=first, return_trials=False, **tr_kw)
+        try:
+            tr = algebra.trial_stage(
+                algebra.face_ops(mesh), closure1_ops, stored1_ops, h_sub,
+                edge=tail.edge_ry, first=first, return_trials=False, **tr_kw)
+        finally:
+            if fourth1 is not None:
+                safe_delete(*fourth1)
         del closure1_ops, stored1_ops
         out["window"], out["check"] = tr["window"], tr["check"]
     # Batch finiteness, unitarily-invariant weakest screening scale, per-q odd scalars, and trial stats.
@@ -1757,10 +1763,11 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                         )
                         if _five(crystal):
                             from .band_tail_fifth import stored_moment
+                            stored4 = matrix_store(
+                                len(levels.sets) * n_q, n, mesh_xy, waits=False,
+                                available_device_bytes=0.5 * avail_stored)
                             stored4 = stored_moment(
-                                wfns, meta, config, levels, qids, mesh_xy,
-                                store=matrix_store(len(levels.sets) * n_q, n, mesh_xy, waits=False,
-                                                   available_device_bytes=0.5 * avail_stored))
+                                wfns, meta, config, levels, qids, mesh_xy, store=stored4)
                         lap("stored bands")
                 elif line and not use_prebuilt_set1:
                     avail_stored = _remaining_hbm(mesh_xy, wfns, op.values, crystal, v_store, prebuilt)
@@ -1937,14 +1944,22 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
 
 
 def _result_stores(residues: list, low: list, n_q: int, n: int, mesh_xy, *, line: bool, host_bytes: float,
-                   device_bytes: float, n_poles: int = len(COMMON_POLES), n_low: int = 4) -> None:
+                   device_bytes: float, n_poles: int = len(COMMON_POLES), n_low: int = 4,
+                   exact_stores: list | None = None, n_exact: int = 0) -> None:
     """Fill the lists with stores of the second stage's matrices, each placed beside those before it.
 
-    ``host_bytes``: what waits in host memory already.  The residues wait for Sigma_c there, the matrices of
-    the internal electrons are used at once and stay on the device where they are small.
+    ``host_bytes``: what waits in host memory already.  The residues and exact-product stores wait on
+    host/disk (``waits=True``), while the matrices of the internal electrons are used at once and stay
+    on the device where they are small.
     """
     qm_bytes = 16.0 * float(n_q) * float(n * n) / max(1, int(mesh_xy.size))
-    for count, waits, target in ((n_poles, True, residues), (n_low if line else 0, False, low)):
+    specs = [
+        (n_poles, True, residues),
+        (n_low if line else 0, False, low),
+    ]
+    if exact_stores is not None and int(n_exact) > 0:
+        specs.append((int(n_exact), True, exact_stores))
+    for count, waits, target in specs:
         for _ in range(count):
             st = matrix_store(n_q, n, mesh_xy, waits=waits, live_host_bytes=host_bytes, available_device_bytes=device_bytes)
             if not waits and st.tier == "device":
@@ -2056,13 +2071,13 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                         _more_out = [] if exact is None else list(out.pop("between"))
                         dressed = () if exact is None else tuple(out.pop("dressed"))
                         if not tail.residues:                       # now: they would lie beside the peak of the algebra
-                            more_st = [] if exact is None else exact.stores
-                            both = []
-                            _result_stores(tail.residues, both, n_q, n, mesh_xy, line=line,
-                                           host_bytes=cum_host, device_bytes=avail_finish,
-                                           n_poles=len(tail.poles), n_low=len(_low_out) + len(_more_out))
-                            low.extend(both[:len(_low_out)])
-                            more_st.extend(both[len(_low_out):])
+                            _result_stores(
+                                tail.residues, low, n_q, n, mesh_xy, line=line,
+                                host_bytes=cum_host, device_bytes=avail_finish,
+                                n_poles=len(tail.poles), n_low=len(_low_out),
+                                exact_stores=(None if exact is None else exact.stores),
+                                n_exact=len(_more_out),
+                            )
                         for store, x in zip((*tail.residues, *low, *(() if exact is None else exact.stores)),
                                             (*_res_out, *_low_out, *_more_out)):
                             c_x = _to_complex_sym(x, mesh_xy, real=group.real, tail=tail,
@@ -2121,14 +2136,24 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
         if line:
             from lxkit import memory as _lx_mem
             from .band_tail_electrons import internal_electron_sigma
-            el_room = int(_remaining_hbm(mesh_xy, wfns, tail.crystal, tail.residues, low)) if bool(_lx_mem.run()) else None
+            outside_grids = getattr(tail.outside, "grids", None)
+            exact_res = [] if exact is None else [exact.rows, exact.stores]
+            el_room = (
+                int(_remaining_hbm(mesh_xy, wfns, tail.crystal, tail.residues, low, outside_grids, *exact_res))
+                if bool(_lx_mem.run()) else None
+            )
             tail.electrons = internal_electron_sigma(
                 tail, acc, low, wfns, meta, mesh_xy, sym=sym, lap=lap, room_bytes=el_room,
             )
             acc, low = None, []
             if exact is not None:
+                exact_room = (
+                    int(_remaining_hbm(mesh_xy, wfns, tail.crystal, tail.residues, outside_grids,
+                                       exact.rows, exact.stores))
+                    if bool(_lx_mem.run()) else None
+                )
                 try:
-                    x = exact.finish(wfns, sym, room_bytes=el_room)
+                    x = exact.finish(wfns, sym, room_bytes=exact_room)
                 finally:
                     exact.release()
                     exact = None
