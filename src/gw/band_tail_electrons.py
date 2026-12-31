@@ -301,7 +301,12 @@ def _closure_part(tail, acc, irr_idx, mesh_xy):
     val_params = inspect.signature(blocks.values).parameters
     val_kw = {"n_bands": n_ext} if "n_bands" in val_params else {}
 
-    table_rep, kernel_rep = _finish_and_fold_pull(acc, crystal, mesh_xy)
+    table_rep, kernel_rep, *fourth = _finish_and_fold_pull(acc, crystal, mesh_xy)
+    if getattr(tail, "outside", None) is not None:
+        from .band_tail_outside import add_to_table
+        with_outside = add_to_table(table_rep, tail.outside.grids, g_grid, g_tables, mesh_xy)
+        safe_delete(table_rep)
+        table_rep = with_outside
     table_eval = None
     kernel = None
     try:
@@ -369,6 +374,11 @@ def _closure_part(tail, acc, irr_idx, mesh_xy):
             if callable(rel_cache):
                 rel_cache()
         x = x[..., :n_ext]
+        if fourth:                                                  # five moments
+            from .band_tail_fifth import state_values
+            x = x + state_values(crystal, fourth[0], g_grid, g_tables, n_ext, mesh_xy)[..., :n_ext]
+            safe_delete(*fourth)
+            fourth = []
         if crystal.atoms is not None and kernel_rep is not None:
             states_use = crystal.atom_states
             n_at = int(crystal.atoms.n_atoms)
@@ -416,7 +426,7 @@ def _closure_part(tail, acc, irr_idx, mesh_xy):
                     reduced = np.asarray(psum_replicate(np.ascontiguousarray(part), mesh_xy))
                 x = x + blocks.from_slots(reduced)[..., :n_ext]
     finally:
-        safe_delete(kernel_rep, kernel)
+        safe_delete(kernel_rep, kernel, *fourth)
     n = n_ext
     if k_star is not None:
         en_star = crystal.levels.energy[k_star.rep_full_k, :n]

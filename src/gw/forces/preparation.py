@@ -795,6 +795,7 @@ class Stack:
             return
         room = memory.room_or_none(bucketed=True)
         waiting, self.waiting = self.waiting, []
+        released: set[int] = set()
         try:
             for rows, same in groupby(waiting, key=lambda entry: entry[1]):
                 parts = [(w[r], held, r) for w, _, held in same for r in range(held.n)]
@@ -805,6 +806,9 @@ class Stack:
                 )
                 mat_bytes = self._slot_matrix_bytes(rows) if all_packed else self.prep.matrix(rows)
                 most = len(parts) if room is None else max(1, int(0.8 * room / mat_bytes) - 2)
+                rem_uses: dict[int, int] = {}
+                for _, held, _ in parts:
+                    rem_uses[id(held)] = rem_uses.get(id(held), 0) + 1
                 for i in range(0, len(parts), most):
                     some = parts[i:i + most]
                     p_batch = [
@@ -815,9 +819,17 @@ class Stack:
                         self._add_now(np.stack([w for w, *_ in some]), rows, p_batch)
                     finally:
                         safe_delete(*p_batch)
+                    for _, held, _ in some:
+                        hid = id(held)
+                        rem_uses[hid] -= 1
+                        if rem_uses[hid] == 0 and hid not in released:
+                            held.release()
+                            released.add(hid)
         finally:
             for *_, held in waiting:
-                held.release()
+                if id(held) not in released:
+                    held.release()
+                    released.add(id(held))
 
     def release(self) -> None:
         for *_, held in self.waiting:
@@ -1004,13 +1016,9 @@ class Preparation:
         try:
             reader = bt._zeta_reader(zeta_source, meta, mesh_xy)
             with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
-                # Wave-1 narrow guard: band_tail.py:_build_set1_crystal_from_handoff inherits
-                # Crystal.atom_order in Wave 2; keep identity order whenever a sigma_band_tail
-                # handoff is requested (including ForceSession(carriers=None) + update_carriers).
-                balance_atoms = not (self._keep_handoff and bt.internal_electrons_enabled(config))
                 self.crystal = build_crystal(
                     wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
-                    kernel_tol=_KERNEL_TOL, balance_atoms=balance_atoms,
+                    kernel_tol=_KERNEL_TOL,
                 )
                 self._atoms_set0 = getattr(self.crystal, "atoms", None)
                 self._atoms_set1 = self._atoms_set0
