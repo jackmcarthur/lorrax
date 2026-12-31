@@ -686,6 +686,23 @@ the gap converges at lower $K$ than individual QP energies, and a wide
 ($\pm5$ eV) window needs more. A pole count quoted without its observable is not
 a convergence statement.
 
+### 8.4 Small sets of interpolation points {#small-sets}
+
+The widths of the search space and the cap are fractions of $N_\mu$. Halving $N_\mu$ halves them, but not the number of
+directions the response needs. With about 100 points per atom, and more bands in $\chi_0$, the production
+widths cut into directions that matter. `sigma_w_accuracy = fine` takes $N_\mu/2$ instead of $N_\mu/4$ directions from
+every imaginary frequency and keeps up to $3N_\mu$ poles. Mean absolute error of the levels within 2.5 eV of the gap at 80 Ry,
+against runs with 2.5 to 7 times as many points and more bands (band tail with all options in every run):
+
+| | bands | $N_\mu$ | `production` | $2N_\mu$ poles | `fine` |
+|---|---:|---:|---:|---:|---:|
+| Si | 34 | 282 | 4.1 | 2.5 | 0.3 |
+| GaAs | 50 | 453 | 3.2 | 2.1 | 0.8 |
+| SiC | 23 | 258 | 1.7 | – | 0.3 |
+| MoS$_2$ | 89 | 642 | 7.1 | 4.4 | 2.0 |
+
+The width per imaginary frequency is what matters; more directions at infinity or on the line change nothing.
+
 ## 9 Signed interactions: the photon sectors
 
 The four-current route (`bispinor_gw = full_tangential`) builds the same model

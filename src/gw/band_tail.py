@@ -1618,7 +1618,8 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 f"build_band_tail: prebuilt handoff has n_q={prebuilt.n_q}, expected {n_q}")
         line = internal_electrons_enabled(config)
         validate_band_tail(meta, sym, sigma_band_tail=line, op=op)
-        levels = read_levels(wfns, wfn, meta, n_external=int(wfns.slices.nb_sigma) if line else 0)
+        five = int(getattr(config.sigma, "band_tail_moments", 4)) == 5
+        levels = read_levels(wfns, wfn, meta, n_external=int(wfns.slices.nb_sigma) if line else 0, five=five)
         avail_entry = _remaining_hbm(mesh_xy, wfns, op.values, prebuilt)
         v_store = matrix_store(n_q, n, mesh_xy, waits=False, available_device_bytes=avail_entry)
         g_s = (
@@ -1640,7 +1641,6 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
             use_prebuilt_set1 = False
             if prebuilt is None:
                 with timing.section("band_tail.orbitals", announce=True, label="band tail: orbital tables"):
-                    five = int(getattr(config.sigma, "band_tail_moments", 4)) == 5
                     crystal = build_crystal(
                         wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=receipt, sym=sym, five=five)
                     if line and levels.window is not None:

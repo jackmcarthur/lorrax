@@ -1029,6 +1029,17 @@ def test_native_r5_identity_and_fermi_step_endpoint(monkeypatch, tier, line_top)
     assert native["line_ev"][-1] == pytest.approx(line_top)
 
 
+def test_fine_widens_the_search_space_at_the_same_frequencies(monkeypatch):
+    """Twice the directions per imaginary frequency, three times the poles, and a restart identity of its own."""
+    ref, fine = (resolve(monkeypatch, [-5., -1., 1., 37.], [1., 1., 0., 0.], tier=t) for t in ("production", "fine"))
+    np.testing.assert_array_equal(fine["z_ry"], ref["z_ry"])
+    n = ref["n"]
+    assert (ref["imaginary_width"], fine["imaginary_width"]) == (-(-n // 4), -(-n // 2))
+    assert (ref["pole_budget"], fine["pole_budget"]) == (n, 3 * n)
+    assert all(fine[k] == ref[k] for k in ("infinity_width", "line_direction_cap", "direction_cutoff"))
+    assert fine["recipe_hash"] != ref["recipe_hash"] and fine["recipe_version"] == ref["recipe_version"] + "+fine"
+
+
 def test_large_explicit_window_keeps_the_core_count_budget_and_the_outer_endpoint(monkeypatch):
     from gw import tangential_recipe
     options = dict(reads=(-14., 20.), required_reads=(-100., 50.))

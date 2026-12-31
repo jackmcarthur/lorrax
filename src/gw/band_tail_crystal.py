@@ -52,8 +52,8 @@ _START_TOL_RY = 2.0e-3
 _KERNEL_TOL = 1.0e-3
 #: The same for five moments.  For long waves ``M_3`` and ``M_4`` are small differences of large terms, and
 #: the upper bound of the internal electrons needs both to a per cent.  Silicon, 34 stored bands: 1e-3 moves the
-#: states near the gap by 0.7 meV, 1e-4 by less than 0.05.
-_KERNEL_TOL_FIVE = 1.0e-4
+#: states near the gap by 0.7 meV; hackmanite (46 atoms): 1e-4 moves single states by up to 0.6 meV.
+_KERNEL_TOL_FIVE = 1.0e-5
 #: External states within this distance of the gap shape the trial functions.
 TRIAL_WINDOW_EV = 10.0
 #: The projectors are switched off smoothly between this fraction of the density cutoff
@@ -96,8 +96,11 @@ class Levels:
         return [self.occupation] + ([] if self.window is None else [self.window])
 
 
-def read_levels(wfns, wfn, meta, *, n_external: int) -> Levels:
-    """The occupied levels, plus the first ``n_external`` bands when single states are needed."""
+def read_levels(wfns, wfn, meta, *, n_external: int, five: bool = False) -> Levels:
+    """The occupied levels, plus the first ``n_external`` bands when single states are needed.
+
+    ``five``: count ``first_ry`` from the lowest empty level instead of the highest state of the window.
+    """
     from ._bank_quadrature import response_weights
     from .degen_average import TOL_DEGENERACY_RY, average_within_degenerate_sets
     from .efermi import band_in_occupation_window
@@ -206,6 +209,10 @@ def read_levels(wfns, wfn, meta, *, n_external: int) -> Levels:
                 f"{_SIGMA_WINDOW_MIN_GAP_EV:g} eV; why: the shifted resolvent requires a positive "
                 "separation between the external window and omitted bands; fix: raise "
                 "number_bands_sigma, narrow the external band window, or set sigma_band_tail = false.")
+        if five:
+            # Here it is the end of the support in the second bound.  Counted from the highest states of the window
+            # it is too low for those near the gap, whose mean of the two bounds then comes out 2 to 5 meV too low.
+            first = float(e_phys[:, n_internal - 1].min()) - bottom
     return Levels(np.asarray(e_phys, float), np.asarray(e_phys[:, :n], float),
                   np.asarray(f_phys[:, :n], float), np.pad(scf, ((0, 0), (0, n - scf.shape[1]))),
                   window, top, edge, count, n_internal, first)

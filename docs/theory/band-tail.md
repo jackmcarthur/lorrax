@@ -387,12 +387,24 @@ so $M_0\ldots M_3$ give the terms up to $r^3$, and only the rest is interpolated
 12 edges.
 
 With few bands both partners of an omitted pair reach 5 to 15 edges, where the three common poles of section 3
-are off by $+5$ to $-28$ %. Five moments therefore use four poles, at 1.108, 2.405, 8.637 and 29.149 edges, from
-the frequencies 0, 1.288, 4.911 and 20.214, which stay within 1 % up to 30 edges.
+are off by $+5$ to $-28$ %. Five moments therefore use four poles, at 1.116, 2.117, 4.442 and 10.049 edges, from
+the frequencies 0, 0.733, 2.509 and 12.321. They were chosen for the smallest error of $\Sigma_c$ against the
+frequency integral in SiC, Si, C and MgO with omitted bands from 21 to 63 eV on: 0.08 meV rms, 0.3 meV in crystals
+that were left out of the fit, against 4.2 meV for the three poles.
+
+The limit $a$ of the internal electrons is counted from the lowest empty level. Counted from the highest state for
+which $\Sigma$ is wanted, it is up to 10 eV too low for the states near the gap; their upper bound is then loose and
+the mean 2 to 5 meV too low.
+
+For the response the mean of the two bounds is good as long as the omitted bands resemble plane waves. With $d$
+electrons it needs more stored bands: in rutile TiO$_2$ with bands up to 23 eV above the gap in $W$ the response is
+3 % too large and the gap 13 meV too small, with bands up to 39 eV the levels near the gap are within 1 to 3 meV.
+`number_bands_chi` and `number_bands_sigma` are chosen separately: high stored bands improve $\Sigma$, but in $W$ their
+products burden the interpolation points.
 
 Both bounds need accurate moments. For long waves $M_3$ and $M_4$ are small differences of large terms, so
 the atomic matrices of section 2 are built more carefully than for four moments: the tolerance of their basis is
-$10^{-4}$ instead of $10^{-3}$, the basis always contains the polynomials up to degree 6, which represent long waves
+$10^{-5}$ instead of $10^{-3}$, the basis always contains the polynomials up to degree 6, which represent long waves
 inside a sphere, and the projector spheres reach 5 instead of 8/3 wavelengths beyond the core. A sphere that is
 wider than the cell is built in a multiple of it and then holds grid points more than once.
 
@@ -419,6 +431,44 @@ grid in each direction. $K$ is $-V$ for exchange; for $\Sigma_c$ the energy depe
 by a parabola in $\varepsilon_j-E_n$, separately for filled and empty $j$, which is accurate enough for the small
 difference between the two products. The mixed products are formed in single precision: their rounding errors
 have random signs and add up to about $10^{-6}$ eV.
+
+### 5d Settings for errors of 1 to 2 meV {#settings}
+
+The three options of sections 5a to 5c together with a wider search space of the pole model of $W$
+([small sets](tangential-w-model.md#small-sets)):
+
+```toml
+w_band_tail = true
+sigma_band_tail = true
+band_tail_outside = true
+band_tail_moments = 5
+band_tail_exact = true
+sigma_w_accuracy = "fine"
+```
+
+with interpolation points from `python -m centroid.kmeans_cli auto --tolerance 10` and stored bands in $W$ and in $G$ up to
+40 eV above the occupied states, 60 eV for ionic crystals and with $d$ electrons near the gap. Scalar PBE starts at
+80 Ry; diagonal quasiparticle energies within 2.5 eV of the gap against runs with 2 to 4 times as many bands and 3 to 5 times
+as many points (MoS$_2$: 299 bands in $G$, the same 89 in $W$); meV:
+
+| | bands in W and G (up to) | points | mean / largest error | gap |
+|---|---|---:|---:|---:|
+| Si | 64 (66 eV) | 374 | 0.8 / 1.2 | −0.3 |
+| SiC | 35 (63 eV) | 288 | 0.7 / 0.8 | −0.3 |
+| GaAs, Ga 3d | 73 (63 eV) | 473 | 1.2 / 1.7 | −0.4 |
+| MgO | 32 (62 eV) | 308 | 2.0 / 2.4 | +0.9 |
+| NaCl, Na 2s 2p | 64 (63 eV) | 440 | 2.2 / 2.7 | −1.8 |
+| TiO$_2$ rutile, Ti 3s 3p | 108 (60 eV) | 906 | 1.8 / 2.7 | −1.3 |
+| MoS$_2$ monolayer, Mo 4s 4p | 89 (40 eV) | 558 | 2.5 / 4.8 | −0.7 |
+
+Silicon with 34 bands (39 eV) and 282 points is off by 0.3 (largest 0.7), SiC with 23 (44 eV) and 240 by 0.2 (0.6), GaAs with 50
+(43 eV) and 400 by 1.2 (2.0), NaCl with 95 (87 eV) and 603 by 0.8 (1.0), MoS$_2$ with 765 points by 1.3 (2.7). At the same bands and
+points the four moments alone, without the options, are off by 30 to 80 meV, mostly from
+[products outside the interpolation space](#outside).
+
+Metals: sodium on $4^3$ k points, 23 bands and 520 points, is within 1.6 meV on average (|E − E_F| < 2 eV, against 125 bands and
+998 points) with 1 eV of broadening and `sigma_w_accuracy = optical`. With 0.25 eV, single states sit on sharp low-energy poles of $W$
+that belong to the coarse mesh, and differ by 20 to 50 meV between two pole models; states at $E_F$ do not.
 
 ## 6 Scaling and execution {#scaling}
 

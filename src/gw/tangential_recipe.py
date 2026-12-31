@@ -157,6 +157,12 @@ _NARROW_HASH = table_hash(dict(base=_COMPACT_HASH, support="rms-midpoint-height-
 # identities stay intact.
 shared_real_pole_v1_r3b["relaxed"]["line_direction_cap_fraction"] = 0.0625
 shared_real_pole_v1_r3b["relaxed"]["pole_budget_fraction"] = 1.0
+# The widths are fractions of the number of centroids.  With few of them (about 100 per atom and less) the response of
+# many bands fills the whole space, and the production widths cost 1 to 5 meV: Si, 34 bands, 282 centroids: 4.1 meV mean
+# error near the gap, 2.5 with three times the poles, 0.3 with twice the directions per imaginary frequency as well.
+shared_real_pole_v1_r3b["fine"] = dict(
+    shared_real_pole_v1_r3b["production"], imaginary_width_fraction=0.5, pole_budget_fraction=3.0)
+_FINE_HASH = table_hash(dict(base=RECIPE_HASH, fine=shared_real_pole_v1_r3b["fine"]))
 #: Pad (eV) of the W line reads around each requested state (``qp_support.requested_reads_ev``).
 SUPPORT_READ_PAD_EV = shared_real_pole_v1_r3b["support_read_pad_ev"]
 #: The Sigma quadrature is not W.  A tier's default for an omitted
@@ -1544,7 +1550,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     policy = recipe[tier]
     narrow = tier == 'compact_narrow'
     compact = tier in ('compact', 'compact_narrow')
-    policy_hash = _COMPACT_HASH if compact else RECIPE_HASH
+    policy_hash = _COMPACT_HASH if compact else _FINE_HASH if tier == 'fine' else RECIPE_HASH
     if narrow:
         if not census['trs_allowed'] or photon or charge4:
             raise ValueError('compact_narrow requires reciprocal scalar charge screening.')
@@ -1739,7 +1745,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     n = int(meta.n_rmu)
     # A compact restart authenticates the actual window and any retained SC row.
     # Existing tiers keep their R5 restart identities.
-    version, table = RECIPE_VERSION, RECIPE_HASH
+    version, table = (RECIPE_VERSION + '+fine', _FINE_HASH) if tier == 'fine' else (RECIPE_VERSION, RECIPE_HASH)
     if compact:
         version = _COMPACT_VERSION + '+' + tier
         table = table_hash(dict(policy=policy_hash, line_ev=line.tolist(),
@@ -1877,7 +1883,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         'support_top': 'largest line site, eV; read by the Sigma planner',
         'support_reads': 'absolute eV extent of the requested reads (E_in +/- the plan pad)',
         'line_direction_cap': 'production, compact, and relaxed ceil(n/16) right singular directions per line support (whole multiplets)',
-        'pole_budget': 'production n; compact ceil(3n/4) or even-rounded 15n/16 on capped lines or ordered spectra; relaxed 1.0*n',
+        'pole_budget': 'production n; compact ceil(3n/4) or even-rounded 15n/16 on capped lines or ordered spectra; relaxed 1.0*n; fine 3n',
         'imaginary': 'log-spaced u_min..u_max; round(log(16*(L/u_min)^2)*log(4000)/(2*pi^2)), min2; tier width ceil(f*n)',
         'held_line': 'adjacent-support midpoint nearest 25%/65% of the line interval; lower-index tie',
         'held_imaginary': 'geometric midpoint of first/last adjacent imaginary pair',

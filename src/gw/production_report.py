@@ -2800,7 +2800,7 @@ class GWProductionReport(ProductionReport):
                             or "production").strip().lower()
                 frac = float(rec.get("pole_budget_fraction", 0.0) if isinstance(rec, dict) else 0.0)
                 if frac <= 0.0:
-                    frac = 0.5 if w_acc == "relaxed" else 1.0
+                    frac = {"relaxed": 0.5, "fine": 3.0}.get(w_acc, 1.0)
                 n_pole_est = max(1, int(round(frac * n_mu)))
         _host_node_tot = None
         _ranks_per_node = None

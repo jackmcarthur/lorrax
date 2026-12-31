@@ -607,6 +607,11 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: 
 #: Lower end of the support over the lowest omitted energy: a little below, where part of the
 #: regular measure sits.  The second value is for averages that no measure above the first has.
 _LOWEST = ((0.98,), (0.5,))
+#: Lifts of ``M_0`` (of its top) tried in turn where the least fourth moment needs ``[M_0 M_1; M_1 M_2]`` positive:
+#: fields in a vacuum hardly couple, and what is left of them violates that by the error of the subtraction.
+_LIFTS = ((0.0,), (1.0e-5,), (1.0e-3,), (1.0e-1,))
+#: Lower end and lift of ``M_0`` tried in turn for the response.  Its lower bound at a large shift needs the same matrix.
+_RESPONSE_TRIES = ((0.98, 0.0), (0.98, 1.0e-5), (0.98, 1.0e-3), (0.5, 0.0), (0.5, 1.0e-3))
 
 
 def moments_above(ops: DenseOps, m, a) -> list:
@@ -616,7 +621,8 @@ def moments_above(ops: DenseOps, m, a) -> list:
     What the fitted products of the stored bands leave behind sits at low energies and spoils the low
     moments, so these are raised to the bound ``M'_(l+1) M'_(l+2)^-1 M'_(l+1)`` that the high ones set.
     """
-    least = _schur_cholesky(ops, m[0], m[1], m[2], m[2], m[3], need_value=True, need_vectors=False)[0]
+    least = ops.first_sound(lambda x: (_schur_cholesky(
+        ops, ops.lift(m[0], x[0]), m[1], m[2], m[2], m[3], need_value=True, need_vectors=False)[0],), _LIFTS)[0]
     last = ops.lin((1.0, least), (1.0, positive_part(ops, ops.lin((1.0, m[4]), (-1.0, least)))))
     m = [*m[:4], ops.herm(last)]
     del least, last
@@ -697,8 +703,10 @@ def response_mean(ops: DenseOps, m, regular) -> list:
     """
     shifts, table, rest = _axis_table(_LOWEST[0][0])
 
+    given = m
+
     def mean(choice):
-        a = choice[0]
+        a, m = choice[0], [ops.lift(given[0], choice[1]), *given[1:]]
         shifted, parts = moments_above(ops, m, a), [(x, c * (x - a)) for x, c in _REGULAR]
         # The omitted bands alone: the moments without the regular part.
         out = [ops.lin(*((c, y) for c, y in zip(row, m)),
@@ -714,7 +722,7 @@ def response_mean(ops: DenseOps, m, regular) -> list:
             out = [ops.lin((1.0, x), (row[i], half)) for x, row in zip(out, table)]
             del low, high, t, half
         return tuple(ops.herm(x) for x in out)
-    return list(ops.first_sound(mean, _LOWEST))
+    return list(ops.first_sound(mean, _RESPONSE_TRIES))
 
 
 def fourth_moment(ops: DenseOps, moments, regular, h_sub, closure4, stored4, unit: float):

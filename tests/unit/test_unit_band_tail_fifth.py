@@ -238,7 +238,7 @@ def test_two_real_fields_share_one_transform_and_planes_come_in_blocks(q, cpu_me
 def test_every_state_lies_between_the_two_bounds(real):
     """``upper_moments`` against ``stationary_moments`` and the exact sum, states with one common trial."""
     from gw import band_tail_algebra as alg
-    from solvers.moment_tail import COMMON_POLES, TRIAL_NODES, local_ops, ritz_vectors, stationary_moments
+    from solvers.moment_tail import WIDE_POLES, local_ops, ritz_vectors, stationary_moments
     rng, n, n_states, n_j = np.random.default_rng(5), 4, 7, 300
 
     def matrix(*shape):
@@ -247,17 +247,18 @@ def test_every_state_lies_between_the_two_bounds(real):
     b = matrix(n_states, n_j, n) * np.exp(-0.25 * x)[..., None]
     moments = np.stack([np.einsum("sj,sjm,sjn->smn", x**p, b.conj(), b) for p in range(5)])
     v, w = matrix(n, 3), np.array([0.6, 1.7, 4.0])
-    d = [y @ y.conj().T / n for y in (matrix(n, n) for _ in COMMON_POLES)]
+    d = [y @ y.conj().T / n for y in (matrix(n, n) for _ in WIDE_POLES)]
 
     def interaction(y):
         return sum(np.outer(v[:, p], v[:, p].conj()) / (2 * w[p] * (y + w[p])) for p in range(3)) + sum(
-            g * a / (2 * (y + g)) for g, a in zip(COMMON_POLES, d))
+            g * a / (2 * (y + g)) for g, a in zip(WIDE_POLES, d))
     exact = np.array([sum(np.einsum("m,nm,n->", b[s, j].conj(), interaction(x[s, j]), b[s, j]).real
                           for j in range(n_j)) for s in range(n_states)])
     ops, window = local_ops(), [jnp.asarray(m.mean(axis=0))[None] for m in moments]
+    nodes = (0.0, *WIDE_POLES)
     vectors, energies, residues = jnp.asarray(v)[None], jnp.asarray(w)[None], [jnp.asarray(a)[None] for a in d]
-    low = stationary_moments(ops, [ritz_vectors(ops, window[:4], g) for g in TRIAL_NODES], TRIAL_NODES,
-                             vectors=vectors, energies=energies, residues=residues, residue_nodes=COMMON_POLES)
+    low = stationary_moments(ops, [ritz_vectors(ops, window[:4], g) for g in nodes], nodes,
+                             vectors=vectors, energies=energies, residues=residues, residue_nodes=WIDE_POLES)
     high = alg.upper_moments(ops, window, vectors, energies, residues, first=1.0)
 
     def read(s):

@@ -2385,7 +2385,7 @@ def _resolve_tangential_inputs(params):
     from .tangential_recipe import shared_real_pole_v1_r3b as recipe
 
     named = params[_DECK_NAMED_KEYS]
-    for key, choices in (("sigma_w_accuracy", ("production", "compact", "compact_narrow", "optical", "ordered_optical", "relaxed")),):
+    for key, choices in (("sigma_w_accuracy", ("production", "fine", "compact", "compact_narrow", "optical", "ordered_optical", "relaxed")),):
         value = str(params[key]).strip().lower()
         if value not in choices:
             raise ValueError(
