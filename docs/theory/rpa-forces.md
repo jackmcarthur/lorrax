@@ -91,26 +91,23 @@ core charge: $\bar\rho=0$, and $\bar V_{xc}$ drops out of the factor of $d\rho_{
 
 ## 3 Frequencies and times {#quadrature}
 
-**Frequencies.** Gauss–Legendre points $t_j$ on $(-1,1)$ give $\nu_j=\nu_0\,(1+t_j)/(1-t_j)$ with
-$\nu_0=\sqrt{E_{\rm gap}\cdot60\ {\rm Ry}}$. The test is a product of two transitions $x_1$, $x_2$ between the gap
-and 60 Ry,
+**Frequencies.** Two transitions $x_1$, $x_2$ ask for
 
 $$
 \int_0^\infty\!\frac{d\nu}{2\pi}\,\frac{4x_1x_2}{(x_1^2+\nu^2)(x_2^2+\nu^2)}=\frac1{x_1+x_2}.
 \tag{RF 5}
 $$
 
-The code takes the smallest even number $N_\nu$ of points, from 8 to 64, whose integral error stays below a
-regime-gated tolerance (`quadrature.frequency_tolerance`, `response_rule`): $10^{-3}$ for small gaps
-($60\ {\rm Ry}/E_{\rm gap}>500$, such as silicon), relaxed to $9.5\times10^{-3}$ (below the $10^{-2}$ warning floor)
-for wide gaps ($60\ {\rm Ry}/E_{\rm gap}\le500$, i.e. $E_{\rm gap}\ge0.12\ {\rm Ry}\approx1.63\ {\rm eV}$) whenever
-no carrier lies in the mid-gap band $(0.35, 0.75]\,E_{\rm gap}$ (cutting $N_\nu$ from 16 to 12 in MoS$_2$ and 14 to 10
-in hBN while changing forces by 0.02–0.03 %), and tightened to $6\times10^{-4}$ when a carrier sits in that mid-gap
-band so the [carrier rule](exciton-forces.md#rule) stays well inside its 5 % bound.
-A transition at the gap is the hard case, because its pole comes close to the end of the interval. The error
-falls like $\exp[-2N_\nu\sqrt{2E_{\rm gap}/\nu_0}\,]$, so $N_\nu$ grows as $(60\ {\rm Ry}/E_{\rm gap})^{1/4}$: half the gap needs
-19 % more points. `force_frequencies` sets $N_\nu$ by hand (bypassing automatic selection). The run warns when the error exceeds 1 %
-and refuses non-positive gaps or spans (`GATE forces_quadrature`).
+The integrand is a difference of two terms $\propto1/(x^2+\nu^2)$, so a sum over frequencies is right for every pair if
+$\sum_jw_j\,4x/(x^2+\nu_j^2)=1$ for every single $x$, from the gap to 60 Ry. That is $x$ times a rational function of $x^2$ that
+approximates the sign function, and the best one is known in closed form (Zolotarev): the $\nu_j$ are
+$E_{\rm gap}\,{\rm sn}/{\rm cn}$ at the odd multiples of $K/2N_\nu$, for elliptic functions of modulus
+$\sqrt{1-(E_{\rm gap}/60\ {\rm Ry})^2}$, and the $w_j$ follow from the points between them (`quadrature.frequency_rule`). Each
+point more divides the error by $\exp[\pi^2/\ln(240\ {\rm Ry}/E_{\rm gap})]$, about 3.5 at a gap of 1.2 eV. The error is spread
+evenly over all transitions, and the slope of $E_c$ in an energy has about ten times as much of it as the value. So the code takes the
+smallest even number $N_\nu$ from 8 to 64 with an error in (RF 5) below $10^{-4}$: 14 at a gap of 1.2 eV, 16 at 0.3 eV.
+Carriers start the frequencies lower than the gap ([excitons](exciton-forces.md#rule)). `force_frequencies` sets $N_\nu$ by hand. The run
+warns when the error exceeds 1 % and refuses non-positive gaps or spans (`GATE forces_quadrature`).
 
 **Times.** For $x$ from the gap to the width of the stored bands (`quadrature.ResponseRule`),
 
@@ -119,9 +116,12 @@ $$
 \tag{RF 6}
 $$
 
-$e^{-x\tau}$ is a function of $\varepsilon_a$ times one of $\varepsilon_i$, so the two sums separate. The $\tau_l$ are
-LorraX's minimax times. Their number grows until a least-squares fit of the weights is right to $10^{-3}$. The
-powers cost nothing, because the moments of the stored bands are needed anyway ([6](#closure)). Those moments
+$e^{-x\tau}$ is a function of $\varepsilon_a$ times one of $\varepsilon_i$, so the two sums separate. Backwards the orbitals see
+difference quotients in the energies ([5](#stored)), so the sum has to have the slope in $x$ as well. The $\tau_l$ are those
+with the smallest squared error of value and slope, both relative to the value at the same $x$, for all $\nu_j$ together; LorraX's
+minimax times for $1/x$ are where the search starts. Their number grows until the slope is right to 0.1 % everywhere. For a gap of 1.2 eV and
+stored bands up to 60 eV above it that takes 10 times. Ten minimax times with weights fitted to the values alone are right to 0.2 % in
+the value, and 15 % off in the slope. The powers cost nothing, because the moments of the stored bands are needed anyway ([6](#closure)). Those moments
 count the occupied states among the $a$. In odd powers the pairs of two occupied states cancel. The internal line of
 $\Sigma_c$ has [a rule of its own](exciton-forces.md#rule).
 
@@ -188,18 +188,7 @@ P_{-1}&=-\nu^2\,t_0C t_0^\dagger .
 $$
 
 $P_{-1}$ goes through the same formulas once more, at $\nu=0$ and with the $t$ of $\nu=0$, and leaves four matrices.
-In $K$, $C=(2g_s/\Delta)\,\bar K$. When both `rpa_forces` and `gw_density_file` run together (`energies._screen(..., both=True)`,
-`matrices.frequency_stage_both`), $t$, $K$, the Cholesky factor of $1+K$, and $S=(1+K)^{-1}K$ are computed once per
-frequency. Because $C_{\rm RPA}=-(2g_sw_\nu/\Delta)\,S+(2g_s/\Delta)\,\bar K_{\rm head}$ while the carriers' omitted-band
-cotangent is $C_{\rm car}=-(2w_\nu/\Delta)\,S$ [(EF 4)](exciton-forces.md#line), exact linearity of `pull` gives
-
-$$
-{\rm pull}_{\rm RPA}=g_s\,{\rm pull}_{\rm car}+{\rm pull}_{\rm head} ,
-\tag{RF 11a}
-$$
-
-saving five $N_\mu^3$ products per frequency and q, with ${\rm pull}_{\rm head}$ the rank-three $\Gamma$-cell term
-(present only at $q=0$ when `head_correction = full`). Summed over the frequencies, each q keeps four matrices $s_\kappa$
+In $K$, $C=(2g_s/\Delta)\,\bar K$, at $q=0$ with the $\bar K$ of rank three from the [cell around Γ](#head). Summed over the frequencies, each q keeps four matrices $s_\kappa$
 per set of outer states. They multiply the changes of the moments $M_\kappa$, in Ry, a closure over all bands minus the
 stored ones:
 
@@ -250,8 +239,14 @@ $H$ the first term of (RF 20). The last one adds a matrix of rank three to $\bar
 with it. The others are sums over pairs of an occupied and a stored empty band. They leave rows on the orbitals, slopes in the
 energies, and one in the projectors inside the velocity (`gw.forces.head`). Two things come on top:
 
-* **Omitted bands.** A state far above the gap still has a velocity. What the stored bands leave of $v\vert i\rangle$ counts at its mean
-  energy. LorraX's $S$ stops at the stored bands.
+* **Omitted bands.** A state far above the gap still has a velocity. What the stored bands leave of $v\vert i\rangle$,
+  $\vert r_i\rangle=P\,v\vert i\rangle$ with $P=1-\sum_b\vert b\rangle\langle b\vert$, counts at its mean energy. LorraX's $S$ stops at the stored bands.
+* **$\vert r_i\rangle$ stays orthogonal to the stored bands when these move.** Let $\vert\bar r_i\rangle$ be the slope in $\vert r_i\rangle$. Every stored band
+  $b$, occupied or empty, then gets
+  $-\sum_i\bigl(\langle b\vert v\vert i\rangle^*P\vert\bar r_i\rangle+\langle b\vert\bar r_i\rangle^*\vert r_i\rangle\bigr)$. The second part comes from the wings alone, whose
+  slope overlaps with the stored bands. It is small where the wings are, 0.01 % of this slope in the hBN sheet. With it the slope of a small model
+  with random orbitals agrees with differences of its energy to $10^{-6}$ (`tests/unit/test_unit_forces_vnl_wire.py`). In 184 atoms
+  of hackmanite it changes no component of the RPA force by more than 0.0006 eV/Å.
 * **Empty bands follow the atoms through the omitted ones** as well, by one linear solve. They make the static response, and
   a low band that moves with its atom needs high ones for it. Without this the slope is 1.9 % off in silicon and 25 % in the hBN sheet, with it
   0.02 and 0.6 %. Silicon folded to 16 atoms, at Γ alone, gives every atom the same force to $4\cdot10^{-5}$ eV/Å.
@@ -320,15 +315,23 @@ grid and one matrix per atom and power, the same for all orbitals. LorraX's func
 
 **The varied leg keeps the whole sphere.** The band tail writes the matrix of an atom in a small basis, made of
 occupied orbitals times projectors. A varied orbital, a moved projector or a changed potential is not in that
-basis, and large terms cancel between the three. So the varied leg keeps every grid point of the sphere, and
-only the other one stays in the basis (`gw.band_tail_fields.half_pull_program`, using the `y = s F` rows handed over by
-`pull_program(..., return_turned=True)`). `gw.band_tail_electrons.closure_orbital_pull` differentiates
-`orbital_functions_sharded` directly on distributed `ShardedProjectors` with pruned 11/15 FFTs and wide atom-sphere
-GEMM batches. With both legs in the basis of the band tail the
+basis, and large terms cancel between the three. So the varied leg keeps every grid point of the sphere
+(`gw.band_tail_fields.half_pull_program`). With both legs in the basis of the band tail the
 $E_c$ force is off by 51 % in GaAs, where the projectors hold the Ga 3d shell, and by 2.8 % in silicon.
 
+In the other leg an orbital is, on the sphere of an atom, a sum of a few hundred local functions. They come from two passes over the
+occupied orbitals, which are not stored: random sums of the orbitals span the space, and the overlaps with it pick the functions
+(`gw.band_tail_moments.LocalFunctions`). At most $10^{-5}$ of the orbitals' weight on a sphere is left out, and the run refuses
+$10^{-4}$ (`GATE w_band_tail_orbitals`). With these functions the part of an atom becomes fixed matrices, the same for all orbitals
+(`gw.band_tail_electrons.atom_matrices_program`). Only the part on the FFT grid is differentiated orbital by orbital
+(`closure_orbital_pull`).
+
 A moment is off by about the orbital weight that the basis drops, its derivative by the square root of that weight.
-So both the forces (`preparation._KERNEL_TOL`) and the band tail of $W$ (`band_tail_crystal._KERNEL_TOL`) let the basis drop $10^{-5}$.
+So the basis may drop only $10^{-5}$, in the forces as in the band tail of $W$ (`band_tail_crystal._KERNEL_TOL`).
+Rounding must not drop more. The random functions behind both bases are made orthonormal by a QR decomposition (`band_tail_moments._orthonormal_range`). Their
+products with each other would square the sizes and lose what is below $3\cdot10^{-7}$ of the largest. $M_3$ is large, and the trial vectors of section 4 divide
+by what is left of it after the stored bands. In a cell of 184 atoms (hackmanite) this moved the RPA forces on the oxygen atoms by up to 0.006 eV/Å, and by 0.009 in a run with an
+exciton. A sharper tolerance alone does not show it. With QR the tolerances $10^{-5}$ and $10^{-7}$ agree within 0.0007 eV/Å.
 The value that JAX differentiates and the one the energy is made of come from two programs. They agree to about
 $10^{-7}$, and the run refuses above 1 % (`GATE forces_closure`).
 
@@ -443,7 +446,19 @@ nothing is stored for pairs (k, q). Where every k equals its opposite, as in a l
 over orbitals are real functions. The stored bands then run in real arithmetic, which takes a quarter of the operations in
 the largest product and half in the others, and two points share a transform.
 
-The MoS₂ sheet of 108 atoms at $\Gamma$ ($N_\mu=28368$, $N_o=468$, $N_b=4212$) on 16 A100 with 80 GB, `memory_per_device_gb = 70`, in seconds:
+The lowest exciton of a defect in hackmanite at $\Gamma$, 14 frequencies, without the ground state, `memory_per_device_gb = 60`, on A100 with 80 GB,
+in seconds (30 December 2026):
+
+| atoms | $N_\mu$ | $N_o$ | $N_b$ | GPUs | tables, fields, moments | $K$, $S$, tail | stored bands | omitted bands | responses | all |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 184 | 12,800 | 543 | 1,814 | 4 | 71 | 44 | 67 | 101 | 28 | 312 |
+| 368 | 20,000 | 1,087 | 3,628 | 16 | 71 | 60 | 100 | 101 | 71 | 403 |
+
+Matrix products run at about three quarters of the speed of a single one there. The omitted bands and the fields are limited by the memory bandwidth of the GPU:
+transforms, and the products of fields and tables point by point.
+
+The MoS₂ sheet of 108 atoms at $\Gamma$ ($N_\mu=28368$, $N_o=468$, $N_b=4212$) on 16 A100 with 80 GB, `memory_per_device_gb = 70`, in seconds,
+with the code of 28 December and thus without what came after it:
 
 | part | frequencies | $K$, $S$, tail | stored bands | omitted bands | cell around Γ | all |
 |---|---|---|---|---|---|---|
@@ -462,16 +477,49 @@ add $2N_{\rm line}+19$ (channels of the internal line, moments, and near-axis re
 prices all four sub-stages (`forces.orbitals`, `forces.matrices`, `forces.bands`, `forces.closure`) in `MemoryPlan`.
 Four memory-wall controls keep peak HBM bounded: `prep.fields` streams through a `QStore` when device memory is tight (Wall F1);
 `MeanField` builds its ground-state potentials once (including `energy_pseudo_dir` with `allow_fallback=False`) and keeps `psi`
-lazy until Sternheimer CG when `> 12%` of device budget (Wall F2); `matrices.frequency_stage_both`
-streams one face at a time with live `_can_pack_mm` packing (Wall F3); and closure differentiation shrinks its FFT tape while
-fixed-matrix `atom_matrices_program` evaluates atoms in one orbital pass (Wall F4).
-All matrices are split over the ranks. They stay on the devices if half the budget and room for 80 matrices are left there, else in
-host memory, and on disk where that is full; Tier-2 host `Stack`s (spilled automatically when `prep.roomy()` is false)
-combine and accumulate rows directly in host RAM (`Stack.mixed`, async `Stack.add`, and zero-copy `QHostSpill(readonly_ok=True)`)
-to avoid repeated PCIe round-trips. They are real,
+lazy until Sternheimer CG (Wall F2); `matrices.frequency_stage` streams one face at a time via `pull_sink`/`value_sink` with live
+`_can_pack_mm` packing (Wall F3); and closure differentiation shrinks its FFT tape while fixed-matrix `atom_matrices_program`
+evaluates atoms in one orbital pass (Wall F4).
+All matrices are split over the ranks. The moments wait on the host. The others stay on the devices if 40 % of the budget and room for 60 matrices are left there, else in
+host memory, and on disk where that is full. There the matrices of the frequencies wait as they are, and are mixed into those per time
+and power on the devices once all of them are done (`Stack.settle`). They are real,
 half the size, if every q equals its opposite under time reversal. The matrices of the frequencies are mixed from them and added
-back as many at a time as the room allows; with carriers one frequency works on about 35–40 matrices at once, which sets the
+back as many at a time as the room allows; with carriers one frequency works on about 45 matrices at once, which sets the
 smallest number of GPUs.
+
+**What derivatives need at the same time.** The energy is a sum over frequencies, so each one can go backwards as soon as its energy is there: the
+chain rule keeps no matrix of a frequency for later. Between the stages it keeps the matrices per time and power and their slopes, and
+these are read once each. The table is for the lowest exciton of 368 atoms (20,000 points, 3,628 real bands, 296,293 plane waves at $\Gamma$),
+where one matrix $N_\mu^2$ has 3.2 GB; GB over all GPUs, sizes as measured.
+
+| array | GB | when it has to be on the GPUs | where it is else |
+|---|---|---|---|
+| fields $F$ | 47 | stored bands, omitted bands: all of it, every $Z$ mixes all points | host |
+| one frequency: $K$, its factor, $S$, products; trial vectors and moments of the omitted bands | 147 | screening, one frequency at a time | |
+| matrices per time and power: $\chi^0$ 14, line of the carriers 12, their slopes 14 and 17 | 182 | one at a time | host |
+| those of the frequencies done, 2 each | 90, 230 with 36 frequencies | not at all | host |
+| moments of the omitted bands 16, their slopes 10 | 83 | one at a time | host |
+| stored bands: complex rows, real rows, values at the points | 28 | stored bands; one of the two kinds of rows is enough (9 GB) | host |
+| slopes of the stored and occupied bands | 28 | stored bands; half as real rows | host |
+| results of four weights at once | 45 | stored bands; one after the other 11 | |
+| atoms: local functions, bases, projectors | 47 | omitted bands | host |
+| pull of the fields onto the atoms | 86 | omitted bands; in parts, each a further pass over the fields | |
+| occupied orbitals on the FFT grid | 45 | responses; in parts, with more transforms | made again |
+
+Most of this goes with the number of GPUs, the work tiles (10 to 15 GB per GPU) do not. The omitted bands need the most at the same time. The
+program takes what it finds, because larger parts are faster; `memory_per_device_gb` sets how much. Peak per GPU and seconds, with the same forces:
+
+| atoms | GPUs | budget | peak | seconds |
+|---|---|---|---|---|
+| 184 | 4 | 60 GB | 63 GB | 310 |
+| 184 | 4 | 40 GB | 41 GB | 378 |
+| 184 | 4 | 35 GB | 37 GB | 391 |
+| 368 | 16 | 60 GB | 42 GB | 403 |
+| 368 | 16 | 25 GB | 31 GB | 540 |
+| 368 | 4 | 50 GB | 78 GB | 1,596 |
+
+At most 1.2 times the time thus needs about 41 GB per GPU for 184 atoms on four GPUs and 36 GB for 368 atoms on sixteen. Counting only what the
+table asks for at the same time gives 30 and 20 GB; the rest is parts that are larger than they must be, and memory between them.
 
 ## 10 Accuracy {#accuracy}
 
@@ -497,6 +545,21 @@ force by 0.1. Silicon orbitals written as pairs of spinors in random directions 
 With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 150 per occupied band) the $E_c$ force is
 1.20 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. In an MoS₂ sheet, 61 points per occupied band instead of 121 change
 the $E_c$ force by 1.6 % and that of $E_x-E_{xc}$ by 0.15 %. [Carriers](exciton-forces.md#accuracy) are 0.5 % off in the median.
+
+**What the trial vectors of the omitted bands leave open.** They are made from moments with a [regular part](band-tail.md#regular) of 1 %, and the slope keeps
+them fixed (section 4). So the force misses a term of first order in that part. In a cell of 184 atoms (hackmanite, $E_c=-1557.3$ eV) with stored bands up to only
+32 eV above the valence edge, where the run warns, energy and force still depend on it:
+
+| regular part | $E_c$ against 1 % | RPA force against 1 %, eV/Å: largest component | rms | sum over the atoms, eV/Å |
+|---|---|---|---|---|
+| 3 % | +0.69 eV | 0.017 | 0.003 | 0.05 |
+| 1 % (the code) | | | | 0.05 |
+| 0.3 % | −0.45 eV | 0.053 | 0.009 | 0.14 |
+| 0.1 % | +1.04 eV | 0.038 | 0.011 | 0.09 |
+
+Below 0.3 % the error of the subtraction takes over. The whole RPA correction to the forces is 0.077 eV/Å (rms) there, so with such bands it is known to about
+0.01 eV/Å (rms) and 0.05 on single atoms. With bands up to 55 eV this has not been measured. The force of an exciton in a cell of the same size moves by 0.0004 eV/Å (rms) and
+at most 0.006 between 1 and 0.3 %.
 
 The forces sum to zero if the energy does not change when all atoms shift together and if its derivative is complete. Rank 0 prints the net sum $\vert\sum_A F_A\vert$, its per-atom value, and the per-atom RMS error $\sqrt{\frac{1}{3N_{\rm at}}\sum_\alpha(\sum_A F_{A\alpha})^2 / N_{\rm at}}$ as a fraction of the RMS force (`driver.check_net_force`, warning above 5 %), and the code does not remove it. In a
 two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 86 and 83 meV/bohr. Cells folded from the small ones and with their atoms in another order
@@ -538,7 +601,7 @@ The closure above the stored bands has an error of its own, 5 meV per band at 55
 | a DFT ground state that is a minimum on the k grid of the WFN: the SCF run on the same grid | `GATE forces_response` |
 | a positive Coulomb matrix; $1+K$ and the moments of the omitted bands positive | `GATE forces_coulomb`, `forces_finite` |
 | the closure's two values within 1 % | `GATE forces_closure` |
-| valid `nlcc` / `kin_ion.h5` core-XC provenance, `level_shift` on complete occupied multiplets, and matching projectors/core charges under `energy_pseudo_dir` | `GATE nlcc`, `GATE kin_ion_nlcc`, `GATE level_shift` |
+| valid `nlcc` / `kin_ion.h5` core-XC provenance, `level_shift` on complete occupied multiplets, and matching projectors/core charges under `energy_pseudo_dir` | `GATE nlcc`, `GATE kin_ion_nlcc`, `GATE level_shift`, `GATE forces_energy_pseudos` |
 | `force_frequencies` at least 0, `gw_density_state` at least 1; `rpa_forces` or `gw_density_file` with `forces_only` | `GATE forces_values`, `forces_only` |
 
 * The forces of the DFT run are in neither file.

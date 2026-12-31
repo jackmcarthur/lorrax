@@ -6,6 +6,7 @@ docs/theory/rpa-forces.md.
 """
 from __future__ import annotations
 
+import contextlib
 from types import SimpleNamespace as NS
 
 import h5py
@@ -91,8 +92,8 @@ def carrier_rules():
     out = {}
     for name, gap, depth in (("shallow", 0.1, (0.05, 0.02)), ("wide", 0.3, (0.25, 0.1)),
                              ("hole", 0.02, (0.0, 0.2)), ("both", 0.1, (0.3, 0.12))):
-        rule = quadrature.response_rule(gap, TOP)
         eta = ETA if max(depth) > quadrature.REACH * gap else 0.0
+        rule = quadrature.response_rule(gap, TOP, deep=eta > 0.0, closest=gap - (0.0 if eta else max(depth)))
         out[name] = gap, depth, eta, rule, quadrature.shared(lambda: quadrature.carrier_rule(
             rule, depth=depth, lowest=gap, far=(TOP - gap, 1.0), edge=EDGE, eta=ETA))
     return out
@@ -117,7 +118,7 @@ def test_the_internal_line_of_a_carrier(carrier_rules, name, windows):
             d = x[:, None] + w
             size = np.hypot(d, eta)
             error = np.abs(_waves(window.times, x) @ c.T @ samples.T - d / size**2) * size
-            assert error[np.abs(d) >= 4.0 * eta].max() < 0.03 and error[:, w > 1.0].max() < (1e-3 if eta else 4e-3)
+            assert error[np.abs(d) >= 4.0 * eta].max() < 0.03 and error[:, w > 1.0].max() < (2e-3 if eta else 4e-3)
             assert error.max() < 1.05 * line.error < (0.05 if eta else 6e-3)
             at_pole = np.abs(d) < 1.5 * eta
             if at_pole.any():                                       # forces: the slope in X and in w
@@ -194,6 +195,37 @@ def test_the_tail_and_its_derivative(nu):
     found = matrices.closing_stage(ops, [*matrices.pull(ops, w, t, nu**2), *t0])
     slope = _slope(lambda m: _trace([(w, tail(m)[0])]), m, change)
     assert _trace(zip(found, change)) == pytest.approx(slope, rel=1e-4)
+
+
+def test_an_electron_where_no_state_is_occupied():
+    """Omitted bands of an electron on points that the occupied states hardly reach.  With trial vectors of these states alone
+    the bound for what the bands do to it is far off, with the electron among them it is close to the best one."""
+    rng, ops, n = np.random.default_rng(12), local_ops(), 8
+
+    def moments(size):
+        x, v = rng.uniform(1.2, 6.0, 30) * EDGE, _random(rng, n, 30) * size[:, None]
+        return [jnp.asarray((v * x**k @ _dagger(v))[None]) for k in range(4)], np.trace(v * (EDGE / x) @ _dagger(v)).real
+    there, none, one = np.arange(n) >= n // 2, [jnp.zeros((1, n, n), complex)] * 4, jnp.eye(n, dtype=complex)[None]
+    occupied, _ = moments(np.where(there, 1.0e-3, 1.0))
+    electron, exact = moments(np.where(there, 1.0, 1.0e-2))
+
+    def bound(states):
+        t = matrices.tail_stage(ops, [*states, *none, one], edge=EDGE, factor=4.0 / EDGE)["t"]
+        return float(np.trace(np.asarray(matrices.carrier_stage(ops, [*electron, *none, one, *t], edge=EDGE)[4])[0]).real)
+    best, both = bound(electron), bound([a + b for a, b in zip(occupied, electron)])
+    assert bound(occupied) < 0.5 * best and 0.9 * best < both <= best * (1.0 + 1e-9) and best <= exact * (1.0 + 1e-9)
+
+
+def test_how_much_of_the_carriers_is_in_the_trial_vectors():
+    from gw.forces import energies
+
+    def share(*weights):                                            # N_k p of two occupied and two empty bands
+        p = np.array(weights, float)
+        return energies._carriers_in_trial(NS(energy=np.zeros(p.shape), carriers=p, n_occ=2, gap=0.1, states=None, receipt={}))
+    assert share([-0.14, -0.86, 1.0, 0.0]) == 1.0                    # an exciton at Gamma: the hole's state gives what it has
+    assert share([0.0, -8.0, 0.0, 0.0], [0.0, 0.0, 8.0, 0.0]) == 0.125      # one pair in eight cells
+    assert share([0.0, 0.0, -1.0, 0.0]) == 0.0 and share([0.5, 0.0, 1.0, 0.0]) == 1.0
+    assert share([-0.14, -0.86, 1.0, -1e-3]) == 1.0                 # a hole of quasiparticles has a little of the empty bands
 
 
 def _stage(carriers, seed=5, n=5):
@@ -389,69 +421,9 @@ def test_distributed_face_stages_with_block_recursion(cpu_mesh_2x2, monkeypatch,
                 np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-11)
 
 
-@pytest.mark.parametrize("with_cell", [False, True])
-def test_frequency_stage_both_matches_separate_stages(cpu_mesh_2x2, with_cell):
-    """Speedup #2: frequency_stage_both matches separate RPA and carrier frequency_stage to < 1e-12."""
-    from gw import band_tail_algebra as algebra
-    from gw.forces.head import cell_nodes
-    mesh, n, g_s = cpu_mesh_2x2, 8, 2.0
-    nu, weight, factor, share = 0.4 * EDGE, 0.7, 2.0 * g_s / EDGE, 0.3
-    rng, h, ops_car, _, _ = _stage(True, seed=41, n=n)
-    ops_rpa = ops_car[:12]
-    weight_c, _, dyads = cell_nodes(np.eye(3) * 1.1, (2, 2, 2), slab=False, volume=100.0)
-    wings = np.zeros((1, n, 4), complex)
-    wings[:, :, :3] = 0.1 * _random(rng, 1, n, 3)
-    direct = 0.05 * _hermitian(rng, 1, 3, 3).real + 2.0 * np.eye(3)
-    tables_loc = [jnp.asarray(x) for x in (direct.reshape(1, 9), weight_c[None], dyads.reshape(1, -1))] if with_cell else []
-    tables_rep = [pw.everywhere(x, mesh) for x in (direct.reshape(1, 9), weight_c[None], dyads.reshape(1, -1))] if with_cell else []
-    cell_kw = dict(share=share, logarithm=True) if with_cell else {}
-    ref_rpa = matrices.frequency_stage(
-        local_ops(), [*[jnp.asarray(a) for a in ops_rpa], *([jnp.asarray(wings)] if with_cell else [])],
-        *tables_loc, nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s, **cell_kw)
-    ref_car = matrices.frequency_stage(
-        local_ops(), [jnp.asarray(a) for a in ops_car],
-        nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s)
-
-    # Check both local_ops and distributed face_ops(cpu_mesh_2x2) with precomputed h_dag.
-    fops = algebra.face_ops(mesh)
-    car_face = [_face(a, mesh) for a in ops_car]
-    h_dag_face = fops.adj(car_face[1])
-    for mode, ops_use, stage_in, tbls, kw in (
-        ("local", local_ops(), [*[jnp.asarray(a) for a in ops_car], *([jnp.asarray(wings)] if with_cell else [])],
-         tables_loc, dict(with_h_dag=False)),
-        ("face", fops, [car_face[0], car_face[1], h_dag_face, *car_face[2:], *([_face(wings, mesh)] if with_cell else [])],
-         tables_rep, dict(with_h_dag=True)),
-    ):
-        got = matrices.frequency_stage_both(
-            ops_use, stage_in, *tbls,
-            nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s, **cell_kw, **kw)
-        np.testing.assert_allclose(np.asarray(got["rpa_value"]), np.asarray(ref_rpa["value"]), atol=1e-12, err_msg=mode)
-        np.testing.assert_allclose(np.asarray(got["car_value"]), np.asarray(ref_car["value"]), atol=1e-12, err_msg=mode)
-        np.testing.assert_allclose(np.asarray(got["k_bar_rpa"]), np.asarray(ref_rpa["k_bar"]), atol=1e-12, err_msg=mode)
-        np.testing.assert_allclose(np.asarray(got["k_bar_car"]), np.asarray(ref_car["k_bar"]), atol=1e-12, err_msg=mode)
-        np.testing.assert_allclose(np.asarray(got["s"]), np.asarray(ref_car["s"]), atol=1e-12, err_msg=mode)
-        for a, b in zip(got["pull_car"], ref_car["pull"], strict=True):
-            np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-12, err_msg=mode)
-        for a, b in zip(got["carrier_pull"], ref_car["carrier_pull"], strict=True):
-            np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-12, err_msg=mode)
-        # Algebraic pull reuse: RPA pull = g_s * carrier_pull (+ head_pull when cell is active).
-        head_pull = got["head_pull"] if with_cell else [0.0] * 5
-        for cp, hp, rp in zip(got["carrier_pull"], head_pull, ref_rpa["pull"], strict=True):
-            np.testing.assert_allclose(g_s * np.asarray(cp) + np.asarray(hp), np.asarray(rp), atol=1e-12, err_msg=mode)
-        if with_cell:
-            for key in ("fold", "potential"):
-                np.testing.assert_allclose(np.asarray(got[key]), np.asarray(ref_rpa[key]), atol=1e-12, err_msg=mode)
-            if mode == "face":
-                assert got["k_bar_rpa"].sharding.spec == pw.FACE
-                assert got["fold"].sharding.spec == pw.FACE
-                assert got["potential"].sharding.spec == pw.FACE
-                for hp in got["head_pull"]:
-                    assert hp.sharding.spec == pw.FACE
-
-
 @pytest.mark.parametrize("is_complex", [False, True])
 def test_gamma_cell_low_rank_eliminates_nmu3_head_gemms(cpu_mesh_2x2, is_complex):
-    """Low-rank Gamma cell executes 0 extra (N_mu, N_mu)@(N_mu, N_mu) GEMMs in head_k_bar and head_pull."""
+    """The Gamma cell of the RPA energy adds products of its rank-three matrices only."""
     from dataclasses import replace
     from gw import band_tail_algebra as algebra
     from gw.forces.head import cell_nodes
@@ -480,8 +452,8 @@ def test_gamma_cell_low_rank_eliminates_nmu3_head_gemms(cpu_mesh_2x2, is_complex
             return fops.mm(a, b, **kw)
 
         ops_spy = replace(fops, mm=spy_mm)
-        stage_in = [car_face[0], car_face[1], h_dag, *car_face[2:], *([_face(wings, mesh)] if with_cell else [])]
-        out = matrices.frequency_stage_both(
+        stage_in = [car_face[0], car_face[1], h_dag, *car_face[2:12], *([_face(wings, mesh)] if with_cell else [])]
+        out = matrices.frequency_stage(
             ops_spy, stage_in, *(tables_rep if with_cell else ()),
             nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s,
             **(dict(share=share, logarithm=True) if with_cell else {}), with_h_dag=True,
@@ -490,16 +462,16 @@ def test_gamma_cell_low_rank_eliminates_nmu3_head_gemms(cpu_mesh_2x2, is_complex
 
     _, n_sq_plain = _run_counting(False)
     out_cell, n_sq_cell = _run_counting(True)
-    # Adding the Gamma cell adds ZERO full N_mu x N_mu x N_mu GEMMs (previously 6: head_k_bar + 5 in head_pull)!
     assert n_sq_cell == n_sq_plain, f"Gamma cell added {n_sq_cell - n_sq_plain} N_mu^3 GEMMs!"
 
     ref_rpa = matrices.frequency_stage(
         local_ops(), [*[jnp.asarray(a) for a in ops_car[:12]], jnp.asarray(wings)], *tables_loc,
         nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s, share=share, logarithm=True,
     )
-    np.testing.assert_allclose(np.asarray(out_cell["k_bar_rpa"]), np.asarray(ref_rpa["k_bar"]), atol=1e-12)
-    for cp, hp, rp in zip(out_cell["carrier_pull"], out_cell["head_pull"], ref_rpa["pull"], strict=True):
-        np.testing.assert_allclose(g_s * np.asarray(cp) + np.asarray(hp), np.asarray(rp), atol=1e-12)
+    for key in ("k_bar", "value", "fold", "potential"):
+        np.testing.assert_allclose(np.asarray(out_cell[key]), np.asarray(ref_rpa[key]), atol=1e-12, err_msg=key)
+    for a, b in zip(out_cell["pull"], ref_rpa["pull"], strict=True):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-12)
 
     # Static carrier cell (nu=0, weight=0, no pairs): also uses pull_low_rank with exact parity.
     ref_stat = matrices.frequency_stage(
@@ -540,7 +512,7 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
     prep.g_s, prep.q_weight, prep.qids = 2.0, np.array([0.4, 0.6]), np.array([0, 1])
     prep.real = np.array([True, False]) if not whole else np.array([False, False])
     prep.energy, prep.carriers = energy, carriers * n_k
-    prep.levels = NS(edge_ry=EDGE, n_stored=n_b, top_ry=0.0)
+    prep.levels = NS(edge_ry=EDGE, n_stored=n_b, top_ry=0.2)
     prep.config = NS(head_correction="full" if with_cell else "off")
     prep.receipt, prep.stacks = {"seconds": {}}, set()
     prep.lap = lambda *_a, **_kw: None
@@ -678,15 +650,15 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
 
         replaced = v_xc
 
-        def hamiltonian(self, rows):
-            return rows * jnp.asarray(h_diag)[None, None, :]
-
         def on(self, v, orbitals):
             return orbitals.rows * jnp.asarray(v)[None, None, :]
 
+        def hamiltonian(self, x):
+            return x * jnp.asarray(h_diag)[None, None, :]
+
         def shifted(self, x, orbitals):
             shift = jnp.asarray(np.maximum(1.5 - orbitals.energy, 0.5))[..., None]
-            return x * (jnp.asarray(h_diag)[None, None, :] + shift)
+            return self.hamiltonian(x) + shift * x
 
         def density(self, orbitals, half):
             return np.sum((np.asarray(orbitals.rows).conj() * np.asarray(half)).real, axis=(0, 1))
@@ -698,6 +670,7 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
         slope = (2e-3 * s_val) * orbitals.rows * w_arr
         return opened, slope, np.full((n_g,), 1e-4 * s_val), np.full((2, 3), 5e-4 * s_val)
 
+    fake_closure.aside = contextlib.nullcontext
     # Lightweight fake Cell using real cell_nodes / cell_slope / FACE wings.
     weight_n, coulomb_n, dyads_n = cell_nodes(np.eye(3) * 1.1, (2, 2, 2), slab=False, volume=100.0)
     wing_seed = 0.08 * _random(rng, 16, n_mu, 3)
@@ -786,58 +759,74 @@ def _assert_slopes_close(a, b, atol=1e-12):
 
 
 @pytest.mark.parametrize("with_cell", [False, True])
+def test_rpa_and_carriers_in_one_run_are_those_of_two_runs(cpu_mesh_2x2, monkeypatch, with_cell):
+    """One after the other on the same orbitals, fields and sums.  The carriers are in the trial vectors of their own energy
+    and not in those of RPA: with them ``E_c`` is no longer at its best value, and its slope misses a term of first order.
+    """
+    from gw import band_tail_algebra as algebra
+    from gw.forces import energies
+    monkeypatch.setattr(energies, "head_wanted", lambda cfg: cfg.head_correction == "full")
+    monkeypatch.setattr(algebra, "group_width", lambda *_a, **_kw: 1)
+    monkeypatch.setattr(energies, "_SAME_SCREENING", (1.0e9, 1.0e9))
+    share = [0.4]
+    monkeypatch.setattr(energies, "_carriers_in_trial", lambda prep: share[0])
+
+    def run(rpa, carriers):
+        work, cell, kernel, car_rule = _make_synthetic_workspace(cpu_mesh_2x2, with_cell=with_cell, with_kernel=True, whole=False)
+        monkeypatch.setattr(energies, "Cell", cell)
+        monkeypatch.setattr(quadrature, "carrier_rule", lambda *_a, **_kw: car_rule)
+        waiting = set(work.prep.stacks)
+        out = (energies.rpa_correlation(work) if rpa else None,
+               energies.carrier_energy(work, broadening=ETA, kernel=kernel) if carriers else None)
+        assert set(work.prep.stacks) == waiting                     # nothing left behind, nothing shared taken away
+        for st in (work.prep.frame, work.prep.closure, work.prep.stored, work.chi.parts[0]):
+            st.release()
+        return out
+    (e_c, slope_rpa), (parts, slope) = run(True, True)
+    (e_c_alone, slope_rpa_alone), (parts_alone, slope_alone) = run(True, False)[0], run(False, True)[1]
+    assert e_c == pytest.approx(e_c_alone, abs=1e-14, rel=1e-14) and set(parts) == set(parts_alone)
+    for key in parts:
+        assert parts[key] == pytest.approx(parts_alone[key], abs=1e-14, rel=1e-14), key
+    _assert_slopes_close(slope_rpa, slope_rpa_alone, atol=1e-14)
+    _assert_slopes_close(slope, slope_alone, atol=1e-14)
+    share[0] = 0.0                                                  # what the carriers put into the trial vectors
+    (e_c_without, slope_rpa_without), (parts_without, _) = run(True, True)
+    assert e_c_without == pytest.approx(e_c, abs=1e-14, rel=1e-14)
+    _assert_slopes_close(slope_rpa_without, slope_rpa, atol=1e-14)
+    assert abs(parts_without["Sigma_c"] - parts["Sigma_c"]) > 1e-9 * abs(parts["Sigma_c"])
+
+
+@pytest.mark.parametrize("with_cell", [False, True])
 @pytest.mark.parametrize("with_kernel", [False, True])
-@pytest.mark.parametrize("whole", [False, True])
-def test_shared_rpa_and_carriers_path_matches_separate(cpu_mesh_2x2, monkeypatch, with_cell, with_kernel, whole):
-    """Speedup #2: unified rpa_and_carrier_energies matches separate rpa_correlation + carrier_energy to < 1e-12."""
+def test_whole_matrices_and_faces_give_the_same(cpu_mesh_2x2, monkeypatch, with_cell, with_kernel):
+    """RPA and carriers from screening to slope: two q at a time as whole matrices, and one by one on faces."""
     from dataclasses import replace
     from gw import band_tail_algebra as algebra
     from gw.forces import energies
-    mesh = cpu_mesh_2x2
-    work, FakeCell, kernel, car_rule = _make_synthetic_workspace(
-        mesh, with_cell=with_cell, with_kernel=with_kernel, whole=whole, deep=(not with_cell and not with_kernel))
-    monkeypatch.setattr(energies, "Cell", FakeCell)
     monkeypatch.setattr(energies, "head_wanted", lambda cfg: cfg.head_correction == "full")
-    monkeypatch.setattr(algebra, "group_width", lambda n_q, n, m, *a, **kw: 2 if whole else 1)
-    monkeypatch.setattr(quadrature, "carrier_rule", lambda *_a, **_kw: car_rule)
+    monkeypatch.setattr(energies, "_carriers_in_trial", lambda prep: 0.4 if with_kernel else 0.0)
 
-    if kernel is not None:
-        # Calibrate kernel.direct against a single screening pass so GATE exciton_gradient_screening passes cleanly.
-        monkeypatch.setattr(energies, "_SAME_SCREENING", (1.0e9, 1.0e9))
-        parts_cal, _ = energies.carrier_energy(work, broadening=ETA, kernel=kernel)
-        kernel = replace(kernel, direct=parts_cal["attraction"])
-        monkeypatch.setattr(energies, "_SAME_SCREENING", (0.05, 0.02))
-
-    tail_calls = []
-    orig_run = work.prep.run
-
-    def counting_run(stage, *args, **kwargs):
-        if stage is matrices.tail_stage:
-            tail_calls.append(1)
-        return orig_run(stage, *args, **kwargs)
-
-    work.prep.run = counting_run
-
-    e_c_sep, slope_rpa_sep = energies.rpa_correlation(work)
-    parts_sep, slope_car_sep = energies.carrier_energy(work, broadening=ETA, kernel=kernel)
-    sep_tails = len(tail_calls)
-
-    tail_calls.clear()
-    (e_c_both, slope_rpa_both), (parts_both, slope_car_both) = energies.rpa_and_carrier_energies(
-        work, broadening=ETA, kernel=kernel)
-    both_tails = len(tail_calls)
-
-    # Shared path computes tail_stage ONCE per q-group instead of TWICE.
-    assert both_tails * 2 == sep_tails
-    assert e_c_both == pytest.approx(e_c_sep, abs=1e-12, rel=1e-12)
-    assert set(parts_both) == set(parts_sep)
-    for key in parts_sep:
-        assert parts_both[key] == pytest.approx(parts_sep[key], abs=1e-12, rel=1e-12), key
-    _assert_slopes_close(slope_rpa_both, slope_rpa_sep, atol=1e-12)
-    _assert_slopes_close(slope_car_both, slope_car_sep, atol=1e-12)
-    # Clean up synthetic workspace stacks.
-    for st in (work.prep.frame, work.prep.closure, work.prep.stored, work.chi.parts[0]):
-        st.release()
+    def run(whole):                                                 # the same matrices for both, complex at either q
+        work, cell, kernel, car_rule = _make_synthetic_workspace(
+            cpu_mesh_2x2, with_cell=with_cell, with_kernel=with_kernel, whole=True, deep=not (with_cell or with_kernel))
+        monkeypatch.setattr(energies, "Cell", cell)
+        monkeypatch.setattr(algebra, "group_width", lambda *_a, **_kw: 2 if whole else 1)
+        monkeypatch.setattr(quadrature, "carrier_rule", lambda *_a, **_kw: car_rule)
+        if kernel is not None:                                      # the attraction of this W, so that the check passes
+            monkeypatch.setattr(energies, "_SAME_SCREENING", (1.0e9, 1.0e9))
+            parts, _ = energies.carrier_energy(work, broadening=ETA, kernel=kernel)
+            kernel = replace(kernel, direct=parts["attraction"])
+            monkeypatch.setattr(energies, "_SAME_SCREENING", (0.05, 0.02))
+        out = energies.rpa_correlation(work), energies.carrier_energy(work, broadening=ETA, kernel=kernel)
+        for st in (work.prep.frame, work.prep.closure, work.prep.stored, work.chi.parts[0]):
+            st.release()
+        return out
+    ((e_c, slope_rpa), (parts, slope)), ((e_c_face, slope_rpa_face), (parts_face, slope_face)) = run(True), run(False)
+    assert e_c == pytest.approx(e_c_face, abs=1e-12, rel=1e-12) and set(parts) == set(parts_face)
+    for key in parts:
+        assert parts[key] == pytest.approx(parts_face[key], abs=1e-12, rel=1e-12), key
+    _assert_slopes_close(slope_rpa, slope_rpa_face)
+    _assert_slopes_close(slope, slope_face)
 
 
 def test_the_average_over_the_cell_around_gamma():
@@ -1257,7 +1246,7 @@ def test_the_stored_bands_backwards(cpu_mesh_2x2, even, spins):
         return pw.Orbitals(_rows(rows, mesh), _face(on_grid(rows), mesh), e[:, on], 0, count)
     live, stored = np.ones((3, 9), bool), object.__new__(bands.StoredBands)
     stored.mesh, stored.chunk, stored.wide, stored.opposite = mesh, 5, 13, None
-    stored.prep = NS(n_mu=64, even=even, fields=_rows(fields, mesh))
+    stored.prep = NS(n_mu=64, n_q=3, even=even, fields=_rows(fields, mesh))
     stored.spheres = pw.Spheres((8, 8, 1), (3, 1, 1), k, np.arange(3), g, live, spins=spins)
     stored.bands, stored.occupied = orbitals(n_b), orbitals(n_occ)
     stored.by_point = _face(np.swapaxes(np.asarray(stored.bands.points), 1, 2), mesh)
@@ -1310,10 +1299,25 @@ def test_real_functions_take_the_short_way(cpu_mesh_2x2):
         stored.opposite = (places, places) if real else None
         inner, y = stored.act([_face(half if real else half + 0.0j, mesh)], bands.Outer(orbitals, mesh), [f], [h],
                               ((0, 0, 0, 1.0),))
-        return [*inner[0], y[0]]
+        return [*next(inner), y[0]]
     for x, y in zip(act(True), act(False)):
         assert np.abs(y).max() > 0.1
         np.testing.assert_allclose(x, y, atol=1e-11 * np.abs(y).max())
+
+
+@pytest.mark.parametrize("spins", [1, 2])
+def test_coupling_between_real_numbers(spins):
+    """``Re sum conj(f_s) C_st g_t`` from real and imaginary parts of all components with the real form of ``C``."""
+    from gw import band_tail_electrons as bte
+    rng, n_x = np.random.default_rng(23), 5
+    f, g = _random(rng, spins, n_x), _random(rng, spins, n_x)
+    c = _random(rng, 3, spins, spins, n_x, n_x) if spins == 2 else rng.normal(size=(3, 1, 1, n_x, n_x))
+    real = np.asarray(bte.real_coupling(jnp.asarray(c)))
+    if spins == 1:                                                  # the same for both parts
+        real = np.einsum("pq,mxy->mpqxy", np.eye(2), real[:, 0, 0])
+    f_parts, g_parts = (np.concatenate([x.real, x.imag]) for x in (f, g))
+    np.testing.assert_allclose(np.einsum("px,mpqxy,qy->m", f_parts, real, g_parts),
+                               np.einsum("sx,mstxy,ty->m", f.conj(), c, g).real, rtol=1e-12)
 
 
 @pytest.mark.parametrize("spins", [1, 2])
@@ -1636,7 +1640,7 @@ def test_empty_density_refuses_with_gate_and_virial_zero_guard(tmp_path, cpu_mes
 
 
 def test_try_finally_releases_stacks_and_workspace_on_error(tmp_path, cpu_mesh_2x2, monkeypatch):
-    """P0-3: _screen, rpa_correlation, carrier_energy, rpa_and_carrier_energies, Workspace, and run_forces release all Stacks on error."""
+    """P0-3: _screen, rpa_correlation, carrier_energy, Workspace, and run_forces release all Stacks on error."""
     from gw import band_tail_algebra as algebra
     from gw.forces import driver, energies
     mesh = cpu_mesh_2x2
@@ -1653,7 +1657,7 @@ def test_try_finally_releases_stacks_and_workspace_on_error(tmp_path, cpu_mesh_2
     orig_run = work.prep.run
 
     def boom_on_freq(stage, *args, **kwargs):
-        if stage in (matrices.frequency_stage, matrices.frequency_stage_both):
+        if stage is matrices.frequency_stage:
             raise RuntimeError("injected screening error")
         return orig_run(stage, *args, **kwargs)
 
@@ -1666,11 +1670,7 @@ def test_try_finally_releases_stacks_and_workspace_on_error(tmp_path, cpu_mesh_2
         energies.carrier_energy(work, broadening=ETA, kernel=kernel)
     assert set(work.prep.stacks) == baseline
 
-    with pytest.raises(RuntimeError, match="injected screening error"):
-        energies.rpa_and_carrier_energies(work, broadening=ETA, kernel=kernel)
-    assert set(work.prep.stacks) == baseline
-
-    # 2. Error during backward pass (after _screen / _screen_both succeed) releases all z/pulls Stacks.
+    # 2. Error during backward pass (after _screen succeeds) releases all z/pulls Stacks.
     work.prep.run = orig_run
     monkeypatch.setattr(energies, "_SAME_SCREENING", (1.0e9, 1.0e9))
     orig_closure = work.closure
@@ -1678,6 +1678,7 @@ def test_try_finally_releases_stacks_and_workspace_on_error(tmp_path, cpu_mesh_2
     def boom_closure(*_a, **_kw):
         raise RuntimeError("injected backward error")
 
+    boom_closure.aside = contextlib.nullcontext
     work.closure = boom_closure
     with pytest.raises(RuntimeError, match="injected backward error"):
         energies.rpa_correlation(work)
@@ -1687,9 +1688,6 @@ def test_try_finally_releases_stacks_and_workspace_on_error(tmp_path, cpu_mesh_2
         energies.carrier_energy(work, broadening=ETA, kernel=kernel)
     assert set(work.prep.stacks) == baseline
 
-    with pytest.raises(RuntimeError, match="injected backward error"):
-        energies.rpa_and_carrier_energies(work, broadening=ETA, kernel=kernel)
-    assert set(work.prep.stacks) == baseline
     work.closure = orig_closure
 
     # 3. Workspace.release() releases chi_tau without releasing prep.stored, and is idempotent.
@@ -2106,10 +2104,10 @@ def test_bands_mirrored_split_cache_and_slice_leading_rows_parity(cpu_mesh_2x2, 
 
     orig_mirror = bands.mirror_rows
 
-    def _run_backward(allow_mirror: bool, allow_slice_occ: bool):
+    def _run_backward(allow_mirror: bool, allow_slice_occ: bool, states=None, captured=None):
         stored = object.__new__(bands.StoredBands)
         stored.mesh, stored.spheres = mesh, spheres
-        stored.prep = NS(n_mu=n_mu, even=True, fields=_rows(fields_real, mesh),
+        stored.prep = NS(n_mu=n_mu, n_q=1, even=True, fields=_rows(fields_real, mesh),
                          device_budget=1e9 if allow_mirror else 0.0)
         stored.chunk, stored.wide = 2, 4
         stored.bands = orb_b
@@ -2138,16 +2136,17 @@ def test_bands_mirrored_split_cache_and_slice_leading_rows_parity(cpu_mesh_2x2, 
 
         monkeypatch.setattr(bands, "mirror_rows", spy_mirror)
         # Keep Outer on a distinct orbitals object (occupied) so BOTH mir_bands and mir_outer are cached & freed.
-        outer = bands.Outer(orb_o, mesh)
+        outer = bands.Outer(orb_o if states is None else states, mesh)
         back = bands.Backward(stored)
         # Deterministic weights across calls: rebuild with fixed seed.
         w_rng = np.random.default_rng(777)
         terms = [
             bands.Term(c_i, None, w_rng.normal(size=(1, n_b)), w_rng.normal(size=(1, n_b)),
-                       w_rng.normal(size=(1, n_b)), w_rng.normal(size=(1, n_b)), share=sh, block=0)
+                       w_rng.normal(size=(1, n_b)), w_rng.normal(size=(1, n_b)), share=sh,
+                       block=0 if captured is None else c_i)        # what is captured is that of a block with one matrix
             for c_i, sh in ((0, 0.7), (1, 1.3))
         ]
-        back.add(terms, NS(all_q=lambda ch: _face(z_sym[:, ch], mesh)), outer)
+        back.add(terms, NS(all_q=lambda ch: _face(z_sym[:, ch], mesh)), outer, capture_y=captured)
         return back, outer, mir_buffers
 
     ref_b, ref_o, ref_mirs = _run_backward(allow_mirror=False, allow_slice_occ=False)
@@ -2160,6 +2159,23 @@ def test_bands_mirrored_split_cache_and_slice_leading_rows_parity(cpu_mesh_2x2, 
                  (opt_o.mixing, ref_o.mixing), (opt_o.open, ref_o.open)):
         assert np.max(np.abs(np.asarray(b))) > 1e-3
         np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-12, rtol=1e-12)
+
+    # As few outer states as matrices, all real: one state after the other gives what the general way does.
+    if real_gamma:
+        two = _make_orb(np.pad(c_raw[:, 1:3], ((0, 0), (0, 2), (0, 0))), e_full[:, [1, 2, 2, 2]], 2)
+        way, made = bands.Backward.takes_few, {}
+        for few in (True, False):
+            chosen = []
+            monkeypatch.setattr(bands.Backward, "takes_few",
+                                lambda self, *a, few=few: (chosen.append(way(self, *a)), few and chosen[-1])[1])
+            captured = {0: None, 1: None}
+            back, outer, _ = _run_backward(True, True, two, captured)
+            assert chosen == [True]
+            made[few] = [np.asarray(x) for x in (back.mixing, back.final, back.open, outer.mixing, outer.open)] + [
+                np.asarray(captured[c])[:, :2] for c in (0, 1)]
+        for got, want in zip(made[True], made[False], strict=True):
+            assert np.abs(want).max() > 1e-3
+            np.testing.assert_allclose(got, want, rtol=0.0, atol=1e-11 * np.abs(want).max())
 
     # 3. Gamma Convolution phase-skip (orb_gamma=True, field_gamma=True) matches explicit phase=1 path.
     conv_gamma = pw.Convolution(spheres, k, g, live, mesh)

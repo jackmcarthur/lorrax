@@ -347,10 +347,11 @@ and communication. All retained tables and atomic structures scale as $1/P$:
 - **Sharded atoms & projectors:** nonlocal projectors, sphere bases, and per-atom kernels are
   atom-sharded ($O(N_{\rm at}/P)$), with Wyckoff-orbit basis reuse on symmetry-reduced grids.
 - **Orbitals on the atoms:** $\psi$ and $(H-\varepsilon)\psi$ of all orbitals on the projector spheres
-  are the largest object of the stage (137 GB for 368 atoms with 1,447 real orbitals at Γ). They exist
-  for one group of atoms per rank at a time, on the GPUs only: `AtomValues.read` makes a group in a
-  sweep over the orbitals, `sphere_kernels` reduces it to local functions, and the next group follows.
-  The free memory at that point sets the size of the groups, so few ranks cost more sweeps, not memory.
+  are the largest object of the stage (137 GB for 368 atoms with 1,447 real orbitals at Γ). They are never
+  kept. `AtomValues.sweep` makes them for all atoms of a rank and a few hundred orbitals at a time, twice
+  (`orbitals_by_few`): from random sums of the first sweep come local functions for every atom, 5 GB, and the second
+  one gives the components of all orbitals along them. An atom keeps as many functions as leave out $10^{-5}$
+  of its orbitals' weight. Atoms done by symmetry orbits go in groups (`AtomValues.read`), whose size the free memory sets.
 - **Rows over plane waves:** zeta becomes $F$ part by part. Where $q=-q$ only the real rows of its
   even part are kept, half as large, and $F$ is one real product, so at most two such sets of rows
   are live. The right factors of (BT 2) and the products $S_\kappa F$ of the electron pull are made

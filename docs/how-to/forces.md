@@ -32,7 +32,7 @@ write_zeta           = true    # keeps tmp/zeta.h5, which a restart with the ban
 5. **Repeat the ground-state pass once with `p_tolerance = 2.0`.** The change is the error of the points. It costs minutes, because nothing before W is needed.
 6. **Compare total energies of different geometries only with the same number of points and of stored bands,** both given by hand. A tolerance picks another number of points for every geometry, and
    an edge counted from the valence band another number of bands. In a cell of 46 atoms with $E_c=-408.6$ eV, $E_c$ fell by 1 meV per point (1.25 eV between tolerances of 5 and 2 meV) and by 5 meV per
-   stored band, 0.17 eV from 874 to 907. `force_frequencies = 40` moved it by 0.014 eV at a gap of 2.4 eV, where the run takes 10 by itself, and by 0.001 eV at small gaps.
+   stored band, 0.17 eV from 874 to 907. Set `force_frequencies` by hand as well, because the run takes more of them at a smaller gap.
    What the points leave out follows [one law](../theory/rpa-forces.md#total) for all geometries, to about 0.1 eV here. The forces changed by 0.007 eV/Å and the exciton energies by 3 meV, so integrate the
    forces along a path as well.
 
@@ -90,8 +90,8 @@ restart         = true
 
 `gw_density_forces.dat` is then minus the gradient of the exciton energy, [exchange and attraction
 included](../theory/exciton-forces.md#kernel). Rank 0 prints that energy next to the one of the BSE run; they differ by some
-meV. Setting both `rpa_forces = true` and `gw_density_file` in one run computes $K$, $S$, and the band tail once for both
-files (`rpa_forces.dat` and `gw_density_forces.dat`). For other excitons repeat steps 2 and 3. Keep `restart`: without it
+meV in small cells and by 0.02 to 0.06 eV for defects in hackmanite with 184 and 368 atoms. With both `rpa_forces = true` and `gw_density_file` one run writes both
+files (`rpa_forces.dat` and `gw_density_forces.dat`) and prepares orbitals, fields, and closure once. For other excitons repeat steps 2 and 3. Keep `restart`: without it
 step 3 replaces `tmp/interactions.h5` by one without $W$, and step 2 stops.
 
 ### Quasiparticle states instead of DFT bands {#quasiparticle}
@@ -188,8 +188,10 @@ About 100 atoms with 28,000 interpolation points fit on four nodes with 16 A100.
 `MEMORY PLAN` prices the force pass across its four sub-stages (`forces.orbitals`, `forces.matrices`, `forces.bands`,
 `forces.closure`, omitting GW screening and $\Sigma$ when `forces_only = true`).
 Take the nodes with 80 GB per GPU and `memory_per_device_gb = 70` for the force pass: then the matrices stay on the GPUs between the
-stages. On cards with 40 GB (`memory_per_device_gb = 34`), Tier-2 host stacks combine and accumulate rows directly in host RAM
-to avoid repeated PCIe round-trips. A sheet of 108 atoms took 6 minutes for the ground state and 8 for the lowest exciton level, 13 for both in one run, and 16.5 on cards with 40 GB
+stages. With less they wait in host memory, for 368 atoms and 20,000 points on four GPUs 90 GB per process, and on disk where a node does not have
+that much. 184 atoms with 12,800 points took 310 s on four GPUs with 60 GB each and 391 s with 35 GB. 368 atoms with 20,000 points run on one node with
+`memory_per_device_gb = 50`: 27 minutes, against 7 on four nodes. That needs a node with 512 GB of host memory (100 GB per process); one with 256 GB
+stops the run. A sheet of 108 atoms took 6 minutes for the ground state and 8 for the lowest exciton level, 13 for both in one run, and 16.5 on cards with 40 GB
 ([steps](../theory/rpa-forces.md#cost)). One node holds the force pass as well, but takes several times as long. Start with 16 atoms, or with `forces_only` on the final cell: it stops before W.
 
 For excitons the GW run before is the larger one, because the BSE needs its self-energies: 18 minutes for that sheet on the same GPUs, with
@@ -204,7 +206,7 @@ Every force run writes a structured HDF5 archive **`forces.h5`** (Schema v1, ato
 |---|---|
 | `forces.h5` | Schema v1 HDF5 archive (`sign_convention = "force = -dE/dR"`): `/system/` (cell, reciprocal lattice, fractional/bohr/Å coordinates, atomic numbers and symbols), `/calculation/` (k/q grids, frequencies/times, `/calculation/band_tail/` kept/dropped mask and receipt, `/calculation/timings_s/`), and `/states/<name>/` (`total_force` in Ry/bohr, `total_force_ev_a` in eV/Å, `components/` with `exchange_minus_xc`, `rpa_correlation`, `local_ionic_nlcc`, `nonlocal`, `nonlocal_explicit`, `energies/`, and `diagnostics/` with ASR & CG residuals) |
 | `rpa_forces.dat` | x, y, z of the sum to add to the DFT forces; of its part $E_x-E_{xc}$; of its part $E_c$. The header notes that each individual part omits a cancelling finite-$\Gamma$ piece and is meaningful only in their sum (and records `energy_pseudo_dir` when used) |
-| `gw_density_forces.dat` | x, y, z of the force of the carriers, or of the excitons (plus `gw_density_forces_<name>.dat` per state when evaluating multiple states in one pass). The header lists the parts of the energy and their sum, in eV: weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$, $\Sigma_c$ and the head of `head_correction = full`, and with a BSE file exchange and attraction instead of the head |
+| `gw_density_forces.dat` | x, y, z of the force of the carriers, or of the excitons (plus `gw_density_forces_<name>.dat` per state when evaluating multiple states in one pass). The header lists the parts of the energy and their sum, in eV: weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$, $\Sigma_c$ and the head of `head_correction = full`, and with a BSE file exchange and attraction instead of the head. `H - levels` is what $\langle H\rangle$ of the ground state, whose slope the force is, has more than the levels in the WFN: up to 0.3 eV for a state in an empty cage, because QE cuts the core charge at its density cutoff and the force pass does not |
 
 **Reading `forces.h5` in Python / ASE:**
 
@@ -231,7 +233,7 @@ gw_density_state = [1, 2, 3]                                # INI: "1, 2, 3" or 
 forces_only      = true
 ```
 
-`ForceSession` runs dual RPA + state-0 screening once, then calls `Preparation.update_carriers` to recompute only the carrier closure and stored moments (rows `4..7`) for states `1..M-1`, storing every state under `/states/<name>/` in `forces.h5` (and printing a 92-column milestone card in `gwjax.out` with basis, band-tail kept/dropped count, CG steps/residuals, ASR check, component breakdown, and per-atom forces — all atoms for $N_{\rm at} \le 32$, or top 16 by $|F|$ pointing to `forces.h5` for larger cells). Multiple `forces.h5` files from identical geometry/basis/physics runs can also be combined atomically with `file_io.merge_forces_h5` (guarded by `system_basis_fingerprint`).
+`ForceSession` evaluates RPA and each carrier/exciton state sequentially with strictly separate trial vectors (so RPA and carriers never share $K$/$S$), then calls `Preparation.update_carriers` to recompute only the carrier closure and stored moments (rows `4..7`) for states `1..M-1`, storing every state under `/states/<name>/` in `forces.h5` (and printing a 92-column milestone card in `gwjax.out` with basis, band-tail kept/dropped count, CG steps/residuals, ASR check, component breakdown, and per-atom forces — all atoms for $N_{\rm at} \le 32$, or top 16 by $|F|$ pointing to `forces.h5` for larger cells). Multiple `forces.h5` files from identical geometry/basis/physics runs can also be combined atomically with `file_io.merge_forces_h5` (guarded by `system_basis_fingerprint`).
 
 Neither `rpa_forces.dat` nor `gw_density_forces.dat` nor `forces.h5` contains the DFT forces. Quantum ESPRESSO prints those in Ry/bohr, 1 Ry/bohr = 25.711 eV/Å.
 

@@ -385,7 +385,7 @@ imposed**. Poles at $\lambda\le10^{-6}$ Ry² are dropped only within a
 factor-weight budget of $10^{-6}$, so a model never silently discards mass.
 
 Only the span of the kept directions enters (W 20), not the single eigenvectors
-of $G$. From side 16,384 on, where the budget keeps a small enough part of the
+of $G$. From side 12,288 on, where the budget keeps a small enough part of the
 directions, the span comes from subspace iteration: five products of $G$ with a
 block of $1.4K$ columns, orthonormalized in between, and the eigenproblem of
 $G$ projected on that block. To second order a Ritz value lies
