@@ -13,9 +13,14 @@ In both, one leg is the varied orbital.  Its products with other orbitals were n
 interpolation vectors, so that leg stays on the FFT grid; only the other one is taken at the points.
 Cost: a product ``N_mu^2 N_G`` per matrix ``Z``, two products ``N_mu N_G N_band`` per ``g``, a few smaller ones, and one
 transform per point for every ``Z`` and two for every ``f`` and ``g``.
+
+An exciton of a defect has two or three outer states.  For so few it is cheaper to take one after the other with the fields,
+:meth:`Backward.few`: three products ``N_mu N_G N_band`` and three transforms per field and state, whatever the number of
+matrices.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import groupby
@@ -28,13 +33,15 @@ from jax import lax
 
 from common import collectives
 
+from ..band_tail_crystal import here
 from ..degen_average import TOL_DEGENERACY_RY
 from ..wave_rows import real_rows_sharded_program
 from .planewaves import (
     FACE, REP, ROWS, Convolution, Orbitals, RealGammaGauge, _compiled, _concat_rows_local_program,
     _contiguous_to_cyclic_rows, _energy_diff_program, _multiplet_groups, _padded, _part_program,
     _slice_mirrored_local_program, _slice_rows_local_program, _wave_chunks,
-    at_points, build_real_gamma_gauge, combine, combine_all, complex_rows, everywhere, is_hybrid_occ_prefix,
+    at_points, build_real_gamma_gauge, combine, combine_all, complex_rows, device_face, device_rows, everywhere,
+    is_hybrid_occ_prefix,
     join, load_orbital_rows, load_orbitals, make_real_gamma_orbitals, mirror_rows, overlaps, part,
     part_spin_up, partners, parts, piece, project_out_rows, read_spheres, row_products, split, zeros)
 from .quadrature import N_POWERS, CarrierRule, channels
@@ -208,6 +215,16 @@ def _matmul_frame_batch(frame, mats: list, mesh, *, device_budget: float) -> lis
         finally:
             safe_delete(wide_out)
     return [matmul(frame_use, m, mesh=mesh, batched_route="auto") for m in mats_use]
+
+
+@lru_cache(maxsize=1)
+def _add_into_program():
+    return jax.jit(lambda total, x: total + x, donate_argnums=(0,))
+
+
+@lru_cache(maxsize=1)
+def _add_weighted_program():
+    return jax.jit(lambda total, x, weight: total + x * weight, donate_argnums=(0,))
 
 
 @lru_cache(maxsize=8)
@@ -563,14 +580,14 @@ class StoredBands:
     ) -> tuple:
         """``T = sum share f_i(e_n) F |n> Z_c <n| F^+`` for every ``g_j`` and ``Y`` for every ``f_i``, all as rows.
 
-        ``table`` holds the terms ``(c, i, j, share)``.  Two lists: ``(T|a> of the stored bands, T|i> of the occupied
-        ones)``, and ``Y|n>`` of the outer states.  ``halves``: ``h Z_c^+``; conjugated, it turns the fields into
+        ``table`` holds the terms ``(c, i, j, share)``.  ``(T|a> of the stored bands, T|i> of the occupied ones)``, one after
+        the other, and the list ``Y|n>`` of the outer states.  ``halves``: ``h Z_c^+``; conjugated, it turns the fields into
         ``F Z h^+``, one function per point.  This is the most expensive product.  Real ``halves`` have real weights:
         then everything between the orbitals and the results is real.  When ``need_t=False``, skips the ``f`` sums,
-        the ``T`` convolution branch, and ``t`` spread (returning ``([], y_list)``).
+        the ``T`` convolution branch, and ``t`` spread (nothing in the place of ``T``).
         """
         from common.host_spill import safe_delete
-        mesh, bands, per_rank, total = self.mesh, self.bands, self.prep.n_mu // self.mesh.size, None
+        mesh, bands, per_rank, total = self.mesh, self.bands, self.prep.n_mu // self.mesh.size, {}
         real, spins = self.opposite is not None and not jnp.iscomplexobj(halves[0]), self.spheres.spins
         # Spinor TRS half-blocks: strictly gated on measured trs_holds on both prep and wfn
         # (never assumed from spins == 2), prep.even (q & -q symmetric and time-even weights), and real weights.
@@ -612,6 +629,7 @@ class StoredBands:
                 and getattr(bands, "order", None) is None
                 and getattr(self.occupied, "order", None) is None)
         )
+        t_targets = ((bands, bands_rg),) if slice_occ else ((bands, bands_rg), (self.occupied, occ_rg))
         f_weights = [
             everywhere((np.real(outer.orbitals.pad(x)) if real else outer.orbitals.pad(np.conj(x)))[:, None], mesh)
             for x in f
@@ -743,25 +761,22 @@ class StoredBands:
                     table,
                     **conv_kw,
                 )
-                if need_t:
-                    t_found = (
-                        [spread(bands.points, x, bands_rg) for x in t]
-                        if slice_occ
-                        else [(spread(bands.points, x, bands_rg), spread(self.occupied.points, x, occ_rg)) for x in t]
-                    )
-                else:
-                    t_found = []
-                found = (t_found, [spread(outer.orbitals.points, x, outer_rg) for x in y])
-                total = found if total is None else jax.tree.map(jnp.add, total, found)
+                # In place and one result after the other: with several weights they are several times as large as all stored
+                # bands, and issued ahead of the devices the arrays of many parts would be there at once.
+                spreads = [(where.points, x, rg) for x in t for where, rg in t_targets]
+                for i, what in enumerate([*spreads, *((outer.orbitals.points, x, outer_rg) for x in y)]):
+                    found = spread(*what)
+                    total[i] = found if start == 0 else _add_into_program()(total[i], found)
+                    jax.block_until_ready(total[i])
+                inner = final = final_g = f_sums = g_sums = out_grp = t = y = spreads = what = found = None
         finally:
             if owned_slices:
                 safe_delete(*owned_slices)
-        t_list, y_list = total
+        n_t = len(g) * len(t_targets) if need_t else 0
+        t_list, y_list = ([total[i] for i in at] for at in (range(n_t), range(n_t, len(total))))
+        total.clear()
         if real:
             from distrib_la import adjoint_face
-            to_b = complex_rows if bands_rg else join
-            to_o = complex_rows if occ_rg else join
-            to_out = complex_rows if outer_rg else join
             use_mir_b = mirrored_bands is not None and not jnp.iscomplexobj(mirrored_bands)
             use_mir_o = mirrored_outer is not None and not jnp.iscomplexobj(mirrored_outer)
 
@@ -776,36 +791,36 @@ class StoredBands:
                         pass
                 return overlaps(basis_split, rows_in, mesh)
 
-            if need_t:
-                if ov_out is not None and bands_rg and bands.split is not None:
-                    ov_out["t"] = [
-                        _ov_with_mirrored(bands.split, mirrored_bands, tr if slice_occ else tr[0], use_mir_b)
-                        for tr in t_list
-                    ]
-                if slice_occ:
-                    t_bands = [to_b(a, self.opposite[0], mesh) for a in t_list]
-                else:
-                    t_list = [(to_b(a, self.opposite[0], mesh), to_o(b, self.opposite[0], mesh)) for a, b in t_list]
+            if ov_out is not None and need_t and bands_rg and bands.split is not None:
+                ov_out["t"] = [
+                    _ov_with_mirrored(bands.split, mirrored_bands, x, use_mir_b)
+                    for x in t_list[::len(t_targets)]
+                ]
             if ov_out is not None and outer_rg and outer.orbitals.split is not None:
                 ov_out["y"] = [
-                    _ov_with_mirrored(outer.orbitals.split, mirrored_outer, yr, use_mir_o)
-                    for yr in y_list
+                    _ov_with_mirrored(outer.orbitals.split, mirrored_outer, x, use_mir_o)
+                    for x in y_list
                 ]
-            y_list = [to_out(c, self.opposite[0], mesh) for c in y_list]
-        elif need_t and slice_occ:
-            t_bands = t_list
-        if need_t and slice_occ:
-            if self.occupied is bands:
-                t_list = [(tb, tb) for tb in t_bands]
-            elif hybrid_occ:
-                l_occ = int(self.occupied.rows.shape[1]) // ranks
-                zero_i32 = everywhere(np.int32(0), mesh)
-                sl_occ = _slice_rows_local_program(mesh, l_occ)
-                t_list = [(tb, sl_occ(tb, zero_i32)) for tb in t_bands]
-            else:
-                n_occ_count, n_occ_pad = int(self.occupied.count), int(self.occupied.rows.shape[1])
-                t_list = [(tb, _slice_leading_rows(tb, n_occ_count, n_occ_pad, mesh)) for tb in t_bands]
-        return t_list, y_list
+            y_list = [(complex_rows if outer_rg else join)(x, self.opposite[0], mesh) for x in y_list]
+
+        def results():
+            """The complex rows of one ``g`` when they are asked for: all of them at once would not fit."""
+            while t_list:
+                made = [t_list.pop(0) for _ in t_targets]
+                if real:
+                    made = [(complex_rows if rg else join)(x, self.opposite[0], mesh) for x, (_, rg) in zip(made, t_targets)]
+                yield made[0], self.occupied_of(made[0]) if slice_occ else made[1]
+                made = None
+        return results(), y_list
+
+    def occupied_of(self, rows):
+        """The rows of the occupied bands out of those of all, where these begin with them."""
+        if self.occupied is self.bands:
+            return rows
+        count = int(self.occupied.rows.shape[1])
+        if is_hybrid_occ_prefix(self.bands, self.occupied, self.mesh):
+            return _slice_rows_local_program(self.mesh, count // int(self.mesh.size))(rows, everywhere(np.int32(0), self.mesh))
+        return _slice_leading_rows(rows, int(self.occupied.count), count, self.mesh)
 
     def _potentials(self, halves, real: bool) -> list:
         """``sum_nu conj(half[mu, nu]) F_nu`` for every ``half``: real rows if they are real, else complex ones."""
@@ -928,6 +943,22 @@ class Backward:
         self.final = jnp.zeros_like(stored.occupied.rows)
         self.open = jnp.zeros_like(bands.rows)
 
+    @contextmanager
+    def aside(self):
+        """All stored bands, and what they were given so far, wait on the host if the omitted ones need the room."""
+        from common.host_spill import restore_from_host, spill_to_host
+        stored, bands = self.stored, self.stored.bands
+        if stored.prep.roomy() or bands is stored.occupied or bands.split is None:
+            yield
+            return
+        held = [spill_to_host(x, delete=True) for x in (bands.rows, bands.split, self.open)]
+        try:
+            yield
+        finally:                                                    # into the same object: slopes that are done hold it too
+            for name, x in zip(("rows", "split"), held):
+                object.__setattr__(bands, name, restore_from_host(x, consume=True))
+            self.open = restore_from_host(held[2], consume=True)
+
     def add(self, terms, matrices, outer: Outer, *, capture_y: dict | None = None) -> None:
         """``matrices``: a :class:`gw.forces.preparation.Stack` between fields, weights of q included."""
         from common.host_spill import safe_delete
@@ -935,6 +966,8 @@ class Backward:
         terms = list(terms)
         if not terms:
             return
+        if self.takes_few(terms, outer):
+            return self.few(terms, matrices, outer, capture_y=capture_y)
         s, mesh, bands = self.stored, self.stored.mesh, self.stored.bands
         need_real = any(t.sin is None for t in terms)
         own_cache = False
@@ -976,9 +1009,9 @@ class Backward:
                         mirrored_bands=mir_bands, mirrored_outer=mir_outer,
                         ov_out=ov_out,
                     )
-                    t_ovs = ov_out.get("t")
-                    y_ovs = ov_out.get("y")
-                    for idx_g, (x, dx, (t_bands, t_occupied)) in enumerate(zip(g, dg, inner)):
+                    t_ovs, y_ovs, inner = ov_out.get("t"), ov_out.get("y"), iter(inner)
+                    for idx_g in range(len(g)):                     # zip would hold the rows it has handed out
+                        x, dx, (t_bands, t_occupied) = g[idx_g], dg[idx_g], next(inner)
                         tx = bands.pad(turn(x))
                         tdx = bands.pad(turn(dx))
                         # NOTE: T is NOT Hermitian (exact grid on left leg, ISDF points on right leg),
@@ -989,10 +1022,10 @@ class Backward:
                             else overlaps(bands.rows, t_bands, mesh)
                         )
                         self.mixing = add_mixing(self.mixing, ov, bands.energy, scale * tx, scale * tdx, mesh)
-                        self.final = self.final + t_occupied * everywhere(
-                            (scale * s.occupied.pad(turn(x)))[..., None], mesh,
-                        )
-                        self.open = self.open + t_bands * everywhere((scale * tx)[..., None], mesh)
+                        self.final = _add_weighted_program()(
+                            self.final, t_occupied, everywhere((scale * s.occupied.pad(turn(x)))[..., None], mesh))
+                        self.open = _add_weighted_program()(self.open, t_bands, everywhere((scale * tx)[..., None], mesh))
+                        t_bands = t_occupied = ov = None
                     if capture_y is not None and len(of_matrix) == 1 and not turned and len(y) > 0:
                         ch_only = next(iter(of_matrix))
                         if ch_only in capture_y:
@@ -1002,6 +1035,9 @@ class Backward:
                         outer.add(rows, *(scale * np.conj(outer.orbitals.pad(turn(w))) for w in (x, dx)), ov=y_ov)
                     # A rank that ran out of memory fails here; else the others wait for it in a collective.
                     jax.block_until_ready((self.mixing, self.final, self.open, outer.open))
+                    # The next block needs the room of what this one leaves: as much as all stored bands take, and more.
+                    inner = y = ov_out = t_ovs = y_ovs = ov = y_ov = t_bands = t_occupied = rows = halves = made = None
+                made_groups = None
         finally:
             if mir_outer is not None and mir_outer is not mir_bands:
                 safe_delete(mir_outer)
@@ -1009,6 +1045,77 @@ class Backward:
                 safe_delete(mir_bands)
             if own_cache and hasattr(s, "release_mirrored_fields"):
                 s.release_mirrored_fields()
+
+    def takes_few(self, terms, outer: Outer) -> bool:
+        """Whether :meth:`few` can do these terms and is the cheaper way: fewer states than matrices, all real, at Gamma."""
+        s, o = self.stored, outer.orbitals
+        return bool(len(s.spheres.k_crys) == s.prep.n_q == 1 and s.opposite is not None and s.bands.real_gamma and o.real_gamma
+                    and o.count <= len({t.cos for t in terms}) and all(t.sin is None for t in terms)
+                    and _weights_are_real([x for t in terms for x in (t.f, t.g)]))
+
+    def few(self, terms, matrices, outer: Outer, *, capture_y: dict | None = None) -> None:
+        """:meth:`add` for a few outer states ``n``, one after the other.
+
+        ``phi_nu = F_nu psi_n`` and ``B[nu, a] = sum_mu (h Z)[mu, nu] psi_n(mu) psi_a(mu)`` give
+
+            T|a> = sum_n f_n sum_nu phi_nu B[nu, a],     Y|n> = sum_nu F_nu sum_a g_a B[nu, a] psi_a .
+
+        The weights of all terms are added up in ``B``, so the large products do not grow with their number.
+        """
+        from common.collectives import gather_to_host
+        from common.host_spill import safe_delete, safe_delete_owned
+        from distrib_la import adjoint_face, matmul
+        from .. import band_tail_algebra as algebra
+        s, mesh, bands, o = self.stored, self.stored.mesh, self.stored.bands, outer.orbitals
+        fields_raw = getattr(s.prep.fields, "raw", s.prep.fields)
+        fields = s.prep.fields_for(range(1)) if hasattr(s.prep, "fields_for") else s.prep.fields
+        partner, n_o = s.opposite[0], int(o.count)
+        try:
+            by_matrix: dict = {}
+            for t in terms:
+                by_matrix.setdefault(t.cos, []).append(t)
+            rows, points = (np.asarray(gather_to_host(x)).real[:, :n_o] for x in (o.split, o.points))
+            h_dag, energy = adjoint_face(s.frame, mesh=mesh), o.energy[0, :n_o]
+
+            def times_state(n):                                     # as large as the fields: made twice, not kept
+                return s.convolution.with_state(fields, everywhere(rows[:, n:n + 1], mesh))
+            between = [jax.block_until_ready(overlaps(bands.split, times_state(n), mesh)) for n in range(n_o)]  # <a|F_nu|n>, (1, a, nu)
+            turned = [adjoint_face(x, mesh=mesh) for x in between]
+            mixing, opened = np.zeros(o.energy.shape + o.energy.shape[1:]), np.zeros((1, o.energy.shape[1], rows.shape[2]))
+            for n in range(n_o):
+                pairs = matmul(h_dag, s.by_point * everywhere(points[:, n, :, None], mesh), mesh=mesh, batched_route="auto")
+                total = 0.0
+                for cos, group in by_matrix.items():
+                    b = matmul(adjoint_face(matrices.all_q(cos), mesh=mesh), pairs, mesh=mesh, batched_route="auto")
+                    f, df, g, dg = (np.stack([np.real(x.pad(getattr(t, w))[0]) for t in group]) for x, w in (
+                        (o, "f"), (o, "df"), (bands, "g"), (bands, "dg")))
+                    share = np.array([t.share for t in group])
+                    w, dw = ((share * f[:, n]) @ x for x in (g, dg))
+                    self.mixing = add_mixing(self.mixing, matmul(between[n], b, mesh=mesh, batched_route="auto"), bands.energy,
+                                             w[None], dw[None], mesh)
+                    total = total + b * everywhere(w[None, None], mesh)
+                    f_scale = max(float(np.abs(f).max()) if f.size else 0.0, 1.0e-30)
+                    for m, x in enumerate(turned):                  # <m|Y|n> of every term
+                        y = share * (g @ algebra.column_sums(x * b, mesh)[0])
+                        d = energy[n] - energy[m]
+                        same_f = np.abs(f[:, n] - f[:, m]) <= 1.0e-10 * f_scale
+                        use_fb = (abs(d) < TOL_DEGENERACY_RY) | ((abs(d) < 1.0e-4) & same_f)
+                        quotient = np.where(use_fb, 0.5 * (df[:, n] + df[:, m]), (f[:, n] - f[:, m]) / np.where(use_fb, 1.0, d))
+                        mixing[0, m, n] += float(y @ quotient)
+                        if m == n and capture_y is not None and cos in capture_y:
+                            kept = capture_y[cos] if capture_y[cos] is not None else np.zeros(o.energy.shape)
+                            kept[0, n] = float(np.sum(y))
+                            capture_y[cos] = kept
+                more = complex_rows(combine(adjoint_face(total, mesh=mesh), times_state(n), mesh), partner, mesh)
+                self.open, self.final = self.open + more, self.final + s.occupied_of(more)
+                opened[:, n] = np.asarray(here(s.convolution.added_up(fields, combine(total, bands.split, mesh))))[:, 0]
+                safe_delete(between[n])
+                jax.block_until_ready((self.mixing, self.final, self.open))
+            safe_delete(*turned)
+            outer.mixing = outer.mixing + device_face(mixing, mesh)
+            outer.open = outer.open + complex_rows(device_rows(opened, mesh), partner, mesh)
+        finally:
+            safe_delete_owned(fields, fields_raw)
 
     def rotation(self, orbitals: Orbitals, mixing):
         """``chi`` with ``sum_n 2 Re <n|dH|chi_n> = sum_mn mixing[m, n] <n|dH|m>``."""

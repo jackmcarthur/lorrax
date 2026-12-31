@@ -590,6 +590,35 @@ def test_from_points_real_gamma_2for1_parity(cpu_mesh_2x2, off_grid, n_b):
 # ===========================================================================
 
 
+def test_real_functions_at_gamma_in_hamiltonian_density_and_potential(cpu_mesh_2x2, monkeypatch):
+    """``H`` on the real rows of real functions, their density with the occupied ones and ``v psi_n`` are those of the
+    complex coefficients.  Where the projectors of all atoms do not fit on a rank, ``H`` takes the complex way."""
+    from lxkit import memory
+    rng, mesh, grid = np.random.default_rng(8300), cpu_mesh_2x2, (6, 6, 6)
+    spheres = _make_spheres(rng, gamma_only=True, n_k=1, grid=grid, spins=1, n_pad=3)
+    c = _make_orthonormal_bands(rng, spheres, 8, real_gamma=True)
+    rows, chi = _rows(c, mesh), _rows(c[:, 4:], mesh)
+    occupied = pw.Orbitals(_rows(c[:, :4], mesh), None, np.linspace(-1.2, -0.3, 4)[None], 0, 4, real_gamma=True)
+    mf = _construct_real_meanfield(monkeypatch, mesh, _make_vnl_setup(variant="scalar_diag", derivatives=True, seed=8301),
+                                   spheres, rng.normal(scale=0.3, size=grid), occupied)
+    want = np.asarray(mf.hamiltonian(rows))
+    assert np.abs(want).max() > 0.1
+    for room in (1 << 34, 0):
+        monkeypatch.setattr(memory, "room_or_none", lambda *_a, room=room, **_kw: room)
+        mf._projectors = None
+        mf._real_proj_checked = False
+        assert (mf.real_projectors() is None) == (room == 0)
+        got = mf.hamiltonian(mf.real(rows))
+        assert got.dtype == jnp.float64
+        np.testing.assert_allclose(np.asarray(mf.as_complex(got)), want, atol=1e-12)
+    want = mf.density(occupied, chi)
+    assert np.abs(want).max() > 1e-3
+    np.testing.assert_allclose(mf.density(occupied, mf.real(chi)), want, atol=1e-13)
+    v = rng.normal(size=int(np.prod(grid)))
+    got = meanfield._real_programs(mesh, mf.plan)[1](mf.psi, mf.put(v), mf.index, mf._partner)
+    np.testing.assert_allclose(np.asarray(mf.as_complex(got)), np.asarray(mf.on(v, occupied)), atol=1e-13)
+
+
 def _dense_cell_reference(work, nu, share, potentials, slopes):
     """Reference Cell forward + backward using dense ``Z_dZ`` and uncompressed complex ``from_points``."""
     from distrib_la import adjoint_face, matmul
@@ -946,3 +975,70 @@ def test_cell_init_and_follow_streamed_vs_dense_z_dz(
     np.testing.assert_allclose(slope.projector, ref.projector, atol=1e-13, rtol=1e-13)
     for (_, got_chi), (_, ref_chi) in zip(slope.pairs, ref.pairs):
         np.testing.assert_allclose(np.asarray(got_chi), np.asarray(ref_chi), atol=1e-13, rtol=1e-13)
+
+
+@pytest.mark.parametrize("real_gamma, charge", [(True, None), (False, None), (False, (1.0, 0.0))])
+def test_the_cell_around_gamma_against_differences(cpu_mesh_2x2, real_gamma, charge):
+    """The whole slope while ``H`` changes: energies, stored bands, and what these leave of ``v |i>``.
+
+    The matrix of the body stays.  The stored bands are eigenstates of ``H`` at every step, so the slope is put together
+    as for a crystal: mixing among the stored bands, and their response into the omitted ones.
+    """
+    rng, mesh, n_k = np.random.default_rng(61), cpu_mesh_2x2, 1 if real_gamma else 2
+    n_b, n_occ, nu, share = 8, 4, np.array([0.2, 0.9]), np.array([0.6, 0.4])
+    setup = _make_vnl_setup(variant="scalar_diag")
+    spheres = _make_spheres(rng, gamma_only=real_gamma, n_k=n_k)
+    points = np.array(list(np.ndindex(2, 2, 3)), dtype=np.int32)
+    n_mu, n_all, put = len(points), int(spheres.live.sum(axis=1).min()), lambda a: pw.everywhere(a, mesh)
+    meta = NS(sys_dim=3, mu_basis=NS(packed_indices=points, lattice=spheres.grid, active_mask=np.ones(n_mu)))
+    wfn = NS(blat=1.0, bvec=np.asarray(setup.B, float), cell_volume=float(setup.cell_volume))
+    pack = vnl_ops.build_vnl_streaming_pack(setup, mesh=mesh, grid_max=(1, 1, 1))
+
+    def hermitian(*shape):
+        x = rng.normal(size=shape) + (0.0 if real_gamma else 1.0j * rng.normal(size=shape))
+        return 0.5 * (x + np.conj(np.swapaxes(x, -1, -2)))
+    basis = _make_orthonormal_bands(rng, spheres, n_all, real_gamma=real_gamma)
+    gaps = 0.2 + 0.8 * np.isin(np.arange(n_all), (n_occ, n_b))
+    levels = np.cumsum(gaps + rng.uniform(0.0, 0.1, (n_k, n_all)), axis=1) - 1.5
+    change, x = 0.2 * hermitian(n_k, n_all, n_all), hermitian(n_mu, n_mu)
+    body = 100.0 * np.linalg.inv(np.eye(n_mu) + x @ x)              # wings that count
+
+    def at(step):
+        """Energy, cell, all levels and all states."""
+        e, u = np.linalg.eigh(levels[..., None] * np.eye(n_all) + step * change)
+        c = np.einsum("kqp,kqg->kpg", u, basis)
+        h = np.einsum("kpg,kp,kph->kgh", c, e, np.conj(c))
+
+        def orbitals(n):
+            rows = _rows(c[:, :n], mesh)
+            return pw.Orbitals(rows, pw.at_points(rows, spheres, meta, mesh, real_gamma=real_gamma), e[:, :n], 0, n,
+                               real_gamma=real_gamma)
+        field = NS(put=put, g=put(spheres.g.astype(np.int32)), k_crys=put(spheres.k_crys), live=put(spheres.live),
+                   vnl_pack=pack, setup=setup, shifted=lambda a, orb: _rows(
+                       np.einsum("kgh,knh->kng", h, np.asarray(a)) - np.asarray(a) * orb.energy[..., None], mesh))
+        prep = NS(qids=np.array([0]), energy=e[:, :n_b], n_occ=n_occ, n_mu=n_mu, g_s=2.0, q_weight=np.array([0.5]),
+                  real=np.array([real_gamma]), mesh=mesh, wfn=wfn, meta=meta)
+        stored = NS(spheres=spheres, bands=orbitals(n_b), occupied=orbitals(n_occ))
+        cell, energy = head.Cell(NS(prep=prep, stored=stored, field=field), nu, share, charge=charge), 0.0
+        for i in range(len(nu)):
+            wing = cell.wing[i] / cell.phase
+            energy += cell.take(i, range(1), dict(
+                fold=jnp.asarray(np.conj(wing.T) @ body @ wing)[None], potential=jnp.asarray(body @ wing)[None]))
+        return energy, cell, e, c
+
+    _, cell, e, c = at(0.0)
+    n_g = c.shape[2]
+    back = NS(open=pw.zeros((n_k, n_b, n_g), pw.ROWS, mesh), final=pw.zeros((n_k, n_occ, n_g), pw.ROWS, mesh),
+              mixing=pw.zeros((n_k, n_b, n_b), pw.FACE, mesh))
+    slope = NS(pairs=[], projector=np.zeros((int(setup.atom_tau.shape[0]), 3)))
+    cell.follow(back, slope)
+    dh = np.einsum("kqg,kqp,kph->kgh", basis, change, np.conj(basis))
+    of_states = np.einsum("kpg,kgh,knh->kpn", np.conj(c), dh, c[:, :n_b])                           # <p|dH|n>
+    above = np.einsum("kpg,kpn->kng", c[:, n_b:], of_states[:, n_b:] / (e[:, None, :n_b] - e[:, n_b:, None]))
+    found = sum(2.0 * np.vdot(np.asarray(orb.rows), np.einsum("kgh,knh->kng", dh, np.asarray(chi))).real
+                for orb, chi in slope.pairs)
+    found += np.einsum("kmn,knm->", np.asarray(back.mixing), of_states[:, :n_b]).real
+    found += 2.0 * np.vdot(above[:, :n_occ], np.asarray(back.final)).real
+    found += 2.0 * np.vdot(above[:, n_occ:], np.asarray(back.open)[:, n_occ:]).real
+    step = 1e-4
+    assert found == pytest.approx((at(step)[0] - at(-step)[0]) / (2.0 * step), rel=1e-6)
