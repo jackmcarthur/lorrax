@@ -63,6 +63,7 @@ BLOCK = "sc"
 
 #: What the input of a map is, by the driver's role / seed vocabulary.
 _INPUT = {"dft_seed": "DFT states", "external_qp_seed": "QP seed",
+          "external_qp_geometry_transfer": "transferred QP seed",
           "initial": "DFT states", "one_shot": "DFT states",
           "accepted_input_map": "Anderson iterate"}
 

@@ -1467,6 +1467,10 @@ _DEFAULTS = {
     # sc_checkpoint.h5 beside it continues that run instead
     # (docs/self_consistency.md section 8).
     "sc_initial_qp_rotations_file": "",
+    # Optional mean-field WFN.h5 corresponding to ``sc_initial_qp_rotations_file``
+    # for cross-geometry QSGW seeding (same lattice and k-grid).  Unset requires
+    # the rotations artifact to authenticate against this run's own WFN.h5.
+    "sc_initial_qp_wfn_file": "",
     # Owner 2026-09-23: the lowest N bands (1-based 1..N; semicore) are held
     # at their DFT Hamiltonian block in every QSGW map -- still in the Sigma_x
     # and chi0 sums, never updated.  0 updates every QP-window band.
@@ -2793,6 +2797,8 @@ def _input_iteration(
         head_update=str(params["sc_head_update"]).strip().lower(),
         initial_qp_rotations_file=(
             str(params["sc_initial_qp_rotations_file"]).strip() or None),
+        initial_qp_wfn_file=(
+            str(params["sc_initial_qp_wfn_file"]).strip() or None),
     )
     return sc
 
@@ -4680,8 +4686,26 @@ class SCConfig:
     #: diagonal DFT seed; an authenticated ``sc_checkpoint.h5`` beside it
     #: continues that run (docs/self_consistency.md §8).
     initial_qp_rotations_file: str | None = None
+    #: Optional mean-field ``WFN.h5`` authenticating
+    #: ``initial_qp_rotations_file`` from another ionic geometry (same lattice
+    #: and k-grid).  When set, the initial QP Hamiltonian is projected onto
+    #: this run's WFN via exact plane-wave overlaps ``S(k)`` and sibling
+    #: ``sc_checkpoint.h5`` files are never inherited (docs/self_consistency.md §8).
+    initial_qp_wfn_file: str | None = None
 
     def __post_init__(self):
+        if (self.initial_qp_wfn_file is not None
+                and self.initial_qp_rotations_file is None):
+            raise ValueError(
+                "GATE sc_seed_wfn_requires_rotations: sc_initial_qp_wfn_file "
+                "was set without sc_initial_qp_rotations_file.\n"
+                f"  got:  sc_initial_qp_wfn_file = {self.initial_qp_wfn_file!r}, "
+                "sc_initial_qp_rotations_file = ''\n"
+                "  want: both sc_initial_qp_rotations_file and sc_initial_qp_wfn_file set\n"
+                "  why:  cross-geometry QSGW seeding projects H_old = U diag(E) U^H "
+                "from sc_initial_qp_rotations_file onto the new geometry's WFN.\n"
+                "  fix:  set sc_initial_qp_rotations_file to the source geometry's "
+                "sigma_mnk.h5 / qp_wfn_rotations.h5, or unset sc_initial_qp_wfn_file.")
         if self.max_iter < 1:
             raise ValueError("sc_max_iter must be >= 1.")
         if self.tol_ev <= 0.0:
@@ -5170,10 +5194,27 @@ class LorraxConfig:
 
     def __post_init__(self):
         """Refuse head settings outside their landed scope."""
+        if (self.sc.initial_qp_wfn_file is not None
+                and self.sc.initial_qp_rotations_file is None):
+            raise ValueError(
+                "GATE sc_seed_wfn_requires_rotations: sc_initial_qp_wfn_file "
+                "was set without sc_initial_qp_rotations_file.\n"
+                f"  got:  sc_initial_qp_wfn_file = {self.sc.initial_qp_wfn_file!r}, "
+                "sc_initial_qp_rotations_file = ''\n"
+                "  want: both sc_initial_qp_rotations_file and sc_initial_qp_wfn_file set\n"
+                "  why:  cross-geometry QSGW seeding projects H_old = U diag(E) U^H "
+                "from sc_initial_qp_rotations_file onto the new geometry's WFN.\n"
+                "  fix:  set sc_initial_qp_rotations_file to the source geometry's "
+                "sigma_mnk.h5 / qp_wfn_rotations.h5, or unset sc_initial_qp_wfn_file.")
         if (self.sc.initial_qp_rotations_file is not None
                 and self.qp_solver is not QPSolver.SELF_CONSISTENT):
             raise ValueError(
                 "sc_initial_qp_rotations_file seeds a new self-consistent "
+                "Hamiltonian run and requires qp_solver=self_consistent.")
+        if (self.sc.initial_qp_wfn_file is not None
+                and self.qp_solver is not QPSolver.SELF_CONSISTENT):
+            raise ValueError(
+                "sc_initial_qp_wfn_file seeds a new self-consistent "
                 "Hamiltonian run and requires qp_solver=self_consistent.")
         if (self.qp_solver is QPSolver.SELF_CONSISTENT
                 and self.head.correction is HeadCorrection.OFF

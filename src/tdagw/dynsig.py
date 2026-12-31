@@ -902,6 +902,7 @@ _COPY_DECK_PATH_KEYS = frozenset({
     "bgw_vcoul_file",
     "cd_chi0_rules_file",
     "sc_initial_qp_rotations_file",
+    "sc_initial_qp_wfn_file",
 })
 
 

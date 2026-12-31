@@ -276,6 +276,10 @@ QP_WFN_SCHEME = "lorrax-qp-wfn-v1"
 #: vocabulary for ``sigma_mnk.h5`` as well.
 QP_SOLVER_ATTR = "qp_solver"
 QP_ENERGY_DEFINITION_ATTR = "qp_energy_definition"
+#: Additive spinor/bispinor provenance stamped on ``qp_rotations`` groups.
+#: Absent on legacy artifacts (treated as unverifiable by cross-geometry readers).
+QP_ROT_NSPINOR_ATTR = "nspinor"
+QP_ROT_BISPINOR_ATTR = "bispinor"
 
 #: Additive occupation provenance for a matched QP WFN.  These names mirror
 #: the canonical occupation record's fields while keeping the QP-WFN format
@@ -303,6 +307,23 @@ def _qp_provenance_attrs(*, qp_solver=None, qp_energy_definition=None,
             f"{present}, missing {missing}.")
     return ({name: str(value) for name, value in values.items()}
             if present else {})
+
+
+def _qp_spinor_provenance_attrs(*, nspinor=None, bispinor=None) -> dict[str, object]:
+    """Validate and return optional additive spinor/bispinor provenance attrs."""
+    out: dict[str, object] = {}
+    if nspinor is not None:
+        ns = int(nspinor)
+        if ns not in (1, 2):
+            raise ValueError(
+                f"QP artifact provenance nspinor must be 1 or 2, got {nspinor!r}.")
+        out[QP_ROT_NSPINOR_ATTR] = ns
+    if bispinor is not None:
+        if not isinstance(bispinor, (bool, np.bool_)):
+            raise ValueError(
+                f"QP artifact provenance bispinor must be a bool, got {bispinor!r}.")
+        out[QP_ROT_BISPINOR_ATTR] = bool(bispinor)
+    return out
 
 
 def _qp_occupation_attrs(occupation_state) -> dict[str, object]:
@@ -707,6 +728,8 @@ def write_qp_rotations_h5(
     qp_solver=None,
     qp_energy_definition=None,
     sigma_eval_provenance=None,
+    nspinor: int | None = None,
+    bispinor: bool | None = None,
     enk_full_nk_ry: np.ndarray = None,
     occupations_kn: np.ndarray = None,
     occupation_state=None,
@@ -782,6 +805,18 @@ def write_qp_rotations_h5(
         qp_solver=qp_solver,
         qp_energy_definition=qp_energy_definition,
         sigma_eval_provenance=sigma_eval_provenance)
+    _src_nspinor = getattr(source_wfn, "nspinor", None) if source_wfn is not None else None
+    if nspinor is None and _src_nspinor is not None:
+        nspinor = int(_src_nspinor)
+    elif (nspinor is not None and _src_nspinor is not None
+          and int(nspinor) != int(_src_nspinor)):
+        raise ValueError(
+            f"write_qp_rotations_h5: nspinor={int(nspinor)} disagrees with "
+            f"source_wfn.nspinor={int(_src_nspinor)}.")
+    provenance = {
+        **provenance,
+        **_qp_spinor_provenance_attrs(nspinor=nspinor, bispinor=bispinor),
+    }
     if (occupations_kn is None) != (occupation_state is None):
         raise ValueError(
             "write_qp_rotations_h5: occupations_kn and occupation_state "
@@ -1088,6 +1123,50 @@ def qp_rotations_k_storage(h5_path: str, dataset: str = "U_mnk") -> str:
 
 
 
+
+
+def read_qp_rotations_header_with_provenance(h5_path: str, *, mesh=None) -> dict:
+    """Read QP rotations header plus optional ``nspinor``/``bispinor`` attrs in one open.
+
+    Reads on rank 0 via :func:`file_io.commit_state.rank0_read_payload` when
+    ``mesh`` is supplied and never reads ``U_mnk``.  Absent ``nspinor`` or
+    ``bispinor`` attributes (legacy artifacts) are returned as ``None``.
+    """
+    from .commit_state import rank0_read_payload
+    from .restart_bundle import _read_qp_rotations_header_from_handle
+
+    path = os.fspath(h5_path)
+
+    def _read() -> dict:
+        with open_h5_settled(path, "r") as h5:
+            header = _read_qp_rotations_header_from_handle(h5, path)
+            grp_prefix = header.get("qp_rotations_group") or ""
+            grp = h5[grp_prefix] if grp_prefix else h5
+            if QP_ROT_NSPINOR_ATTR in grp.attrs:
+                raw_ns = int(grp.attrs[QP_ROT_NSPINOR_ATTR])
+                if raw_ns not in (1, 2):
+                    raise ValueError(
+                        f"{os.path.basename(path)} has invalid {QP_ROT_NSPINOR_ATTR}="
+                        f"{raw_ns!r}; expected 1 or 2.")
+                header["nspinor"] = raw_ns
+            else:
+                header["nspinor"] = None
+            if QP_ROT_BISPINOR_ATTR in grp.attrs:
+                raw_bi = grp.attrs[QP_ROT_BISPINOR_ATTR]
+                if raw_bi not in (False, True, 0, 1):
+                    raise ValueError(
+                        f"{os.path.basename(path)} has invalid {QP_ROT_BISPINOR_ATTR}="
+                        f"{raw_bi!r}; expected bool.")
+                header["bispinor"] = bool(raw_bi)
+            else:
+                header["bispinor"] = None
+            return header
+
+    if mesh is not None:
+        return rank0_read_payload(
+            path, stage="qp_rotations.read_header_provenance", read=_read, mesh=mesh,
+        )
+    return _read()
 
 
 def authenticate_qp_rotations_source_wfn(

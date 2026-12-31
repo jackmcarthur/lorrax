@@ -470,6 +470,10 @@ class SCInputs:
     #: The deck's ``sc_initial_qp_rotations_file``, resolved; an
     #: authenticated ``sc_checkpoint.h5`` beside it resumes the loop (§8).
     initial_seed_path: str | None = None
+    #: The deck's ``sc_initial_qp_wfn_file``, resolved (cross-geometry QP
+    #: seeding; when fingerprints differ, ``initial_state_role`` is
+    #: ``"external_qp_geometry_transfer"`` and sibling checkpoints are skipped).
+    initial_seed_wfn_path: str | None = None
     print_fn: Callable = print
     # Selected ladder/iteration/verdict lines go to the driver's production
     # record.  Component chatter remains on ``print_fn`` and can still be
@@ -1542,7 +1546,8 @@ def _resolve_sc_eigh(nb: int, mesh_xy: Mesh, config, *, print_fn, nk: int = 1) -
         0, probe=probe)
 
 
-def _sc_eigh_bands(H: jax.Array, *, kind: str, mesh_xy: Mesh, config):
+def _sc_eigh_bands(H: jax.Array, *, kind: str, mesh_xy: Mesh, config,
+                   eigenvalues_only: bool = False):
     """One repeated-eigh entry point for SC-QSGW and fixed-Sigma evSC.
 
     ``distrib_la`` owns both routes.  A large tile uses its explicitly
@@ -1556,20 +1561,23 @@ def _sc_eigh_bands(H: jax.Array, *, kind: str, mesh_xy: Mesh, config):
     if kind == "distributed":
         return distributed_eigh_bands(
             H, mesh=mesh_xy, distrib_la_backend="distributed",
-            distrib_la_batched_route="auto")
+            distrib_la_batched_route="auto",
+            eigenvalues_only=bool(eigenvalues_only))
     if kind == "native":
         ndev = int(mesh_xy.size)
         if ndev >= 64 and int(H.shape[0]) < max(1, ndev // 4):
             try:
                 return distributed_eigh_bands(
                     H, mesh=mesh_xy, distrib_la_backend="distributed",
-                    distrib_la_batched_route="auto")
+                    distrib_la_batched_route="auto",
+                    eigenvalues_only=bool(eigenvalues_only))
             except (RuntimeError, ValueError) as exc:
                 if "GATE " in str(exc):
                     raise
         return distributed_eigh_bands(
             H, mesh=mesh_xy, distrib_la_backend="off",
-            distrib_la_batched_route="batch_reshard")
+            distrib_la_batched_route="batch_reshard",
+            eigenvalues_only=bool(eigenvalues_only))
     raise ValueError(
         f"_sc_eigh_bands: kind must be 'native' or 'distributed', got "
         f"{kind!r}.")
@@ -3354,7 +3362,7 @@ def _classify_sc_partition(
     seed_partition_current = (
         int(iteration) == 0
         and getattr(inputs, "initial_state_role", "dft_seed")
-        == "external_qp_seed"
+        in ("external_qp_seed", "external_qp_geometry_transfer")
         and previous_partition is not None)
     frozen_partition = (
         previous_partition is not None
@@ -5238,7 +5246,8 @@ def _sc_identity_for_call(inputs, state_out, e_input_ev, e_output_ev,
         mesh_xy = inputs.mesh_xy
         if not history:
             cols_init = np.flatnonzero(np.any(mask, axis=0))
-            if getattr(inputs, 'initial_state_role', 'dft_seed') == 'external_qp_seed':
+            if getattr(inputs, 'initial_state_role', 'dft_seed') in (
+                    'external_qp_seed', 'external_qp_geometry_transfer'):
                 ref_tracked = None
             else:
                 ref_tracked = slice_tracked_columns_sharded(
@@ -5272,7 +5281,8 @@ def _sc_identity_for_call(inputs, state_out, e_input_ev, e_output_ev,
         u_out = u_out[:, :nb, :nb]
         if not history:
             reference_u = u_in
-            if getattr(inputs, 'initial_state_role', 'dft_seed') == 'external_qp_seed':
+            if getattr(inputs, 'initial_state_role', 'dft_seed') in (
+                    'external_qp_seed', 'external_qp_geometry_transfer'):
                 # A warm seed may already reorder the protected DFT identities.
                 # Its sorted columns cannot label the frozen partition.
                 reference_u = np.broadcast_to(np.eye(nb), u_in.shape)
@@ -5806,9 +5816,11 @@ def retire_sc_checkpoint(input_dir):
 def _sc_checkpoint_identity(inputs, shape, history_depth):
     """What a checkpoint must share with this run: deck, WFN, carry, depth, carrier.
 
-    The deck digest drops comments, blank lines, the two lines a leg
-    rewrites (``restart``, ``sc_initial_qp_rotations_file``) and the stop
-    rule (``sc_max_iter``, ``sc_tol_ev``), which a continuation may change.
+    The deck digest drops comments, blank lines, the lines a leg
+    rewrites (``restart``, ``sc_initial_qp_rotations_file``,
+    ``sc_initial_qp_wfn_file``) and the stop
+    rule (``sc_max_iter``, ``sc_tol_ev``) — in both INI and TOML ``[gw.sc]``
+    spellings — which a continuation may change.
     Each line is read as the deck parser reads it (``=`` or ``:``, the key
     lower-cased, ``#`` comments dropped), so its spelling does not count.
     """
@@ -5823,8 +5835,16 @@ def _sc_checkpoint_identity(inputs, shape, history_depth):
                 pair = re.match(r"([^=:]*)[=:](.*)", line)
                 key = (pair.group(1) if pair else line).strip().lower()
                 if line and key not in (
-                        "restart", "sc_initial_qp_rotations_file",
-                        "sc_max_iter", "sc_tol_ev"):
+                        "restart",
+                        "sc_initial_qp_rotations_file",
+                        "sc_initial_qp_wfn_file",
+                        "sc_max_iter",
+                        "sc_tol_ev",
+                        "initial_qp_rotations_file",
+                        "initial_qp_wfn_file",
+                        "max_iter",
+                        "tol_ev",
+                ):
                     lines.append(f"{key}={pair.group(2).strip()}" if pair else line)
     wfn = (wfn_fingerprint(inputs.wfn) if inputs.wfn_fingerprint_binding is None
            else fingerprint_from_binding(inputs.wfn_fingerprint_binding, inputs.wfn))
@@ -5855,6 +5875,12 @@ def _read_sc_checkpoint(state_init, inputs, history_depth, max_iter):
     later by the solver's loader (``_run_anderson``).
     """
     from file_io.sigma_checkpoint import SC_SCHEMA, read_sigma_checkpoint
+    if getattr(inputs, "initial_state_role", "dft_seed") == "external_qp_geometry_transfer":
+        log.info(
+            "  SC resume: skipped sibling sc_checkpoint.h5 "
+            "(cross-geometry transfer starts a fresh Anderson trajectory)"
+        )
+        return None
     if inputs.initial_seed_path is None:
         return None
     path = os.path.join(os.path.dirname(inputs.initial_seed_path), SC_CHECKPOINT)
@@ -7299,6 +7325,7 @@ def run_sc_driver(
             "them once through its resident W.")
 
     seed_path = config.sc.initial_qp_rotations_file
+    seed_wfn_path = getattr(config.sc, "initial_qp_wfn_file", None)
     if seed_path is not None:
         from file_io.commit_state import rank0_read_payload
         from file_io.paths import SIGMA_MNK_FILENAME, _note_legacy_file, resolve_qp_rotations_path
@@ -7330,6 +7357,19 @@ def run_sc_driver(
         )
         if _used_legacy_seed:
             _note_legacy_file("sc_seed", "tmp/sc_seed")
+    if seed_wfn_path is not None:
+        from file_io.commit_state import rank0_read_payload
+
+        def _resolve_seed_wfn_r0() -> str:
+            _cand = os.fspath(seed_wfn_path)
+            if not os.path.isabs(_cand):
+                _cand = os.path.abspath(os.path.join(input_dir, _cand))
+            return _cand
+
+        seed_wfn_path = str(rank0_read_payload(
+            input_dir, stage="sc.resolve_initial_seed_wfn",
+            read=_resolve_seed_wfn_r0, mesh=mesh_xy,
+        ))
     inputs = SCInputs(
         wfns_dft=wfns, V_q=V_q, kin_ion_dft=kin_ion,
         wfns_transverse=wfns_transverse, bispinor_v_q_path=bispinor_v_q_path,
@@ -7358,9 +7398,13 @@ def run_sc_driver(
         hl_zeta_source=hl_zeta_source,
         V_q_scr=V_q_scr,
         tensors_filename=tensors_filename,
-        initial_state_role=("external_qp_seed" if seed_path is not None
-                            else "dft_seed"),
+        initial_state_role=(
+            "external_qp_geometry_transfer"
+            if (seed_path is not None and seed_wfn_path is not None)
+            else ("external_qp_seed" if seed_path is not None else "dft_seed")
+        ),
         initial_seed_path=seed_path,
+        initial_seed_wfn_path=seed_wfn_path,
         print_fn=print_fn,
         record_fn=record_fn,
     )
@@ -7381,12 +7425,23 @@ def run_sc_driver(
                    + ("rebuilt/map" if bool(config.density_self_consistent) else "fixed DFT")),
     ]
     if seed_path is not None:
-        _sc_details.append(("warm start", os.path.basename(str(seed_path))))
+        _warm_desc = os.path.basename(str(seed_path))
+        if seed_wfn_path is not None:
+            _warm_desc += f" (transfer via {os.path.basename(str(seed_wfn_path))})"
+        _sc_details.append(("warm start", _warm_desc))
     from common.production_report import emit_milestone as _emit_ms
     _emit_ms("Initialized self-consistent QSGW loop", details=_sc_details)
-    state_init = (
-        make_initial_state_from_qp_rotations(inputs, seed_path)
-        if seed_path is not None else make_initial_state_from_dft(inputs))
+    if seed_path is not None and seed_wfn_path is not None:
+        from .sc_seed_transfer import _transfer_qp_hamiltonian_with_role
+        state_init, _resolved_role = _transfer_qp_hamiltonian_with_role(
+            inputs, seed_path, seed_wfn_path,
+        )
+        if _resolved_role != inputs.initial_state_role:
+            inputs = replace(inputs, initial_state_role=_resolved_role)
+    elif seed_path is not None:
+        state_init = make_initial_state_from_qp_rotations(inputs, seed_path)
+    else:
+        state_init = make_initial_state_from_dft(inputs)
     _record_sc(
         inputs,
         f"  SC: mode={config.compute_mode.value}, max_iter={sc.max_iter}, "
@@ -8250,6 +8305,11 @@ def dump_qp_wfn_artifacts(
     )
 
     def _write_qp_rotations(target_path, *, atomic_write: bool = False):
+        _rot_spinor_kw = {}
+        if getattr(wfn, "nspinor", None) is not None:
+            _rot_spinor_kw["nspinor"] = int(wfn.nspinor)
+        if config is not None and getattr(config, "bispinor", None) is not None:
+            _rot_spinor_kw["bispinor"] = bool(config.bispinor)
         write_qp_rotations_artifact(
             target_path, U_mnk=U_full, E_qp_ry=enk_full_ry,
             band_start=band_slices.b0, band_stop=band_slices.b3,
@@ -8261,6 +8321,7 @@ def dump_qp_wfn_artifacts(
             sc_seed_policy=sc_seed_policy,
             atomic=atomic_write,
             group=QP_ROTATIONS_GROUP,
+            **_rot_spinor_kw,
             **provenance_kwargs,
         )
 

@@ -2625,6 +2625,8 @@ def _write_gw_results(
             qp_solver=getattr(qp_solver, "value", qp_solver),
             qp_energy_definition=semantics.energy_definition,
             sigma_eval_provenance=semantics.sigma_evaluation_provenance,
+            nspinor=(int(wfn.nspinor) if getattr(wfn, "nspinor", None) is not None else None),
+            bispinor=bool(config.bispinor),
             group=QP_ROTATIONS_GROUP)
         from common.production_report import emit_file_written
         _u_sh = " x ".join(str(int(d)) for d in np.shape(rotation_U))
@@ -2673,6 +2675,7 @@ def _write_gw_results(
             write_qp_rotations=not rotations_written,
             qp_rotations_k_storage=config.qp_rotations_k_storage,
             qp_solver=qp_solver,
+            bispinor=bool(config.bispinor),
             print_fn=print0,
         )
         timing.record("gw_jax.output", time.perf_counter() - _t_out)
