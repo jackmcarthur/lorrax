@@ -1241,10 +1241,10 @@ class Preparation:
                 release_spill_tree(prev_s1, is_leaf=is_host_spill)
             self._atoms_set1 = atoms_s1 if atoms_s1 is not None else self._atoms_set0
             prev_loc_s1 = getattr(self, "_local_functions_set1", None)
-            loc_s0 = getattr(self, "_local_functions_set0", self.local_functions)
+            loc_s0 = getattr(self, "_local_functions_set0", None)
             if prev_loc_s1 is not None and prev_loc_s1 is not loc_s0 and prev_loc_s1 is not self.local_functions:
                 safe_delete(prev_loc_s1)
-            self._local_functions_set1 = local_s1 if local_s1 is not None else loc_s0
+            self._local_functions_set1 = local_s1
 
             fields_is_qs = is_q_store(self.fields)
             fields_raw = getattr(self.fields, "raw", None) if fields_is_qs else self.fields

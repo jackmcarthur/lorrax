@@ -640,8 +640,11 @@ class ForceSession:
             )
             work_kw: dict[str, Any] = {"kernel": (None if first_spec is None else first_spec.kernel)}
             if multi_state:
+                from . import quadrature as _quad
                 depths = [_spec_max_depth(sp, self.prep.energy, self.prep.gap) for sp in self.specs]
                 work_kw["max_depth_override"] = max(depths)
+                shallow_max = max((d for d in depths if d <= _quad.REACH * self.prep.gap), default=0.0)
+                work_kw["closest_override"] = self.prep.gap - shallow_max
             self.work = _energies.Workspace.of(self.prep, self.frequencies, **work_kw)
             self.note = (
                 f"{self.prep.levels.n_stored} stored bands and the closure above them, {self.prep.n_mu} interpolation "
@@ -874,36 +877,33 @@ class ForceSession:
                 )
             ):
                 self.work.chi = Joined(self.work.chi.parts[0], self.prep.stored, N_POWERS)
-            # On 53f16cd02, Closure binds prep.crystal (set-0 atoms) and prep.local_functions directly;
-            # on levels-only updates (blocks & local_functions unchanged), update clos.crystal.levels in place
-            # instead of rebuilding Closure.
+            # Keep Closure's set-0 atoms/local intact while syncing updated crystal levels and blocks.
             clos = getattr(self.work, "closure", None) if self.work is not None else None
             if (
                 clos is not None
-                and (
-                    getattr(self.prep, "crystal", None) is not old_crystal
-                    or getattr(self.prep, "local_functions", None) is not old_local_fn
-                )
+                and getattr(self.prep, "crystal", None) is not old_crystal
+                and getattr(clos, "crystal", None) is not None
+                and is_dataclass(clos.crystal)
             ):
-                if (
-                    old_crystal is not None
-                    and getattr(self.prep.crystal, "blocks", None) is getattr(old_crystal, "blocks", None)
-                    and getattr(self.prep, "local_functions", None) is old_local_fn
-                ):
-                    if getattr(clos, "crystal", None) is not None and is_dataclass(clos.crystal):
-                        clos.crystal = replace(clos.crystal, levels=self.prep.levels)
-                elif (
-                    getattr(clos, "local", None) is not None
-                    and getattr(self.work, "field", None) is not None
-                    and getattr(self.work, "stored", None) is not None
-                    and getattr(self.prep, "local_functions", None) is not None
-                ):
-                    self.work.closure = None
-                    if hasattr(clos, "release"):
-                        clos.release()
-                    self.work.closure = _energies.Closure(
-                        self.prep, self.work.field.setup, self.work.stored.spheres,
-                    )
+                clos.crystal = replace(
+                    clos.crystal,
+                    levels=self.prep.levels,
+                    blocks=getattr(self.prep.crystal, "blocks", clos.crystal.blocks),
+                )
+            elif (
+                clos is not None
+                and getattr(self.prep, "local_functions", None) is not old_local_fn
+                and getattr(clos, "local", None) is not None
+                and getattr(self.work, "field", None) is not None
+                and getattr(self.work, "stored", None) is not None
+                and getattr(self.prep, "local_functions", None) is not None
+            ):
+                self.work.closure = None
+                if hasattr(clos, "release"):
+                    clos.release()
+                self.work.closure = _energies.Closure(
+                    self.prep, self.work.field.setup, self.work.stored.spheres,
+                )
         snap = _snapshot_receipt(self.prep.receipt)
         parts, carrier_slope = _energies.carrier_energy(self.work, broadening=broadening, kernel=spec.kernel)
         return self._record_carrier(spec, parts, carrier_slope, t0=t0, snap=snap)

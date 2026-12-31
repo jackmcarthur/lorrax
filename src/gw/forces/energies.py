@@ -122,7 +122,8 @@ class Workspace:
 
     @classmethod
     def of(cls, prep: Preparation, n_nu: int = 0, *, kernel: Kernel | None = None,
-           max_depth_override: float | None = None) -> "Workspace":
+           max_depth_override: float | None = None,
+           closest_override: float | None = None) -> "Workspace":
         max_depth = (
             float(max_depth_override)
             if max_depth_override is not None
@@ -130,7 +131,10 @@ class Workspace:
         )
         has_car = (prep.carriers is not None) or (max_depth_override is not None and float(max_depth_override) > 0.0)
         deep = has_car and max_depth > quadrature.REACH * prep.gap
-        closest = None if not has_car else prep.gap - (0.0 if deep else max_depth)
+        closest = (
+            None if not has_car
+            else (float(closest_override) if closest_override is not None else prep.gap - (0.0 if deep else max_depth))
+        )
         rule = quadrature.shared(lambda: quadrature.response_rule(
             prep.gap, float(np.ptp(prep.energy)), n_nu, deep=deep, closest=closest))
         if rule.frequency_error > 1.0e-2:
@@ -431,10 +435,13 @@ def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer
     clos_crystal = getattr(clos, "crystal", None)
     atoms_s1 = getattr(prep, "_atoms_set1", None) if row >= 4 else None
     loc_s1 = getattr(prep, "_local_functions_set1", None) if row >= 4 else None
+    loc_s0 = getattr(prep, "_local_functions_set0", None)
     swap_atoms = bool(atoms_s1 is not None and clos_crystal is not None and atoms_s1 is not clos_crystal.atoms)
     swap_local = bool(
         row >= 4
         and loc_s1 is not None
+        and not (isinstance(loc_s1, jax.Array) and loc_s1.is_deleted())
+        and loc_s1 is not loc_s0
         and loc_s1 is not getattr(prep, "local_functions", None)
         and clos_crystal is not None
         and hasattr(clos, "_by_atom")

@@ -129,8 +129,13 @@ class Closure:
         b, c = (jnp.stack([x[i] for x in made]) * live.reshape(-1, *(1,) * made[0][i].ndim) for i in range(2))
         self.b, self.c = self._by_atom(b), self._by_atom(c)
         # The local functions, times the envelope that sphere_kernels takes out of the projectors.
-        self.local = self._by_atom(prep.local_functions * btm._envelope_weights(b)[:, None, :])
-        safe_delete(prep.local_functions)                           # as large as all stored bands; only these are used
+        loc = prep.local_functions
+        self.local = self._by_atom(loc * btm._envelope_weights(b)[:, None, :])
+        if getattr(prep, "_local_functions_set0", None) is loc:
+            prep._local_functions_set0 = None
+        if getattr(prep, "_local_functions_set1", None) is loc:
+            prep._local_functions_set1 = None
+        safe_delete(loc)                                            # as large as all stored bands; only these are used
         prep.local_functions = None
 
     def _projectors(self):
@@ -172,7 +177,16 @@ class Closure:
             yield
         finally:
             basis, self.local, self.b = (restore_from_host(x, consume=True) for x in held)
-            self.crystal = prep.crystal = prep.potentials.crystal = replace(self.crystal, atoms=replace(atoms, basis=basis))
+            new_atoms = replace(atoms, basis=basis)
+            self.crystal = replace(self.crystal, atoms=new_atoms)
+            if getattr(prep, "crystal", None) is not None:
+                prep.crystal = replace(prep.crystal, atoms=new_atoms)
+            if getattr(prep, "potentials", None) is not None:
+                prep.potentials.crystal = prep.crystal if prep.crystal is not None else self.crystal
+            if getattr(prep, "_atoms_set0", None) is atoms:
+                prep._atoms_set0 = new_atoms
+            if getattr(prep, "_atoms_set1", None) is atoms:
+                prep._atoms_set1 = new_atoms
 
     def __call__(self, pulls, row: int, orbitals: Orbitals, weight) -> tuple:
         """``(open, slope, dE/dV (n_r,), dE/dR (atoms with projectors, 3))``.

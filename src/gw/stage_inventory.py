@@ -680,7 +680,7 @@ def forces_plan(
     """
     from common.stage_plan import choose_q_batch_width
     from runtime.tiles import static_cap_bytes
-    from .band_tail_algebra import FACES_PER_Q, MATRICES_PER_Q
+    from .band_tail_algebra import MATRICES_PER_Q
 
     p_ranks = max(1, int(P))
     carriers = bool(d.forces_carriers)

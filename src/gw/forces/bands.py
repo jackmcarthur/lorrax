@@ -948,16 +948,20 @@ class Backward:
         """All stored bands, and what they were given so far, wait on the host if the omitted ones need the room."""
         from common.host_spill import restore_from_host, spill_to_host
         stored, bands = self.stored, self.stored.bands
-        if stored.prep.roomy() or bands is stored.occupied or bands.split is None:
+        if stored.prep.roomy() or bands is stored.occupied:
             yield
             return
-        held = [spill_to_host(x, delete=True) for x in (bands.rows, bands.split, self.open)]
+        rows_h = spill_to_host(bands.rows, delete=True)
+        split_h = None if bands.split is None else spill_to_host(bands.split, delete=True)
+        open_h = None if self.open is None else spill_to_host(self.open, delete=True)
         try:
             yield
         finally:                                                    # into the same object: slopes that are done hold it too
-            for name, x in zip(("rows", "split"), held):
-                object.__setattr__(bands, name, restore_from_host(x, consume=True))
-            self.open = restore_from_host(held[2], consume=True)
+            object.__setattr__(bands, "rows", restore_from_host(rows_h, consume=True))
+            if split_h is not None:
+                object.__setattr__(bands, "split", restore_from_host(split_h, consume=True))
+            if open_h is not None:
+                self.open = restore_from_host(open_h, consume=True)
 
     def add(self, terms, matrices, outer: Outer, *, capture_y: dict | None = None) -> None:
         """``matrices``: a :class:`gw.forces.preparation.Stack` between fields, weights of q included."""
