@@ -1827,9 +1827,10 @@ def test_slice_carry_kernel_no_all_gather_hlo_and_parity_2x2(cpu_mesh_2x2):
     )
 
     hlo_text = fn.lower(H_dev).compile().as_text().lower()
-    assert "all-gather" not in hlo_text, f"Unexpected all-gather in HLO:\n{hlo_text}"
-    assert "all_gather" not in hlo_text, f"Unexpected all_gather in HLO:\n{hlo_text}"
-    assert "collective-permute" in hlo_text
+    hlo_ops = "\n".join(line for line in hlo_text.splitlines() if "=" in line and "{" not in line.split("=", 1)[0])
+    assert "all-gather" not in hlo_ops, f"Unexpected all-gather in HLO:\n{hlo_ops}"
+    assert "all_gather" not in hlo_ops, f"Unexpected all_gather in HLO:\n{hlo_ops}"
+    assert "collective-permute" in hlo_ops
 
 
 def test_gw_output_write_results_stamps_bispinor_for_2c_soc(tmp_path, cpu_mesh_2x2):

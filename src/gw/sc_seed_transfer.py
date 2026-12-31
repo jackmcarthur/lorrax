@@ -599,88 +599,95 @@ def _scale_real_2d_kernel(mesh: Mesh):
 
 
 @lru_cache(maxsize=32)
+def _slice_carry_2d_kernel(mesh: Mesh, nb: int, out_sh: NamedSharding):
+    """2-pass ring ``lax.ppermute`` slice from ``nb_pad`` to ``nb`` on ``P(None, 'x', 'y')``."""
+    nb_i = int(nb)
+    px = int(mesh.shape["x"])
+    py = int(mesh.shape["y"])
+    if nb_i % px != 0 or nb_i % py != 0:
+        raise ValueError(
+            f"_slice_carry_kernel: nb={nb_i} must be divisible by "
+            f"(px, py)=({px}, {py}) for P(None, 'x', 'y') carry layout."
+        )
+    ml_out = nb_i // px
+    nl_out = nb_i // py
+    perm_x = [(i, (i + 1) % px) for i in range(px)]
+    perm_y = [(i, (i + 1) % py) for i in range(py)]
+
+    def _local(arr_loc):
+        nk_l = int(arr_loc.shape[0])
+        ml_in = int(arr_loc.shape[1])
+        nl_in = int(arr_loc.shape[2])
+        if ml_in == ml_out and nl_in == nl_out:
+            return arr_loc
+        ix = jax.lax.axis_index("x")
+        iy = jax.lax.axis_index("y")
+        r_out = ix * ml_out + jnp.arange(ml_out, dtype=jnp.int32)
+        c_out = iy * nl_out + jnp.arange(nl_out, dtype=jnp.int32)
+
+        # Pass 1: route rows along 'x' from input stride ml_in to output stride ml_out.
+        acc_x0 = jnp.zeros((nk_l, ml_out, nl_in), dtype=arr_loc.dtype)
+
+        def _body_x(step, carry):
+            acc_x, cur = carry
+            src_ix = (ix - step + px) % px
+            r_start = src_ix * ml_in
+            idx_r = r_out - r_start
+            in_r = (idx_r >= 0) & (idx_r < ml_in)
+            picked = jnp.take(
+                cur, jnp.where(in_r, idx_r, ml_in),
+                axis=1, mode="fill", fill_value=0,
+            )
+            acc_x = jnp.where(in_r[None, :, None], picked, acc_x)
+            cur = jax.lax.ppermute(cur, "x", perm_x)
+            return acc_x, cur
+
+        acc_x, _ = jax.lax.fori_loop(0, px, _body_x, (acc_x0, arr_loc))
+
+        # Pass 2: route cols along 'y' from input stride nl_in to output stride nl_out.
+        acc_y0 = jnp.zeros((nk_l, ml_out, nl_out), dtype=arr_loc.dtype)
+
+        def _body_y(step, carry):
+            acc_y, cur = carry
+            src_iy = (iy - step + py) % py
+            c_start = src_iy * nl_in
+            idx_c = c_out - c_start
+            in_c = (idx_c >= 0) & (idx_c < nl_in)
+            picked = jnp.take(
+                cur, jnp.where(in_c, idx_c, nl_in),
+                axis=2, mode="fill", fill_value=0,
+            )
+            acc_y = jnp.where(in_c[None, None, :], picked, acc_y)
+            cur = jax.lax.ppermute(cur, "y", perm_y)
+            return acc_y, cur
+
+        acc_y, _ = jax.lax.fori_loop(0, py, _body_y, (acc_y0, acc_x))
+        return acc_y
+
+    sm = shard_map(
+        _local,
+        mesh=mesh,
+        in_specs=P(None, "x", "y"),
+        out_specs=P(None, "x", "y"),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=out_sh)
+
+
+@lru_cache(maxsize=32)
 def _slice_carry_kernel(mesh: Mesh, nb: int, out_sh: NamedSharding):
     """Slice padded ``(nk, nb_pad, nb_pad)`` to logical ``(nk, nb, nb)`` carry layout.
 
     When ``out_sh`` is 2-D sharded ``P(None, 'x', 'y')`` on a multi-device mesh,
-    runs a 2-pass ring ``lax.ppermute`` (``'x'`` then ``'y'``) inside
-    ``shard_map`` so resharding from ``nb_pad`` to ``nb`` emits ZERO
-    ``all_gather`` and uses O(1/P) memory per rank.
+    delegates to :func:`_slice_carry_2d_kernel` (2-pass ring ``lax.ppermute``
+    inside ``shard_map``) so resharding emits ZERO ``all_gather`` and uses O(1/P)
+    memory per rank.
     """
     nb_i = int(nb)
     px = int(mesh.shape["x"])
     py = int(mesh.shape["y"])
-    spec_t = tuple(out_sh.spec)
-
-    if spec_t == (None, "x", "y") and (px > 1 or py > 1):
-        if nb_i % px != 0 or nb_i % py != 0:
-            raise ValueError(
-                f"_slice_carry_kernel: nb={nb_i} must be divisible by "
-                f"(px, py)=({px}, {py}) for P(None, 'x', 'y') carry layout."
-            )
-        ml_out = nb_i // px
-        nl_out = nb_i // py
-        perm_x = [(i, (i + 1) % px) for i in range(px)]
-        perm_y = [(i, (i + 1) % py) for i in range(py)]
-
-        def _local(arr_loc):
-            nk_l = int(arr_loc.shape[0])
-            ml_in = int(arr_loc.shape[1])
-            nl_in = int(arr_loc.shape[2])
-            if ml_in == ml_out and nl_in == nl_out:
-                return arr_loc
-            ix = jax.lax.axis_index("x")
-            iy = jax.lax.axis_index("y")
-            r_out = ix * ml_out + jnp.arange(ml_out, dtype=jnp.int32)
-            c_out = iy * nl_out + jnp.arange(nl_out, dtype=jnp.int32)
-
-            # Pass 1: route rows along 'x' from input stride ml_in to output stride ml_out.
-            acc_x0 = jnp.zeros((nk_l, ml_out, nl_in), dtype=arr_loc.dtype)
-
-            def _body_x(step, carry):
-                acc_x, cur = carry
-                src_ix = (ix - step + px) % px
-                r_start = src_ix * ml_in
-                idx_r = r_out - r_start
-                in_r = (idx_r >= 0) & (idx_r < ml_in)
-                picked = jnp.take(
-                    cur, jnp.where(in_r, idx_r, ml_in),
-                    axis=1, mode="fill", fill_value=0,
-                )
-                acc_x = jnp.where(in_r[None, :, None], picked, acc_x)
-                cur = jax.lax.ppermute(cur, "x", perm_x)
-                return acc_x, cur
-
-            acc_x, _ = jax.lax.fori_loop(0, px, _body_x, (acc_x0, arr_loc))
-
-            # Pass 2: route cols along 'y' from input stride nl_in to output stride nl_out.
-            acc_y0 = jnp.zeros((nk_l, ml_out, nl_out), dtype=arr_loc.dtype)
-
-            def _body_y(step, carry):
-                acc_y, cur = carry
-                src_iy = (iy - step + py) % py
-                c_start = src_iy * nl_in
-                idx_c = c_out - c_start
-                in_c = (idx_c >= 0) & (idx_c < nl_in)
-                picked = jnp.take(
-                    cur, jnp.where(in_c, idx_c, nl_in),
-                    axis=2, mode="fill", fill_value=0,
-                )
-                acc_y = jnp.where(in_c[None, None, :], picked, acc_y)
-                cur = jax.lax.ppermute(cur, "y", perm_y)
-                return acc_y, cur
-
-            acc_y, _ = jax.lax.fori_loop(0, py, _body_y, (acc_y0, acc_x))
-            return acc_y
-
-        sm = shard_map(
-            _local,
-            mesh=mesh,
-            in_specs=P(None, "x", "y"),
-            out_specs=P(None, "x", "y"),
-            check_vma=False,
-        )
-        return jax.jit(sm, out_shardings=out_sh)
+    if tuple(out_sh.spec) == (None, "x", "y") and (px > 1 or py > 1):
+        return _slice_carry_2d_kernel(mesh, nb_i, out_sh)
 
     @functools.partial(jax.jit, out_shardings=out_sh)
     def _fn(arr):
