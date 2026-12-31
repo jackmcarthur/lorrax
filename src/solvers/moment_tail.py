@@ -235,6 +235,19 @@ def _ops_cho_solve(ops: DenseOps, a, b, *, assume_hermitian: bool = False):
     return ops.cho_solve(a, b)
 
 
+def _ops_cho_factor(ops: DenseOps, a, *, assume_hermitian: bool = False):
+    if ops.cho_factor is not None:
+        if assume_hermitian:
+            try:
+                return ops.cho_factor(a, assume_hermitian=True)
+            except TypeError:
+                pass
+        return ops.cho_factor(a)
+    l_fac, l_inv = ops.cholesky(a)
+    _free_device(l_inv)
+    return l_fac
+
+
 def cho_solve_fwd(ops: DenseOps, a, b, *, return_factor: bool = False, assume_hermitian: bool = False):
     """Cholesky + 1- or 2-RHS forward triangular solve ``L Y = B`` via ``ops``."""
     if assume_hermitian:
@@ -554,7 +567,7 @@ def cap_psd(ops: DenseOps, bound, target):
 
 
 def _schur_cholesky(ops: DenseOps, blocks: list, g0, g1, *, need_value: bool, need_vectors: bool,
-                    assume_hermitian: bool = False):
+                    assume_hermitian: bool = False, return_factors: bool = False):
     """Cholesky-Schur elimination for Hermitian ``K = [[k11, k12], [k12, k22]]`` (zero inverses).
 
     ``blocks`` = ``[k11, k12, k22]`` are used up.
@@ -564,16 +577,75 @@ def _schur_cholesky(ops: DenseOps, blocks: list, g0, g1, *, need_value: bool, ne
     Value-only skips both backward triangular solves; vector-only skips the value Grams.
     When ``assume_hermitian=True``, callers guarantee ``k22`` is already strictly Hermitian
     (skipping the entry ``hermitian_part`` on ``k22_lifted``); ``schur_l`` is always strictly
-    Hermitian because it passes through ``ops.herm(schur)`` locally.
+    Hermitian because it passes through ``ops.herm(schur)`` locally.  When ``return_factors=True``,
+    appends the 3-tuple ``(l22, u12, ls)`` (or ``(r22, u12, schur_inv)`` when ``ops.tri_solve``
+    is ``None``) for zero-factorization adjoint solves via :func:`schur_cholesky_solve`.
     """
     k11, k12, k22 = blocks
     blocks.clear()
-    if not need_value and not need_vectors:
+    if not need_value and not need_vectors and not return_factors:
         return None, None
 
     k22_lifted = ops.lift(k22, FLOOR)
     del k22
-    if need_vectors:
+    if ops.tri_solve is None:
+        l22_unused, r22 = ops.cholesky(k22_lifted)
+        _free_device(k22_lifted, l22_unused)
+        u12 = ops.mm(r22, k12)
+        del k12
+        if not need_value and not need_vectors:
+            schur = ops.mm(u12, u12, ta="C", c=ops.lin((1.0, k11)), alpha=-1.0)
+            del k11
+            schur_l = ops.lift(ops.herm(schur), FLOOR)
+            _free_device(schur)
+            schur_inv = ops.inv(schur_l)
+            _free_device(schur_l)
+            return None, None, (r22, u12, schur_inv)
+        ug1 = ops.mm(r22, g1)
+        r = ops.mm(u12, ug1, ta="C", c=ops.lin((1.0, g0)), alpha=-1.0)
+        schur = ops.mm(u12, u12, ta="C", c=ops.lin((1.0, k11)), alpha=-1.0)
+        del k11
+        schur_l = ops.lift(ops.herm(schur), FLOOR)
+        _free_device(schur)
+        schur_inv = ops.inv(schur_l)
+        _free_device(schur_l)
+        t0 = ops.mm(schur_inv, r)
+        val = None
+        if need_value:
+            g_ug1 = ops.mm(ug1, ug1, ta="C")
+            val = ops.herm(ops.mm(r, t0, ta="C", c=g_ug1))
+            _free_device(g_ug1)
+        _free_device(r)
+        vecs = None
+        if need_vectors:
+            rhs_t1 = ops.mm(u12, t0, c=ug1, alpha=-1.0)
+            _free_if_distinct(rhs_t1, ug1)
+            t1 = ops.mm(r22, rhs_t1, ta="C")
+            _free_device(rhs_t1)
+            vecs = (t0, t1)
+        else:
+            _free_device(t0, ug1)
+        if return_factors:
+            return val, vecs, (r22, u12, schur_inv)
+        _free_device(r22, u12, schur_inv)
+        return val, vecs
+
+    if not need_value and not need_vectors:
+        l22, u12 = cho_solve_fwd(
+            ops, k22_lifted, k12, return_factor=True, assume_hermitian=assume_hermitian)
+        _free_device(k22_lifted)
+        del k12
+        schur = ops.mm(u12, u12, ta="C", c=ops.lin((1.0, k11)), alpha=-1.0)
+        del k11
+        schur_h = ops.herm(schur)
+        _free_if_distinct(schur_h, schur)
+        schur_l = ops.lift(schur_h, FLOOR)
+        _free_if_distinct(schur_l, schur_h)
+        ls = _ops_cho_factor(ops, schur_l, assume_hermitian=True)
+        _free_device(schur_l)
+        return None, None, (l22, u12, ls)
+
+    if need_vectors or return_factors:
         l22, u12, ug1 = cho_solve_fwd(
             ops, k22_lifted, (k12, g1), return_factor=True, assume_hermitian=assume_hermitian)
     else:
@@ -598,11 +670,21 @@ def _schur_cholesky(ops: DenseOps, blocks: list, g0, g1, *, need_value: bool, ne
         del rem_cat
     else:
         r = ops.mm(u12, ug1, ta="C", c=ops.lin((1.0, g0)), alpha=-1.0)
-        schur = ops.mm(u12, u12, ta="C", c=k11, alpha=-1.0)
+        schur = ops.mm(u12, u12, ta="C", c=ops.lin((1.0, k11)), alpha=-1.0)
         del k11
     schur_l = ops.lift(ops.herm(schur), FLOOR)
     del schur
     if not need_value:
+        if return_factors:
+            ls, vr = cho_solve_fwd(ops, schur_l, r, return_factor=True, assume_hermitian=True)
+            _free_device(schur_l, r)
+            t0 = ops.tri_solve(ls, vr, trans="C")
+            _free_device(vr)
+            rhs_t1 = ops.mm(u12, t0, c=ug1, alpha=-1.0)
+            _free_if_distinct(rhs_t1, ug1)
+            t1 = ops.tri_solve(l22, rhs_t1, trans="C")
+            _free_device(rhs_t1)
+            return None, (t0, t1), (l22, u12, ls)
         t0 = _ops_cho_solve(ops, schur_l, r, assume_hermitian=True)
         del schur_l, r
         rhs_t1 = ops.mm(u12, t0, c=ug1, alpha=-1.0)
@@ -612,6 +694,14 @@ def _schur_cholesky(ops: DenseOps, blocks: list, g0, g1, *, need_value: bool, ne
         return None, (t0, t1)
 
     if not need_vectors:
+        if return_factors:
+            ls, vr = cho_solve_fwd(ops, schur_l, r, return_factor=True, assume_hermitian=True)
+            _free_device(schur_l, r)
+            g_ug1 = ops.mm(ug1, ug1, ta="C")
+            _free_device(ug1)
+            val = ops.herm(ops.mm(vr, vr, ta="C", c=g_ug1))
+            _free_device(vr, g_ug1)
+            return val, None, (l22, u12, ls)
         del u12
         vr = cho_solve_fwd(ops, schur_l, r, return_factor=False, assume_hermitian=True)
         del schur_l, r
@@ -627,23 +717,71 @@ def _schur_cholesky(ops: DenseOps, blocks: list, g0, g1, *, need_value: bool, ne
     val = ops.herm(ops.mm(vr, vr, ta="C", c=g_ug1))
     del g_ug1
     t0 = ops.tri_solve(ls, vr, trans="C")
-    del ls, vr
+    del vr
     rhs_t1 = ops.mm(u12, t0, c=ug1, alpha=-1.0)
-    del u12, ug1
+    del ug1
     t1 = ops.tri_solve(l22, rhs_t1, trans="C")
-    del l22, rhs_t1
+    del rhs_t1
+    if return_factors:
+        return val, (t0, t1), (l22, u12, ls)
+    del l22, u12, ls
     return val, (t0, t1)
 
 
-def _ritz_value_and_vectors(ops: DenseOps, blocks: list, g0, g1, *, assume_hermitian: bool = False):
-    """``(value, (T_0, T_1))`` from a single Cholesky-Schur reduction (zero explicit inverses)."""
+def schur_cholesky_factor(ops: DenseOps, blocks, *, assume_hermitian: bool = False):
+    """Factor Hermitian ``K_hat = [[k11, k12], [k12, k22]]`` into ``(l22, u12, ls)`` without solving an RHS."""
+    return _schur_cholesky(
+        ops, list(blocks), None, None, need_value=False, need_vectors=False,
+        assume_hermitian=assume_hermitian, return_factors=True,
+    )[2]
+
+
+def schur_cholesky_solve(ops: DenseOps, factors, rhs0, rhs1) -> tuple:
+    """Solve ``K_hat (g0_bar; g1_bar) = (rhs0; rhs1)`` reusing factors from :func:`_schur_cholesky`.
+
+    Zero extra Cholesky factorizations (4 TRSMs + 2 GEMMs on standard ``DenseOps``;
+    uses ``(r22, u12, schur_inv)`` when ``ops.tri_solve`` is ``None``).
+    """
+    if ops.tri_solve is None:
+        r22, u12, schur_inv = factors
+        y1 = ops.mm(r22, rhs1)
+        rhs0_copy = ops.lin((1.0, rhs0))
+        r_bar = ops.mm(u12, y1, ta="C", c=rhs0_copy, alpha=-1.0)
+        _free_if_distinct(r_bar, rhs0_copy)
+        g0_bar = ops.mm(schur_inv, r_bar)
+        _free_device(r_bar)
+        rhs_g1 = ops.mm(u12, g0_bar, c=y1, alpha=-1.0)
+        _free_if_distinct(rhs_g1, y1)
+        g1_bar = ops.mm(r22, rhs_g1, ta="C")
+        _free_device(rhs_g1)
+        return g0_bar, g1_bar
+    l22, u12, ls = factors
+    y1 = ops.tri_solve(l22, rhs1, trans="N")
+    rhs0_copy = ops.lin((1.0, rhs0))
+    r_bar = ops.mm(u12, y1, ta="C", c=rhs0_copy, alpha=-1.0)
+    _free_if_distinct(r_bar, rhs0_copy)
+    z0 = ops.tri_solve(ls, r_bar, trans="N")
+    _free_device(r_bar)
+    g0_bar = ops.tri_solve(ls, z0, trans="C")
+    _free_device(z0)
+    rhs_g1 = ops.mm(u12, g0_bar, c=y1, alpha=-1.0)
+    _free_if_distinct(rhs_g1, y1)
+    g1_bar = ops.tri_solve(l22, rhs_g1, trans="C")
+    _free_device(rhs_g1)
+    return g0_bar, g1_bar
+
+
+def _ritz_value_and_vectors(ops: DenseOps, blocks: list, g0, g1, *, assume_hermitian: bool = False,
+                            return_factors: bool = False):
+    """``(value, (T_0, T_1)[, factors])`` from a single Cholesky-Schur reduction (zero explicit inverses)."""
     return _schur_cholesky(
         ops, blocks, g0, g1, need_value=True, need_vectors=True,
-        assume_hermitian=assume_hermitian,
+        assume_hermitian=assume_hermitian, return_factors=return_factors,
     )
 
 
-def ritz_vectors(ops: DenseOps, moments, shift: float, *, assume_hermitian: bool = False):
+def ritz_vectors(ops: DenseOps, moments, shift: float, *, assume_hermitian: bool = False,
+                 return_factors: bool = False):
     """``(T_0, T_1)``: the Rayleigh-Ritz solution ``u = v T_0 + x v T_1`` of ``(x + shift) u = v``.
 
     With ``K_pq = M_{p+q+1} + shift * M_{p+q}`` it solves ``K (T_0; T_1) = (M_0; M_1)``
@@ -651,25 +789,29 @@ def ritz_vectors(ops: DenseOps, moments, shift: float, *, assume_hermitian: bool
     """
     m0, m1, m2, m3 = moments
     x = float(shift)
-    return _schur_cholesky(
+    res = _schur_cholesky(
         ops, [ops.lin((1.0, m1), (x, m0)), ops.lin((1.0, m2), (x, m1)),
               ops.lin((1.0, m3), (x, m2))], m0, m1, need_value=False, need_vectors=True,
-        assume_hermitian=assume_hermitian,
-    )[1]
+        assume_hermitian=assume_hermitian, return_factors=return_factors,
+    )
+    return (res[1], res[2]) if return_factors else res[1]
 
 
-def ritz_value_and_vectors(ops: DenseOps, moments, shift: float = 0.0, *, assume_hermitian: bool = False):
-    """``(A(shift), (T_0, T_1))`` for ``int dmu(x) / (x + shift)`` with zero extra factorizations."""
+def ritz_value_and_vectors(ops: DenseOps, moments, shift: float = 0.0, *, assume_hermitian: bool = False,
+                           return_factors: bool = False):
+    """``(A(shift), (T_0, T_1)[, factors])`` for ``int dmu(x) / (x + shift)`` with zero extra factorizations."""
     m0, m1, m2, m3 = moments
     x = float(shift)
     return _ritz_value_and_vectors(
         ops, [ops.lin((1.0, m1), (x, m0)), ops.lin((1.0, m2), (x, m1)),
-              ops.lin((1.0, m3), (x, m2))], m0, m1, assume_hermitian=assume_hermitian)
+              ops.lin((1.0, m3), (x, m2))], m0, m1, assume_hermitian=assume_hermitian,
+        return_factors=return_factors)
 
 
 def dynamic_value_and_vectors(ops: DenseOps, moments, static, nu: float, *, need_value: bool = True,
-                              consume: bool = False, assume_hermitian: bool = False):
-    """``(Re A(i nu), (T_0, T_1))`` for ``int dmu(x) x / (x^2 + nu^2)`` with zero extra factorizations.
+                              consume: bool = False, assume_hermitian: bool = False,
+                              return_factors: bool = False):
+    """``(Re A(i nu), (T_0, T_1)[, factors])`` for ``int dmu(x) x / (x^2 + nu^2)`` with zero extra factorizations.
 
     Without ``need_value`` the value is None and its two matrix products are saved.  With ``consume`` the
     list ``moments`` is emptied, and ``static`` may be handed over in a list (:func:`take`).
@@ -682,7 +824,7 @@ def dynamic_value_and_vectors(ops: DenseOps, moments, static, nu: float, *, need
     del m2, m3, static
     return _schur_cholesky(
         ops, blocks, m0, m1, need_value=need_value, need_vectors=True,
-        assume_hermitian=assume_hermitian)
+        assume_hermitian=assume_hermitian, return_factors=return_factors)
 
 
 #: Minimum free room floor (6 GiB) and per-matrix multipliers for packed ``panel_matmul``:
@@ -720,14 +862,59 @@ def _can_pack_mm(
     return float(room) >= max(float(min_matrices) * m_eff, float(_PACK_MM_MIN_ROOM_BYTES))
 
 
-def functional(ops: DenseOps, m, t, nu2=0.0, static=None, *, t_dag=None, pack_mm: bool | None = None):
-    """``F[m; t]`` at ``nu^2`` (over the edge squared); ``static`` is ``F[m; t_0]`` at ``nu = 0``."""
+def functional(ops: DenseOps, m, t, nu2=0.0, static=None, *, t_dag=None, pack_mm: bool | None = None,
+               return_residual: bool = False):
+    """``F[m; t]`` at ``nu^2`` (over the edge squared); ``static`` is ``F[m; t_0]`` at ``nu = 0``.
+
+    When ``return_residual=True``, returns ``(F, (r0, r1))`` with ``r = g(m) - B(m, static; nu2) t``
+    using only 1 extra GEMM (``b01 @ a``).
+    """
     (m0, m1, m2, m3), (a, b) = m[:4], t
     a_dag, b_dag = (None, None) if t_dag is None else t_dag
     own_b = static is not None
     b00 = ops.lin((1.0, m1), (nu2, static)) if own_b else m1
     b01 = ops.lin((1.0, m2), (nu2, m0)) if own_b else m2
     b11 = ops.lin((1.0, m3), (nu2, m1)) if own_b else m3
+    if return_residual:
+        b00_a = ops.mm(b00, a)
+        if own_b:
+            _free_device(b00)
+        b11_b = ops.mm(b11, b)
+        if own_b:
+            _free_device(b11)
+        if (
+            _can_pack_mm(ops, a, pack_mm=pack_mm, need_vcat=False, need_hcat=True)
+            and a.shape == b.shape
+            and a.dtype == b.dtype == b01.dtype
+        ):
+            ab = ops.hcat(a, b)
+            b01_ab = ops.mm(b01, ab)
+            _free_device(ab)
+            if own_b:
+                _free_device(b01)
+            b01_a, b01_b = ops.hsplit(b01_ab)
+            _free_device(b01_ab)
+        else:
+            b01_a = ops.mm(b01, a)
+            b01_b = ops.mm(b01, b)
+            if own_b:
+                _free_device(b01)
+        r0 = _lin_acc(ops, (-1.0, b00_a), (-1.0, b01_b), (1.0, m0))
+        _free_if_distinct(r0, b00_a)
+        _free_device(b01_b)
+        r1 = _lin_acc(ops, (-1.0, b11_b), (-1.0, b01_a), (1.0, m1))
+        _free_if_distinct(r1, b11_b)
+        _free_device(b01_a)
+        rhs0 = ops.lin((1.0, m0), (1.0, r0))
+        rhs1 = ops.lin((1.0, m1), (1.0, r1))
+        half = ops.mm(a_dag, rhs0) if a_dag is not None else ops.mm(a, rhs0, ta="C")
+        _free_device(rhs0)
+        raw = ops.mm(b_dag, rhs1, c=half) if b_dag is not None else ops.mm(b, rhs1, ta="C", c=half)
+        _free_device(rhs1)
+        out = ops.herm(raw)
+        if out is not raw:
+            _free_device(raw)
+        return out, (r0, r1)
     # Since b01 is Hermitian, herm(a^H b01 b + b^H b01 a) = herm(2 a^H b01 b),
     # eliminating ops.mm(b01, a) (5 N^3 GEMMs instead of 6, or 4 with packed [b01; b11] @ b).
     if (
@@ -767,6 +954,45 @@ def functional(ops: DenseOps, m, t, nu2=0.0, static=None, *, t_dag=None, pack_mm
     if out is not raw:
         _free_device(raw)
     return out
+
+
+def residual(ops: DenseOps, m, t, nu2=0.0, static=None, *, pack_mm: bool | None = None) -> tuple:
+    """Residual ``(r0, r1) = g(m) - B(m, static; nu2) t`` without evaluating ``F``."""
+    (m0, m1, m2, m3), (a, b) = m[:4], t
+    own_b = static is not None
+    b00 = ops.lin((1.0, m1), (nu2, static)) if own_b else m1
+    b01 = ops.lin((1.0, m2), (nu2, m0)) if own_b else m2
+    b11 = ops.lin((1.0, m3), (nu2, m1)) if own_b else m3
+    b00_a = ops.mm(b00, a)
+    if own_b:
+        _free_device(b00)
+    b11_b = ops.mm(b11, b)
+    if own_b:
+        _free_device(b11)
+    if (
+        _can_pack_mm(ops, a, pack_mm=pack_mm, need_vcat=False, need_hcat=True)
+        and a.shape == b.shape
+        and a.dtype == b.dtype == b01.dtype
+    ):
+        ab = ops.hcat(a, b)
+        b01_ab = ops.mm(b01, ab)
+        _free_device(ab)
+        if own_b:
+            _free_device(b01)
+        b01_a, b01_b = ops.hsplit(b01_ab)
+        _free_device(b01_ab)
+    else:
+        b01_a = ops.mm(b01, a)
+        b01_b = ops.mm(b01, b)
+        if own_b:
+            _free_device(b01)
+    r0 = _lin_acc(ops, (-1.0, b00_a), (-1.0, b01_b), (1.0, m0))
+    _free_if_distinct(r0, b00_a)
+    _free_device(b01_b)
+    r1 = _lin_acc(ops, (-1.0, b11_b), (-1.0, b01_a), (1.0, m1))
+    _free_if_distinct(r1, b11_b)
+    _free_device(b01_a)
+    return r0, r1
 
 
 _FACE = P(None, "x", "y")
@@ -1079,6 +1305,83 @@ def pull_dual(ops: DenseOps, w1, w2, t, nu2=0.0, *, t_dag=None, symmetrize: bool
         pull(ops, w1, t, nu2, t_dag=t_dag, symmetrize=symmetrize, pack_mm=False),
         pull(ops, w2, t, nu2, t_dag=t_dag, symmetrize=symmetrize, pack_mm=False),
     )
+
+
+def pull_trial(ops: DenseOps, g_bar, t, nu2=0.0, *, t_dag=None, symmetrize: bool = True,
+               pack_mm: bool | None = None) -> list:
+    """``[tp0, tp1, tp2, tp3, tp_m1]`` with ``2 Re Tr[g_bar^H (dg_tilde - dK_tilde t)] = sum Tr[tp_k dm_tilde_k]``.
+
+    Given ``g_bar = (g0_bar, g1_bar)`` solving ``K_hat g_bar = t_bar`` and trial vectors
+    ``t = (t0, t1)`` at dimensionless ``nu2 = (nu / edge)^2``, computes the exact Hermitian
+    (or deferred-Hermitian when ``symmetrize=False``) cotangents on ``(m_tilde_0..3, m_tilde_-1)``.
+    Packs ``[g0_bar; g1_bar] @ [t0^H | t1^H]`` into 1 GEMM when memory permits.
+    """
+    g0_bar, g1_bar = g_bar
+    t0, t1 = t
+    t0_dag, t1_dag = (None, None) if t_dag is None else t_dag
+    if (
+        _can_pack_mm(
+            ops, g0_bar, pack_mm=pack_mm, need_vcat=True, need_hcat=True,
+            min_matrices=_PACK_MM_DUAL_MIN_MATRICES,
+        )
+        and g0_bar.shape == g1_bar.shape == t0.shape == t1.shape
+        and g0_bar.dtype == g1_bar.dtype == t0.dtype == t1.dtype
+    ):
+        own_0d = t0_dag is None
+        own_1d = t1_dag is None
+        t0_d = ops.adj(t0) if own_0d else t0_dag
+        t1_d = ops.adj(t1) if own_1d else t1_dag
+        g01 = ops.vcat(g0_bar, g1_bar)
+        t01_d = ops.hcat(t0_d, t1_d)
+        if own_0d:
+            _free_device(t0_d)
+        if own_1d:
+            _free_device(t1_d)
+        prod = ops.mm(g01, t01_d)
+        _free_device(g01, t01_d)
+        top, bot = ops.vsplit(prod)
+        _free_device(prod)
+        m00, m01 = ops.hsplit(top)
+        _free_device(top)
+        m10, m11 = ops.hsplit(bot)
+        _free_device(bot)
+    else:
+        m00 = ops.mm(g0_bar, t0_dag) if t0_dag is not None else ops.mm(g0_bar, t0, tb="C")
+        m01 = ops.mm(g0_bar, t1_dag) if t1_dag is not None else ops.mm(g0_bar, t1, tb="C")
+        m10 = ops.mm(g1_bar, t0_dag) if t0_dag is not None else ops.mm(g1_bar, t0, tb="C")
+        m11 = ops.mm(g1_bar, t1_dag) if t1_dag is not None else ops.mm(g1_bar, t1, tb="C")
+    a00_raw = _lin_acc(ops, (2.0, m00))
+    _free_if_distinct(a00_raw, m00)
+    a01_raw = _lin_acc(ops, (2.0, m01), (2.0, m10))
+    _free_if_distinct(a01_raw, m01)
+    _free_device(m10)
+    a11_raw = _lin_acc(ops, (2.0, m11))
+    _free_if_distinct(a11_raw, m11)
+    if symmetrize:
+        a00 = ops.herm(a00_raw)
+        _free_if_distinct(a00, a00_raw)
+        a01 = ops.herm(a01_raw)
+        _free_if_distinct(a01, a01_raw)
+        a11 = ops.herm(a11_raw)
+        _free_if_distinct(a11, a11_raw)
+        g0_u = ops.herm(g0_bar)
+        g1_u = ops.herm(g1_bar)
+    else:
+        a00, a01, a11 = a00_raw, a01_raw, a11_raw
+        g0_u, g1_u = g0_bar, g1_bar
+    tp0 = ops.lin((2.0, g0_u), (-nu2, a01))
+    if g0_u is not g0_bar:
+        _free_device(g0_u)
+    tp1 = ops.lin((2.0, g1_u), (-1.0, a00), (-nu2, a11))
+    if g1_u is not g1_bar:
+        _free_device(g1_u)
+    tp2 = _lin_acc(ops, (-1.0, a01))
+    _free_if_distinct(tp2, a01)
+    tp3 = _lin_acc(ops, (-1.0, a11))
+    _free_if_distinct(tp3, a11)
+    tp4 = _lin_acc(ops, (-nu2, a00))
+    _free_if_distinct(tp4, a00)
+    return [tp0, tp1, tp2, tp3, tp4]
 
 
 #: :func:`consistent_third`: ``(c, a)``, tried in turn: how negative ``t`` may be and the size of

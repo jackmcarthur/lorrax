@@ -34,7 +34,8 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from solvers import moment_tail as _mt
 from solvers.moment_tail import (
-    DenseOps, _free_device, cho_solve_fwd, dynamic_value_and_vectors, functional, pull, pull_low_rank, ritz_vectors)
+    DenseOps, _free_device, cho_solve_fwd, dynamic_value_and_vectors, functional, pull, pull_low_rank,
+    pull_trial, residual, ritz_vectors, schur_cholesky_factor, schur_cholesky_solve)
 
 from ..band_tail_algebra import _REGULAR, omitted_moments
 from .head import cell_slope
@@ -45,8 +46,38 @@ _can_pack_mm = getattr(_mt, "_can_pack_mm", lambda *_a, **_kw: False)
 _free_if_distinct = getattr(_mt, "_free_if_distinct", lambda out, *arrs: _free_device(*(a for a in arrs if a is not out)))
 pull_dual = getattr(_mt, "pull_dual", None)
 _HAS_MT_PACK = pull_dual is not None
+_REGULAR_SPREAD = tuple(sum(c * x**k for x, c in _REGULAR) for k in range(4))
 
 _ROW_X = P(None, "x", None)
+
+
+@lru_cache(maxsize=4)
+def _trace_face_program(mesh):
+    """Per-q real trace ``Tr(A)`` on ``FACE`` -> replicated ``(b,)`` float64."""
+    from distrib_la import face_diagonal_mask
+    from lxkit import ordered_psum
+
+    def _trace_face_local(tile):
+        if int(tile.shape[1]) == 0 or int(tile.shape[2]) == 0:
+            return jnp.zeros(tile.shape[0], dtype=jnp.float64)
+        diag = face_diagonal_mask(tile.shape[1], tile.shape[2])
+        tr_loc = jnp.sum(jnp.where(diag, tile.real, 0.0), axis=(1, 2))
+        return ordered_psum(tr_loc, ("x", "y"))
+
+    return jax.jit(
+        shard_map(_trace_face_local, mesh=mesh, in_specs=FACE, out_specs=REP, check_vma=False),
+        out_shardings=NamedSharding(mesh, REP),
+    )
+
+
+def _trace_vec(a):
+    """Per-q real trace ``Tr(a)`` on ``FACE`` or local/traced ``(b, n, n)`` stacks."""
+    sh = None if isinstance(a, jax.core.Tracer) else getattr(a, "sharding", None)
+    if isinstance(sh, NamedSharding) and sh.spec == FACE:
+        return _trace_face_program(sh.mesh)(a)
+    if int(a.shape[-1]) == 0 or int(a.shape[-2]) == 0:
+        return jnp.zeros(a.shape[0], dtype=jnp.float64)
+    return jnp.sum(jnp.real(jnp.diagonal(a, axis1=-2, axis2=-1)), axis=-1)
 
 
 def _framed(ops: DenseOps, h, x, *, h_dag=None):
@@ -154,24 +185,32 @@ def tail_stage(ops: DenseOps, operands, *, edge, factor, with_h_dag: bool = Fals
 
     ``operands``: closure and stored moments (4 + 4) of the occupied states, ``h`` (and ``h^H`` if
     ``with_h_dag``); emptied.  ``trial``: moments fit to be inverted and their static value; ``t``:
-    the vectors at ``nu = 0``; ``occupied``: the bare moments and their static value (identically
-    zeroed where ``kept == 0``, immune to GPU FMA residual); ``kept``: ``(n_q,)`` float64 mask.
+    the vectors at ``nu = 0`` (reused directly from :func:`omitted_moments`); ``occupied``: the bare
+    moments and their static value (identically zeroed where ``kept == 0``, immune to GPU FMA
+    residual); ``kept``: ``(n_q,)`` float64 mask; ``choice``: ``(kept, weight, isotropic)`` per q.
     """
     closure, stored = operands[:4], operands[4:8]
     h, h_dag = (operands[8], operands[9]) if with_h_dag else (operands[8], None)
     operands.clear()                                                # each is used once
+    choice = None
     try:
-        trial, regular, _, static, kept = omitted_moments(
-            ops, closure, stored, h, edge, factor=factor, return_static=True, h_dag=h_dag, return_kept=True)
-        has_kept = True
+        trial, regular, _, static, choice, t = omitted_moments(
+            ops, closure, stored, h, edge, factor=factor, return_static=True, h_dag=h_dag,
+            return_choice=True, return_t0=True)
+        kept, has_kept = choice[0], True
     except TypeError:
-        trial, regular, _, static = omitted_moments(
-            ops, closure, stored, h, edge, factor=factor, return_static=True, h_dag=h_dag)
-        kept, has_kept = np.ones(int(trial[0].shape[0]), dtype=np.float64), False
-    t = ritz_vectors(ops, trial, 0.0, assume_hermitian=True) if _HAS_MT_PACK else ritz_vectors(ops, trial, 0.0)
+        try:
+            trial, regular, _, static, kept = omitted_moments(
+                ops, closure, stored, h, edge, factor=factor, return_static=True, h_dag=h_dag, return_kept=True)
+            has_kept = True
+        except TypeError:
+            trial, regular, _, static = omitted_moments(
+                ops, closure, stored, h, edge, factor=factor, return_static=True, h_dag=h_dag)
+            kept, has_kept = np.ones(int(trial[0].shape[0]), dtype=np.float64), False
+        t = ritz_vectors(ops, trial, 0.0, assume_hermitian=True) if _HAS_MT_PACK else ritz_vectors(ops, trial, 0.0)
     kept_w = kept if isinstance(kept, jax.core.Tracer) else np.asarray(kept, dtype=np.float64)
     # Mask both weights by kept so dropped q-points compute 0*a + 0*r == 0 identically (zero FMA residual).
-    m = [ops.lin((kept_w, a), (-sum(c * x**k for x, c in _REGULAR) * kept_w, regular))
+    m = [ops.lin((kept_w, a), (-_REGULAR_SPREAD[k] * kept_w, regular))
          for k, a in enumerate(trial)]
     del regular
     occ_static = functional(ops, m, t)
@@ -182,6 +221,8 @@ def tail_stage(ops: DenseOps, operands, *, edge, factor, with_h_dag: bool = Fals
     out = dict(trial=[*trial, static], t=list(t), occupied=[*m, occ_static])
     if has_kept:
         out["kept"] = kept
+    if choice is not None:
+        out["choice"] = choice
     return out
 
 
@@ -203,19 +244,166 @@ def carrier_stage(ops: DenseOps, operands, *, edge, with_h_dag: bool = False) ->
     return [*m, functional(ops, m, t)]
 
 
-def closing_stage(ops: DenseOps, operands) -> list:
-    """The four matrices for the moments, that of the static value (``operands[4]``) worked in."""
-    *p, static, t0, t1 = operands
-    b_dag = ops.adj(t1)
-    static_h = ops.herm(static)
-    dp = (
-        pull(ops, static_h, (t0, t1), t_dag=(None, b_dag), symmetrize=False)
-        if _HAS_MT_PACK
-        else pull(ops, static_h, (t0, t1), t_dag=(None, b_dag))
+def _regular_r0_cotangent(ops: DenseOps, reg_bar_h, weight_c, iso_c, r0=None):
+    """Exact Hermitian cotangent ``R_0_bar`` of ``regular = weight * R_0 + iso * top(R_0) * I``."""
+    traced_iso = isinstance(iso_c, jax.core.Tracer)
+    if r0 is None or (not traced_iso and not bool(np.any(np.asarray(iso_c) > 0.0))):
+        return ops.lin((weight_c, reg_bar_h))
+    tr_reg = _trace_vec(reg_bar_h)
+    tr_r0 = _trace_vec(r0)
+    frob_r0 = ops.norm_bound(r0)
+    tr2_r0 = frob_r0 * frob_r0
+    use_rayleigh = tr_r0 > frob_r0
+    pos_frob = frob_r0 > 0.0
+    iso_tr = iso_c * tr_reg
+    safe_tr = jnp.where(use_rayleigh, tr_r0, 1.0)
+    safe_frob = jnp.where(pos_frob, frob_r0, 1.0)
+    alpha_r = jnp.where(
+        use_rayleigh,
+        iso_tr * (2.0 / safe_tr),
+        jnp.where(pos_frob, iso_tr / safe_frob, 0.0),
     )
-    _free_device(b_dag)
-    _free_if_distinct(static_h, static)
-    return [ops.herm(ops.lin((1.0, x), (1.0, y))) for x, y in zip(p, dp)]
+    beta_i = jnp.where(use_rayleigh, -iso_tr * (tr2_r0 / (safe_tr * safe_tr)), 0.0)
+    return ops.lin((weight_c, reg_bar_h), (alpha_r, r0), one=beta_i)
+
+
+def closing_stage(ops: DenseOps, operands, *tables, carriers: bool = False, share: float = 0.0,
+                  with_r0: bool = False) -> list | dict:
+    """Fold static (``nu = 0``) pullbacks, exact static ``dt``, and ``d(regular)`` into moment pulls.
+
+    Supports two calling conventions:
+    * Legacy 7-operand form ``closing_stage(ops, [*p, static, t0, t1]) -> list[4]`` (fixed ``t0``).
+    * Exact-``dt`` form ``closing_stage(ops, operands, choice_table, carriers=..., share=..., with_r0=...)``:
+      ``operands`` = ``[*p_occ(4), p_m1_occ, p_m1_trial, reg_bar, *trial(4), *occupied(4), t0, t1]``
+      plus ``[*p_car(4), p_m1_car, *mine(4)]`` when ``carriers=True`` and trailing ``r0`` when ``with_r0=True``;
+      ``choice_table`` is ``(n_q, 3)`` = ``[kept, weight, isotropic]``.  Returns
+      ``dict(occupied=[4], r0_bar=..., [carriers=[4]])``.
+    """
+    if not tables and len(operands) == 7:
+        *p, static, t0, t1 = operands
+        b_dag = ops.adj(t1)
+        static_h = ops.herm(static)
+        dp = (
+            pull(ops, static_h, (t0, t1), t_dag=(None, b_dag), symmetrize=False)
+            if _HAS_MT_PACK
+            else pull(ops, static_h, (t0, t1), t_dag=(None, b_dag))
+        )
+        _free_device(b_dag)
+        _free_if_distinct(static_h, static)
+        return [ops.herm(ops.lin((1.0, x), (1.0, y))) for x, y in zip(p, dp)]
+
+    (choice_table,) = tables
+    kept_c, weight_c, iso_c = choice_table[:, 0], choice_table[:, 1], choice_table[:, 2]
+    ops_list = list(operands)
+    r0 = ops_list.pop() if with_r0 else None
+    p_occ = ops_list[0:4]
+    p_m1_occ = ops_list[4]
+    p_m1_trial = ops_list[5]
+    reg_bar = ops_list[6]
+    trial = ops_list[7:11]
+    occupied = ops_list[11:15]
+    t0 = (ops_list[15], ops_list[16])
+    if carriers:
+        p_car = ops_list[17:21]
+        p_m1_car = ops_list[21]
+        mine = ops_list[22:26]
+    else:
+        p_car = p_m1_car = mine = None
+    del ops_list
+
+    t0_dag, t1_dag = ops.adj(t0[0]), ops.adj(t0[1])
+    t_dag = (t0_dag, t1_dag)
+
+    # 1. Direct static pullbacks of occupied[4], trial[4] (stationary in t0), and optional mine[4].
+    p_m1_occ_h = ops.herm(p_m1_occ)
+    dp_occ = pull(ops, p_m1_occ_h, t0, 0.0, t_dag=t_dag, symmetrize=False)
+    _free_device(dp_occ.pop())
+    p_m1_trial_h = ops.herm(p_m1_trial)
+    dp_trial_st = pull(ops, p_m1_trial_h, t0, 0.0, t_dag=t_dag, symmetrize=False)
+    _free_device(dp_trial_st.pop())
+    _free_if_distinct(p_m1_trial_h, p_m1_trial)
+    if carriers:
+        p_m1_car_h = ops.herm(p_m1_car)
+        dp_car = pull(ops, p_m1_car_h, t0, 0.0, t_dag=t_dag, symmetrize=False)
+        _free_device(dp_car.pop())
+    else:
+        p_m1_car_h = dp_car = None
+
+    # 2. Static (nu = 0) non-stationary t0 pullback via ONE schur_cholesky_solve per q-group.
+    r0_occ, r1_occ = residual(ops, occupied, t0, 0.0)
+    t0_bar_0 = ops.mm(r0_occ, p_m1_occ_h)
+    t1_bar_0 = ops.mm(r1_occ, p_m1_occ_h)
+    _free_device(r0_occ, r1_occ)
+    _free_if_distinct(p_m1_occ_h, p_m1_occ)
+    if carriers:
+        r0_car, r1_car = residual(ops, mine, t0, 0.0)
+        t0_old, t1_old = t0_bar_0, t1_bar_0
+        t0_bar_0 = ops.mm(r0_car, p_m1_car_h, c=t0_old)
+        t1_bar_0 = ops.mm(r1_car, p_m1_car_h, c=t1_old)
+        _free_if_distinct(t0_bar_0, t0_old)
+        _free_if_distinct(t1_bar_0, t1_old)
+        _free_device(r0_car, r1_car)
+        _free_if_distinct(p_m1_car_h, p_m1_car)
+
+    factors_0 = schur_cholesky_factor(ops, [trial[1], trial[2], trial[3]], assume_hermitian=True)
+    g_bar_0 = schur_cholesky_solve(ops, factors_0, t0_bar_0, t1_bar_0)
+    _free_device(*factors_0, t0_bar_0, t1_bar_0)
+    dp_trial_t0 = pull_trial(ops, g_bar_0, t0, 0.0, t_dag=t_dag, symmetrize=False)
+    _free_device(g_bar_0[0], g_bar_0[1], dp_trial_t0.pop(), t0_dag, t1_dag)
+
+    # 3. Combine static trial pullbacks onto m_tilde[0..3] and fold into occupied, carriers, and regular.
+    dp_trial = []
+    for k in range(4):
+        s_k = ops.lin((1.0, dp_trial_st[k]), (1.0, dp_trial_t0[k]))
+        _free_device(dp_trial_st[k], dp_trial_t0[k])
+        dp_trial.append(s_k)
+    del dp_trial_st, dp_trial_t0
+
+    closed_occ = []
+    for k in range(4):
+        raw_k = ops.lin((1.0, p_occ[k]), (1.0, dp_occ[k]), (1.0, dp_trial[k]))
+        _free_device(dp_occ[k])
+        h_k = ops.herm(raw_k)
+        _free_if_distinct(h_k, raw_k)
+        closed_occ.append(h_k)
+    del dp_occ
+
+    closed_car = None
+    if carriers:
+        closed_car = []
+        has_share = isinstance(share, jax.core.Tracer) or share != 0.0
+        share_kept = share * kept_c if has_share else None
+        for k in range(4):
+            raw_k = (
+                ops.lin((1.0, p_car[k]), (1.0, dp_car[k]), (share_kept, dp_trial[k]))
+                if has_share
+                else ops.lin((1.0, p_car[k]), (1.0, dp_car[k]))
+            )
+            _free_device(dp_car[k])
+            h_k = ops.herm(raw_k)
+            _free_if_distinct(h_k, raw_k)
+            closed_car.append(h_k)
+        del dp_car
+
+    reg_tot = ops.lin(
+        (1.0, reg_bar),
+        (_REGULAR_SPREAD[0], dp_trial[0]),
+        (_REGULAR_SPREAD[1], dp_trial[1]),
+        (_REGULAR_SPREAD[2], dp_trial[2]),
+        (_REGULAR_SPREAD[3], dp_trial[3]),
+    )
+    _free_device(*dp_trial)
+    reg_bar_h = ops.herm(reg_tot)
+    _free_if_distinct(reg_bar_h, reg_tot)
+    r0_bar_raw = _regular_r0_cotangent(ops, reg_bar_h, weight_c, iso_c, r0=r0)
+    _free_if_distinct(r0_bar_raw, reg_bar_h)
+    r0_bar = ops.herm(r0_bar_raw)
+    _free_if_distinct(r0_bar, r0_bar_raw)
+
+    out = dict(occupied=closed_occ, r0_bar=r0_bar)
+    if carriers:
+        out["carriers"] = closed_car
+    return out
 
 
 def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
@@ -247,18 +435,20 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
     trial, occupied, rest = rest[:5], rest[5:10], rest[10:]
     n = nu / edge
     if _HAS_MT_PACK:
-        _, t = dynamic_value_and_vectors(
-            ops, trial[:4], trial[4], n, need_value=False, assume_hermitian=hermitian_moments)
+        _, t, factors = dynamic_value_and_vectors(
+            ops, trial[:4], trial[4], n, need_value=False, assume_hermitian=hermitian_moments,
+            return_factors=True)
     else:
-        _, t = dynamic_value_and_vectors(ops, trial[:4], trial[4], n, need_value=False)
+        _, t, factors = dynamic_value_and_vectors(
+            ops, trial[:4], trial[4], n, need_value=False, return_factors=True)
     del trial
     t_dag = (ops.adj(t[0]), ops.adj(t[1])) if ops.adj is not None else None
     x_f = _framed(ops, h, x, h_dag=h_dag)
     del x
-    occ_f = (
-        functional(ops, occupied, t, n * n, occupied[4], t_dag=t_dag, pack_mm=pack_mm)
+    occ_f, (r0_occ, r1_occ) = (
+        functional(ops, occupied, t, n * n, occupied[4], t_dag=t_dag, pack_mm=pack_mm, return_residual=True)
         if _HAS_MT_PACK
-        else functional(ops, occupied, t, n * n, occupied[4], t_dag=t_dag)
+        else functional(ops, occupied, t, n * n, occupied[4], t_dag=t_dag, return_residual=True)
     )
     del occupied
     k = ops.lin((2.0 * g_s, x_f), (factor, occ_f))
@@ -343,6 +533,7 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
         else:
             pending_head_k_bar = head_k_bar
         _free_device(s_3, slope)
+    r0_car = r1_car = None
     if has_rest:
         line, *mine = rest
         del rest
@@ -353,10 +544,10 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
             own_h_dag = False
         inverse = ops.lin((-1.0, s), one=1.0)
         if mine:
-            mine_f = (
-                functional(ops, mine, t, n * n, mine[4], t_dag=t_dag, pack_mm=pack_mm)
+            mine_f, (r0_car, r1_car) = (
+                functional(ops, mine, t, n * n, mine[4], t_dag=t_dag, pack_mm=pack_mm, return_residual=True)
                 if _HAS_MT_PACK
-                else functional(ops, mine, t, n * n, mine[4], t_dag=t_dag)
+                else functional(ops, mine, t, n * n, mine[4], t_dag=t_dag, return_residual=True)
             )
             del mine
             line_sum = ops.lin((1.0, line_f), (-2.0 * weight / edge, mine_f))
@@ -391,12 +582,35 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
     out["k_bar"] = k_bar
     if not has_mine:
         _free_device(s)
+    # Compute exact trial-vector derivative dt = K_hat^-1 (dg_tilde - dK_tilde t) FIRST so
+    # factors and residuals are freed before pull / pull_dual (minimizing peak HBM).
+    w_kb = ops.lin((factor, k_bar))
+    w_s = ops.lin((-2.0 * weight / edge, s)) if has_mine else None
+    t0_bar = ops.mm(r0_occ, w_kb)
+    t1_bar = ops.mm(r1_occ, w_kb)
+    _free_device(r0_occ, r1_occ)
+    if has_mine:
+        t0_old, t1_old = t0_bar, t1_bar
+        t0_bar = ops.mm(r0_car, w_s, c=t0_old)
+        t1_bar = ops.mm(r1_car, w_s, c=t1_old)
+        _free_if_distinct(t0_bar, t0_old)
+        _free_if_distinct(t1_bar, t1_old)
+        _free_device(r0_car, r1_car)
+    g0_bar, g1_bar = schur_cholesky_solve(ops, factors, t0_bar, t1_bar)
+    _free_device(*factors, t0_bar, t1_bar)
+    del factors
+    tp = pull_trial(ops, (g0_bar, g1_bar), t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=pack_mm)
+    _free_device(g0_bar, g1_bar)
+    if pull_sink is not None:
+        pull_sink("trial_pull", tp)
+        del tp
+    else:
+        out["trial_pull"] = tp
+
     if has_mine and not pull_handled and _HAS_MT_PACK and _can_pack_mm(
         ops, k_bar, pack_mm=pack_mm, need_vcat=True, need_hcat=True,
         min_matrices=_PACK_MM_DUAL_MIN_MATRICES,
     ):
-        w_kb = ops.lin((factor, k_bar))
-        w_s = ops.lin((-2.0 * weight / edge, s))
         p_occ, p_own = pull_dual(
             ops, w_kb, w_s, t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=True)
         _free_device(w_kb, w_s)
@@ -411,20 +625,18 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
             out["carrier_pull"] = p_own
     else:
         if not pull_handled:
-            w_kb = ops.lin((factor, k_bar))
             p_occ = (
                 pull(ops, w_kb, t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=pack_mm)
                 if _HAS_MT_PACK
                 else pull(ops, w_kb, t, n * n, t_dag=t_dag)
             )
-            _free_device(w_kb)
             if pull_sink is not None:
                 pull_sink("pull", p_occ)
                 del p_occ
             else:
                 out["pull"] = p_occ
+        _free_device(w_kb)
         if has_mine:
-            w_s = ops.lin((-2.0 * weight / edge, s))
             p_own = (
                 pull(ops, w_s, t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=pack_mm)
                 if _HAS_MT_PACK

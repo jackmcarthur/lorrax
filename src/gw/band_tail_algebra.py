@@ -469,7 +469,8 @@ def _regular_functional(ops: DenseOps, regular, trial, *, nu: float = 0.0, delta
 
 
 def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=None,
-                    return_static: bool = False, h_dag=None, return_kept: bool = False) -> tuple:
+                    return_static: bool = False, h_dag=None, return_kept: bool = False,
+                    return_choice: bool = False, return_t0: bool = False) -> tuple:
     """Moments of the omitted bands, energies over ``unit``, ready to be inverted.
 
     ``closure[kappa]`` counts all bands, between orthonormal fields; ``stored[kappa]`` the
@@ -486,7 +487,10 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
     functional at the total trial ``T_0``) so the residual is strictly variational for the
     omitted tail without negative bias.  ``factor`` turns ``int dmu / x`` into the response;
     without it the moments only serve as a trial and none is returned.  When ``return_kept=True``,
-    appends the exact per-q ``kept_mask`` (``(n_q,)`` float64 of ``0.0`` / ``1.0``).
+    appends the exact per-q ``kept_mask`` (``(n_q,)`` float64 of ``0.0`` / ``1.0``).  When
+    ``return_choice=True``, appends the per-q ``(kept, weight, isotropic)`` 3-tuple of ``(n_q,)``
+    float64 vectors chosen from :data:`_REGULAR_CHOICES`.  When ``return_t0=True``, appends the
+    static trial vectors ``(t0_0, t0_1)`` computed for the selected choice.
     """
     bare, removed = [], None
     if h_dag is None:
@@ -535,7 +539,13 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
             last.clear()
         regular = ops.lin((weight, ops.lift(removed, isotropic / weight)))
         reg_typed = regular.astype(bare_dt) if regular.dtype != bare_dt else regular
-        kept_tail = (_kept_vector(kept),) if return_kept else ()
+        meta_tail = ()
+        if return_kept or return_choice:
+            kept_vec = _kept_vector(kept)
+            if return_kept:
+                meta_tail = (*meta_tail, kept_vec)
+            if return_choice:
+                meta_tail = (*meta_tail, kept_vec, _kept_vector(weight), _kept_vector(isotropic))
         if isinstance(kept, jax.core.Tracer):
             def _kept_branch(_):
                 mk = [ops.lin((kept, a), (spread[kappa], regular))
@@ -543,6 +553,9 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
                 mk[3] = consistent_third(ops, mk)
                 mk[0] = confine_zeroth(ops, mk)
                 if factor is None:
+                    if return_t0:
+                        t0 = ritz_vectors(ops, mk, 0.0, assume_hermitian=True)
+                        return (*mk, regular, t0[0], t0[1])
                     return (*mk, regular)
                 a0_t, t0 = ritz_value_and_vectors(ops, mk, 0.0, assume_hermitian=True)
                 j0 = _regular_functional(ops, regular, t0)
@@ -553,21 +566,30 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
                 except TypeError:
                     ok_resp = ops.hpd_check(resp_shifted)
                 resp = ops.lin((jnp.where(ok_resp, 1.0, jnp.nan), resp))
+                if return_t0:
+                    return (*mk, regular, resp, a0_t, t0[0], t0[1])
                 return (*mk, regular, resp, a0_t)
 
             def _drop_branch(_):
                 md = [ops.lin((spread[kappa], reg_typed)) for kappa in range(4)]
                 if factor is None:
+                    if return_t0:
+                        t0 = ritz_vectors(ops, md, 0.0, assume_hermitian=True)
+                        return (*md, regular, t0[0], t0[1])
                     return (*md, regular)
+                if return_t0:
+                    t0 = ritz_vectors(ops, md, 0.0, assume_hermitian=True)
+                    return (*md, regular, ops.lin((0.0, reg_typed)), ops.lin((_REG_INV_SUM, reg_typed)), t0[0], t0[1])
                 return (*md, regular, ops.lin((0.0, reg_typed)), ops.lin((_REG_INV_SUM, reg_typed)))
 
-            return (*lax.cond(kept == 0.0, _drop_branch, _kept_branch, operand=None), *kept_tail)
+            return (*lax.cond(kept == 0.0, _drop_branch, _kept_branch, operand=None), *meta_tail)
 
         if float(kept) == 0.0:
             m = [ops.lin((spread[kappa], reg_typed)) for kappa in range(4)]
+            t0_tail = ritz_vectors(ops, m, 0.0, assume_hermitian=True) if return_t0 else ()
             if factor is None:
-                return (*m, regular, *kept_tail)
-            return (*m, regular, ops.lin((0.0, reg_typed)), ops.lin((_REG_INV_SUM, reg_typed)), *kept_tail)
+                return (*m, regular, *t0_tail, *meta_tail)
+            return (*m, regular, ops.lin((0.0, reg_typed)), ops.lin((_REG_INV_SUM, reg_typed)), *t0_tail, *meta_tail)
 
         m = [ops.lin((kept, a), (spread[kappa], regular)) for kappa, a in enumerate(bare)]
         traced = any(isinstance(x, jax.core.Tracer) for x in (kept, regular))
@@ -577,15 +599,19 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
         m[3] = consistent_third(ops, m)
         m[0] = confine_zeroth(ops, m)
         if factor is None:
-            return (*m, regular, *kept_tail)
+            t0_tail = ritz_vectors(ops, m, 0.0, assume_hermitian=True) if return_t0 else ()
+            return (*m, regular, *t0_tail, *meta_tail)
         if ops.all_finite is not None and not isinstance(m[0], jax.core.Tracer):
             f3, f0 = ops.all_finite(m[3]), ops.all_finite(m[0])
             ok_m = np.asarray(f3).astype(bool) & np.asarray(f0).astype(bool)
             if not bool(np.any(ok_m)):
-                return (*m, regular, m[3], m[0], *kept_tail)
+                t0_bad = (m[3], m[0]) if return_t0 else ()
+                return (*m, regular, m[3], m[0], *t0_bad, *meta_tail)
         a0_tot, t0 = ritz_value_and_vectors(ops, m, 0.0, assume_hermitian=True)
         j0 = _regular_functional(ops, regular, t0)
-        del t0
+        t0_tail = (t0[0], t0[1]) if return_t0 else ()
+        if not return_t0:
+            del t0
         response = ops.lin((factor, a0_tot), (-factor, j0))
         del j0
         # NaN-mask rows whose response falls below _LEAST_RESPONSE without explicit inversion.
@@ -597,16 +623,38 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
         del resp_shifted
         mask = jnp.where(ok_resp, 1.0, jnp.nan)
         response = ops.lin((mask, response))
-        return (*m, regular, response, a0_tot, *kept_tail)
+        return (*m, regular, response, a0_tot, *t0_tail, *meta_tail)
     out = ops.first_sound(safe, _REGULAR_CHOICES)
     last.clear()
     bare.clear()
     removed = None
-    res = [list(out[:4]), out[4], None if factor is None else out[5]]
-    if return_static:
-        res.append(None if factor is None else out[6])
+    idx = 5
+    if factor is None:
+        resp, static_val = None, None
+    else:
+        resp, static_val = out[idx], out[idx + 1]
+        idx += 2
+    t0_val = None
+    if return_t0:
+        t0_val = (out[idx], out[idx + 1])
+        idx += 2
+    kept_val = None
     if return_kept:
-        res.append(out[-1])
+        kept_val = out[idx]
+        idx += 1
+    choice_val = None
+    if return_choice:
+        choice_val = (out[idx], out[idx + 1], out[idx + 2])
+        idx += 3
+    res = [list(out[:4]), out[4], resp]
+    if return_static:
+        res.append(static_val)
+    if return_kept:
+        res.append(kept_val)
+    if return_choice:
+        res.append(choice_val)
+    if return_t0:
+        res.append(t0_val)
     return tuple(res)
 
 
