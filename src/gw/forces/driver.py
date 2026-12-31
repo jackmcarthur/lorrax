@@ -838,18 +838,28 @@ class ForceSession:
             "record": rec,
         }
 
-    def run_rpa(self) -> dict[str, Any]:
+    def run_rpa(self, *, release_forward: bool = False) -> dict[str, Any]:
         from . import energies as _energies
         t0 = time.monotonic()
         snap = _snapshot_receipt(self.prep.receipt)
-        e_c, rpa_slope = _energies.rpa_correlation(self.work)
+        rpa_kw = (
+            {"release_forward": bool(release_forward)}
+            if _accepts_kwarg(_energies.rpa_correlation, "release_forward")
+            else {}
+        )
+        e_c, rpa_slope = _energies.rpa_correlation(self.work, **rpa_kw)
         return self._record_rpa(e_c, rpa_slope, t0=t0, snap=snap)
 
-    def run_rpa_and_first(self, spec0: ForceStateSpec, *, broadening: float) -> tuple[dict[str, Any], dict[str, Any]]:
+    def run_rpa_and_first(self, spec0: ForceStateSpec, *, broadening: float,
+                          release_forward: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
         """Run RPA and the first carrier/exciton state sequentially with strictly separate trial vectors."""
-        return self.run_rpa(), self.run_state(spec0, broadening=broadening, is_first=True)
+        return (
+            self.run_rpa(release_forward=False),
+            self.run_state(spec0, broadening=broadening, is_first=True, release_forward=release_forward),
+        )
 
-    def run_state(self, spec: ForceStateSpec, *, broadening: float, is_first: bool = False) -> dict[str, Any]:
+    def run_state(self, spec: ForceStateSpec, *, broadening: float, is_first: bool = False,
+                  release_forward: bool = False) -> dict[str, Any]:
         from . import energies as _energies
         from .preparation import Joined
         from .quadrature import N_POWERS
@@ -905,7 +915,14 @@ class ForceSession:
                     self.prep, self.work.field.setup, self.work.stored.spheres,
                 )
         snap = _snapshot_receipt(self.prep.receipt)
-        parts, carrier_slope = _energies.carrier_energy(self.work, broadening=broadening, kernel=spec.kernel)
+        car_kw = (
+            {"release_forward": bool(release_forward)}
+            if _accepts_kwarg(_energies.carrier_energy, "release_forward")
+            else {}
+        )
+        parts, carrier_slope = _energies.carrier_energy(
+            self.work, broadening=broadening, kernel=spec.kernel, **car_kw,
+        )
         return self._record_carrier(spec, parts, carrier_slope, t0=t0, snap=snap)
 
 
@@ -983,14 +1000,18 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         ) as session:
             prep, work, note = session.prep, session.work, session.note
             car_results: list[dict[str, Any]] = []
+            can_release = not session.allow_dynamic_states
             if group.rpa:
-                rpa_res = session.run_rpa()
+                rpa_res = session.run_rpa(release_forward=(can_release and not specs))
             else:
                 rpa_res = None
-            if specs:
-                car_results.append(session.run_state(specs[0], broadening=broadening, is_first=True))
-            for extra_spec in specs[1:]:
-                car_results.append(session.run_state(extra_spec, broadening=broadening, is_first=False))
+            for idx, sp in enumerate(specs):
+                car_results.append(
+                    session.run_state(
+                        sp, broadening=broadening, is_first=(idx == 0),
+                        release_forward=(can_release and idx == len(specs) - 1),
+                    )
+                )
 
             if rpa_res is not None:
                 out["rpa_correlation"] = rpa_res["rpa_correlation"]

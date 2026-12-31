@@ -169,16 +169,17 @@ B=\begin{pmatrix}m_1+\nu^2m_{-1}&m_2+\nu^2m_0\\m_2+\nu^2m_0&m_3+\nu^2m_1\end{pma
 \tag{RF 10}
 $$
 
-$m_{-1}=\int d\mu/x$ is the same functional at $\nu=0$, where $B$ does not contain it. The $t$ solve $Bt=g$ with
-moments that the band tail has made [safe to invert](band-tail.md#moments): it adds a small known part, and it repairs
-what no positive measure can have. $\mathcal F$ itself takes the moments without the known part.
+$m_{-1}=\int d\mu/x$ is the same functional at $\nu=0$, where $B$ does not contain it. The $t$ solve
+$\hat K t=\tilde g$ with trial moments $\tilde m_\kappa$ that the band tail has made [safe to invert](band-tail.md#moments):
+it adds a small regular part $c^{\rm reg}_\kappa\bigl(w R_0+{\rm iso}\,{\rm top}(R_0)\,I\bigr)$ made from the stored
+zeroth moment $R_0$, and it repairs what no positive measure can have (`consistent_third`, `confine_zeroth`). $\mathcal F$
+itself evaluates the moments $m$ without the regular part.
 
-$\mathcal F$ is stationary at the $t$ of its own moments, and the known part changes $t$ little. So the derivative keeps
-$t$ and the repairs fixed. Then $\mathcal F$ is linear in the moments, and the cotangent map $C\mapsto\{P_\kappa\}$
+At fixed $t$, $\mathcal F$ is linear in the moments, and the direct cotangent map $C\mapsto\{P_\kappa\}$
 is exact linear in the Hermitian matrix $C$ (`solvers.moment_tail.pull`),
 
 $$
-{\rm Tr}[C\,d\mathcal F]=\sum_{\kappa=-1}^3{\rm Tr}[P_\kappa\,dm_\kappa],\qquad
+{\rm Tr}[C\,d\mathcal F]\Big\vert_t=\sum_{\kappa=-1}^3{\rm Tr}[P_\kappa\,dm_\kappa],\qquad
 \begin{aligned}
 P_0&=2\,{\rm He}[t_0C]-2\nu^2\,{\rm He}[t_1C t_0^\dagger],&P_2&=-2\,{\rm He}[t_1C t_0^\dagger],\\
 P_1&=2\,{\rm He}[t_1C]-t_0C t_0^\dagger-\nu^2\,t_1C t_1^\dagger,&P_3&=-t_1C t_1^\dagger,\\
@@ -187,7 +188,38 @@ P_{-1}&=-\nu^2\,t_0C t_0^\dagger .
 \tag{RF 11}
 $$
 
-$P_{-1}$ goes through the same formulas once more, at $\nu=0$ and with the $t$ of $\nu=0$, and leaves four matrices.
+Because $t$ solves $\hat K t=\tilde g$ on the regularized trial moments $\tilde m$ rather than $Bt=g$ on $m$, the residual
+$r=g(m)-B(m,m_{-1};\nu^2)\,t$ is of first order in the regularizer weight $w$ (and also nonzero for carriers, which share
+one $t$ with the occupied states). The exact trial-vector derivative $dt=\hat K^{-1}(d\tilde g-d\tilde K\,t)$ therefore
+contributes
+
+$$
+{\rm Tr}[C\,d\mathcal F]\Big\vert_m=2\,{\rm Re}\,{\rm Tr}[\bar t^\dagger dt]
+=\sum_{\kappa=-1}^3{\rm Tr}[\tilde P_\kappa\,d\tilde m_\kappa],\qquad
+\bar t=r\,C,\qquad \hat K\,\bar g=\bar t,
+\tag{RF 11a}
+$$
+
+where `solvers.moment_tail.schur_cholesky_solve` reuses the three Cholesky–Schur factors $(L_{22},U_{12},L_S)$ already
+formed for $t$ (zero extra factorizations) and `solvers.moment_tail.pull_trial` maps $(\bar g,t)$ onto
+$\{\tilde P_\kappa\}$ via $A_{00}=2\,{\rm He}[\bar g_0 t_0^\dagger]$,
+$A_{01}=2\,{\rm He}[\bar g_0 t_1^\dagger+\bar g_1 t_0^\dagger]$, $A_{11}=2\,{\rm He}[\bar g_1 t_1^\dagger]$:
+
+$$
+\tilde P_0=2\,{\rm He}[\bar g_0]-\nu^2 A_{01},\quad
+\tilde P_1=2\,{\rm He}[\bar g_1]-A_{00}-\nu^2 A_{11},\quad
+\tilde P_2=-A_{01},\quad \tilde P_3=-A_{11},\quad \tilde P_{-1}=-\nu^2 A_{00} .
+\tag{RF 11b}
+$$
+
+At $\nu=0$ (`closing_stage`), $P_{-1}$ pulls back directly onto $m_{0\ldots 3}$ via (RF 11) and also drives one static
+adjoint solve $\hat K_0\,\bar g^{(0)}=r^{(0)}P_{-1}$ (combining occupied and carrier residuals when carriers are active),
+while $\tilde P_{-1}$ pulls back directly onto $\tilde m_{0\ldots 3}$ since $\tilde m_{-1}=\tilde g^\dagger\hat K_0^{-1}\tilde g$
+is stationary in $t^{(0)}$. Holding only the rare nonlinear moment repairs (`consistent_third`, `confine_zeroth`, which are
+inactive on well-conditioned positive measures) fixed, the chain rule through `omitted_moments` folds $\tilde P_{0\ldots 3}$
+into the occupied moments (and carrier moments with weight `share`) and propagates
+$\bar R=\sum_{\kappa=0}^3 c^{\rm reg}_\kappa\tilde P_\kappa$ exactly through $d\bigl(w R_0+{\rm iso}\,{\rm top}(R_0)\,I\bigr)$
+into the stored zeroth-power channel $Z_{n_\tau+0}$ (and $Z^{\rm line}_{n_{\rm line}+1}$ when `share > 0`).
 In $K$, $C=(2g_s/\Delta)\,\bar K$, at $q=0$ with the $\bar K$ of rank three from the [cell around Γ](#head). Summed over the frequencies, each q keeps four matrices $s_\kappa$
 per set of outer states. They multiply the changes of the moments $M_\kappa$, in Ry, a closure over all bands minus the
 stored ones:
@@ -546,20 +578,24 @@ With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 15
 1.20 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. In an MoS₂ sheet, 61 points per occupied band instead of 121 change
 the $E_c$ force by 1.6 % and that of $E_x-E_{xc}$ by 0.15 %. [Carriers](exciton-forces.md#accuracy) are 0.5 % off in the median.
 
-**What the trial vectors of the omitted bands leave open.** They are made from moments with a [regular part](band-tail.md#regular) of 1 %, and the slope keeps
-them fixed (section 4). So the force misses a term of first order in that part. In a cell of 184 atoms (hackmanite, $E_c=-1557.3$ eV) with stored bands up to only
-32 eV above the valence edge, where the run warns, energy and force still depend on it:
+**Trial-vector derivative and sensitivity to the regular part.** Earlier revisions held the trial vectors $t$ fixed,
+dropping a term of first order in the [regular part](band-tail.md#regular) weight $w$ (1 % by default). With the exact
+$dt=\hat K^{-1}(d\tilde g-d\tilde K\,t)$ and $d({\rm regular})$ pullback of [section 4](#functional) included (holding
+only `consistent_third` and `confine_zeroth` fixed, which fire only on near-singular or unconverged directions), the
+analytic gradient matches the discrete derivative of $E_c(w)$ and $J_c(w)$ and its sensitivity to $w$ drops from $O(w)$ to
+$O(w^2)$, matching the second-order stationarity of the energy itself. For historical reference, the fixed-$t$ sensitivity
+previously measured in a 184-atom cell (hackmanite, $E_c=-1557.3$ eV, stored bands up to only 32 eV above the valence edge)
+was:
 
-| regular part | $E_c$ against 1 % | RPA force against 1 %, eV/Å: largest component | rms | sum over the atoms, eV/Å |
+| regular part | $E_c$ against 1 % | fixed-$t$ RPA force against 1 %, eV/Å: largest component | rms | sum over the atoms, eV/Å |
 |---|---|---|---|---|
 | 3 % | +0.69 eV | 0.017 | 0.003 | 0.05 |
 | 1 % (the code) | | | | 0.05 |
 | 0.3 % | −0.45 eV | 0.053 | 0.009 | 0.14 |
 | 0.1 % | +1.04 eV | 0.038 | 0.011 | 0.09 |
 
-Below 0.3 % the error of the subtraction takes over. The whole RPA correction to the forces is 0.077 eV/Å (rms) there, so with such bands it is known to about
-0.01 eV/Å (rms) and 0.05 on single atoms. With bands up to 55 eV this has not been measured. The force of an exciton in a cell of the same size moves by 0.0004 eV/Å (rms) and
-at most 0.006 between 1 and 0.3 %.
+Below 0.3 % the error of the subtraction takes over. With the exact $dt$ pullback enabled, the first-order regularizer bias
+in the table above is eliminated, leaving only the $O(w^2)$ variational residual and any active moment-repair directions.
 
 The forces sum to zero if the energy does not change when all atoms shift together and if its derivative is complete. Rank 0 prints the net sum $\vert\sum_A F_A\vert$, its per-atom value, and the per-atom RMS error $\sqrt{\frac{1}{3N_{\rm at}}\sum_\alpha(\sum_A F_{A\alpha})^2 / N_{\rm at}}$ as a fraction of the RMS force (`driver.check_net_force`, warning above 5 %), and the code does not remove it. In a
 two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 86 and 83 meV/bohr. Cells folded from the small ones and with their atoms in another order
