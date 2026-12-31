@@ -541,20 +541,34 @@ With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 15
 1.20 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. In an MoS₂ sheet, 61 points per occupied band instead of 121 change
 the $E_c$ force by 1.6 % and that of $E_x-E_{xc}$ by 0.15 %. [Carriers](exciton-forces.md#accuracy) are 0.5 % off in the median.
 
-**What the trial vectors of the omitted bands leave open.** They are made from moments with a [regular part](band-tail.md#regular) of 1 %, and the slope keeps
-them fixed (section 4). So the force misses a term of first order in that part. In a cell of 184 atoms (hackmanite, $E_c=-1557.3$ eV) with stored bands up to only
-32 eV above the valence edge, where the run warns, energy and force still depend on it:
+**Localized atoms need many points and bands.** The crystals above have 100 to 300 interpolation points per occupied band and stored bands up to 42 to 87 eV. Large cells
+get far less, and the oxygen atoms suffer first. In an MgO cell with the oxygen displaced by 0.15 bohr ($2\times2\times2$ k points, 30 Ry for the orbitals and the Coulomb
+interaction, 14 stored bands) the exact $E_c$ force on each atom alone is known, 0.031 eV/Å on O. The error is
 
-| regular part | $E_c$ against 1 % | RPA force against 1 %, eV/Å: largest component | rms | sum over the atoms, eV/Å |
+| interpolation points per occupied band | on O, eV/Å | on Mg, eV/Å |
+|---|---|---|
+| 35 | 0.018 | 0.003 |
+| 75 | 0.005 | 0.005 |
+| 250 | 0.004 | 0.004 |
+
+Three other sets of 35 points per band, chosen for pairs of an occupied and an empty band, are 0.016 to 0.032 off, and energies with points that move with their atoms have no
+better slopes. In 184 atoms of hackmanite with 543 occupied bands, where the $E_c$ force on O is 0.58 eV/Å (rms), nothing is exact, but the changes tell how far
+it is from converged:
+
+| change | rms of the change on O, eV/Å | Na | S | Al and Si |
 |---|---|---|---|---|
-| 3 % | +0.69 eV | 0.017 | 0.003 | 0.05 |
-| 1 % (the code) | | | | 0.05 |
-| 0.3 % | −0.45 eV | 0.053 | 0.009 | 0.14 |
-| 0.1 % | +1.04 eV | 0.038 | 0.011 | 0.09 |
+| 12,800 → 25,600 points, 1,814 bands (up to 32 eV) | 0.037 | 0.033 | 0.028 | 0.005 |
+| 1,814 → 3,628 bands (up to 58 eV), 12,800 points | 0.052 | 0.035 | 0.031 | 0.007 |
+| the same with 25,600 points | 0.036 | 0.012 | 0.009 | 0.002 |
+Points and bands have to grow together. The interpolation is fitted to pairs with all stored bands, and with twice the bands on the same 12,800 points $E_x$ is off by 10 eV instead of 0.4.
+With 25,600 points the step takes 293 s on 16 A100, with 12,800 it takes 240 s on 4. One node with 256 GB of memory does not hold 25,600.
 
-Below 0.3 % the error of the subtraction takes over. The whole RPA correction to the forces is 0.077 eV/Å (rms) there, so with such bands it is known to about
-0.01 eV/Å (rms) and 0.05 on single atoms. With bands up to 55 eV this has not been measured. The force of an exciton in a cell of the same size moves by 0.0004 eV/Å (rms) and
-at most 0.006 between 1 and 0.3 %.
+**What the trial vectors of the omitted bands leave open** is smaller. They are made from moments with a [regular part](band-tail.md#regular) of 1 %, and the slope keeps
+them fixed (section 4), also where the band tail [repairs](band-tail.md#consistent) $M_3$. So the force misses terms of first order in both. With them the slope of a small model agrees
+with differences of its energy to $10^{-5}$, but the crystals stay as far from their exact forces as before (Si 0.13 instead of 0.11 %, GaAs 1.80 instead of 1.77, hBN 1.49 instead
+of 1.62). In the 184 atoms they change the force on O by 0.005 eV/Å
+(rms) and that on the two S atoms by 0.025, and the step takes 8 % longer. They are left out. Between a regular part of 1 and 0.3 % $E_c$ changes by 0.45 eV there and the force on O by 0.012 eV/Å (rms),
+with the complete slope by 0.015; on S it is 0.03 and 0.16. The force of an exciton in a cell of the same size moves by 0.0004 eV/Å (rms) and at most 0.006.
 
 The forces sum to zero if the energy does not change when all atoms shift together and if its derivative is complete. Rank 0 prints the sum, and the code does not remove it. In a
 two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 86 and 83 meV/bohr. Cells folded from the small ones and with their atoms in another order
