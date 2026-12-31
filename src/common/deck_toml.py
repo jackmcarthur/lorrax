@@ -916,7 +916,7 @@ def flatten_gw_bse_toml(
         _check_allowed_keys(
             sc,
             {"max_iter", "tol_ev", "semicore", "frozen_core_bands",
-             "initial_qp_rotations_file", "head_update"},
+             "initial_qp_rotations_file", "initial_qp_wfn_file", "head_update"},
             "gw.sc", path,
         )
         if "max_iter" in sc:
@@ -930,6 +930,8 @@ def flatten_gw_bse_toml(
             _set_unique(flat, "sc_frozen_core_bands", int(sc["frozen_core_bands"]), "[gw.sc] frozen_core_bands", origins)
         if "initial_qp_rotations_file" in sc:
             _set_unique(flat, "sc_initial_qp_rotations_file", str(sc["initial_qp_rotations_file"]), "[gw.sc]", origins)
+        if "initial_qp_wfn_file" in sc:
+            _set_unique(flat, "sc_initial_qp_wfn_file", str(sc["initial_qp_wfn_file"]), "[gw.sc]", origins)
         if "head_update" in sc:
             hu = str(sc["head_update"]).strip().lower()
             _set_unique(flat, "sc_head_update", "parallel_transport" if hu == "berry" else hu, "[gw.sc] head_update", origins)
@@ -1600,11 +1602,14 @@ def stage_downfold_bse_toml(
         hc_v = gw_tbl["head_correction"].strip()
         if hc_v.lower().endswith(".h5") or "/" in hc_v:
             gw_tbl["head_correction"] = _resolve_deck_rel(parent_dir, hc_v)
-    if isinstance(gw_tbl.get("sc"), dict) and gw_tbl["sc"].get("initial_qp_rotations_file"):
+    if isinstance(gw_tbl.get("sc"), dict) and (
+        gw_tbl["sc"].get("initial_qp_rotations_file")
+        or gw_tbl["sc"].get("initial_qp_wfn_file")
+    ):
         sc_copy = dict(gw_tbl["sc"])
-        sc_copy["initial_qp_rotations_file"] = _resolve_deck_rel(
-            parent_dir, sc_copy["initial_qp_rotations_file"],
-        )
+        for _sk in ("initial_qp_rotations_file", "initial_qp_wfn_file"):
+            if sc_copy.get(_sk):
+                sc_copy[_sk] = _resolve_deck_rel(parent_dir, sc_copy[_sk])
         gw_tbl["sc"] = sc_copy
     if "onebody_file" not in gw_tbl and present.get("onebody.h5", False):
         gw_tbl["onebody_file"] = os.path.abspath(os.path.join(parent_dir, "onebody.h5"))

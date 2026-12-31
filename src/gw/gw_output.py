@@ -3448,6 +3448,16 @@ def write_results(
             results.sigma_omega_h5_path
             or os.path.join(input_dir, SIGMA_MNK_FILENAME)
         )
+        _rot_nspinor = (
+            int(wfn.nspinor)
+            if getattr(wfn, "nspinor", None) is not None else None
+        )
+        _rot_bispinor = (
+            True
+            if (results.h_transverse is not None
+                or results.sigma_lorentz_diag_skn_ry is not None)
+            else (False if _rot_nspinor == 1 else None)
+        )
         write_qp_rotations_h5(
             _rot_path,
             U_mnk=rotation_U,
@@ -3463,6 +3473,8 @@ def write_results(
             source_wfn=wfn,
             print_fn=print_fn,
             group=QP_ROTATIONS_GROUP,
+            nspinor=_rot_nspinor,
+            bispinor=_rot_bispinor,
             **provenance,
         )
         _u_sh = " x ".join(str(int(d)) for d in np.shape(rotation_U))

@@ -898,6 +898,33 @@ largest change, and a seed whose Σ window cuts a multiplet refuses
 (`GATE little_group_band_representation`). A seed file that records a
 partial band partition or an active-window scissor refuses, because the loop
 keeps every QP-matrix state's full Σ and has nothing to apply such a law to.
+
+**Cross-geometry seeding.** To warm-start a new ionic geometry (same Bravais
+lattice and k-grid, e.g. along a relaxation or phonon step) from an earlier
+geometry's `sigma_mnk.h5` / `qp_wfn_rotations.h5`, set **both**
+`sc_initial_qp_rotations_file` and `sc_initial_qp_wfn_file` (TOML:
+`[gw.sc] initial_qp_rotations_file` and `initial_qp_wfn_file`; setting
+`sc_initial_qp_wfn_file` alone refuses with `GATE sc_seed_wfn_requires_rotations`).
+When `sc_initial_qp_wfn_file` is unset (the default), accidental mismatched
+WFNs are still refused by the strict fingerprint check above. When it is set,
+`gw.sc_seed_transfer.transfer_qp_hamiltonian_from_wfn` authenticates the
+rotations artifact against `sc_initial_qp_wfn_file` (fast-pathing to
+same-geometry import if its fingerprint matches the current `WFN.h5`), checks
+spin/spinor/bispinor/lattice/k-grid/band-window compatibility and a unique
+full-BZ k-point bijection handling broken symmetry (`GATE sc_seed_transfer_mismatch`),
+matches G-spheres modulo umklapp $\mathbf{G}^{\rm old} = \mathbf{G}^{\rm new} + \mathbf{G}_0$
+(`GATE sc_seed_transfer_gvecs`), computes the plane-wave overlap
+$S(k)_{mn} = \langle \psi^{\rm old}_m | \psi^{\rm new}_n \rangle$ in 2-D
+distributed layout, validates its singular values ($\sigma_{\min} \ge 0.1$,
+$\sigma_{\max} \le 1 + 10^{-4}$, warning below $0.7$; `GATE sc_seed_transfer_overlap`),
+projects $\Delta H^{\rm new}(k) = S(k)^\dagger \Delta H^{\rm old}(k) S(k)$ onto
+$H^{\rm new}(k) = \mathrm{diag}(E^{\rm new}_{\rm DFT}) + \Delta H^{\rm new}(k)$
+(verifying Hermiticity within $10^{-10}$ Ry, `GATE sc_seed_transfer_hermiticity`),
+and symmetrizes over the new geometry's little groups. Cross-geometry transfers
+always start a fresh Anderson trajectory (any sibling `sc_checkpoint.h5` beside
+the source seed is skipped), while `sc_initial_qp_wfn_file` is excluded from
+`_sc_checkpoint_identity` so a later in-place resume of the new geometry
+authenticates seamlessly.
 Without a checkpoint beside it, occupations, the tail fit, the quadrature
 plan and the mixer history start fresh, so a seeded run is a new run. A
 charge SC seeds a
