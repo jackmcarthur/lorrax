@@ -692,17 +692,21 @@ The widths of the search space and the cap are fractions of $N_\mu$. Halving $N_
 directions the response needs. With about 100 points per atom, and more bands in $\chi_0$, the production
 widths cut into directions that matter. `sigma_w_accuracy = fine` takes $N_\mu/2$ instead of $N_\mu/4$ directions from
 every imaginary frequency and keeps up to $3N_\mu$ poles. Mean absolute error of the levels within 2.5 eV of the gap at 80 Ry,
-against runs with 2.5 to 7 times as many points and more bands (band tail with all options in every run):
+meV, against runs with 2.5 to 7 times as many points and more bands ([band tail](band-tail.md#settings) with all options in every run):
 
 | | bands | $N_\mu$ | `production` | $2N_\mu$ poles | `fine` |
 |---|---:|---:|---:|---:|---:|
-| Si | 34 | 282 | 4.1 | 2.5 | 0.3 |
-| GaAs | 50 | 453 | 3.2 | 2.1 | 0.8 |
-| SiC | 23 | 258 | 1.7 | – | 0.3 |
-| MoS$_2$ | 89 | 642 | 7.1 | 4.4 | 2.0 |
+| Si | 34 | 282 | 4.2 | 2.6 | 0.4 |
+| GaAs | 50 | 453 | 3.6 | 2.5 | 1.1 |
+| SiC | 23 | 258 | 1.3 | – | 0.6 |
+| MoS$_2$ | 89 | 642 | 4.1 | 1.5 | 1.5 |
 
-The width per imaginary frequency is what matters: with three times the poles alone silicon stays at 2.5 meV, with twice the
-directions at infinity or on the line in addition it reaches 2.3 and 2.1, with twice those per imaginary frequency 0.3.
+The width per imaginary frequency is what matters most: with three times the poles alone silicon stays at 2.6 meV, with twice the
+directions at infinity or on the line in addition it reaches 2.4 and 2.2, with twice those per imaginary frequency 0.4.
+
+The same holds in larger cells. Hackmanite, 46 atoms on four k points, with 907 bands and 6304 points is off by 2 to 5 meV near the gap
+with `production` and by 0.3 with `fine`, against 7213 points. With 450 bands and 7213 points the two agree to 0.1 meV. The pole fit
+takes 150 instead of 65 s on four A100, because its work grows with the cube of the search space.
 
 ## 9 Signed interactions: the photon sectors
 

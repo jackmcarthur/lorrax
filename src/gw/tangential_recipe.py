@@ -158,8 +158,8 @@ _NARROW_HASH = table_hash(dict(base=_COMPACT_HASH, support="rms-midpoint-height-
 shared_real_pole_v1_r3b["relaxed"]["line_direction_cap_fraction"] = 0.0625
 shared_real_pole_v1_r3b["relaxed"]["pole_budget_fraction"] = 1.0
 # The widths are fractions of the number of centroids.  With few of them (about 100 per atom and less) the response of
-# many bands fills the whole space, and the production widths cost 1 to 5 meV: Si, 34 bands, 282 centroids: 4.1 meV mean
-# error near the gap, 2.5 with three times the poles, 0.3 with twice the directions per imaginary frequency as well.
+# many bands fills the whole space, and the production widths cost 1 to 5 meV: Si, 34 bands, 282 centroids: 4.2 meV mean
+# error near the gap, 2.6 with three times the poles, 0.4 with twice the directions per imaginary frequency as well.
 shared_real_pole_v1_r3b["fine"] = dict(
     shared_real_pole_v1_r3b["production"], imaginary_width_fraction=0.5, pole_budget_fraction=3.0)
 _FINE_HASH = table_hash(dict(base=RECIPE_HASH, fine=shared_real_pole_v1_r3b["fine"]))
