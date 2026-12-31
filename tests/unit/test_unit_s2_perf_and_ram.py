@@ -872,8 +872,9 @@ def test_lpt_share_gather_and_closure_and_atom_state_values_exact_parity(cpu_mes
     np.testing.assert_allclose(val_lpt, val_canon, rtol=1e-12, atol=1e-12)
 
 
-def test_preparation_wave1_handoff_guard_disables_lpt_without_carriers(cpu_mesh_2x2, monkeypatch):
-    """P0-2: keep_handoff=True + sigma_band_tail=True MUST pass balance_atoms=False even with carriers=None."""
+def test_preparation_lpt_enabled_across_handoff_modes(cpu_mesh_2x2, monkeypatch):
+    """Wave 2 propagated crystal.atom_order into band_tail._build_set1_crystal_from_handoff,
+    lifting the temporary Wave-1 guard so balance_atoms=True across all handoff modes."""
     from gw import band_tail as bt, band_tail_crystal as btc
     from gw.forces import preparation as prep_mod
     from symmetry_maps import QirrOperator
@@ -915,10 +916,10 @@ def test_preparation_wave1_handoff_guard_disables_lpt_without_carriers(cpu_mesh_
     )
     sym = NS(q_irr_full_idx=np.array([0]), trs_allowed=True, nk_tot=1)
 
-    for keep_handoff, sigma_bt, expected in (
-        (True, True, False),
-        (False, True, True),
-        (True, False, True),
+    for keep_handoff, sigma_bt in (
+        (True, True),
+        (False, True),
+        (True, False),
     ):
         monkeypatch.setattr(bt, "internal_electrons_enabled", lambda _cfg, _v=sigma_bt: _v)
         with pytest.raises(_StopAfterCrystal) as exc:
@@ -927,7 +928,7 @@ def test_preparation_wave1_handoff_guard_disables_lpt_without_carriers(cpu_mesh_
                 sym=sym, V_q=None, zeta_source=None, mesh_xy=cpu_mesh_2x2,
                 carriers=None, keep_handoff=keep_handoff,
             )
-        assert exc.value.balance_atoms is expected
+        assert exc.value.balance_atoms is True
 
 
 def test_aside_spill_and_restore_exception_cleanup(cpu_mesh_2x2, monkeypatch):
