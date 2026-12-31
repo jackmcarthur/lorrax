@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, is_dataclass, replace
 import inspect
 from pathlib import Path
@@ -616,7 +617,7 @@ class ForceSession:
         self.gradients: dict[str, np.ndarray] = {}
 
     def __enter__(self) -> "ForceSession":
-        from . import energies as _energies, preparation as _prep_mod, quadrature as _quad
+        from . import energies as _energies, preparation as _prep_mod
 
         first_spec = self.specs[0] if self.specs else None
         multi_state = len(self.specs) > 1
@@ -641,11 +642,6 @@ class ForceSession:
             if multi_state:
                 depths = [_spec_max_depth(sp, self.prep.energy, self.prep.gap) for sp in self.specs]
                 work_kw["max_depth_override"] = max(depths)
-                if self.frequencies <= 0:
-                    work_kw["freq_tol_override"] = min(
-                        _quad.frequency_tolerance(self.prep.gap, has_carriers=True, max_depth=d)
-                        for d in depths
-                    )
             self.work = _energies.Workspace.of(self.prep, self.frequencies, **work_kw)
             self.note = (
                 f"{self.prep.levels.n_stored} stored bands and the closure above them, {self.prep.n_mu} interpolation "
@@ -674,7 +670,11 @@ class ForceSession:
 
     def _gradient(self, label: str, slope, *, symmetrize: bool = True) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         from .energies import _eval_field_force
-        found, parts = _eval_field_force(self.work.field, slope, symmetrize=symmetrize, return_parts=True)
+        fields_cm = self.prep.fields_aside() if hasattr(self.prep, "fields_aside") else nullcontext()
+        clos = getattr(self.work, "closure", None)
+        clos_cm = clos.aside() if hasattr(clos, "aside") else nullcontext()
+        with fields_cm, clos_cm:
+            found, parts = _eval_field_force(self.work.field, slope, symmetrize=symmetrize, return_parts=True)
         self.prep.lap(f"response, {label}")
         check_net_force(label, 1000.0 * RYD_TO_EV * found)
         return found, parts
@@ -843,35 +843,8 @@ class ForceSession:
         return self._record_rpa(e_c, rpa_slope, t0=t0, snap=snap)
 
     def run_rpa_and_first(self, spec0: ForceStateSpec, *, broadening: float) -> tuple[dict[str, Any], dict[str, Any]]:
-        from . import energies as _energies
-        t_start = time.monotonic()
-        snap_start = _snapshot_receipt(self.prep.receipt)
-        diag_slices: dict[str, Any] = {}
-        (e_c, rpa_slope), (parts, carrier_slope) = _energies.rpa_and_carrier_energies(
-            self.work, broadening=broadening, kernel=spec0.kernel, diag_slices=diag_slices,
-        )
-        if "rpa" in diag_slices and "car" in diag_slices:
-            shared_s = float(diag_slices.get("shared_wall_s", 0.0))
-            rpa_before, rpa_after, rpa_fin_s = diag_slices["rpa"]
-            car_before, car_after, car_fin_s = diag_slices["car"]
-
-            t_rpa0 = time.monotonic()
-            rpa_resp0 = len(self.prep.receipt.get("response_steps", ()))
-            rpa_res = self._record_rpa(
-                e_c, rpa_slope, t0=t_rpa0, snap=rpa_before,
-                snap_after=rpa_after, resp_start=rpa_resp0, extra_wall_s=0.5 * shared_s + rpa_fin_s,
-            )
-            t_car0 = time.monotonic()
-            car_resp0 = len(self.prep.receipt.get("response_steps", ()))
-            car_res = self._record_carrier(
-                spec0, parts, carrier_slope, t0=t_car0, snap=car_before,
-                snap_after=car_after, resp_start=car_resp0, extra_wall_s=0.5 * shared_s + car_fin_s,
-            )
-            return rpa_res, car_res
-        rpa_res = self._record_rpa(e_c, rpa_slope, t0=t_start, snap=snap_start)
-        snap_car = _snapshot_receipt(self.prep.receipt)
-        car_res = self._record_carrier(spec0, parts, carrier_slope, t0=time.monotonic(), snap=snap_car)
-        return rpa_res, car_res
+        """Run RPA and the first carrier/exciton state sequentially with strictly separate trial vectors."""
+        return self.run_rpa(), self.run_state(spec0, broadening=broadening, is_first=True)
 
     def run_state(self, spec: ForceStateSpec, *, broadening: float, is_first: bool = False) -> dict[str, Any]:
         from . import energies as _energies
@@ -1010,16 +983,12 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         ) as session:
             prep, work, note = session.prep, session.work, session.note
             car_results: list[dict[str, Any]] = []
-            if group.rpa and specs:
-                rpa_res, car0 = session.run_rpa_and_first(specs[0], broadening=broadening)
-                car_results.append(car0)
-            elif group.rpa:
+            if group.rpa:
                 rpa_res = session.run_rpa()
-            elif specs:
-                rpa_res = None
-                car_results.append(session.run_state(specs[0], broadening=broadening, is_first=True))
             else:
                 rpa_res = None
+            if specs:
+                car_results.append(session.run_state(specs[0], broadening=broadening, is_first=True))
             for extra_spec in specs[1:]:
                 car_results.append(session.run_state(extra_spec, broadening=broadening, is_first=False))
 

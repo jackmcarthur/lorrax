@@ -3,6 +3,7 @@ active-band CG, HBM peak fixes, quadrature n_line=7 fix, and driver/head cohesio
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import replace
 from types import SimpleNamespace as NS
 
@@ -518,7 +519,7 @@ def test_need_t_false_and_captured_bare_exchange_parity(cpu_mesh_2x2, real_gamma
 
     t_full, y_full = sb.act([half], outer, [term_ex.f], [term_ex.g], ((0, 0, 0, 1.0),), need_t=True)
     t_skip, y_skip = sb.act([half], outer, [term_ex.f], [term_ex.g], ((0, 0, 0, 1.0),), need_t=False)
-    assert len(t_full) == 1 and t_skip == []
+    assert (len(list(t_full)), len(list(t_skip))) == (1, 0)
     np.testing.assert_allclose(np.asarray(y_skip[0]), np.asarray(y_full[0]), atol=1e-14, rtol=1e-14)
 
     # Verify Backward.add capture_y gives bit-identical Sigma_x to standalone act!
@@ -541,8 +542,11 @@ def test_need_t_false_and_captured_bare_exchange_parity(cpu_mesh_2x2, real_gamma
 # 5. Active-band sliced _internal_bands CG parity (< 1e-13)
 # ---------------------------------------------------------------------------
 
-def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch):
-    """Active-band sliced CG on hybrid cyclic-empty bands runs on k_act < L and matches full-band CG < 1e-13."""
+@pytest.mark.parametrize("real", [False, True])
+def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch, real):
+    """Active-band sliced CG on hybrid cyclic-empty bands runs on k_act < L and matches full-band CG < 1e-13.
+
+    ``real``: all functions are real at Gamma, and the solver works on their real rows; the reference is complex."""
     rng, mesh = np.random.default_rng(606), cpu_mesh_2x2
     n_occ, n_b = 3, 15
     spheres, c_all, energy, meta, n_mu = _make_gamma_system(rng, n_b, n_occ, real_gamma=True, n_k=1)
@@ -569,17 +573,24 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch):
     sb = bands.StoredBands(prep)
     l_tot = int(sb.bands.rows.shape[1]) // int(mesh.size)           # 1 + 3 = 4
 
+    mirrored = spheres.partner[0]
+    partner = pw.everywhere(spheres.partner, mesh)
     h_diag = np.linspace(5.0, 12.0, spheres.g.shape[1])
+    h_diag = 0.5 * (h_diag + h_diag[mirrored])
+
+    def random_functions(shape):
+        x = _random(rng, *shape)
+        return _rows(0.5 * (x + np.conj(x[..., mirrored])), mesh)
     field = NS(
-        _real_gamma=False,
-        as_complex=lambda x: x,
         short_waves=pw.everywhere((1.0 / h_diag)[None, None, :], mesh),
         shifted=lambda x, orb: x * pw.everywhere(h_diag[None, None, :] - orb.energy[..., None], mesh),
+        _real_gamma=real, real=lambda x: _rows(np.asarray(x).real - np.asarray(x).imag, mesh),
+        as_complex=lambda x: x if jnp.iscomplexobj(x) else pw.complex_rows(x, partner, mesh),
     )
     work = NS(prep=prep, stored=sb, field=field)
     back = bands.Backward(sb)
-    back.open = _rows(_random(rng, *sb.bands.rows.shape), mesh)
-    back.final = _rows(_random(rng, *sb.occupied.rows.shape), mesh)
+    back.open = random_functions(sb.bands.rows.shape)
+    back.final = random_functions(sb.occupied.rows.shape)
     back.mixing = _face(_hermitian(rng, 1, sb.bands.rows.shape[1], sb.bands.rows.shape[1]), mesh)
 
     # Run on tiny synthetic system: default _ACTIVE_CG_MIN_SAVED_ELEMS gate skips slicing (avoids +6 cold compiles)
@@ -587,6 +598,7 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch):
     orig_cg = energies.conjugate_gradients
 
     def _spy_cg(apply, rhs, precond, m, **kw):
+        assert jnp.iscomplexobj(rhs) != real
         cg_widths.append(int(rhs.shape[1]) // int(m.size))
         return orig_cg(apply, rhs, precond, m, **kw)
 
@@ -616,6 +628,7 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch):
     )
     assert work.prep.receipt["steps_border"][-1] == steps_ref
     np.testing.assert_allclose(np.asarray(slope_sliced.pairs[-1][1]), np.asarray(chi_ref), atol=1e-13, rtol=1e-13)
+    np.testing.assert_allclose(np.asarray(slope_sliced.rhs), np.asarray(back.outside(back.final)), atol=1e-13)
 
 
 # ---------------------------------------------------------------------------
@@ -623,21 +636,20 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_quadrature_mos2_n_line_and_accuracy():
-    """MoS2 108-atom parameters recover n_line <= 8 (7) with < 0.01 error, while small-gap stays < 0.05."""
+    """MoS2 108-atom parameters need n_line <= 12 for an error below 2e-3."""
     gap_mos2 = 1.7872 / RYD_TO_EV
     depth_mos2 = (0.570 / RYD_TO_EV, 0.973 / RYD_TO_EV)
     edge_mos2 = 50.848 / RYD_TO_EV
     top_mos2 = 60.0 / RYD_TO_EV
-    ftol = quadrature.frequency_tolerance(gap_mos2, has_carriers=True, max_depth=max(depth_mos2))
-    rule = quadrature.response_rule(gap_mos2, top_mos2, deep=False, freq_tol=ftol)
+    rule = quadrature.response_rule(gap_mos2, top_mos2, deep=False, closest=gap_mos2 - max(depth_mos2))
     line = quadrature.carrier_rule(
         rule, depth=depth_mos2, lowest=gap_mos2,
         far=(top_mos2 - gap_mos2, 13.0 / RYD_TO_EV),
         edge=edge_mos2 - gap_mos2 - depth_mos2[0],
         eta=0.25 / RYD_TO_EV,
     )
-    assert line.c.shape[1] <= 8
-    assert line.error < 0.01
+    assert line.c.shape[1] <= 12
+    assert line.error < 2.0e-3
 
     # Narrow definite window keeps <= 1e-4 relative accuracy
     t_narrow = quadrature._box_times(1.0, 2.0, 0.0, False)
@@ -648,23 +660,19 @@ def test_quadrature_mos2_n_line_and_accuracy():
 
 
 # ---------------------------------------------------------------------------
-# 7. HBM peak fixes: blocks(..., both=True), _screen stack order, early z.release
+# 7. HBM peak fixes: early z.release
 # ---------------------------------------------------------------------------
 
-def test_blocks_both_sizing_and_early_z_release(cpu_mesh_2x2, monkeypatch):
-    """Preparation.blocks(both=True) uses tighter share/work, and _outer_slope releases z BEFORE closure."""
+def test_blocks_and_early_z_release(cpu_mesh_2x2, monkeypatch):
+    """Preparation.blocks leaves room for the work of a stage, and _outer_slope releases z BEFORE closure."""
     from lxkit import memory
     prep = object.__new__(Preparation)
     prep.mesh, prep.n_q, prep.n_mu = cpu_mesh_2x2, 1, 1024
     prep.real = np.array([True])
     prep.device_budget = 80e9
     mat_bytes = prep.matrix(range(0, 1))
-    # Give room enough for 60 matrices so both=False vs both=True produce distinct block sizes
     monkeypatch.setattr(memory, "room", lambda bucketed=False: 60.0 * mat_bytes)
-    b_single = prep.blocks(16, range(0, 1), held=3, both=False)
-    b_both = prep.blocks(16, range(0, 1), held=3, both=True)
-    assert len(b_both[0]) < len(b_single[0])
-    assert len(b_single[0]) == 10 and len(b_both[0]) == 5
+    assert [len(b) for b in prep.blocks(16, range(0, 1), held=3)] == [10, 6]
 
     # Early z release before work.closure in _outer_slope
     mesh = cpu_mesh_2x2
@@ -693,6 +701,7 @@ def test_blocks_both_sizing_and_early_z_release(cpu_mesh_2x2, monkeypatch):
         events.append(("closure", z_stack.store.is_deleted(), pulls.store.is_deleted()))
         return jnp.zeros_like(orb.rows), jnp.zeros_like(orb.rows), 0.0, 0.0
 
+    _closure.aside = back.aside = contextlib.nullcontext
     work = NS(prep=prep_s, field=NS(rest=lambda: None), closure=_closure)
     energies._outer_slope(work, [], z_stack, pulls_stack, 0, outer, np.ones((1, 4)), back)
     assert events == [("add", False), ("closure", True, False)]
@@ -782,8 +791,8 @@ def test_head_compress_potentials_native_complex_broadcast(monkeypatch):
     np.testing.assert_allclose(reconstructed, u_cplx, atol=1e-13)
 
 
-def test_active_local_range_bucketing_and_screen_stack_order(cpu_mesh_2x2, monkeypatch):
-    """_active_local_range buckets cleanly (MoS2 dimensions) and _screen(both=True) allocates RPA stacks first."""
+def test_active_local_range_bucketing():
+    """_active_local_range buckets cleanly (MoS2 dimensions)."""
     # MoS2 108-atom layout: n_occ=486, n_stored=4212, P=4 -> L_occ=122, L_emp=932, L=1054
     n_occ, n_stored, ranks = 486, 4212, 4
     l_occ, l_emp = -(-n_occ // ranks), -(-(n_stored - n_occ) // ranks)
@@ -816,33 +825,6 @@ def test_active_local_range_bucketing_and_screen_stack_order(cpu_mesh_2x2, monke
         assert (j_lo, k_w) == (0, l_tot)
         seen_widths.add(k_w)
     assert seen_widths == {l_occ, l_tot}
-
-    # Verify _screen(both=True) allocates z_rpa (n_chi_c) & pulls_rpa (5) BEFORE z, pulls, z_line!
-    alloc_ns = []
-
-    class _StopStack:
-        def __init__(self, prep, n, **_kw):
-            alloc_ns.append(int(n))
-            if len(alloc_ns) == 5:
-                raise RuntimeError("stop_after_allocs")
-
-        def release(self):
-            pass
-
-    monkeypatch.setattr(energies, "Stack", _StopStack)
-    prep_stub = NS(
-        mesh=cpu_mesh_2x2, g_s=2.0, levels=NS(edge_ry=3.0),
-        groups=[], q_weight=np.array([1.0]), n_q=1, n_mu=8,
-    )
-    work_stub = NS(prep=prep_stub, rule=NS(nu=np.ones(2), c=np.ones((2, 11))))
-    car_rule_stub = NS(points=np.zeros(0, complex))
-    with pytest.raises(RuntimeError, match="stop_after_allocs"):
-        energies._screen(
-            work_stub, None, np.ones((2, 13)),
-            line=NS(), c_line=np.ones((2, 7)), rule=car_rule_stub, both=True,
-        )
-    # Order must be: z_rpa (11), pulls_rpa (5), z (13), pulls (10), z_line (7 + 1 + 4 = 12)
-    assert alloc_ns == [11, 5, 13, 10, 12]
 
 
 def test_driver_read_weights_periodic_kpoint_bijection(tmp_path):

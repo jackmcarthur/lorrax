@@ -4,6 +4,7 @@ tail-group ``whole=False`` routing, and bare-config ``restart_state`` probe.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -713,6 +714,8 @@ def test_force_session_multistate_parity_and_amortization_on_synthetic_crystal(
             return g_tot
 
     class _StubClosure:
+        aside = staticmethod(nullcontext)
+
         def __init__(self, prep, setup, spheres, *, field=None):
             self.prep = prep
 
@@ -1331,6 +1334,8 @@ def test_p0_2_p0_3_p0_4_p0_5_carrier_reuse_gates_upgrade_rebind_and_leaks(cpu_me
     seen_calls = []
 
     class _IsoClosure(Closure):
+        aside = staticmethod(nullcontext)
+
         def __call__(self, pulls, row, orbitals, weight):
             seen_calls.append((row, self.crystal.atoms, self.local, np.asarray(self.local)[:n_own_at].copy()))
             return (
@@ -1355,7 +1360,7 @@ def test_p0_2_p0_3_p0_4_p0_5_carrier_reuse_gates_upgrade_rebind_and_leaks(cpu_me
         mixing=jax.device_put(jnp.zeros((1, 4, 4), dtype=jnp.complex128), face),
     )
     work_iso = NS(prep=prep_iso, field=NS(rest=lambda: None), closure=clos_iso)
-    back_iso = NS(add=lambda *_a, **_kw: None, mixing=None)
+    back_iso = NS(add=lambda *_a, **_kw: None, aside=nullcontext, mixing=None)
     w_orb = np.ones((1, 4), dtype=np.float64)
 
     _en_mod._outer_slope(work_iso, [], None, None, 0, outer, w_orb, back_iso, release_z=False)
@@ -1455,37 +1460,35 @@ def test_8abd_p0_2_energy_pseudo_dir_no_fallback_and_missing_element_gate(tmp_pa
 
 
 def test_p1_1_run_rpa_and_first_non_overlapping_diagnostics():
-    """P1-1: ForceSession.run_rpa_and_first gives exact non-overlapping border/closure/above/wall diagnostics."""
+    """P1-1: ForceSession.run_rpa_and_first delegates sequentially to run_rpa() + run_state(..., is_first=True)
+    with strictly separate RPA/carrier passes and exact non-overlapping border/closure/above/response diagnostics."""
     from gw.forces import driver as drv, energies as en
 
     receipt: dict = {}
+    call_order: list[str] = []
     sess = drv.ForceSession(None, None, None, None, sym=None, V_q=None, zeta_source=None, mesh_xy=None, specs=())
-    sess.prep = NS(receipt=receipt, n_occ=1)
+    sess.prep = NS(receipt=receipt, n_occ=1, fields_aside=nullcontext)
     sess.wfn = NS(ntran=1)
-    sess.work = NS(field=NS(other=None))
+    sess.work = NS(field=NS(other=None), closure=NS(aside=nullcontext))
 
-    def _fake_both(_work, *, broadening, kernel=None, diag_slices=None):
-        # _finish_rpa appends border=5, closure=1e-7
-        b_rpa = en._receipt_diag_snapshot(receipt)
+    def _fake_rpa(_work):
+        call_order.append("rpa_correlation")
         receipt.setdefault("steps_border", []).append(5)
         receipt.setdefault("border_residuals", []).append(1.0e-7)
         receipt.setdefault("closure_error", []).append(2.0e-8)
-        a_rpa = en._receipt_diag_snapshot(receipt)
-        # _finish_carriers appends border=9, closure=3e-6, steps_above=7
-        b_car = a_rpa
+        return -1.0, NS()
+
+    def _fake_car(_work, *, broadening, kernel=None):
+        call_order.append("carrier_energy")
         receipt.setdefault("steps_border", []).append(9)
         receipt.setdefault("border_residuals", []).append(4.0e-6)
         receipt.setdefault("closure_error", []).append(3.0e-6)
         receipt.setdefault("steps_above", []).append(7)
         receipt.setdefault("above_residual", []).append(5.0e-7)
-        a_car = en._receipt_diag_snapshot(receipt)
-        if diag_slices is not None:
-            diag_slices["shared_wall_s"] = 2.0
-            diag_slices["rpa"] = (b_rpa, a_rpa, 0.5)
-            diag_slices["car"] = (b_car, a_car, 1.2)
-        return (-1.0, NS()), ({"e_DFT": 0.5}, NS())
+        return {"e_DFT": 0.5}, NS()
 
     def _fake_grad(label, _slope, *, symmetrize=True):
+        call_order.append(f"grad:{label}")
         if "RPA" in label or "E_x" in label:
             receipt.setdefault("response_steps", []).append(3)
             receipt.setdefault("response_residuals", []).append(1.0e-8)
@@ -1494,31 +1497,42 @@ def test_p1_1_run_rpa_and_first_non_overlapping_diagnostics():
             receipt.setdefault("response_residuals", []).append(6.0e-7)
         return np.zeros((2, 3)), {}
 
-    orig_both = en.rpa_and_carrier_energies
+    orig_rpa = en.rpa_correlation
+    orig_car = en.carrier_energy
     orig_ex = en.exchange_minus_xc
     try:
-        en.rpa_and_carrier_energies = _fake_both
-        en.exchange_minus_xc = lambda _w: (-0.4, NS())
+        en.rpa_correlation = _fake_rpa
+        en.carrier_energy = _fake_car
+        en.exchange_minus_xc = lambda _w: (call_order.append("exchange_minus_xc"), (-0.4, NS()))[1]
         sess._gradient = _fake_grad
         spec0 = drv.ForceStateSpec(name="ex1", carriers=np.array([[-1.0, 1.0]]))
         rpa_res, car_res = sess.run_rpa_and_first(spec0, broadening=0.01)
     finally:
-        en.rpa_and_carrier_energies = orig_both
+        en.rpa_correlation = orig_rpa
+        en.carrier_energy = orig_car
         en.exchange_minus_xc = orig_ex
 
+    assert call_order == [
+        "rpa_correlation",
+        "grad:RPA correlation force",
+        "exchange_minus_xc",
+        "grad:force of E_x - E_xc",
+        "carrier_energy",
+        "grad:force of the carriers",
+    ]
     d_rpa = rpa_res["record"].diagnostics
     d_car = car_res["record"].diagnostics
     assert d_rpa["cg_border_steps"] == 5 and d_rpa["cg_border_residual"] == pytest.approx(1.0e-7)
     assert d_rpa["closure_error"] == pytest.approx(2.0e-8)
     assert d_rpa["cg_response_steps"] == 6 and d_rpa["cg_response_residual"] == pytest.approx(1.0e-8)
     assert "cg_above_steps" not in d_rpa
-    assert d_rpa["wall_s"] >= 1.5
+    assert d_rpa["wall_s"] >= 0.0
 
     assert d_car["cg_border_steps"] == 9 and d_car["cg_border_residual"] == pytest.approx(4.0e-6)
     assert d_car["closure_error"] == pytest.approx(3.0e-6)
     assert d_car["cg_above_steps"] == 7 and d_car["cg_above_residual"] == pytest.approx(5.0e-7)
     assert d_car["cg_response_steps"] == 11 and d_car["cg_response_residual"] == pytest.approx(6.0e-7)
-    assert d_car["wall_s"] >= 2.2
+    assert d_car["wall_s"] >= 0.0
 
 
 def test_p1_2_stem_disambiguation_non_evec_multistate_and_uncommitted_probe(tmp_path):
@@ -1722,7 +1736,7 @@ def test_8abd_p1_7_and_p2_5_single_window_load_and_states_bounds(cpu_mesh_2x2, m
 
         def window(self, _stored):
             win_loads[0] += 1
-            return win_orb
+            return win_orb, self, np.ones((1, 4), dtype=np.complex128)
 
     st_obj = _SpyStates()
     prep = NS(
@@ -1747,7 +1761,7 @@ def test_8abd_p1_7_and_p2_5_single_window_load_and_states_bounds(cpu_mesh_2x2, m
     pulls = NS(release=lambda: None, get=lambda *_a: jnp.zeros((1, 4, 4)))
     follow_win_seen = []
 
-    def _spy_follow(_w, _k, _st, _outer, _terms, _z, _p, _r, _fp, _b, _tol, captured, *, window=None):
+    def _spy_follow(_w, _k, _st, window, _phase, _outer, _terms, _z, _p, _r, _fp, _b, _tol, captured):
         follow_win_seen.append(window)
         captured[1] = np.zeros((1, 4), dtype=np.float64)
         return NS(local=0.0, projector=0.0), jnp.zeros_like(rows_arr), (window, jnp.zeros_like(rows_arr))
@@ -1782,8 +1796,8 @@ def test_8abd_p1_7_and_p2_5_single_window_load_and_states_bounds(cpu_mesh_2x2, m
 
 def test_p0_2_p0_3_p0_5_dynamic_session_upfront_8_rows_and_set_atoms_isolation(cpu_mesh_2x2, tmp_path, monkeypatch):
     """P0-2/P0-3/P0-5: ForceSession(specs=(), rpa=True, allow_dynamic_states=True) allocates 8 rows upfront
-    for closure/stored and runs run_rpa() -> run_state(is_first=False); rpa_and_carrier_energies isolates
-    set-0 (row=0) vs set-1 (row=4) atoms on Closure."""
+    for closure/stored and runs run_rpa() -> run_state(is_first=False); sequential rpa_forces + carrier_forces
+    isolate set-0 (row=0) vs set-1 (row=4) atoms on Closure."""
     from dataclasses import replace as _dc_replace
     from tests.unit.test_unit_band_tail_forces_handoff import (
         _build_exact_insulator_bundle,
@@ -1864,6 +1878,8 @@ def test_p0_2_p0_3_p0_5_dynamic_session_upfront_8_rows_and_set_atoms_isolation(c
             return (g, {"local_ionic_nlcc": g, "nonlocal": g, "nonlocal_explicit": g}) if return_parts else g
 
     class _MinClosure:
+        aside = staticmethod(nullcontext)
+
         def __init__(self, prep, *_a, **_kw):
             self.prep = prep
             self.crystal = prep.crystal
@@ -1906,7 +1922,8 @@ def test_p0_2_p0_3_p0_5_dynamic_session_upfront_8_rows_and_set_atoms_isolation(c
             sess.prep._atoms_set1 = a1
             sess.work.closure.crystal = _dc_replace(sess.work.closure.crystal, atoms=a0)
             sess.work.closure.seen_atoms.clear()
-            forces_energies.rpa_and_carrier_energies(sess.work, broadening=0.02)
+            forces_energies.rpa_forces(sess.work, return_parts=True)
+            forces_energies.carrier_forces(sess.work, broadening=0.02, return_parts=True)
             assert sess.work.closure.seen_atoms == [(0, a0), (0, a0), (4, a1)]
             assert sess.work.closure.crystal.atoms is a0
     fx.v_op.values.delete()

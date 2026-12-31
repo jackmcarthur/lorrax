@@ -62,11 +62,10 @@ $r_s$ is $r$ at one $z$, or its real or imaginary part there. So it stands for o
 poles of $W$ are never needed.
 
 * **Samples.** The imaginary frequencies of [the RPA energy](rpa-forces.md#quadrature) serve all carriers down to
-  $0.75\,E_{\rm gap}$ inside their band, with $\eta=0$. Under automatic frequency selection
-  (`quadrature.frequency_tolerance`), wide-gap systems ($60\ {\rm Ry}/E_{\rm gap}\le500$) relax the frequency-integral
-  threshold to $9.5\times10^{-3}$ when carriers are shallow ($\le0.35\,E_{\rm gap}$) or deep ($>0.75\,E_{\rm gap}$), while
-  mid-gap carriers ($0.35\,E_{\rm gap}<\text{depth}\le0.75\,E_{\rm gap}$) tighten it to $6\times10^{-4}$ so boundary
-  cases stay cleanly within the 5 % rule bound. If one carrier lies deeper than $0.75\,E_{\rm gap}$, the code also takes
+  $0.75\,E_{\rm gap}$ inside their band, with $\eta=0$. For a carrier inside its band the smallest $X+\omega$ is not the gap but the gap
+  minus its depth, and $1/(X+\omega)$ is no sum over frequencies that all lie above it. So the frequencies then start at half of this
+  smallest distance (`quadrature.response_rule`). For a carrier 0.44 eV deep at a gap of 1.23 eV, 14 frequencies that start there have an error of
+  0.02 %, and 0.2 % if they start at the distance itself. If one carrier lies deeper than $0.75\,E_{\rm gap}$, the code also takes
   the real and the imaginary part of $S$ at a few points $z_j=a_j+1.5\,i\eta$ next to the real axis. Then $\eta$ is
   `sigma_regularization_ev`, for every pair of all carriers.
 * **Points.** Seen from $y$, at the height $\eta$ over the real axis, the best sum over these samples misses a pole by
@@ -79,7 +78,7 @@ poles of $W$ are never needed.
 * **Weights and multi-scale spacing.** One least-squares fit per window gives the $c_{ls}$, with the same relative error
   next to a pole as far from it (refusing a singular basis with `GATE carrier_rule`). In definite pole-free windows
   ($\text{low}\ge2\eta$, not close to a pole), `quadrature._box_times` sets the minimax decay tolerance relative to the
-  dynamic range $r=\text{high}/\text{low}$ as $\max(10^{-12}, 10^{-3}/r)$, keeping uniform relative accuracy across
+  dynamic range $r=\text{high}/\text{low}$ as $\max[10^{-12}, \min(10^{-6}, 10^{-4}/r)]$, keeping uniform relative accuracy across
   multi-decade denominator spans. On unbroadened ($\eta=0$) windows, `quadrature._distances` anchors its first logarithmic
   step to the smallest denominator `scale = max(x_min + lowest, 1e-6)` via
   $\max(10^{-12}\,\mathrm{span}, \min(10^{-3}\,\mathrm{span}, 0.05\,\mathrm{scale}))$, keeping the collocation grid dense
@@ -87,8 +86,7 @@ poles of $W$ are never needed.
   in $X$, and next to a pole the slope is about $\ln(1/{\rm error})$ times less accurate than the value. So a rule that
   gives $\Sigma_c$ to 0.1 meV can still miss its slope by 10 %. The fit is damped, because large weights of opposite sign
   would amplify the errors of the samples. They are still several times larger than for shallow carriers. So with a deep
-  carrier the times of $\chi^0$ at the imaginary frequencies are taken for an error of $10^{-4}$ instead of $10^{-3}$, about
-  three more in silicon.
+  carrier the times of $\chi^0$ at the imaginary frequencies are taken for a smaller error (`quadrature._DEEP_TIME_ERROR`).
 * **Check.** The error of the rule is measured at the points of the fit and halfway between them, relative to $1/\vert X+\omega+i\eta\vert$, and
   the run stops above 5 %. In about 200 trial cases with gaps from 0.03 to 9 eV and carriers 5 eV deep or more it was 4 % at most, for
   carriers just short of $0.75\,E_{\rm gap}$, which use the imaginary frequencies only, and mostly below 1 %.
@@ -107,14 +105,25 @@ $$
 
 with the upper sign for internal electrons. The [omitted bands](rpa-forces.md#functional) are internal electrons far
 from any pole. They add $-(2w_\nu/\Delta)\,\mathcal F$ to the $L_s$ of the imaginary frequencies, $\mathcal F$ now with the measure of the
-carriers, so $C=-(2w_\nu/\Delta)\,S$ in (RF 11). They take the $t$ of the occupied states, which costs an error of second
-order in the difference.
+carriers, so $C=-(2w_\nu/\Delta)\,S$ in (RF 11).
+
+$K$ and the carriers share one $t$ per frequency. It is the best one for the moments of the occupied states plus $s$ times those of the
+carriers, that is for the states that are occupied while the carriers are there: $s=1$ for an exciton in a large cell at $\Gamma$,
+$1/N_k$ for one pair of Bloch states (`energies._carriers_in_trial`). For each of the two sets $\mathcal F$ is then below its best value by
+a term of second order in the difference to that set's own $t$. The occupied states alone are not enough. An electron in an empty cage lies
+where they have no weight, so their $t$ is arbitrary there. In a cell of 368 atoms the omitted bands raised such an electron by 0.43 eV
+with it. With its own $t$ they lower it by 0.28 eV, and that is what the GW run finds. The forces on the four Na atoms around it changed by up to
+0.18 eV/Å. The force is the slope of (RF 11) at fixed $t$, so it is off by a term of first order in what $t$ misses, the energy by one of second order.
+What is left of that is small: with 30 times the electron's weight in the moments, so nearly its own $t$, no force on it changes by more than
+0.009 eV/Å in that cell, and by 0.005 eV/Å in one of 184 atoms with the pair side by side. A path is too coarse a test: over six geometries on the way of
+such an electron the BSE energies fall by 3.51 eV, and the work of the forces is 3.57 eV with the new $t$ and 3.44 eV with the old one, with up to 5 % in
+single parts for either.
 
 Backwards, $dJ_c$ has two parts. In ${\rm Tr}[\bar K_s\,dK_s]$ the outer states are the occupied ones, as in the RPA
-energy. In ${\rm Tr}[S_s\,dL_s]$ they are the carriers, and $\Sigma_x$ joins them as one more term. When `rpa_forces` and
-`gw_density_file` run together (`energies._screen(..., both=True)`, `matrices.frequency_stage_both`), $K$, $S$, and the tail trial
-vectors $t$ are evaluated once per imaginary frequency, and RPA reuses $g_s$ times the carrier omitted-band pull
-`carrier_pull` by exact linearity of `solvers.moment_tail.pull` (adding any $\Gamma$-cell head pull strictly to RPA).
+energy. In ${\rm Tr}[S_s\,dL_s]$ they are the carriers, and $\Sigma_x$ joins them as one more term. With `rpa_forces` and
+`gw_density_file` in one run the two energies come one after the other, each with its own $t$. With the carriers in the $t$ of the RPA energy $E_c$
+would no longer be at its best value, and its force would miss a term of first order: for an exciton in a cell of 184 atoms they are off by 17 meV and
+by up to 0.012 eV/Å, on the two sulfur atoms.
 
 **Next to the real axis** $K=K_R+iK_I$ and $S=S_R+iS_I$ with four Hermitian matrices. With $L_R$ and $L_I$ the sums
 that stand with $S_R$ and $S_I$,
