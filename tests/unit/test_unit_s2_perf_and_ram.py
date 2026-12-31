@@ -870,3 +870,144 @@ def test_lpt_share_gather_and_closure_and_atom_state_values_exact_parity(cpu_mes
     val_canon = np.asarray(btm.atom_state_values(jnp.asarray(pull_canon), st_canon, mesh_xy=mesh))
     val_lpt = np.asarray(btm.atom_state_values(jnp.asarray(pull_canon[:, :, perm]), st_lpt, mesh_xy=mesh))
     np.testing.assert_allclose(val_lpt, val_canon, rtol=1e-12, atol=1e-12)
+
+
+def test_preparation_wave1_handoff_guard_disables_lpt_without_carriers(cpu_mesh_2x2, monkeypatch):
+    """P0-2: keep_handoff=True + sigma_band_tail=True MUST pass balance_atoms=False even with carriers=None."""
+    from gw import band_tail as bt, band_tail_crystal as btc
+    from gw.forces import preparation as prep_mod
+    from symmetry_maps import QirrOperator
+
+    class _StopAfterCrystal(RuntimeError):
+        def __init__(self, balance_atoms):
+            super().__init__("stop")
+            self.balance_atoms = balance_atoms
+
+    monkeypatch.setattr(
+        QirrOperator, "of",
+        classmethod(lambda cls, v_q: NS(values=np.zeros((1, 2, 2)), star_sizes=lambda: np.array([1]))),
+    )
+    levels = btc.Levels(
+        band_energy=np.array([[-1.0, 1.0]], dtype=np.float64),
+        energy=np.array([[-1.0, 1.0]], dtype=np.float64),
+        occupation=np.array([[1.0, 0.0]], dtype=np.float64),
+        scf_occupation=np.array([[1.0, 0.0]], dtype=np.float64),
+        window=np.array([[1.0, 0.0]], dtype=np.float64),
+        top_ry=-1.0,
+        edge_ry=2.0,
+        n_stored=2,
+        n_internal=2,
+        first_ry=2.0,
+    )
+    monkeypatch.setattr(prep_mod, "read_levels", lambda *a, **k: levels)
+    monkeypatch.setattr(bt, "_zeta_reader", lambda *a, **k: None)
+
+    def _capture_build_crystal(*args, balance_atoms=True, **kwargs):
+        raise _StopAfterCrystal(balance_atoms)
+
+    monkeypatch.setattr(prep_mod, "build_crystal", _capture_build_crystal)
+
+    wfns = NS(slices=NS(nb_sigma=2))
+    wfn = NS(trs_holds=True, nspin=1, nspinor=1)
+    meta = NS(
+        nkx=1, nky=1, nkz=1, nspin_wfnfile=1, nspinor_wfnfile=1,
+        mu_basis=NS(n_packed=4),
+    )
+    sym = NS(q_irr_full_idx=np.array([0]), trs_allowed=True, nk_tot=1)
+
+    for keep_handoff, sigma_bt, expected in (
+        (True, True, False),
+        (False, True, True),
+        (True, False, True),
+    ):
+        monkeypatch.setattr(bt, "internal_electrons_enabled", lambda _cfg, _v=sigma_bt: _v)
+        with pytest.raises(_StopAfterCrystal) as exc:
+            prep_mod.Preparation(
+                wfns, wfn, meta, NS(),
+                sym=sym, V_q=None, zeta_source=None, mesh_xy=cpu_mesh_2x2,
+                carriers=None, keep_handoff=keep_handoff,
+            )
+        assert exc.value.balance_atoms is expected
+
+
+def test_aside_spill_and_restore_exception_cleanup(cpu_mesh_2x2, monkeypatch):
+    """P2-1: spill allocates before donating leading-axis arrays; restore frees earlier arrays on failure."""
+    from common import q_sweep
+    from gw.forces.preparation import restore_aside_arrays, spill_aside_arrays
+
+    mesh = cpu_mesh_2x2
+    arr_sh = jax.device_put(
+        jnp.arange(4 * 3, dtype=jnp.float64).reshape(4, 3),
+        NamedSharding(mesh, P(("x", "y"), None)),
+    )
+    prep = NS(mesh=mesh)
+
+    # 1. If allocate_q_spill_output raises, arr_sh must NOT have been donated/deleted yet.
+    with monkeypatch.context() as mp:
+        mp.setattr(q_sweep, "allocate_q_spill_output", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+        with pytest.raises(RuntimeError, match="boom"):
+            spill_aside_arrays((arr_sh,), prep=prep, live_host_bytes=0.0, tag="test_err")
+    assert not arr_sh.is_deleted()
+
+    # 2. If restore fails on entry 1, already-restored entry 0 (unexpanded) is deleted and entry 1's store released.
+    arr0 = jax.device_put(
+        jnp.arange(2 * 4, dtype=jnp.float64).reshape(2, 4),
+        NamedSharding(mesh, P(None, ("x", "y"))),
+    )
+    entries, _tier, _hb = spill_aside_arrays((arr0, arr_sh), prep=prep, live_host_bytes=0.0, tag="test_restore_err")
+    restored_handles = []
+    orig_mat0 = entries[0][0].materialize_device
+
+    def _track_mat0(*a, **k):
+        res = orig_mat0(*a, **k)
+        restored_handles.append(res)
+        return res
+
+    monkeypatch.setattr(entries[0][0], "materialize_device", _track_mat0)
+    monkeypatch.setattr(
+        entries[1][0], "materialize_device",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("restore_boom")),
+    )
+    released_1 = []
+    orig_rel1 = entries[1][0].release
+
+    def _track_rel1():
+        released_1.append(True)
+        orig_rel1()
+
+    monkeypatch.setattr(entries[1][0], "release", _track_rel1)
+    with pytest.raises(RuntimeError, match="restore_boom"):
+        restore_aside_arrays(entries, mesh=mesh)
+    assert released_1 == [True]
+    assert restored_handles and restored_handles[0].is_deleted()
+
+
+def test_stack_dev_tier_skips_live_host_bytes(cpu_mesh_2x2):
+    """P2-2: Stack.__init__ skips prep._live_host_bytes() when allocating directly on device tier."""
+    from gw.forces.preparation import Stack
+
+    calls = []
+    prep = _make_prep(cpu_mesh_2x2, n_q=2, n_mu=8, real_mask=[True, True], roomy=True)
+    prep._live_host_bytes = lambda: (calls.append(1), 0.0)[1]
+    st = Stack(prep, 1, waits=False)
+    try:
+        assert st.store.tier == "device"
+        assert calls == []
+    finally:
+        st.release()
+
+
+def test_share_gather_device_frees_intermediate_and_preserves_input(cpu_mesh_2x2):
+    """P2-3: _Share.gather_device unpermutes accurately without deleting caller's local_dev."""
+    from gw.band_tail_crystal import _Share
+
+    mesh = cpu_mesh_2x2
+    weights = np.array([100.0, 90.0, 10.0, 10.0, 50.0, 40.0, 1.0, 1.0])
+    sh = _Share.of(len(weights), mesh, weights=weights)
+    assert sh.order is not None
+    # On single-process emulated mesh, local_dev holds all n_atoms in slot order.
+    vals_canon = np.arange(len(weights) * 3, dtype=np.float64).reshape(len(weights), 3)
+    local_dev = jnp.asarray(vals_canon[sh.order_array])
+    out = sh.gather_device(local_dev, mesh)
+    assert not local_dev.is_deleted()
+    np.testing.assert_allclose(np.asarray(out), vals_canon, rtol=0.0, atol=0.0)

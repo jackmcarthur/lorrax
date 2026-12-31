@@ -164,10 +164,10 @@ def _finalize_zeta_files(
         zeta_g = zetas[int(ch.vertex)]
         if ch.write:
             from common.collectives import barrier
-            from file_io.slab_io import SlabIO
             t_w = time.perf_counter()
             with timing.section("zeta_fit.mubatch.write_zeta"):
                 if defer_zeta_write:
+                    from file_io.slab_io import SlabIO
                     with SlabIO(ch.output_file, mode='a', mesh=mesh_xy) as zeta_io:
                         zeta_io.create_dataset(
                             'zeta_q_G', shape=(Q, int(meta.n_rmu), ngkmax),

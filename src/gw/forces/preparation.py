@@ -125,7 +125,7 @@ def spill_aside_arrays(arrays, *, prep, live_host_bytes: float, tag: str):
     ``P(('x','y'), None, None)`` atom buffers) are donated-expanded to ``(1, *shape)`` with an
     unsharded leading axis 0 so ``QHostSpill`` / ``QDiskSpill`` handle them uniformly.
     """
-    from common.host_spill import spill_to_host
+    from common.host_spill import safe_delete, spill_to_host
     from common.q_sweep import allocate_q_spill_output
 
     mesh = getattr(prep, "mesh", None)
@@ -147,14 +147,10 @@ def spill_aside_arrays(arrays, *, prep, live_host_bytes: float, tag: str):
                 continue
             spec = P(*sh.spec)
             needs_expand = bool(len(spec) > 0 and spec[0] is not None)
-            if needs_expand:
-                arr_use = _lead_axis0_program(mesh, spec, True)(arr)
-                sh_store = NamedSharding(mesh, P(None, *spec))
-            else:
-                arr_use = arr
-                sh_store = sh
+            store_shape = (1, *arr.shape) if needs_expand else arr.shape
+            sh_store = NamedSharding(mesh, P(None, *spec)) if needs_expand else sh
             store = allocate_q_spill_output(
-                arr_use.shape, arr_use.dtype, sh_store,
+                store_shape, arr.dtype, sh_store,
                 qm_bytes=total_bytes if chosen_tier is None else None,
                 live_host_bytes=float(live_host_bytes),
                 tag=tag, as_q_store=True, tier=chosen_tier,
@@ -164,7 +160,13 @@ def spill_aside_arrays(arrays, *, prep, live_host_bytes: float, tag: str):
             if store.tier == "host" and hasattr(store, "readonly_ok"):
                 store.readonly_ok = True
             entries.append((store, spec, needs_expand, False))
-            store.put_device(0, arr_use, delete=True)
+            arr_use = _lead_axis0_program(mesh, spec, True)(arr) if needs_expand else arr
+            try:
+                store.put_device(0, arr_use, delete=True)
+            except BaseException:
+                if needs_expand:
+                    safe_delete(arr_use)
+                raise
     except BaseException:
         from common.host_spill import release_spill_tree
         for obj, _spec, _exp, is_legacy in entries:
@@ -180,19 +182,27 @@ def spill_aside_arrays(arrays, *, prep, live_host_bytes: float, tag: str):
 
 def restore_aside_arrays(entries, *, mesh) -> list:
     """Restore arrays parked by :func:`spill_aside_arrays` and deterministically release all stores."""
-    from common.host_spill import release_spill_tree, restore_from_host
+    from common.host_spill import release_spill_tree, restore_from_host, safe_delete
     out = []
     try:
         for idx, (obj, spec, needs_expand, is_legacy) in enumerate(entries):
             if is_legacy:
                 out.append(restore_from_host(obj, consume=True))
+                entries[idx] = (None, spec, needs_expand, is_legacy)
             else:
                 arr = obj.materialize_device(consume=True)
                 obj.release()
+                entries[idx] = (None, spec, needs_expand, is_legacy)
                 if needs_expand:
-                    arr = _lead_axis0_program(mesh, spec, False)(arr)
+                    try:
+                        arr = _lead_axis0_program(mesh, spec, False)(arr)
+                    except BaseException:
+                        safe_delete(arr)
+                        raise
                 out.append(arr)
-            entries[idx] = (None, spec, needs_expand, is_legacy)
+    except BaseException:
+        safe_delete(*out)
+        raise
     finally:
         for obj, _spec, _exp, is_legacy in entries:
             if obj is not None:
@@ -532,9 +542,13 @@ class Stack:
             shape = (self.n * prep.n_q, prep.n_mu, prep.n_mu)
             size = full_size
         live_host = (
-            prep._live_host_bytes()
-            if hasattr(prep, "_live_host_bytes")
-            else sum(s.promised for s in prep.stacks)
+            0.0
+            if dev_tier
+            else (
+                prep._live_host_bytes()
+                if hasattr(prep, "_live_host_bytes")
+                else sum(s.promised for s in prep.stacks)
+            )
         )
         self.store = allocate_q_spill_output(
             shape, kind, NamedSharding(prep.mesh, FACE), tag="forces", as_q_store=True, qm_bytes=size,
@@ -991,10 +1005,9 @@ class Preparation:
             reader = bt._zeta_reader(zeta_source, meta, mesh_xy)
             with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
                 # Wave-1 narrow guard: band_tail.py:_build_set1_crystal_from_handoff inherits
-                # Crystal.atom_order in Wave 2; keep identity order only when that path will run.
-                balance_atoms = not (
-                    self._keep_handoff and bt.internal_electrons_enabled(config) and carriers is not None
-                )
+                # Crystal.atom_order in Wave 2; keep identity order whenever a sigma_band_tail
+                # handoff is requested (including ForceSession(carriers=None) + update_carriers).
+                balance_atoms = not (self._keep_handoff and bt.internal_electrons_enabled(config))
                 self.crystal = build_crystal(
                     wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
                     kernel_tol=_KERNEL_TOL, balance_atoms=balance_atoms,

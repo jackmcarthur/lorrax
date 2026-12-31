@@ -731,12 +731,15 @@ class _Share:
     def gather_device(self, local_dev: jax.Array, mesh) -> jax.Array:
         """Gather ``(n_own, ...)`` directly on device across ranks into ``(n_atoms, ...)`` in canonical order."""
         from common.collectives import all_gather_leading_device
+        from common.host_spill import safe_delete_owned
         gathered = all_gather_leading_device(local_dev, self.n_atoms, mesh)
         if self.order is None:
             return gathered
         inv = np.empty(self.n_atoms, dtype=np.int32)
         inv[np.asarray(self.order, dtype=np.int32)] = np.arange(self.n_atoms, dtype=np.int32)
-        return jnp.take(gathered, jnp.asarray(inv, dtype=jnp.int32), axis=0)
+        out = jnp.take(gathered, jnp.asarray(inv, dtype=jnp.int32), axis=0)
+        safe_delete_owned(gathered, local_dev, out)
+        return out
 
 
 def _lattice_bohr_for(wfn, cart: np.ndarray) -> np.ndarray:
