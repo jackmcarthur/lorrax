@@ -725,8 +725,6 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
         dm = _hermitian(rng, n_k, 2, 2)
         for ik in range(n_k):
             dm[ik, 0, 0], dm[ik, 1, 1] = carriers[ik, 1] / n_k, carriers[ik, 2] / n_k
-        opened_k = 0.05 * orb_rows_np[:, 1:3]
-        virial_k = np.sum((orb_rows_np[:, 1:3].conj() * opened_k).real, axis=2)
 
         class _FakeKernel(Kernel):
             def line(self, p_obj):
@@ -735,11 +733,12 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
                     st.put(0, range(iq, iq + 1), _face(pair_mat[iq], mesh))
                 return st
 
-            def opened(self, orbitals, spheres, basis, m_xy):
-                return _rows(self.on_rows(orbitals, opened_k, 1), m_xy)
+            def opened(self, orbitals, *_a):                        # its trace over the electrons has to be the energy
+                return _rows(self.on_rows(orbitals, (self.exchange + self.direct) / n_k * orb_rows_np[:, 1:3], 1), mesh)
 
         kernel = _FakeKernel("fake_eg.h5", 1, omega=0.5, bands=0.4, exchange=0.1, direct=0.0,
-                             kgrid=(2, 1, 1), density_matrix=dm, slope=np.zeros((n_k, 2, n_mu)), virial=virial_k)
+                             kgrid=(2, 1, 1), density_matrix=dm, energies=energy[:, 1:3], amplitudes=np.zeros((1, n_k, 1, 1)),
+                             shares=np.ones(1), exchange_weight=0.0)
 
     work = energies.Workspace(prep, rule, _FakeStored(), _FakeField(), fake_closure, chi)
     return work, _FakeCell, kernel, car_rule
@@ -1102,25 +1101,18 @@ def test_matrices_that_wait(cpu_mesh_2x2, roomy):
 @pytest.mark.parametrize("spins", [1, 2])
 def test_waves_from_values_at_the_points(cpu_mesh_2x2, spins):
     """``<x|open> = sum_mu conj(x(r_mu)) Q(mu)`` for points between those of the grid."""
-    from gw.forces.kernel import Kernel
     rng, mesh, grid, n_mu = np.random.default_rng(17), cpu_mesh_2x2, (4, 5, 6), 7
     k, g = np.array([[0.0, 0, 0], [0.5, 0, 0.25]]), rng.integers(-2, 3, (2, 9, 3))
     live = np.arange(9) < np.array([9, 6])[:, None]
     basis = NS(canonical_indices=rng.integers(0, 50, (n_mu, 3)), lattice=(50, 40, 60))
     r = basis.canonical_indices / np.asarray(basis.lattice)
-    x, q = _random(rng, 2, 4, 9 * spins) * np.tile(live, spins)[:, None], _random(rng, 2, 3, n_mu * spins)
-    orbitals = NS(first=2, rows=x)                                  # the window starts one band higher
-    p = _hermitian(rng, 2, 3, 3)
-    kernel = Kernel("", 3, 0.0, 0.0, 0.0, 0.0, (2, 1, 1), p, q, None)
-    opened = np.asarray(kernel.opened(orbitals, NS(grid=grid, k_crys=k, g=g, live=live), basis, mesh))
+    x, q = _random(rng, 2, 4, 9 * spins) * np.tile(live, spins)[:, None], _random(rng, 2, 4, n_mu * spins)
+    opened = np.asarray(pw.from_points(_rows(q, mesh), NS(grid=grid, k_crys=k, g=g, live=live), basis.canonical_indices,
+                                       basis.lattice, mesh))
     values = np.einsum("knsg,kgm->knms", x.reshape(2, 4, spins, 9), np.exp(
         2j * np.pi * (g + k[:, None]) @ r.T)).reshape(2, 4, -1) / np.sqrt(np.prod(grid))
-    np.testing.assert_allclose(np.einsum("kmg,kng->kmn", x.conj(), opened)[:, :, 1:],
-                               np.einsum("kmx,knx->kmn", values.conj(), q), atol=1e-12)
-    assert not opened[:, 0].any() and not opened[1][:, np.tile(~live[1], spins)].any()
-    weights = rng.normal(size=(2, 4))
-    rest = np.pad(p, ((0, 0), (1, 0), (1, 0))) - weights[..., None] * np.eye(4)
-    np.testing.assert_allclose(kernel.rest(orbitals, weights, mesh), rest, atol=1e-15)
+    np.testing.assert_allclose(np.einsum("kmg,kng->kmn", x.conj(), opened), np.einsum("kmx,knx->kmn", values.conj(), q), atol=1e-12)
+    assert not opened[1][:, np.tile(~live[1], spins)].any()
 
 
 @pytest.mark.parametrize("spins", [1, 2])
@@ -1255,6 +1247,73 @@ def test_the_stored_bands_backwards(cpu_mesh_2x2, even, spins):
     found += 2.0 * np.vdot(change, np.asarray(outer.open)[:, :n_occ]).real
     slope = (8.0 * (value(5e-4) - value(-5e-4)) - (value(1e-3) - value(-1e-3))) / 6e-3
     assert found == pytest.approx(slope, rel=1e-8)
+
+
+@pytest.mark.parametrize("spins", [1, 2])
+def test_the_kernel_of_excitons_when_the_orbitals_change(cpu_mesh_2x2, spins):
+    """Exchange and attraction of two excitons, for a crystal of 9 plane waves per k and any change of all orbitals.
+
+    Every point of the grid is an interpolation point: the slope with the changed orbital on the grid is the exact one.
+    """
+    from gw.forces.kernel import Kernel
+    rng, mesh, grid, n_v, n_c, v_weight = np.random.default_rng(23), cpu_mesh_2x2, (8, 8, 1), 2, 3, 0.8
+    k = np.array([[0.0, 0, 0], [1 / 3, 0, 0], [2 / 3, 0, 0]])
+    g = np.array([[i, j, 0] for i in (-1, 0, 1) for j in (-1, 0, 1)]) - np.array([0, 0, 1])[:, None, None] * [1, 0, 0]
+    index = np.stack(np.meshgrid(np.arange(8), np.arange(8), [0], indexing="ij"), -1).reshape(-1, 3)
+    waves = np.exp(2j * np.pi * (g + k[:, None]) @ (index / 8.0).T) / 8.0
+    plus = (np.arange(3)[:, None] + np.arange(3)) % 3               # [k, q]: k + q
+    fields, z = _even_in_time(_random(rng, 3, 64, 9), 2), _even_in_time(0.01 * _hermitian(rng, 3, 64, 64))
+    f_r, live, v = 8.0 * fields @ waves, np.ones((3, 9), bool), rng.uniform(size=(3, 9))
+    a, shares = _random(rng, 2, 3, n_c, n_v), np.array([0.3, 0.7])
+    c, d = _random(rng, 3, n_v + n_c, 9 * spins), _random(rng, 3, n_v + n_c, 9 * spins)
+
+    def on_grid(rows):                                              # (k, n, r, s)
+        return np.moveaxis(rows.reshape(3, -1, spins, 9) @ waves[:, None], 2, 3)
+
+    def value(x):
+        psi, exchange, attraction = on_grid(c + x * d), 0.0, 0.0
+        for share, amp in zip(shares, a):
+            rho = np.einsum("kcrs,kcv,kvrs->r", psi[:, n_v:], amp, psi[:, :n_v].conj()).reshape(grid)
+            waves_0 = np.fft.fftn(rho)[tuple(g[0].T % np.array(grid)[:, None])]
+            exchange += v_weight * share * np.sum(v[0] * np.abs(waves_0) ** 2)
+            for q in range(3):
+                to = psi[plus[:, q]]
+                e, h = (np.einsum("kars,xr,knrs->kanx", to[:, on].conj(), f_r[q], psi[:, on], optimize=True)
+                        for on in (slice(n_v, None), slice(0, n_v)))
+                # <c'|F|c>^* Z <v'|F|v>, electron and hole from k to k + q
+                attraction += share * np.einsum("kcv,kdu,kdcx,xy,kuvy->", amp.conj(), amp[plus[:, q]], e.conj(), z[q].conj(),
+                                                h, optimize=True).real
+        return exchange, attraction
+
+    def total(x):
+        return sum(value(x))
+    slope = (8.0 * (total(1e-3) - total(-1e-3)) - (total(2e-3) - total(-2e-3))) / 1.2e-2
+    pad = np.pad(c, ((0, 0), (1, 2), (0, 0)))                       # the window begins one band higher
+    pad[:, 0] = _random(rng, 3, 9 * spins)
+    orbitals = pw.Orbitals(_rows(pad, mesh), _face(on_grid(pad).reshape(3, 8, -1), mesh), np.zeros((3, 8)), 2, 6)
+    stored = object.__new__(bands.StoredBands)
+    stored.mesh, stored.chunk, stored.wide, stored.opposite = mesh, 5, 13, None
+    basis = NS(lattice=grid, packed_indices=index, canonical_indices=index, active_mask=np.ones(64))
+    stored.prep = NS(n_mu=64, n_q=3, n_occ=3 + n_v, even=True, fields=_rows(fields, mesh), meta=NS(mu_basis=basis), lap=lambda *_a: None,
+                     potentials=NS(q=k, g=np.moveaxis(g, 1, 2), live=live, v=v))
+    stored.spheres = pw.Spheres(grid, (3, 1, 1), k, np.arange(3), g, live, spins=spins)
+    stored.frame = _face(np.swapaxes(f_r, 1, 2), mesh)              # the fields at the points
+    stored.convolution = pw.Convolution(stored.spheres, k, g, live, mesh)
+
+    def times(u, on):
+        return np.moveaxis((np.asarray(u).reshape(-1, 1) * on_grid(np.asarray(on.rows))), 3, 2) @ np.swapaxes(waves.conj(), 1, 2)[:, None]
+    field = NS(grid=grid, on=lambda u, on: _rows(times(u, on).reshape(3, 8, -1), mesh), density=lambda on, chi: 2.0 * np.sum(
+        (on_grid(np.asarray(on.rows)).conj() * on_grid(np.asarray(chi))).real, axis=(0, 1, 3)))
+    exchange, attraction = value(0.0)
+    kernel = Kernel("", 3, 0.0, 0.0, exchange, attraction, (3, 1, 1), np.zeros((3, 5, 5)), np.zeros((3, 5)), a, shares, v_weight)
+    opened = kernel.opened(orbitals, stored, field, NS(all_q=lambda row: _face(z, mesh)), 0)
+    assert 2.0 * np.vdot(d, np.asarray(opened)[:, 1:6]).real == pytest.approx(slope, rel=1e-8)
+    assert not np.asarray(opened)[:, [0, 6, 7]].any()
+    r = kernel.overlaps(orbitals, opened, stored.prep.n_occ, mesh)  # electrons and holes have the two energies each
+    np.testing.assert_allclose(np.einsum("knn->n", r)[3:6].sum().real, exchange + attraction, rtol=1e-10)
+    turned = pw.Orbitals(orbitals.rows * jnp.asarray(np.exp(1j * np.arange(8)))[:, None], orbitals.points, orbitals.energy, 2, 6)
+    with pytest.raises(ValueError, match="GATE exciton_gradient_orbitals"):
+        kernel.overlaps(turned, kernel.opened(turned, stored, field, NS(all_q=lambda row: _face(z, mesh)), 0), 5, mesh)
 
 
 def test_real_functions_take_the_short_way(cpu_mesh_2x2):
@@ -1555,8 +1614,8 @@ def test_deck_keys(tmp_path):
             _config(tmp_path, keys)
 
 
-def test_empty_density_refuses_with_gate_and_virial_zero_guard(tmp_path, cpu_mesh_2x2):
-    """P0-9: all-zero or degenerate-cancelling density refuses with GATE gw_density_file; zero virial avoids 0/0 NaN."""
+def test_empty_density_refuses_with_gate_and_no_kernel_is_no_nan(tmp_path, cpu_mesh_2x2):
+    """P0-9: all-zero or degenerate-cancelling density refuses with GATE gw_density_file; no exchange and attraction is no 0/0."""
     from dataclasses import replace
     from gw.forces import driver, energies
     k = np.array([[0.0, 0, 0], [0.5, 0, 0]])
@@ -1579,20 +1638,13 @@ def test_empty_density_refuses_with_gate_and_virial_zero_guard(tmp_path, cpu_mes
     with pytest.raises(ValueError, match="GATE gw_density_file"):
         driver._refuse_unfitted(np.zeros((2, 4)), 4)
 
-    # 4. Zero expected virial in _follow_kernel does not divide 0/0 -> NaN.
+    # 4. An exciton without exchange and attraction does not divide 0/0; with other orbitals it refuses with a finite number.
     work, _, kernel, _ = _make_synthetic_workspace(cpu_mesh_2x2, with_cell=False, with_kernel=True, whole=False)
     try:
-        orbitals = work.stored.load(1, 3)
-        outer, own = bands.Outer(orbitals, cpu_mesh_2x2), np.zeros(orbitals.energy.shape)
-        zero_kernel = replace(kernel, virial=np.zeros_like(kernel.virial))
-        zero_kernel.opened = lambda orbs, *_a: jnp.zeros_like(orbs.rows)
-        energies._follow_kernel(work, zero_kernel, outer, own)
-        assert np.isfinite(np.asarray(outer.mixing)).all()
-        # Nonzero opened against zero virial fails cleanly with finite error (never NaN).
-        bad_kernel = replace(kernel, virial=np.zeros_like(kernel.virial))
-        bad_kernel.opened = lambda orbs, *_a: 0.1 * orbs.rows
-        with pytest.raises(ValueError, match=r"GATE exciton_gradient_orbitals:.*fit.*to [0-9]"):
-            energies._follow_kernel(work, bad_kernel, bands.Outer(orbitals, cpu_mesh_2x2), own)
+        orbitals, nothing = work.stored.load(1, 3), replace(kernel, exchange=0.0, direct=0.0)
+        assert not nothing.overlaps(orbitals, jnp.zeros_like(orbitals.rows), 2, cpu_mesh_2x2).any()
+        with pytest.raises(ValueError, match=r"GATE exciton_gradient_orbitals: got: exchange and attraction of [0-9]"):
+            nothing.overlaps(orbitals, 0.1 * orbitals.rows, 2, cpu_mesh_2x2)
     finally:
         work.release()
         for st in (work.prep.frame, work.prep.closure, work.prep.stored):

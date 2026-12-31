@@ -563,6 +563,18 @@ it is from converged:
 Points and bands have to grow together. The interpolation is fitted to pairs with all stored bands, and with twice the bands on the same 12,800 points $E_x$ is off by 10 eV instead of 0.4.
 With 25,600 points the step takes 293 s on 16 A100, with 12,800 it takes 240 s on 4. One node with 256 GB of memory does not hold 25,600.
 
+In a CO molecule (box of 10 bohr, 50 Ry, 30 Ry for the Coulomb interaction, 5 occupied bands, 1500 points) everything is known exactly. Along the bond the $E_c$ force on O is 5.68 eV/Å and that of
+$E_x-E_{xc}$ is −4.26:
+
+| stored bands up to | error of the $E_c$ force on O, eV/Å | on C, eV/Å |
+|---|---|---|
+| 18 eV (20 bands) | 0.54, 9.5 % | |
+| 35 eV (60 bands) | 0.2, 3 to 4 % | 0.14 |
+| 62 eV (150 bands) | 0.09, 1.6 % | 0.08 |
+
+With 600 points instead of 1500 the second row is half as large again. $E_x-E_{xc}$ is right to 0.01 to 0.03 eV/Å in all of them. Differences of the program's own $E_c$ agree with its force to 0.02 eV/Å with 150 bands. With
+60 bands $E_c$ jumps by 0.04 eV between bond lengths 0.02 bohr apart, while the force keeps the error of the table: do not judge a force, or the conservation of energy along a trajectory, by such energies.
+
 **What the trial vectors of the omitted bands leave open** is smaller. They are made from moments with a [regular part](band-tail.md#regular) of 1 %, and the slope keeps
 them fixed (section 4), also where the band tail [repairs](band-tail.md#consistent) $M_3$. So the force misses terms of first order in both. With them the slope of a small model agrees
 with differences of its energy to $10^{-5}$, but the crystals stay as far from their exact forces as before (Si 0.13 instead of 0.11 %, GaAs 1.80 instead of 1.77, hBN 1.49 instead

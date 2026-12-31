@@ -712,6 +712,9 @@ def test_blocks_and_early_z_release(cpu_mesh_2x2, monkeypatch):
 # 8. Driver cohesion: without_small clamp, degenerate kernel gate, skip pruning
 # ---------------------------------------------------------------------------
 
+_NO_PAIRS = np.zeros((1, 1, 1, 1)), np.ones(1), 0.0                    # amplitudes, shares, weight of the exchange
+
+
 def test_driver_without_small_clamp_kernel_degen_gate_and_skip_pruning(tmp_path, monkeypatch):
     """without_small clamps share>=1, _refuse_split_kernel_window gates all systems, and shallow kernel skips prune."""
     # 1. without_small clamp for share >= 1.0 (never IndexError)
@@ -724,14 +727,14 @@ def test_driver_without_small_clamp_kernel_degen_gate_and_skip_pruning(tmp_path,
 
     # 2. _refuse_split_kernel_window refuses split degenerate multiplet at first OR stop (no RealGammaGauge!)
     e_deg = np.array([[-2.0, -1.0, -1.0, -1.0, 0.5, 0.5, 1.5]])     # multiplets [0], [1,4), [4,6), [6]
-    k_ok = Kernel("eg.h5", 1, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 5, 5)), None, np.zeros((1, 5)))
+    k_ok = Kernel("eg.h5", 1, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 5, 5)), np.zeros((1, 5)), *_NO_PAIRS)
     driver._refuse_split_kernel_window(k_ok, e_deg)                 # [1, 6) closed -> passes!
 
-    k_split_lo = Kernel("eg.h5", 2, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 4, 4)), None, np.zeros((1, 4)))
+    k_split_lo = Kernel("eg.h5", 2, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 4, 4)), np.zeros((1, 4)), *_NO_PAIRS)
     with pytest.raises(ValueError, match="GATE exciton_gradient_orbitals"):
         driver._refuse_split_kernel_window(k_split_lo, e_deg)
 
-    k_split_hi = Kernel("eg.h5", 1, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 4, 4)), None, np.zeros((1, 4)))
+    k_split_hi = Kernel("eg.h5", 1, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 4, 4)), np.zeros((1, 4)), *_NO_PAIRS)
     with pytest.raises(ValueError, match="GATE exciton_gradient_orbitals"):
         driver._refuse_split_kernel_window(k_split_hi, e_deg)
 
@@ -749,7 +752,7 @@ def test_driver_without_small_clamp_kernel_degen_gate_and_skip_pruning(tmp_path,
     occ_grid = np.array([[1.0, 1.0, 1.0, 0.0, 0.0, 0.0]])
     p_shallow = np.array([[0.0, -1e-4, -0.9999, 0.9999, 1e-4, 0.0]])  # max_depth = 0.2 <= 0.75 * 1.0
     p_deep = np.array([[-1e-4, 0.0, -0.9999, 0.9999, 0.0, 1e-4]])     # max_depth = 2.0 > 0.75 * 1.0
-    k_stub = Kernel("eg.h5", 0, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 6, 6)), None, np.zeros((1, 6)))
+    k_stub = Kernel("eg.h5", 0, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 6, 6)), np.zeros((1, 6)), *_NO_PAIRS)
     wfn_stub = NS(ntran=1, kvecs=lambda k="full_bz": np.zeros((1, 3)))
     sym_stub = NS(nk_tot=1, q_irr_full_idx=np.array([0]))
     meta_stub = NS(b_id_3=6)

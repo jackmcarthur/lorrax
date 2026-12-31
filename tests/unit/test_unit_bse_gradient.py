@@ -93,7 +93,7 @@ def _slopes(m, mesh, weights, **change) -> tuple:
 
 @pytest.mark.parametrize("weights, tile", [((1.0,), None), ((0.5, 0.0, 1.5), 2)])
 def test_the_slopes_of_dense_eigenvalues(cpu_mesh_2x2, monkeypatch, weights, tile):
-    """All inputs change at once; the amplitudes follow, which must not matter."""
+    """Band energies and W change at once; the amplitudes follow, which must not matter.  The orbitals are left to the forces."""
     rng = np.random.default_rng(1)
     m, d = _model(rng), _model(rng, 0.1)
     if tile:                                                        # three points per rank in tiles of two
@@ -104,26 +104,44 @@ def test_the_slopes_of_dense_eigenvalues(cpu_mesh_2x2, monkeypatch, weights, til
 
     def omega(x):
         return p @ _solve({k: m[k] + x * d[k] for k in m})[0][:len(p)]
-    # The exchange matrix between the points has no slope: its fields do not move.
-    d["v"] = 0.0 * d["v"]
+    d |= {name: 0.0 * d[name] for name in ("v", "psi_c", "psi_v")}
     slope = (8.0 * (omega(1e-4) - omega(-1e-4)) - (omega(2e-4) - omega(-2e-4))) / 1.2e-3
     d_q = np.einsum("qr,rmn->qmn", PHASE, np.asarray(out["pairs"])[:, :N_MU, :N_MU])
     found = np.einsum("knn,kn->", out["density_matrix"], np.concatenate([d["eps_v"], d["eps_c"]], axis=1)).real
-    found += 2.0 * sum(np.vdot(d[f"psi_{s}"], out[f"psi_{s}"][:, :, 0, :N_MU]).real for s in "cv")
     found -= np.sum(d["w"] * d_q).real
     assert found == pytest.approx(slope, rel=1e-8)
     assert out["omega"] == pytest.approx(omega(0.0)) and out["direct"] == pytest.approx(-np.sum(m["w"] * d_q).real)
 
 
-def test_mixing_among_electrons_is_a_one_particle_term(cpu_mesh_2x2):
-    """``<m|Q_n> - <n|Q_m>^* = (E_n - E_m) P[m, n]`` within the electrons and within the holes."""
-    m = _model(np.random.default_rng(2))
-    _, out = _slopes(m, cpu_mesh_2x2, (1.0, 1.0))
-    for s, on in (("v", slice(0, N_V)), ("c", slice(N_V, None))):
-        r = np.einsum("kmx,knx->kmn", m[f"psi_{s}"].conj(), out[f"psi_{s}"][:, :, 0, :N_MU])
-        e = m[f"eps_{s}"]
-        np.testing.assert_allclose(r - np.conj(np.swapaxes(r, 1, 2)),
-                                   (e[:, None] - e[:, :, None]) * out["density_matrix"][:, on, on], atol=1e-10)
+def test_mixing_among_electrons_is_a_one_particle_term():
+    """What :meth:`gw.forces.kernel.Kernel.mixing` takes for it, against the slopes of exchange and attraction."""
+    from gw.forces.kernel import Kernel
+    rng, share = np.random.default_rng(2), np.array([0.4, 0.6])
+    m = _model(rng)
+    x = _solve(m)[1][:2]                                            # (S, c, v, k)
+    k, j = np.indices((N_K, N_K))
+    w = m["w"][np.ravel_multi_index(tuple(np.moveaxis((CELLS[k] - CELLS[j]) % np.asarray(KGRID), -1, 0)), KGRID)]
+    rho = np.einsum("kcm,kvm,scvk->sm", m["psi_c"], m["psi_v"].conj(), x)
+    u, t = 2.0 * rho @ m["v"].T, np.einsum("jdm,jun,sduj->sjmn", m["psi_c"], m["psi_v"].conj(), x)
+    slope_c = np.einsum("s,scvk,kvm,sm->kcm", share, x.conj(), m["psi_v"], u) - np.einsum(
+        "s,scvk,kvn,kjmn,sjmn->kcm", share, x.conj(), m["psi_v"], w, t, optimize=True)
+    slope_v = np.einsum("s,scvk,kcm,sm->kvm", share, x, m["psi_c"], u.conj()) - np.einsum(
+        "s,scvj,jcm,kjmn,skmn->jvn", share, x, m["psi_c"], w, t.conj(), optimize=True)
+    psi, slope = (np.concatenate(both, axis=1) for both in ((m["psi_v"], m["psi_c"]), (slope_v, slope_c)))
+    r = np.einsum("kmx,knx->kmn", psi.conj(), slope) / N_K
+    dm = np.zeros((N_K, N_V + N_C, N_V + N_C), complex)
+    dm[:, N_V:, N_V:] = np.einsum("s,scvk,sdvk->kcd", share, x, x.conj())
+    dm[:, :N_V, :N_V] = -np.einsum("s,scvk,scuk->kvu", share, x.conj(), x)
+    e, weights = np.sort(rng.uniform(-1.0, 1.0, (N_K, N_V + N_C)), axis=1), rng.uniform(size=(N_K, N_V + N_C))
+    e[1, 3] = e[1, 2] + 1.0e-5                                      # two electrons of one DFT energy: the ratio is one
+    kernel = Kernel("", 4, 0.0, 0.0, 0.0, 0.0, KGRID, dm, np.concatenate([m["eps_v"], m["eps_c"]], axis=1),
+                    np.moveaxis(x, 3, 1), share, 2.0 / N_K)
+    found = kernel.mixing(NS(first=4, rows=psi, energy=e), r, weights, 4 + N_V)
+    d = e[:, None, :] - e[:, :, None]
+    apart = np.abs(d) > 1.0e-4
+    want = np.where(apart, (r - np.conj(np.swapaxes(r, 1, 2))) / np.where(apart, d, 1.0), dm)
+    want -= weights[:, None] * np.eye(N_V + N_C)
+    np.testing.assert_allclose(found, want, atol=1e-10)
 
 
 def test_refusals(cpu_mesh_2x2):
@@ -149,9 +167,12 @@ def test_the_file_as_the_forces_read_it(cpu_mesh_2x2, tmp_path):
     kernel = read_kernel(path, k, cpu_mesh_2x2)
     assert (kernel.first, kernel.stop, kernel.kgrid) == (2, 7, KGRID)
     assert kernel.omega == pytest.approx(kernel.bands + kernel.exchange + kernel.direct, abs=1e-9)
-    slope = np.concatenate([out["psi_v"], out["psi_c"]], axis=1)[order][:, :, 0, :N_MU]
-    np.testing.assert_array_equal(kernel.slope, slope)
     np.testing.assert_array_equal(kernel.density_matrix, out["density_matrix"][order])
+    np.testing.assert_array_equal(kernel.energies, out["energies"][order])
+    np.testing.assert_array_equal(kernel.shares, [0.25, 0.75])
+    np.testing.assert_allclose(np.einsum("s,skcv,skdv->kcd", kernel.shares, kernel.amplitudes, kernel.amplitudes.conj()),
+                               kernel.density_matrix[:, N_V:, N_V:], atol=1e-14)
+    assert kernel.exchange_weight == pytest.approx(2.0 / N_K)
     with h5py.File(path) as f:
         np.testing.assert_allclose(f["pair_distribution"][()], np.asarray(out["pairs"])[:, :N_MU, :N_MU])
     with h5py.File(path, "a") as f:                                 # quasiparticle states come with their rotation
@@ -167,9 +188,14 @@ def test_the_file_as_the_forces_read_it(cpu_mesh_2x2, tmp_path):
     assert read_kernel(path, k, cpu_mesh_2x2) is None               # weights alone
     # Rows of orbitals that hold more bands than the window.
     orbitals = NS(first=1, rows=np.zeros((N_K, 8, 1)))
-    on = kernel.on_rows(orbitals, kernel.virial, 1)
+    on = kernel.on_rows(orbitals, kernel.energies, 1)
     assert on.shape == (N_K, 8) and not on[:, [0, 6, 7]].any()
-    np.testing.assert_array_equal(on[:, 1:6], kernel.virial)
+    np.testing.assert_array_equal(on[:, 1:6], kernel.energies)
+    del out["amplitudes"]                                           # a file of an older version
+    with h5py.File(str(tmp_path / "old.h5"), "w") as f:
+        f["pair_distribution"] = np.zeros((N_K, N_MU, N_MU))
+    with pytest.raises(ValueError, match="GATE exciton_gradient_amplitudes"):
+        read_kernel(str(tmp_path / "old.h5"), k, None)
 
 
 def test_read_exciton_gradient_roundtrip(cpu_mesh_2x2, tmp_path):
@@ -182,15 +208,14 @@ def test_read_exciton_gradient_roundtrip(cpu_mesh_2x2, tmp_path):
     assert eg_raw is not None
     assert (eg_raw.first, eg_raw.stop, eg_raw.kgrid) == (2, 7, KGRID)
     np.testing.assert_array_equal(eg_raw.density_matrix, out["density_matrix"])
-    np.testing.assert_array_equal(eg_raw.virial, out["virial"])
-    expected_slope = np.concatenate([out["psi_v"], out["psi_c"]], axis=1)[..., :N_MU]
-    np.testing.assert_array_equal(eg_raw.psi_slope, expected_slope)
+    amplitudes = np.moveaxis(np.asarray(out["amplitudes"])[:, :N_C, :N_V], 3, 1)
+    np.testing.assert_array_equal(eg_raw.amplitudes, amplitudes)
     # Scrambled k-order with periodic shifts matches reordered arrays.
     order = np.random.default_rng(15).permutation(N_K)
     k_shuf = CELLS[order] / np.asarray(KGRID) + np.array([1.0, -2.0, 0.0])
     eg_ord = bse_gradient.read_exciton_gradient(path, k_crys=k_shuf, mesh=cpu_mesh_2x2)
     np.testing.assert_array_equal(eg_ord.density_matrix, out["density_matrix"][order])
-    np.testing.assert_array_equal(eg_ord.psi_slope, expected_slope[order])
+    np.testing.assert_array_equal(eg_ord.amplitudes, amplitudes[:, order])
     # Distributed pair_distribution read.
     basis = NS(n_canonical=out["pairs"].shape[1], n_logical=N_MU)
     pairs = bse_gradient.read_pair_distribution(path, KGRID, basis, cpu_mesh_2x2, partition_spec=P(None, "x", "y"))
@@ -201,11 +226,9 @@ def test_read_exciton_gradient_roundtrip(cpu_mesh_2x2, tmp_path):
     assert bse_gradient.read_exciton_gradient(path, k_crys=k_shuf, mesh=cpu_mesh_2x2) is None
 
 
-def test_multi_exciton_streaming_dm_and_virial_parity(cpu_mesh_2x2, monkeypatch):
+def test_multi_exciton_streaming_dm_parity(cpu_mesh_2x2, monkeypatch):
     """Multi-exciton streaming builds ``dm`` on device (0 ``x`` host gathers) and matches exact reference."""
     import common.collectives as _coll
-
-    assert not hasattr(bse_gradient, "_virial")
 
     rng = np.random.default_rng(42)
     m = _model(rng)
@@ -243,12 +266,6 @@ def test_multi_exciton_streaming_dm_and_virial_parity(cpu_mesh_2x2, monkeypatch)
     dm_ref[:, N_V:, N_V:] = np.einsum("s,scvk,sdvk->kcd", share, x_act, x_act.conj())
     dm_ref[:, :N_V, :N_V] = -np.einsum("s,scvk,scuk->kvu", share, x_act.conj(), x_act)
     np.testing.assert_allclose(out["density_matrix"], dm_ref, rtol=1e-14, atol=1e-14)
-
-    # P1-6: sharded ordered_psum virial matches exact host Re <psi|slope>
-    vir_v_ref = np.einsum("kvm,kvm->kv", m["psi_v"].conj(), out["psi_v"][:, :, 0, :N_MU]).real
-    vir_c_ref = np.einsum("kcm,kcm->kc", m["psi_c"].conj(), out["psi_c"][:, :, 0, :N_MU]).real
-    vir_ref = np.concatenate([vir_v_ref, vir_c_ref], axis=1)
-    np.testing.assert_allclose(out["virial"], vir_ref, rtol=1e-14, atol=1e-14)
 
     # Also check padded band garbage in amplitudes is masked out of dm_cc / dm_vv
     x_dirty = x_pad.copy()

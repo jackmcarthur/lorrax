@@ -37,15 +37,15 @@ from .head import Cell
 from .kernel import Kernel
 from .meanfield import MeanField, Slope, conjugate_gradients, dots, head_wanted
 from .planewaves import (
-    _embed_rows_local_program, _energy_diff_program, _slice_rows_local_program, combine, everywhere, overlaps,
+    _embed_rows_local_program, _energy_diff_program, _slice_rows_local_program, combine, device_face, everywhere, overlaps,
     project_out_rows, row_products)
 from .preparation import Joined, Preparation, Stack
 from .quadrature import N_POWERS
 
 log = get_logger(__name__)
-#: Largest differences between the run that wrote the slopes of the kernel and this one: of <n|slope_n>, relative to
-#: the largest, and of the attraction, relative or in eV.  Without q + G = 0 the attraction may be close to zero.
-_SAME_ORBITALS, _SAME_SCREENING = 1.0e-4, (0.05, 0.02)
+#: Largest difference between the attraction here and in the BSE run, relative or in eV: without q + G = 0 it may be
+#: close to zero.
+_SAME_SCREENING = 0.05, 0.02
 #: Empty bands closer (Ry) than this to the first omitted one do not mix with the omitted ones.
 _BELOW_BORDER = 1.0
 #: Minimum dropped rank-local complex entries ``n_k * (l_tot - k_act) * n_g`` to justify active-band CG slicing.
@@ -258,6 +258,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
                 *extra], *tables, nu=0.0, weight=0.0, g_s=prep.g_s, **units, **options, **h_kw)
             if pairs is not None:
                 energy[1] += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
+                z_line.put(z_line.n - 1, rows, out.pop("inverse"), -prep.q_weight)
             energy[2] += cell.take(0, rows, out) if extra else 0.0
             add(0, out["pull"])
             z.add(2.0 * prep.g_s * static, rows, [out["k_bar"]])
@@ -275,7 +276,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
 
     try:
         z, pulls = Stack(prep, c.shape[1]), Stack(prep, 5 * sets)    # the static values in the last rows
-        z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS) if carriers else None
+        z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS + (pairs is not None)) if carriers else None
         for rows in prep.groups:
             one_group(rows)
             for stack in (z, z_line):                               # the devices have room for all frequencies at once now
@@ -536,36 +537,6 @@ def _following(work: Workspace, outer: Outer, back: Backward) -> jax.Array:
     return (chi + above) * jnp.asarray(live)[None, :, None]
 
 
-def _follow_kernel(work: Workspace, kernel: Kernel, outer: Outer, own) -> None:
-    """What exchange and attraction leave on the orbitals of electron and hole.
-
-    ``Q_n``, their slope in band ``n``, mixes ``m`` into ``n`` with ``(<m|Q_n> - <n|Q_m>^*) / (e_n - e_m)``.  Among the
-    electrons, or the holes, that is ``P[m, n]`` times the ratio of their distances in GW and DFT, as ``X`` solves
-    the BSE; for equal energies the ratio counts as one.
-    """
-    from distrib_la import adjoint_face
-    mesh, orbitals, basis = work.prep.mesh, outer.orbitals, work.prep.meta.mu_basis
-    opened = kernel.opened(orbitals, work.stored.spheres, basis, mesh)
-    r = overlaps(orbitals.rows, opened, mesh)
-    expected = kernel.on_rows(orbitals, kernel.virial, 1)
-    got_virial = (
-        kernel.virial_from_overlaps(orbitals, r, mesh)
-        if getattr(kernel, "gauge_m", None) is not None
-        else row_products(orbitals.rows, opened, mesh)
-    )
-    error = np.abs(got_virial - expected).max() / max(float(np.abs(expected).max()), 1.0e-30)
-    if not error < _SAME_ORBITALS:
-        raise ValueError(
-            f"GATE exciton_gradient_orbitals: got: slopes in {kernel.path} that fit the orbitals of this run to "
-            f"{error:.0e}; want: {_SAME_ORBITALS:.0e}; why: they belong to single orbitals, phases included; fix: a "
-            "BSE run on the restart file of this GW run, with the same WFN and centroids.")
-    every_pair = np.tile(np.arange(1.0, r.shape[2] + 1.0), (len(own), 1))
-    outer.mixing = outer.mixing + _energy_diff_program(mesh, "mixing")(
-        r, adjoint_face(r, mesh=mesh), kernel.rest(orbitals, own, mesh),
-        everywhere(orbitals.energy, mesh), everywhere(every_pair, mesh))
-    outer.open = outer.open + opened
-
-
 def _prepare_carriers(work: Workspace, broadening: float, kernel: Kernel | None):
     """Build carrier rule, forward band-sum stacks, and optional kernel/cell operands."""
     prep, chi_rule = work.prep, work.rule
@@ -646,16 +617,21 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
         captured_y = {n_line: None}
         terms = [*terms, exchange_term(energy, n_occ, p_line, n_line)]
         if states is None:
+            if kernel is not None:
+                with work.closure.aside():
+                    opened = kernel.opened(orbitals, stored, field, z, n_line + 1 + N_POWERS)
             mine = _outer_slope(work, [*terms, *power_terms(prep.energy - prep.shift, p, n_line + 1)], z, pulls, 4, outer, own, back,
                                 capture_y=captured_y)
         else:
             mine, chi_states, of_window = follow(
-                work, kernel, states, window, phase, outer, terms, z, pulls, 4, n_line + 1, back, _SAME_ORBITALS, captured_y)
+                work, kernel, states, window, phase, outer, terms, z, pulls, 4, n_line + 1, back, captured_y)
         exchange = float((own * captured_y[n_line]).sum())
         _release(z, pulls)
         z = pulls = None
         if kernel is not None and states is None:
-            _follow_kernel(work, kernel, outer, own)
+            r = kernel.overlaps(orbitals, opened, prep.n_occ, prep.mesh)
+            outer.mixing = outer.mixing + device_face(kernel.mixing(orbitals, r, own, prep.n_occ), prep.mesh)
+            outer.open = outer.open + opened
         if cell is not None:
             cell.follow(back, slope)
             prep.receipt["cell_tensor"] = cell.tensor

@@ -78,8 +78,8 @@ eqp_corrections   = "eqp0.dat"   # the energies the force pass differentiates, w
 exciton_weights   = [1.0]        # of the lowest states; [0.0, 1.0] is the second one, [0.5, 0.5] a mixture
 ```
 
-`exciton_weights` writes `exciton_gradient.h5`: how the energy of these excitons changes with the band energies, the orbitals and
-$W(0)$. The weights are divided by their sum. One force pass serves any mixture.
+`exciton_weights` writes `exciton_gradient.h5`: the amplitudes of these excitons, their density matrix and where electron and hole are relative to each other.
+The weights are divided by their sum. One force pass serves any mixture.
 
 **3. The force pass**, `lorrax gw` again:
 

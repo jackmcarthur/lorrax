@@ -413,7 +413,8 @@ def test_kernel_line_kfft_transpose_parity(cpu_mesh_2x2, is_real_dr, monkeypatch
     prep.receipt, prep.stacks = {}, set()
     prep.roomy = lambda size=0.0: False
 
-    kern = Kernel("dummy.h5", 0, 0.0, 0.0, 0.0, 0.0, kgrid, np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1)))
+    kern = Kernel("dummy.h5", 0, 0.0, 0.0, 0.0, 0.0, kgrid, np.zeros((1, 1, 1)), np.zeros((1, 1)),
+                  np.zeros((1, 1, 1, 1)), np.ones(1), 0.0)
     out_stack = kern.line(prep)
     assert out_stack.store.tier == "host" and out_stack.store.readonly_ok is True
     got = np.asarray(out_stack.all_q(0))
@@ -1299,15 +1300,10 @@ def test_real_gamma_gauge_3fold_multiplet_bse_and_closure_invariance(cpu_mesh_2x
     dm = np.zeros((1, n_win, n_win), dtype=np.complex128)
     dm[0, :3, :3] = -(x_exc.conj().T @ x_exc)
     dm[0, 3:, 3:] = x_exc @ x_exc.conj().T
-    # Arbitrary complex Q_n(mu) = slope in the ORIGINAL unrotated complex WFN gauge
-    q_slope = _random(rng, 1, n_win, n_mu)
+    e_gw = np.array([[-0.8, -0.8, -0.8, 0.6, 0.6, 0.6]])
     orb_cx = sb_cx.load(k_first, k_stop)
     orb_rg = sb_rg.load(k_first, k_stop)
-    # Compute exact virial Re <psi_old_n | opened_old_n> in unrotated WFN gauge
-    kern_raw = Kernel("eg.h5", k_first, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), dm, q_slope, np.zeros((1, n_win)))
-    opened_cx = kern_raw.opened(orb_cx, spheres_gamma, meta.mu_basis, mesh)
-    virial_cx = pw.row_products(orb_cx.rows, opened_cx, mesh)[:, :n_win]
-    kern_cx = Kernel("eg.h5", k_first, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), dm, q_slope, virial_cx)
+    kern_cx = Kernel("eg.h5", k_first, 0.5, 0.4, 0.0, 1.0, (1, 1, 1), dm, e_gw, x_exc[None, None], np.ones(1), 0.7)
     kern_rg = kern_cx.rotated(sb_rg.gauge)
 
     # Degenerate-averaged weights own_w (matching driver.read_weights -> energies._finish_carriers)
@@ -1316,10 +1312,19 @@ def test_real_gamma_gauge_3fold_multiplet_bse_and_closure_invariance(cpu_mesh_2x
     own_w[0, 3:6] = np.mean(np.diag(dm[0, 3:6, 3:6]).real)
 
     out_k_cx, out_k_rg = bands.Outer(orb_cx, mesh), bands.Outer(orb_rg, mesh)
-    work_cx = NS(prep=NS(mesh=mesh, meta=meta), stored=sb_cx)
-    work_rg = NS(prep=NS(mesh=mesh, meta=meta), stored=sb_rg)
-    energies._follow_kernel(work_cx, kern_cx, out_k_cx, own_w)
-    energies._follow_kernel(work_rg, kern_rg, out_k_rg, own_w)
+    plan = SphereBoxPlan.from_gvecs_3d(g, grid, mask=live)
+    flat = np.ravel_multi_index(tuple(np.moveaxis(g % np.asarray(grid), -1, 0)), grid)
+    idx_dev = pw.everywhere(plan.compact_box_index_np(flat).astype(np.int32), mesh)
+    to_grid, times, dens_fn = meanfield._grid_programs(mesh, plan)
+    field = object.__new__(meanfield.MeanField)
+    field.mesh, field.plan, field.index, field.occupied, field.grid = mesh, plan, idx_dev, None, grid
+    field.to_grid, field.times, field._density, field.put = to_grid, times, dens_fn, lambda x: pw.everywhere(x, mesh)
+    for sb, orb, kern, out_k in ((sb_cx, orb_cx, kern_cx, out_k_cx), (sb_rg, orb_rg, kern_rg, out_k_rg)):
+        sb.prep.potentials.v, sb.prep.lap = 1.0 / (1.0 + np.sum(g**2, axis=2)), lambda *_a: None
+        opened = kern.opened(orb, sb, field, NS(all_q=lambda row: _face(z_mat[:, 0], mesh)), 0)
+        r = np.asarray(pw.overlaps(orb.rows, opened, mesh))         # the few points here are no good interpolation: no check
+        out_k.mixing = out_k.mixing + pw.device_face(kern.mixing(orb, r, own_w, n_occ), mesh)
+        out_k.open = out_k.open + opened
 
     def _eval_kernel_force(sb, orb, out_k):
         bk = bands.Backward(sb)
@@ -1345,10 +1350,6 @@ def test_real_gamma_gauge_3fold_multiplet_bse_and_closure_invariance(cpu_mesh_2x
     assert kf_rg == pytest.approx(kf_cx, rel=1e-11, abs=1e-12)
 
     # 5. MeanField.psi (float64) + MeanField.on + MeanField.density invariance
-    plan = SphereBoxPlan.from_gvecs_3d(g, grid, mask=live)
-    flat = np.ravel_multi_index(tuple(np.moveaxis(g % np.asarray(grid), -1, 0)), grid)
-    idx_dev = pw.everywhere(plan.compact_box_index_np(flat).astype(np.int32), mesh)
-    to_grid, times, dens_fn = meanfield._grid_programs(mesh, plan)
     v_loc = rng.normal(size=n_r)
     mf_rg = object.__new__(meanfield.MeanField)
     mf_rg.mesh, mf_rg.plan, mf_rg.index, mf_rg.occupied = mesh, plan, idx_dev, sb_rg.occupied
