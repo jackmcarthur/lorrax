@@ -718,8 +718,8 @@ d=\frac{4\pi\eta}{\ln(1/\delta)},\qquad h=\eta\,\frac{\ln(1/\gamma)}{\ln(1/\delt
 \tag{W 33c}
 $$
 
-`fine` uses $\delta=0.04$: $d=0.98$ and $h=1.43$ eV for $\eta=0.25$ eV, at $x=d/2,3d/2,\dots$ up to the largest energy difference at which $\Sigma$ reads $W$, with
-at most 18 samples (the spacing grows with the energy beyond that). The production height, 2.6 eV, limits $\delta$ to 0.17 whatever the number of
+`fine` uses $\delta=0.04$: $d=0.98$ and $h=1.43$ eV for $\eta=0.25$ eV, at $x=d/2,3d/2,\dots$ up to the largest energy difference at which $\Sigma$ reads $W$. There are at
+most 18 samples; beyond 17 eV (7 eV for $\eta=0.1$) their spacing and height grow together with the energy. The production height, 2.6 eV, limits $\delta$ to 0.17 whatever the number of
 samples, and its lowest sample is at 2.6 eV, above the transitions of a metal that matter most. Samples this close to the axis and to
 each other need more digits: `fine` integrates $\chi_0$ over time with a tolerance of $10^{-10}$ instead of $10^{-8}$.
 `sigma_w_qp_window_ev = -2.5:2.5` ends the samples at 2.5 eV: enough for states up to 2.5 eV from a band edge or the Fermi level, not for deep ones.
@@ -730,11 +730,11 @@ the Fermi level, no band tail, in meV:
 | | bands | $N_\mu$ | `production` | `fine` | `fine`, −2.5:2.5 |
 |---|---:|---:|---:|---:|---:|
 | Si | 34 | 282 | 1.55 / 2.9 | 0.03 / 0.05 | 0.03 / 0.03 |
-| GaAs | 59 | 489 | 1.13 / 1.4 | 0.05 / 0.07 | 0.08 / 0.10 |
+| GaAs | 59 | 489 | 1.13 / 1.4 | 0.04 / 0.06 | 0.08 / 0.10 |
 | NaCl | 49 | 441 | 0.50 / 0.7 | 0.02 / 0.04 | 0.06 / 0.10 |
 | TiO$_2$ | 146 | 1168 | 1.33 / 1.7 | 0.09 / 0.14 | 0.16 / 0.25 |
-| MoS$_2$ | 140 | 652 | 3.98 / 9.0 | 0.18 / 0.41 | 0.25 / 0.60 |
-| Na, $4^3$ k | 38 | 636 | 5.84 / 9.9 | 0.005 / 0.01 | 0.03 / 0.07 |
+| MoS$_2$ | 140 | 652 | 3.98 / 9.0 | 0.15 / 0.35 | 0.25 / 0.60 |
+| Na, $4^3$ k | 38 | 636 | 5.84 / 9.9 | 0.01 / 0.01 | 0.03 / 0.07 |
 | frequencies | | | 18 to 27 | 16 to 22 | 5 to 7 |
 
 Over all 34 bands of silicon the mean error falls from 12.9 to 1.1 meV and the largest one from 130 to 5.5; with the window it stays at 12. The pole fit grows with the cube of

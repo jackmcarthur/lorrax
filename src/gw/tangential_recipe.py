@@ -1274,6 +1274,17 @@ def support_line_count(reads_ev, height_ev, imaginary_count, held_count,
     return count, dict(reach_ev=reach, strip=int(strip), floor=floor, cap=cap, count=count)
 
 
+def _line_stretch(top_ev, last_step_ev):
+    """``x_0`` of the sites ``x = x_0 sinh(s / x_0)`` whose last step reaches ``top_ev``; inf for even spacing."""
+    if top_ev <= last_step_ev * (1.0 + 1.0e-12):
+        return math.inf
+    lo, hi = last_step_ev / 700.0, 1.0e6 * last_step_ev
+    for _ in range(200):
+        mid = math.sqrt(lo * hi)
+        lo, hi = (mid, hi) if mid * math.sinh(last_step_ev / mid) > top_ev else (lo, mid)
+    return hi
+
+
 def resolved_line(reach_ev, eta_ev, resolution, gram_keep, cap):
     """``(sites, height, receipt)`` of the damped line, eV, for a relative error ``resolution`` of resonances read at ``eta``.
 
@@ -1284,18 +1295,16 @@ def resolved_line(reach_ev, eta_ev, resolution, gram_keep, cap):
         T = ln(1 / resolution) / (2 eta),   d = 2 pi / T,   h = ln(1 / gram_keep) / (2 T) .
 
     More sites at a larger height, or the same sites closer to the axis, add nothing.  Beyond ``cap`` sites the spacing grows
-    with the energy, ``x = x_0 sinh(j d / x_0)``.
+    with the energy, ``x = x_0 sinh(j d / x_0)``, and the height with the spacing, ``h sqrt(1 + (x / x_0)^2)``: ``height_slope`` is
+    ``h / x_0``.  Lower sites would resolve nothing more there, and their time rules need a bounded ``x / h``.
     """
     window = math.log(1.0 / float(resolution)) / (2.0 * float(eta_ev))
     d, height = 2.0 * math.pi / window, math.log(1.0 / float(gram_keep)) / (2.0 * window)
     n = max(2, math.ceil(max(float(reach_ev), 0.0) / d))
     steps = d * (np.arange(min(n, int(cap))) + 0.5)
-    if n > int(cap):
-        lo, hi = steps[-1] / 700.0, 1.0e6
-        for _ in range(200):
-            mid = math.sqrt(lo * hi)
-            lo, hi = (mid, hi) if mid * math.sinh(steps[-1] / mid) > reach_ev else (lo, mid)
-        steps = hi * np.sinh(steps / hi)
+    stretch = _line_stretch(float(reach_ev), float(steps[-1])) if n > int(cap) else math.inf
+    if math.isfinite(stretch):
+        steps = stretch * np.sinh(steps / stretch)
     return steps, height, dict(reach_ev=float(reach_ev), window_per_ev=window, spacing_ev=d, height_ev=height,
                                strip=int(n), floor=2, cap=int(cap), count=int(steps.size))
 
@@ -1657,7 +1666,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     # Retain the native line whenever it already covers the required physical transfers.
     extend = physical_reach > prior_top
     line_count_rule = None
-    wide = False
+    wide, stretched_slope = False, 0.0
     if tier == 'relaxed':
         line = np.linspace(0.0, prior_top, policy['line_count'])
     elif override is None or not compact:
@@ -1686,6 +1695,8 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
                 return resolved_line(max(reach, (n - 0.5) * spacing), *rule)[0]
         line, line_count_rule = _held_line_sites(
             sites_for, line_count, line_count_rule, support_receipt, support_session, minimum_top_ev=physical_reach)
+        if 'line_resolution' in policy:         # of the sites taken, which a self-consistent map may have held
+            stretched_slope = height / _line_stretch(float(line[-1]), line_count_rule['spacing_ev'] * (len(line) - 0.5))
         if 'line_retained_fraction' in policy:
             # A retained SC line stays wide when the instantaneous transfer range shrinks.
             wide = not narrow and len(line) >= line_count_rule['cap']
@@ -1708,6 +1719,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
                 subset.update(native_line_count=native_count, nominal_budget=line_site_budget)
             line_count_rule = dict(line_count_rule, **subset)
     if override is not None:
+        stretched_slope = 0.0
         if override.get('height_ev') is not None:
             height = float(override['height_ev'])
         line = np.asarray(override['line_ev'], dtype=np.float64)
@@ -1760,11 +1772,11 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         distinct_ids.append(points.index(z))
         held_flags.append(held)
         support_pairs.append([-1, -1] if pair is None else pair)
-    slope = policy['wide_height_slope'] if wide else 0.
+    slope = policy['wide_height_slope'] if wide else stretched_slope
     def line_height(e):
         if narrow_height:
             return math.hypot(height, max(0., e - physical_reach))
-        return math.hypot(height, slope * e) if wide else height
+        return math.hypot(height, slope * e) if slope else height
     for i, e in enumerate(line):
         add(e, line_height(e), 'line', False)
     for i, u in enumerate(imaginary):
@@ -1786,8 +1798,8 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     # Existing tiers keep their R5 restart identities.
     version, table = RECIPE_VERSION, RECIPE_HASH
     if tier == 'fine':
-        version, table = version + '+fine', table_hash(dict(policy=_FINE_HASH, line_ev=line.tolist(),
-                                                            imaginary_ev=imaginary.tolist(), height_ev=height))
+        version, table = version + '+fine', table_hash(dict(
+            policy=_FINE_HASH, line_ev=line.tolist(), imaginary_ev=imaginary.tolist(), height_ev=height, height_slope=slope))
     if compact:
         version = _COMPACT_VERSION + '+' + tier
         table = table_hash(dict(policy=policy_hash, line_ev=line.tolist(),

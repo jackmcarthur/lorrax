@@ -1052,6 +1052,12 @@ def test_fine_takes_spacing_and_height_of_the_line_from_the_broadening(monkeypat
     sites, _, rule = resolved_line(60.0, .25, .04, 1e-8, 18)            # more than 18 sites: the spacing grows with the energy
     assert len(sites) == 18 and sites[-1] == pytest.approx(60.0) and np.all(np.diff(sites, 2) > 0.0)
     assert sites[1] - sites[0] == pytest.approx(rule["spacing_ev"], rel=.1)
+    # There the height follows the spacing.
+    far = resolve(monkeypatch, levels, f, tier="fine", reads=(-60., 6.))
+    x, z = np.asarray(far["line_ev"]), np.asarray(far["z_ry"])[:18] * RYD_TO_EV
+    assert len(x) == 18 and x[-1] == pytest.approx(60.0)
+    np.testing.assert_allclose(z.real, x)
+    np.testing.assert_allclose(z.imag[1:-1] / height, np.gradient(x)[1:-1] / spacing, rtol=.01)
 
 
 def test_fine_keeps_its_sites_between_self_consistent_maps(monkeypatch):
