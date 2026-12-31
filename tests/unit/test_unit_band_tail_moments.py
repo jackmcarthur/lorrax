@@ -2420,18 +2420,21 @@ def test_batched_projector_f_of_f_back_overlapping_pairs_and_scan_ffts_parity(mo
     toy = _toy(1)
     ham_vnl, _ = _hamiltonian(toy, 3.3, True)
     ham_loc = btm.Hamiltonian(ham_vnl.g_cart, ham_vnl.cart, ham_vnl.v_scf, None)
-    c_k, idx_k, k_k, _, eps_k = toy.states[0]
+    k_k, g_k, c_k, _, eps_k = toy.states[0]
+    flat_idx = np.ravel_multi_index(tuple((np.asarray(g_k) % N).T), GRID)
+    idx_dev = jnp.asarray(flat_idx)
+    c_dev, k_dev, eps_dev = jnp.asarray(c_k), jnp.asarray(k_k), jnp.asarray(eps_k)
     for ham_in in (ham_vnl, ham_loc):
-        ref_c = np.asarray(btm.orbital_functions(c_k, idx_k, k_k, eps_k, ham_in, scan_ffts=False))
-        got_c = np.asarray(btm.orbital_functions(c_k, idx_k, k_k, eps_k, ham_in, scan_ffts=True))
+        ref_c = np.asarray(btm.orbital_functions(c_dev, idx_dev, k_dev, eps_dev, ham_in, scan_ffts=False))
+        got_c = np.asarray(btm.orbital_functions(c_dev, idx_dev, k_dev, eps_dev, ham_in, scan_ffts=True))
         np.testing.assert_allclose(got_c, ref_c, rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(ref_c).max())))
     c_real_g = jnp.asarray(
         np.fft.fftn(rng.standard_normal((int(c_k.shape[0]), 1, N, N, N)), axes=(-3, -2, -1))
-        .reshape(int(c_k.shape[0]), 1, -1)[..., np.asarray(idx_k)]
+        .reshape(int(c_k.shape[0]), 1, -1)[..., flat_idx]
     )
     for ham_in in (ham_vnl, ham_loc):
-        ref_r = np.asarray(btm.orbital_functions(c_real_g, idx_k, None, eps_k, ham_in, real_gamma=True, scan_ffts=False))
-        got_r = np.asarray(btm.orbital_functions(c_real_g, idx_k, None, eps_k, ham_in, real_gamma=True, scan_ffts=True))
+        ref_r = np.asarray(btm.orbital_functions(c_real_g, idx_dev, None, eps_dev, ham_in, real_gamma=True, scan_ffts=False))
+        got_r = np.asarray(btm.orbital_functions(c_real_g, idx_dev, None, eps_dev, ham_in, real_gamma=True, scan_ffts=True))
         np.testing.assert_allclose(got_r, ref_r, rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(ref_r).max())))
 
 
