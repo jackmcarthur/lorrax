@@ -2330,6 +2330,49 @@ def test_frequency_stage_trial_derivative_fd(cpu_mesh_2x2, monkeypatch, kind):
     for gm, rm in zip(streamed["trial_pull"], out_prod["trial_pull"], strict=True):
         np.testing.assert_allclose(gm, np.asarray(rm), atol=1e-12, rtol=1e-12)
 
+    # P1-3: pack_mm=True parity on cpu_mesh_2x2 (covers functional+return_residual, pull_trial, pull_dual, residual)
+    # and strict 6*m_eff (1x2) vs 14*m_eff (2x2) numeric room_bytes guard in _can_pack_mm.
+    got_pack = matrices.frequency_stage(
+        fops, [face_in[0], face_in[1], h_dag, *face_in[2:]], *cell_tables_rep,
+        nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s, with_h_dag=True,
+        pack_mm=True, **extra_kw,
+    )
+    for gp, rp in zip(got_pack["trial_pull"], out_prod["trial_pull"], strict=True):
+        np.testing.assert_allclose(np.asarray(gp), np.asarray(rp), atol=1e-12, rtol=1e-12)
+    for gp, rp in zip(got_pack["pull"], out_prod["pull"], strict=True):
+        np.testing.assert_allclose(np.asarray(gp), np.asarray(rp), atol=1e-12, rtol=1e-12)
+    if kind == "carriers":
+        for gp, rp in zip(got_pack["carrier_pull"], out_prod["carrier_pull"], strict=True):
+            np.testing.assert_allclose(np.asarray(gp), np.asarray(rp), atol=1e-12, rtol=1e-12)
+        _, t_face = mt.dynamic_value_and_vectors(fops, face_in[2:6], face_in[6], nu / EDGE, need_value=False)
+        r_nopack = mt.residual(fops, face_in[7:11], t_face, (nu / EDGE) ** 2, face_in[11], pack_mm=False)
+        r_pack = mt.residual(fops, face_in[7:11], t_face, (nu / EDGE) ** 2, face_in[11], pack_mm=True)
+        for gp, rp in zip(r_pack, r_nopack, strict=True):
+            np.testing.assert_allclose(np.asarray(gp), np.asarray(rp), atol=1e-12, rtol=1e-12)
+        m_eff = float(face_in[0].nbytes) / float(mesh.size)
+        with monkeypatch.context() as mp:
+            mp.setattr(mt, "_PACK_MM_MIN_ROOM_BYTES", 0)
+            assert mt._can_pack_mm(
+                fops, face_in[0], pack_mm=10.0 * m_eff, need_vcat=True, need_hcat=True,
+                min_matrices=mt._PACK_MM_MIN_MATRICES,
+            )
+            assert not mt._can_pack_mm(
+                fops, face_in[0], pack_mm=10.0 * m_eff, need_vcat=True, need_hcat=True,
+                min_matrices=mt._PACK_MM_DUAL_MIN_MATRICES,
+            )
+            assert mt._can_pack_mm(
+                fops, face_in[0], pack_mm=15.0 * m_eff, need_vcat=True, need_hcat=True,
+                min_matrices=mt._PACK_MM_DUAL_MIN_MATRICES,
+            )
+            assert mt._can_pack_mm(
+                fops, face_in[0], pack_mm=True, need_vcat=True, need_hcat=True,
+                min_matrices=mt._PACK_MM_DUAL_MIN_MATRICES,
+            )
+            assert not mt._can_pack_mm(
+                fops, face_in[0], pack_mm=False, need_vcat=True, need_hcat=True,
+                min_matrices=mt._PACK_MM_MIN_MATRICES,
+            )
+
 
 @pytest.mark.parametrize("distributed", [False, True])
 def test_rpa_tail_derivative_fd_across_regular_choices(cpu_mesh_2x2, monkeypatch, distributed):
@@ -2670,5 +2713,232 @@ def test_sublever_4a_last_use_release(cpu_mesh_2x2, monkeypatch):
         for st in (wk.prep.frame, wk.prep.closure, wk.prep.stored):
             if st is not None:
                 st.release()
+
+
+def test_closing_stage_preserves_caller_operands_and_tiny_mbare_fd(cpu_mesh_2x2, monkeypatch):
+    """P0-1 (caller-owned operands survive closing_stage), P1-2 (kept == kept_c on tiny m_bare ~ 1e-15),
+    and P2-5 (prep.short accounts for transient trial_acc matrices with the right sign)."""
+    from gw import band_tail_algebra as algebra
+    from gw.forces import energies
+    from gw.forces.preparation import Stack
+
+    mesh = cpu_mesh_2x2
+    fops = algebra.face_ops(mesh)
+    n, factor = 8, 4.0 / EDGE
+    rng = np.random.default_rng(911)
+
+    # --- P0-1: caller-owned operands (static, p_occ[4], p_m1_trial, p_car[4]) are NOT deleted ---
+    h = np.eye(n) + 0.12 * _random(rng, 2, n, n)
+    low_m, _ = _measure(rng, rng.uniform(0.2, 1.3, 18), n=n)
+    low_m = [np.repeat(0.25 * a, 2, axis=0) for a in low_m]
+    high_m, _ = _well_spread_measure(rng, n, n_lines=24, lo=1.3, hi=8.0, scale=2.5)
+    high_m = [np.repeat(a, 2, axis=0) for a in high_m]
+    cl_m = [_dagger(h) @ low_m[k] @ h + (EDGE**k) * high_m[k] for k in range(4)]
+    tail_f = matrices.tail_stage(
+        fops, [*(_face(a, mesh) for a in cl_m), *(_face(a, mesh) for a in low_m), _face(h, mesh)],
+        edge=EDGE, factor=factor,
+    )
+    p_occ_f = [_face(_random(rng, 2, n, n), mesh) for _ in range(5)]
+    p_m1_trial_f = _face(_random(rng, 2, n, n), mesh)
+    reg_bar_f = _face(_random(rng, 2, n, n), mesh)
+    p_car_f = [_face(_random(rng, 2, n, n), mesh) for _ in range(5)]
+    mine_f = [_face(a, mesh) for a in high_m]
+    r0_f = _face(_hermitian(rng, 2, n, n), mesh)
+    choice_dev = pw.everywhere(np.array([[1.0, 0.01, 1.0e-3], [0.0, 0.01, 1.0e-3]], dtype=np.float64), mesh)
+
+    # Legacy 7-operand form keeps static alive.
+    legacy_static = _face(_random(rng, 2, n, n), mesh)
+    legacy_out = matrices.closing_stage(fops, [*p_occ_f[:4], legacy_static, *tail_f["t"]])
+    assert not legacy_static.is_deleted() and len(legacy_out) == 4
+
+    # Exact-dt form keeps p_occ[4], p_m1_trial, p_car[4], reg_bar, r0 alive and masks q=1 (kept_c=0) dp_trial.
+    close_ops = [
+        *p_occ_f, p_m1_trial_f, reg_bar_f,
+        *tail_f["trial"][:4], *tail_f["occupied"][:4], *tail_f["t"],
+        *p_car_f, *mine_f, r0_f,
+    ]
+    closed_f = matrices.closing_stage(fops, list(close_ops), choice_dev, carriers=True, share=0.5, with_r0=True)
+    for owned in (p_occ_f[4], p_m1_trial_f, p_car_f[4], reg_bar_f, r0_f):
+        assert not owned.is_deleted()
+    assert len(closed_f["occupied"]) == 4 and len(closed_f["carriers"]) == 4
+
+    # Verify q=1 (kept_c=0) receives zero dp_trial in closed_occ (P1-2 matrices.py:364).
+    p_occ_zero = [_face(np.zeros((2, n, n), complex), mesh) for _ in range(5)]
+    p_car_zero = [_face(np.zeros((2, n, n), complex), mesh) for _ in range(5)]
+    close_zero = [
+        *p_occ_zero, p_m1_trial_f, reg_bar_f,
+        *tail_f["trial"][:4], *tail_f["occupied"][:4], *tail_f["t"],
+        *p_car_zero, *mine_f,
+    ]
+    choice_zero = pw.everywhere(np.array([[1.0, 0.01, 0.0], [0.0, 0.01, 0.0]], dtype=np.float64), mesh)
+    closed_z = matrices.closing_stage(fops, list(close_zero), choice_zero, carriers=True, share=0.5, with_r0=False)
+    for k_i in range(4):
+        assert np.max(np.abs(np.asarray(closed_z["occupied"][k_i])[1])) < 1.0e-13
+        assert np.max(np.abs(np.asarray(closed_z["carriers"][k_i])[1])) < 1.0e-13
+
+    # --- P1-2: tiny m_bare = 1e-15 * high_m (kept_c = 1.0 vs old _ROUNDING=1e-12) matches _screen FD < 1e-6 ---
+    w_tiny, _, _, _ = _make_synthetic_workspace(mesh, with_cell=False, with_kernel=False, whole=False)
+    monkeypatch.setattr(energies, "head_wanted", lambda cfg: False)
+    monkeypatch.setattr(algebra, "group_width", lambda *_a, **_kw: 1)
+    monkeypatch.setattr(energies, "_SAME_SCREENING", (1.0e9, 1.0e9))
+    prep = w_tiny.prep
+    n_q, n_mu = prep.n_q, prep.n_mu
+    edge_t = prep.levels.edge_ry
+    rng_t = np.random.default_rng(919)
+    h_t = np.asarray(prep.frame.all_q(0))
+    st_t = [np.asarray(prep.stored.all_q(k)) for k in range(4)]
+    hi_t, _ = _well_spread_measure(rng_t, n_mu, n_lines=18, lo=1.3, hi=7.0, scale=2.0)
+    hi_t = [np.repeat(a, n_q, axis=0) for a in hi_t]
+    tiny_scale = 1.0e-15
+    cl_base = [_dagger(h_t) @ st_t[k] @ h_t + (edge_t**k) * (tiny_scale * hi_t[k]) for k in range(4)]
+    d_cl = [_hermitian(rng_t, n_q, n_mu, n_mu) * (1.0e-3 * np.abs(st_t[k]).max()) for k in range(4)]
+    for q_i in range(n_q):
+        if prep.real[q_i]:
+            for k_i in range(4):
+                d_cl[k_i][q_i] = d_cl[k_i][q_i].real
+
+    def _run_screen_at(cl_list):
+        cl_stack = Stack(prep, 4)
+        for k_i in range(4):
+            for rows in prep.groups:
+                cl_stack.put(k_i, rows, _face(cl_list[k_i][rows.start:rows.stop], mesh))
+        old_cl = prep.closure
+        prep.closure = cl_stack
+        try:
+            en, z_s, _, pulls_s = energies._screen(w_tiny, w_tiny.chi, w_tiny.rule.c)
+            kept_mask = prep.receipt["tail_kept_mask"].copy()
+            pulls_arr = [np.asarray(pulls_s.all_q(k_i)) for k_i in range(4)]
+            z_s.release()
+            pulls_s.release()
+            return float(en[0]), kept_mask, pulls_arr
+        finally:
+            prep.closure = old_cl
+            cl_stack.release()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(algebra, "_REGULAR_CHOICES", ((1.0, 0.02, 0.0),))
+        _, kept_mask, pulls_arr = _run_screen_at(cl_base)
+        assert np.all(kept_mask == 1.0), f"expected kept == kept_c == 1.0 on tiny m_bare, got {kept_mask}"
+        ana_tiny = sum(float(np.trace((pulls_arr[k_i] @ d_cl[k_i]).sum(axis=0)).real) for k_i in range(4))
+        fd_tiny = _slope(lambda a: _run_screen_at(a)[0], cl_base, d_cl, h=1.0e-6)
+        assert abs(fd_tiny) > 1.0e-6
+        assert abs(ana_tiny - fd_tiny) / abs(fd_tiny) < 1.0e-6
+
+    # --- P2-5: prep.short receives max(0, len(sums) - n_extra) (spills earlier when trial_acc is active) ---
+    short_calls: list[int] = []
+    orig_short = prep.short
+
+    def spy_short(r_grp, held_arg):
+        short_calls.append(int(held_arg))
+        return orig_short(r_grp, held_arg)
+
+    monkeypatch.setattr(prep, "short", spy_short)
+    # Force multiple frequency blocks so trial_acc has n_extra = 2 during blocks().
+    orig_blocks = prep.blocks
+    monkeypatch.setattr(prep, "blocks", lambda n_b, r_grp, n_h: [np.array([i]) for i in range(n_b)])
+    en_s, z_s, _, p_s = energies._screen(w_tiny, w_tiny.chi, w_tiny.rule.c)
+    z_s.release()
+    p_s.release()
+    monkeypatch.setattr(prep, "blocks", orig_blocks)
+    # After 1st frequency, len(sums) == 5 and n_extra == 2 => held_arg == 3 (NOT 7!).
+    assert any(h_arg == 3 for h_arg in short_calls), f"expected held_arg == 3 (5 - 2), got {short_calls}"
+    assert max(short_calls) <= 3
+
+    w_tiny.release()
+    for st in (prep.frame, prep.closure, prep.stored):
+        if st is not None:
+            st.release()
+
+
+def test_run_forces_release_forward_wiring(monkeypatch, tmp_path):
+    """P1-4: ForceSession threads release_forward to rpa_correlation/carrier_energy and run_forces enables it
+    ONLY on the final energy call (never on earlier states or when allow_dynamic_states=True)."""
+    from types import SimpleNamespace as NS
+    from gw.forces import driver as drv, energies
+
+    # 1. ForceSession.run_rpa and run_state forward release_forward cleanly (and tolerate legacy stubs).
+    seen_en: list[tuple[str, bool]] = []
+    sess = drv.ForceSession(None, None, None, None, sym=None, V_q=None, zeta_source=None, mesh_xy=None, specs=())
+    sess.prep = NS(receipt={}, n_occ=1, fields_aside=contextlib.nullcontext)
+    sess.wfn = NS(ntran=1)
+    sess.work = NS(field=NS(other=None), closure=NS(aside=contextlib.nullcontext))
+    sess._gradient = lambda label, _sl, *, symmetrize=True: (np.zeros((1, 3)), {})
+
+    def _spy_rpa(_work, *, release_forward: bool = False):
+        seen_en.append(("rpa", bool(release_forward)))
+        return -0.5, NS()
+
+    def _spy_car(_work, *, broadening, kernel=None, release_forward: bool = False):
+        seen_en.append(("car", bool(release_forward)))
+        return {"e_DFT": 0.2}, NS()
+
+    monkeypatch.setattr(energies, "rpa_correlation", _spy_rpa)
+    monkeypatch.setattr(energies, "carrier_energy", _spy_car)
+    monkeypatch.setattr(energies, "exchange_minus_xc", lambda _w: (-0.1, NS()))
+
+    sp0 = drv.ForceStateSpec(name="s0", kind="carrier", description="s0", source_file="s0.dat", carriers=np.zeros((1, 2)))
+    sess.run_rpa(release_forward=False)
+    sess.run_rpa(release_forward=True)
+    sess.run_state(sp0, broadening=0.01, is_first=True, release_forward=False)
+    sess.run_state(sp0, broadening=0.01, is_first=True, release_forward=True)
+    assert seen_en == [("rpa", False), ("rpa", True), ("car", False), ("car", True)]
+
+    # 2. run_forces schedules release_forward=True ONLY on the final energy call across all combinations.
+    sp1 = drv.ForceStateSpec(name="s1", kind="carrier", description="s1", source_file="s1.dat", carriers=np.zeros((1, 2)))
+
+    def _exercise_run_forces(*, rpa: bool, specs: list, allow_dynamic: bool) -> list[tuple[str, bool]]:
+        calls: list[tuple[str, bool]] = []
+
+        class _FakeSession:
+            def __init__(self, *_a, **_kw):
+                self.allow_dynamic_states = allow_dynamic
+                self.prep = NS(receipt={"seconds": {}}, levels=NS(edge_ry=1.0, top_ry=0.0, n_stored=2), n_q=1, n_occ=1, n_mu=2, gap=0.1, energy=np.zeros((1, 2)), qids=[0], q_weight=[1.0], real=[True])
+                self.work = NS(field=NS(other=None), rule=NS(nu=np.array([0.1]), weight=np.array([1.0]), tau=np.array([0.1]), frequency_error=0.0, error=0.0))
+                self.note = "test"
+                self.records = []
+                self.gradients = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def run_rpa(self, *, release_forward: bool = False):
+                calls.append(("rpa", bool(release_forward)))
+                return {"rpa": np.zeros((1, 3)), "rpa_correlation": np.zeros((1, 3)), "rpa_exchange": np.zeros((1, 3)), "e_c": -0.5, "e_x": -0.1, "record": None}
+
+            def run_state(self, spec, *, broadening, is_first=False, release_forward: bool = False):
+                calls.append((f"state:{spec.name}", bool(release_forward)))
+                return {"name": spec.name, "description": spec.description, "grad": np.zeros((1, 3)), "parts": {"e_DFT": 0.1}, "total": 0.1, "spec": spec, "record": None}
+
+        with monkeypatch.context() as mp:
+            mp.setattr(drv, "ForceSession", _FakeSession)
+            mp.setattr(drv, "resolve_state_specs", lambda *_a, **_kw: list(specs))
+            mp.setattr(drv, "_write_rpa_dat", lambda *_a, **_kw: str(tmp_path / "rpa.dat"))
+            mp.setattr(drv, "_write_carrier_dat", lambda *_a, **_kw: str(tmp_path / "car.dat"))
+            mp.setattr("file_io.forces_output.write_forces_h5", lambda *_a, **_kw: str(tmp_path / "forces.h5"))
+            mp.setattr("file_io.forces_output.format_forces_state_card", lambda *_a, **_kw: "")
+            mp.setattr(drv, "_build_run_metadata", lambda *_a, **_kw: NS())
+            cfg = NS(
+                input_dir=str(tmp_path),
+                forces=NS(rpa=rpa, frequencies=4),
+                sigma=NS(regularization_ev=0.1),
+            )
+            drv.run_forces(None, NS(), NS(), cfg, sym=None, V_q=None, zeta_source=None, mesh_xy=None)
+        return calls
+
+    assert _exercise_run_forces(rpa=True, specs=[], allow_dynamic=False) == [("rpa", True)]
+    assert _exercise_run_forces(rpa=True, specs=[sp0], allow_dynamic=False) == [("rpa", False), ("state:s0", True)]
+    assert _exercise_run_forces(rpa=True, specs=[sp0, sp1], allow_dynamic=False) == [
+        ("rpa", False), ("state:s0", False), ("state:s1", True),
+    ]
+    assert _exercise_run_forces(rpa=False, specs=[sp0, sp1], allow_dynamic=False) == [
+        ("state:s0", False), ("state:s1", True),
+    ]
+    assert _exercise_run_forces(rpa=True, specs=[sp0], allow_dynamic=True) == [
+        ("rpa", False), ("state:s0", False),
+    ]
+
 
 

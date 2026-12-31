@@ -291,31 +291,24 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         choice = tail.get("choice")
         del tail
         mine = prep.run(matrices.carrier_stage, [*moments(1), *h_args, *t0], edge=edge, **h_kw) if carriers else ()
-        # LorraX leaves the tail out where it is lost in the error of the subtraction: nothing but rounding is left there.
-        size = [np.abs(algebra.diagonal(x[1], prep.mesh)).max(axis=1) for x in (occupied, trial)]
-        kept = (size[0] > _ROUNDING * size[1]) * 1.0
-        kept_all[rows.start:rows.stop] = kept
         if choice is not None:
             kept_c = np.asarray(choice[0], dtype=np.float64)
             weight_c = np.asarray(choice[1], dtype=np.float64)
             iso_c = np.asarray(choice[2], dtype=np.float64)
+            kept = kept_c
         else:
+            # Fallback only when a stub tail_stage omits "choice".
+            size = [np.abs(algebra.diagonal(x[1], prep.mesh)).max(axis=1) for x in (occupied, trial)]
+            kept = (size[0] > _ROUNDING * size[1]) * 1.0
             kept_c = kept.copy()
             weight_c = np.full(len(rows), algebra._REGULAR_CHOICES[0][1], dtype=np.float64)
             iso_c = np.full(len(rows), algebra._REGULAR_CHOICES[0][2], dtype=np.float64)
+        kept_all[rows.start:rows.stop] = kept
         if share != 0.0:                                            # the same t, so their static value is linear too
             occupied = [ops_face.lin((1.0, x), (-share * kept, y)) for x, y in zip(occupied, mine)]
         if not whole:
-            m_eff = (
-                float(prep.matrix(rows))
-                if hasattr(prep, "matrix")
-                else float(h.nbytes) / max(1, int(prep.mesh.size))
-            )
             room_grp = memory.room_or_none(bucketed=True)
-            pack_mm_grp = (
-                room_grp is not None
-                and float(room_grp) >= max(6.0 * m_eff, float(6 << 30))
-            )
+            pack_mm_grp = float(room_grp) if room_grp is not None else False
         else:
             pack_mm_grp = None
 
@@ -350,7 +343,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         def blocks(n, r_grp, n_held):
             for on in prep.blocks(n, r_grp, n_held):
                 n_extra = int(trial_acc["static"] is not None) + int(trial_acc["reg"] is not None)
-                while sums and prep.short(r_grp, len(sums) + n_extra):  # they wait on the host
+                while sums and prep.short(r_grp, max(0, len(sums) - n_extra)):  # they wait on the host
                     r, x = sums.popitem()
                     prev = pulls.get(r, r_grp)
                     merged = ops_face.lin((1.0, prev), (1.0, x), donate_first=True)

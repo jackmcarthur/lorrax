@@ -747,7 +747,8 @@ def schur_cholesky_solve(ops: DenseOps, factors, rhs0, rhs1) -> tuple:
         y1 = ops.mm(r22, rhs1)
         rhs0_copy = ops.lin((1.0, rhs0))
         r_bar = ops.mm(u12, y1, ta="C", c=rhs0_copy, alpha=-1.0)
-        _free_if_distinct(r_bar, rhs0_copy)
+        if rhs0_copy is not rhs0:
+            _free_if_distinct(r_bar, rhs0_copy)
         g0_bar = ops.mm(schur_inv, r_bar)
         _free_device(r_bar)
         rhs_g1 = ops.mm(u12, g0_bar, c=y1, alpha=-1.0)
@@ -759,7 +760,8 @@ def schur_cholesky_solve(ops: DenseOps, factors, rhs0, rhs1) -> tuple:
     y1 = ops.tri_solve(l22, rhs1, trans="N")
     rhs0_copy = ops.lin((1.0, rhs0))
     r_bar = ops.mm(u12, y1, ta="C", c=rhs0_copy, alpha=-1.0)
-    _free_if_distinct(r_bar, rhs0_copy)
+    if rhs0_copy is not rhs0:
+        _free_if_distinct(r_bar, rhs0_copy)
     z0 = ops.tri_solve(ls, r_bar, trans="N")
     _free_device(r_bar)
     g0_bar = ops.tri_solve(ls, z0, trans="C")
@@ -836,11 +838,19 @@ _PACK_MM_DUAL_MIN_MATRICES = 14.0
 
 
 def _can_pack_mm(
-    ops: DenseOps, sample, *, pack_mm: bool | None = None,
+    ops: DenseOps, sample, *, pack_mm: bool | float | int | None = None,
     need_vcat: bool = True, need_hcat: bool = False,
     min_matrices: float = _PACK_MM_MIN_MATRICES,
 ) -> bool:
-    """Budget-gated permission for rank-local packed ``panel_matmul`` (zero cross-rank resharding)."""
+    """Budget-gated permission for rank-local packed ``panel_matmul`` (zero cross-rank resharding).
+
+    ``pack_mm`` accepts:
+    * ``bool``: explicit override (``True`` forces packing on, ``False`` off);
+    * numeric (``float``/``int``, non-bool): cached per-rank free room in bytes, checked against
+      ``max(min_matrices * m_eff, _PACK_MM_MIN_ROOM_BYTES)`` so 1x2 (``6 * m_eff``) and 2x2
+      (``14 * m_eff``) guards are each strictly enforced without re-querying the allocator;
+    * ``None``: query :func:`lxkit.memory.room_or_none` live.
+    """
     if need_vcat and (ops.vcat is None or ops.vsplit is None):
         return False
     if need_hcat and (ops.hcat is None or ops.hsplit is None):
@@ -849,13 +859,16 @@ def _can_pack_mm(
         return False
     if sample.ndim != 3 or int(sample.shape[1]) == 0 or int(sample.shape[2]) == 0:
         return False
+    if isinstance(pack_mm, bool):
+        return pack_mm
     if pack_mm is not None:
-        return bool(pack_mm)
-    from lxkit import memory
+        room = float(pack_mm)
+    else:
+        from lxkit import memory
 
-    room = memory.room_or_none(bucketed=True)
-    if room is None:
-        return False
+        room = memory.room_or_none(bucketed=True)
+        if room is None:
+            return False
     sh = getattr(sample, "sharding", None)
     ranks = int(sh.mesh.size) if isinstance(sh, NamedSharding) else 1
     m_eff = float(sample.nbytes) / max(1, ranks)

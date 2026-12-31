@@ -289,7 +289,7 @@ def closing_stage(ops: DenseOps, operands, *tables, carriers: bool = False, shar
             else pull(ops, static_h, (t0, t1), t_dag=(None, b_dag))
         )
         _free_device(b_dag)
-        _free_if_distinct(static_h, static)
+        _free_if_distinct(static, static_h)
         return [ops.herm(ops.lin((1.0, x), (1.0, y))) for x, y in zip(p, dp)]
 
     (choice_table,) = tables
@@ -321,7 +321,7 @@ def closing_stage(ops: DenseOps, operands, *tables, carriers: bool = False, shar
     p_m1_trial_h = ops.herm(p_m1_trial)
     dp_trial_st = pull(ops, p_m1_trial_h, t0, 0.0, t_dag=t_dag, symmetrize=False)
     _free_device(dp_trial_st.pop())
-    _free_if_distinct(p_m1_trial_h, p_m1_trial)
+    _free_if_distinct(p_m1_trial, p_m1_trial_h)
     if carriers:
         p_m1_car_h = ops.herm(p_m1_car)
         dp_car = pull(ops, p_m1_car_h, t0, 0.0, t_dag=t_dag, symmetrize=False)
@@ -334,7 +334,7 @@ def closing_stage(ops: DenseOps, operands, *tables, carriers: bool = False, shar
     t0_bar_0 = ops.mm(r0_occ, p_m1_occ_h)
     t1_bar_0 = ops.mm(r1_occ, p_m1_occ_h)
     _free_device(r0_occ, r1_occ)
-    _free_if_distinct(p_m1_occ_h, p_m1_occ)
+    _free_if_distinct(p_m1_occ, p_m1_occ_h)
     if carriers:
         r0_car, r1_car = residual(ops, mine, t0, 0.0)
         t0_old, t1_old = t0_bar_0, t1_bar_0
@@ -343,7 +343,7 @@ def closing_stage(ops: DenseOps, operands, *tables, carriers: bool = False, shar
         _free_if_distinct(t0_bar_0, t0_old)
         _free_if_distinct(t1_bar_0, t1_old)
         _free_device(r0_car, r1_car)
-        _free_if_distinct(p_m1_car_h, p_m1_car)
+        _free_if_distinct(p_m1_car, p_m1_car_h)
 
     factors_0 = schur_cholesky_factor(ops, [trial[1], trial[2], trial[3]], assume_hermitian=True)
     g_bar_0 = schur_cholesky_solve(ops, factors_0, t0_bar_0, t1_bar_0)
@@ -361,7 +361,7 @@ def closing_stage(ops: DenseOps, operands, *tables, carriers: bool = False, shar
 
     closed_occ = []
     for k in range(4):
-        raw_k = ops.lin((1.0, p_occ[k]), (1.0, dp_occ[k]), (1.0, dp_trial[k]))
+        raw_k = ops.lin((1.0, p_occ[k]), (1.0, dp_occ[k]), (kept_c, dp_trial[k]))
         _free_device(dp_occ[k])
         h_k = ops.herm(raw_k)
         _free_if_distinct(h_k, raw_k)
@@ -613,7 +613,8 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
     ):
         p_occ, p_own = pull_dual(
             ops, w_kb, w_s, t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=True)
-        _free_device(w_kb, w_s)
+        _free_if_distinct(k_bar, w_kb)
+        _free_if_distinct(s, w_s)
         out["s"] = s
         if pull_sink is not None:
             pull_sink("pull", p_occ)
@@ -635,14 +636,14 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
                 del p_occ
             else:
                 out["pull"] = p_occ
-        _free_device(w_kb)
+        _free_if_distinct(k_bar, w_kb)
         if has_mine:
             p_own = (
                 pull(ops, w_s, t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=pack_mm)
                 if _HAS_MT_PACK
                 else pull(ops, w_s, t, n * n, t_dag=t_dag)
             )
-            _free_device(w_s)
+            _free_if_distinct(s, w_s)
             out["s"] = s
             if pull_sink is not None:
                 pull_sink("carrier_pull", p_own)
