@@ -280,7 +280,8 @@ def _gather_and_alltoall_2d_kernel(
         if ns > 1:
             x = jnp.transpose(x, (0, 1, 3, 2, 4))
         x = x.reshape((1, m_loc, py * ns * ng_sub))
-        return jax.lax.all_to_all(
+        from lxkit import all_to_all as lx_all_to_all
+        return lx_all_to_all(
             x, axis_name="y", split_axis=2, concat_axis=1, tiled=True,
         )
 

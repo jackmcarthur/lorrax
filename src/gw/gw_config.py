@@ -2148,9 +2148,9 @@ def resolve_band_extrapolation(use_val, alias_val=None, *, print_fn=None) -> tup
 def _band_tail_moments(params) -> int:
     """``band_tail_moments``: 4 or 5; five need both closures."""
     raw = params["band_tail_moments"]
-    if isinstance(raw, bool):
+    if isinstance(raw, (bool, float, np.floating)):
         raise ValueError(
-            f"GATE band_tail_moments: got: {raw!r}; want: 4 or 5; why: boolean is not a valid moment count; "
+            f"GATE band_tail_moments: got: {raw!r}; want: 4 or 5; why: non-integer is not a valid moment count; "
             "fix: set band_tail_moments = 4 or 5.")
     n = int(raw)
     if n not in (4, 5):

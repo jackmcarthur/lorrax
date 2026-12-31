@@ -781,6 +781,7 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: 
             f"static_stage: expected 0 or {2 * n_sets} fifth-moment operands for n_sets={n_sets}, "
             f"got {len(more)}")
     fourth = None if not more else [tuple(more[i::n_sets]) for i in range(n_sets)]
+    del more
     has_v = len(operands) >= 8 * n_sets + 2
     h_sub = operands[8 * n_sets]
     v = operands[8 * n_sets + 1] if has_v else None
@@ -795,6 +796,7 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: 
     values = None
     if fourth is not None:
         m4 = fourth_moment(ops, moments, regular[0], h_sub, *fourth[0], edge)
+        fourth[0] = None
         values = response_mean(ops, [*moments, m4], regular[0])
         _free_device(m4)
     weak, change = tail_kernels(ops, moments, regular, k0, factor, static_total=a0_tot, values=values)
@@ -815,6 +817,7 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: 
         tr = trial_stage(ops, closure[1], stored[1], h_sub,
                          edge=edge, first=first, return_trials=return_trials,
                          fourth=None if fourth is None else fourth[1])
+        del fourth
         out["window"] = tr["window"]
         out["trials"] = tr["trials"]
         out["check"] = tr["check"]
@@ -1163,7 +1166,14 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | N
             residues=parts, residue_nodes=poles)
         if window is not None:
             upper = upper_moments(ops, window, v_scaled, energies, parts, first=first)
-            s = [ops.lin((0.5, x), (0.5, y)) for x, y in zip(s, upper)] + [ops.lin((0.5, upper[4]))]
+            blended = []
+            for idx_b in range(len(s)):
+                s_old = s[idx_b]
+                s[idx_b] = None
+                blended.append(ops.lin((0.5, s_old), (0.5, upper[idx_b])))
+                _free_device(s_old)
+            blended.append(ops.lin((0.5, upper[4])))
+            s = blended
             _free_device(*upper)
             del upper, window
         del pairs
