@@ -15,8 +15,9 @@ stationary in the trial vectors ``t``,
     F[m; t] = int dmu x / (x^2 + nu^2)  =  t^+ (2 g - B t),   g = (m0, m1),   B = x + nu^2 / x  in {1, x},
 
 :func:`functional`.  ``B`` needs ``int dmu / x``: the same functional at ``nu = 0``.  At fixed ``t`` both are
-linear in the moments, so the derivative is four matrices, :func:`pull`.  The carriers use the trial vectors
-of the occupied states: the error is of second order in the difference.
+linear in the moments, so the derivative is four matrices, :func:`pull`.  For carriers the trial vectors are
+those of the occupied states and the carriers together: for each of the two the energy misses a term of second
+order in the difference and the slope one of first order.  RPA has its own ones.
 
 One stage handles one frequency.  All of them run on whole matrices or on faces
 (:func:`gw.band_tail_algebra.run_stage`), whose energies are arguments, so each is compiled once.
@@ -177,9 +178,21 @@ def closing_stage(ops: DenseOps, operands) -> list:
     return [ops.lin((1.0, x), (1.0, y)) for x, y in zip(p, pull(ops, static, (t0, t1), t_dag=(None, b_dag)))]
 
 
-def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
-                     logarithm: bool = True, with_h_dag: bool = False, both: bool = False) -> dict:
-    """Shared frequency stage for RPA-only, carrier/attraction-only, or combined (``both=True``) screening."""
+def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
+                    logarithm: bool = True, with_h_dag: bool = False) -> dict:
+    """One imaginary frequency (Ry).
+
+    ``operands``: the stored bands' ``X`` between points, ``K = 2 g_s X + tail``; ``h`` (and ``h^H`` if
+    ``with_h_dag``); ``trial`` (5) and the occupied set (5) of :func:`tail_stage`; for carriers the stored part
+    of ``L`` and their set (5); for the attraction of electron and hole, which has no internal bands, ``L`` alone.
+
+    ``value``: its diagonal sums to the integrand of ``E_c``, all its elements to ``Tr[S L]``, or to the attraction
+    ``-Tr[(1 + K)^-1 L]``; ``k_bar``: ``dE = Tr[k_bar dK]``; ``pull``: :func:`pull` for the occupied set; ``s`` and
+    ``carrier_pull``.
+
+    ``cell``: the tables of :class:`gw.forces.head.Cell`, whose wings are then the last operand and whose energy has
+    the weight ``share``.  ``fold`` is ``w^+ (1 + K)^-1 w``, ``potential`` ``h (1 + K)^-1 w``.
+    """
     if with_h_dag:
         x, h, h_dag, *rest = operands
     else:
@@ -196,43 +209,27 @@ def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g
     del x
     # S = (1 + K)^-1 K, without the cancellation of 1 - (1 + K)^-1.
     one_plus_k = ops.lin((1.0, k), one=1.0)
-    out, mine, has_rest = {}, [], bool(rest)
-    want_rpa = both or not has_rest
-    if want_rpa:
+    out, mine, carriers, alone = {}, [], bool(rest), False
+    if carriers and ops.cho_solve is not None:
+        s = ops.herm(ops.cho_solve(one_plus_k, k))
+        del one_plus_k
+    else:
         low, y = cho_solve_fwd(ops, one_plus_k, k, return_factor=True)
         del one_plus_k
         s = ops.herm(ops.tri_solve(low, y, trans="C"))
         del y
-        logs = 2.0 * jnp.log(jnp.where(low != 0.0, jnp.abs(low), 1.0))   # NaN if 1 + K is not positive
-        rpa_value = weight * (logs - k)
-        del k, low, logs
-        k_bar_rpa = ops.lin((-weight, s))
-    else:
-        if ops.cho_solve is not None:
-            s = ops.herm(ops.cho_solve(one_plus_k, k))
-        else:
-            low, y = cho_solve_fwd(ops, one_plus_k, k, return_factor=True)
-            s = ops.herm(ops.tri_solve(low, y, trans="C"))
-            del low, y
-        del one_plus_k, k
+        if not carriers:
+            logs = 2.0 * jnp.log(jnp.where(low != 0.0, jnp.abs(low), 1.0))   # NaN if 1 + K is not positive
+            out["value"] = weight * (logs - k)
+            del logs
+        del low
+    del k
     if cell:
-        head_k_bar, fold, potential, s_3, slope = _cell_head_cotangent(
+        head, fold, potential, s_3, slope = _cell_head_cotangent(
             ops, h, h_dag, s, wings, cell, share=share, logarithm=logarithm)
         out.update(fold=fold, potential=potential)
-        if both:
-            k_bar_rpa = ops.lin((1.0, k_bar_rpa), (1.0, head_k_bar))
-            del head_k_bar
-            out["head_pull"] = pull_low_rank(ops, s_3, slope, t, n * n, alpha=factor * share)
-        elif not has_rest and not isinstance(weight, jax.core.Tracer) and weight == 0.0:
-            k_bar_rpa = head_k_bar
-            out["pull"] = pull_low_rank(ops, s_3, slope, t, n * n, alpha=factor * share)
-        elif not has_rest:
-            k_bar_rpa = ops.lin((1.0, k_bar_rpa), (1.0, head_k_bar))
-            del head_k_bar
-        else:
-            pending_head_k_bar = head_k_bar
-        del s_3, slope
-    if has_rest:
+        alone = not carriers and not isinstance(weight, jax.core.Tracer) and weight == 0.0
+    if carriers:
         line, *mine = rest
         del rest
         line_f, inverse = _framed(ops, h, line, h_dag=h_dag), ops.lin((-1.0, s), one=1.0)
@@ -240,63 +237,20 @@ def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g
         if mine:
             line_f = ops.herm(ops.lin(
                 (1.0, line_f), (-2.0 * weight / edge, functional(ops, mine, t, n * n, mine[4], t_dag=t_dag))))
-        car_value = jnp.conj(s) * line_f if mine else -jnp.conj(inverse) * line_f
-        k_bar_car = ops.herm(ops.mm(inverse, ops.mm(line_f, inverse)))
+        out["value"] = jnp.conj(s) * line_f if mine else -jnp.conj(inverse) * line_f
+        k_bar = ops.herm(ops.mm(inverse, ops.mm(line_f, inverse)))
         del line_f, inverse
-        if cell and not both:
-            k_bar_car = ops.lin((1.0, k_bar_car), (1.0, pending_head_k_bar))
-            del pending_head_k_bar
-    if both:
-        out.update(
-            rpa_value=rpa_value,
-            car_value=car_value,
-            k_bar_rpa=k_bar_rpa,
-            k_bar_car=k_bar_car,
-            pull_car=pull(ops, ops.lin((factor, k_bar_car)), t, n * n, t_dag=t_dag),
-            s=s,
-            carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n, t_dag=t_dag),
-        )
+    elif not alone:
+        k_bar = ops.lin((-weight, s))
+    if alone:                                                       # the cell and nothing else: a matrix of rank three
+        k_bar, out["pull"] = head, pull_low_rank(ops, s_3, slope, t, n * n, alpha=factor * share)
     else:
-        k_bar = k_bar_car if has_rest else k_bar_rpa
-        out.update(value=car_value if has_rest else rpa_value, k_bar=k_bar)
-        if "pull" not in out:
-            out["pull"] = pull(ops, ops.lin((factor, k_bar)), t, n * n, t_dag=t_dag)
-        if mine:
-            out.update(s=s, carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n, t_dag=t_dag))
-    del t_dag
+        k_bar = ops.lin((1.0, k_bar), (1.0, head)) if cell else k_bar
+        out["pull"] = pull(ops, ops.lin((factor, k_bar)), t, n * n, t_dag=t_dag)
+    out["k_bar"] = k_bar
+    if mine:
+        out.update(s=s, carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n, t_dag=t_dag))
     return out
-
-
-def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
-                    logarithm: bool = True, with_h_dag: bool = False) -> dict:
-    """One imaginary frequency (Ry).
-
-    ``operands``: the stored bands' ``X`` between points, ``K = 2 g_s X + tail``; ``h`` (and ``h^H`` if
-    ``with_h_dag``); ``trial`` (5) and the occupied set (5) of :func:`tail_stage`; for carriers the stored part
-    of ``L`` and their set (5); for the attraction of electron and hole, which has no internal bands, ``L`` alone.
-
-    ``value``: its diagonal sums to the integrand of ``E_c``, all its elements to ``Tr[S L]``, or to the attraction
-    ``-Tr[(1 + K)^-1 L]``; ``k_bar``: ``dE = Tr[k_bar dK]``; ``pull``: :func:`pull` for the occupied set; ``s`` and
-    ``carrier_pull``.
-
-    ``cell``: the tables of :class:`gw.forces.head.Cell`, whose wings are then the last operand and whose energy has
-    the weight ``share``.  ``fold`` is ``w^+ (1 + K)^-1 w``, ``potential`` ``h (1 + K)^-1 w``.
-    """
-    return _frequency_stage(ops, operands, *cell, nu=nu, weight=weight, edge=edge, factor=factor,
-                            g_s=g_s, share=share, logarithm=logarithm, with_h_dag=with_h_dag, both=False)
-
-
-def frequency_stage_both(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
-                         logarithm: bool = True, with_h_dag: bool = False) -> dict:
-    """One imaginary frequency (Ry) for RPA correlation and carriers together, sharing ``t``, ``K``, ``L``, ``S``.
-
-    ``operands``: ``[x, h, (h_dag if with_h_dag), *trial (5), *occupied (5), line, *mine (5), (wings if cell)]``;
-    emptied.  ``cell`` (when present) belongs to RPA (``head_correction = full`` at Gamma) and adds its cotangent
-    only to ``k_bar_rpa`` and ``head_pull`` (never to ``k_bar_car``).  Off-Gamma (no ``cell``), RPA's occupied-state
-    tail pull equals ``g_s * carrier_pull`` by exact linearity of :func:`pull`, saving all 5 ``N_mu^3`` GEMMs.
-    """
-    return _frequency_stage(ops, operands, *cell, nu=nu, weight=weight, edge=edge, factor=factor,
-                            g_s=g_s, share=share, logarithm=logarithm, with_h_dag=with_h_dag, both=True)
 
 
 def near_axis_stage(ops: DenseOps, operands, *, angle, factor, g_s, with_h_dag: bool = False) -> dict:

@@ -74,12 +74,9 @@ Duplicated helpers were removed in favour of LorraX's own routines: `load_orbita
    `forces.orbitals`, `forces.matrices`, `forces.bands`, and `forces.closure`. The closure and stored moments (8 or 16 matrices) always
    wait on the host. Where the room is short the atoms' arrays do too while the stored bands work (`Closure.aside`), the occupied orbitals
    stand on the grid only where they are used (`MeanField.psi`), and the closure sizes its parts by the room that is left.
-3. **Unified dual ground-state + carrier screening (landed).** When both `rpa_forces` and `gw_density_file` are active in one run,
-   `energies.rpa_and_carrier_energies` calls `energies._screen_both` and `matrices.frequency_stage_both`. The tail (`tail_stage`),
-   trial vectors `t`, $K$, Cholesky factor of $1+K$, and $S=(1+K)^{-1}K$ are computed once per frequency while keeping RPA and
-   carrier stacks separate. By exact linearity of `solvers.moment_tail.pull`, RPA's occupied-state tail pull reuses
-   $g_s\times\texttt{carrier\_pull}$ off-$\Gamma$ (saving five $N_\mu^3$ GEMMs per frequency and $q$) and adds only the rank-3
-   `head_pull` at $\Gamma$ when `head_correction = full`.
+3. **Ground state and carriers in one run.** `driver.run_forces` calls `energies.rpa_correlation` and then `energies.carrier_energy`, on the
+   same orbitals, fields, closure and sums of $\chi_0$ (`Workspace`). They do not share $K$ and $S$, because the carriers have
+   [other trial vectors](../theory/exciton-forces.md#line).
 4. **`Stack`s on the host (landed).** Read-only stacks (`frame`, `closure`, `stored`, `band_sums`,
    `kernel.line`) allocate `QHostSpill(readonly_ok=True)` in `common/host_spill.py` for zero-copy host read-back. `Stack.mixed` makes a
    single mixture in host RAM (`HostQStore.combine_slots_to_device`) and several ones on the devices, every row crossing once.

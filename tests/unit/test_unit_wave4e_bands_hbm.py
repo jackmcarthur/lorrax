@@ -660,23 +660,19 @@ def test_quadrature_mos2_n_line_and_accuracy():
 
 
 # ---------------------------------------------------------------------------
-# 7. HBM peak fixes: blocks(..., both=True), _screen stack order, early z.release
+# 7. HBM peak fixes: early z.release
 # ---------------------------------------------------------------------------
 
-def test_blocks_both_sizing_and_early_z_release(cpu_mesh_2x2, monkeypatch):
-    """Preparation.blocks(both=True) uses tighter share/work, and _outer_slope releases z BEFORE closure."""
+def test_blocks_and_early_z_release(cpu_mesh_2x2, monkeypatch):
+    """Preparation.blocks leaves room for the work of a stage, and _outer_slope releases z BEFORE closure."""
     from lxkit import memory
     prep = object.__new__(Preparation)
     prep.mesh, prep.n_q, prep.n_mu = cpu_mesh_2x2, 1, 1024
     prep.real = np.array([True])
     prep.device_budget = 80e9
     mat_bytes = prep.matrix(range(0, 1))
-    # Give room enough for 60 matrices so both=False vs both=True produce distinct block sizes
     monkeypatch.setattr(memory, "room", lambda bucketed=False: 60.0 * mat_bytes)
-    b_single = prep.blocks(16, range(0, 1), held=3, both=False)
-    b_both = prep.blocks(16, range(0, 1), held=3, both=True)
-    assert len(b_both[0]) < len(b_single[0])
-    assert len(b_single[0]) == 10 and len(b_both[0]) == 5
+    assert [len(b) for b in prep.blocks(16, range(0, 1), held=3)] == [10, 6]
 
     # Early z release before work.closure in _outer_slope
     mesh = cpu_mesh_2x2
@@ -795,8 +791,8 @@ def test_head_compress_potentials_native_complex_broadcast(monkeypatch):
     np.testing.assert_allclose(reconstructed, u_cplx, atol=1e-13)
 
 
-def test_active_local_range_bucketing_and_screen_stack_order(cpu_mesh_2x2, monkeypatch):
-    """_active_local_range buckets cleanly (MoS2 dimensions) and _screen(both=True) allocates RPA stacks first."""
+def test_active_local_range_bucketing():
+    """_active_local_range buckets cleanly (MoS2 dimensions)."""
     # MoS2 108-atom layout: n_occ=486, n_stored=4212, P=4 -> L_occ=122, L_emp=932, L=1054
     n_occ, n_stored, ranks = 486, 4212, 4
     l_occ, l_emp = -(-n_occ // ranks), -(-(n_stored - n_occ) // ranks)
@@ -829,34 +825,6 @@ def test_active_local_range_bucketing_and_screen_stack_order(cpu_mesh_2x2, monke
         assert (j_lo, k_w) == (0, l_tot)
         seen_widths.add(k_w)
     assert seen_widths == {l_occ, l_tot}
-
-    # Verify _screen(both=True) allocates z_rpa (n_chi_c) & pulls_rpa (5) BEFORE z, pulls, z_line!
-    alloc_ns = []
-
-    class _StopStack:
-        def __init__(self, prep, n, **_kw):
-            alloc_ns.append(int(n))
-            if len(alloc_ns) == 5:
-                raise RuntimeError("stop_after_allocs")
-
-        def release(self):
-            pass
-
-    monkeypatch.setattr(energies, "Stack", _StopStack)
-    monkeypatch.setattr(energies, "_carriers_in_trial", lambda prep: 0.0)
-    prep_stub = NS(
-        mesh=cpu_mesh_2x2, g_s=2.0, levels=NS(edge_ry=3.0),
-        groups=[], q_weight=np.array([1.0]), n_q=1, n_mu=8,
-    )
-    work_stub = NS(prep=prep_stub, rule=NS(nu=np.ones(2), c=np.ones((2, 11))))
-    car_rule_stub = NS(points=np.zeros(0, complex))
-    with pytest.raises(RuntimeError, match="stop_after_allocs"):
-        energies._screen(
-            work_stub, None, np.ones((2, 13)),
-            line=NS(), c_line=np.ones((2, 7)), rule=car_rule_stub, both=True,
-        )
-    # Order must be: z_rpa (11), pulls_rpa (5), z (13), pulls (10), z_line (7 + 1 + 4 = 12)
-    assert alloc_ns == [11, 5, 13, 10, 12]
 
 
 def test_driver_read_weights_periodic_kpoint_bijection(tmp_path):

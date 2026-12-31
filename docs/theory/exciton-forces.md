@@ -120,10 +120,10 @@ such an electron the BSE energies fall by 3.51 eV, and the work of the forces is
 single parts for either.
 
 Backwards, $dJ_c$ has two parts. In ${\rm Tr}[\bar K_s\,dK_s]$ the outer states are the occupied ones, as in the RPA
-energy. In ${\rm Tr}[S_s\,dL_s]$ they are the carriers, and $\Sigma_x$ joins them as one more term. When `rpa_forces` and
-`gw_density_file` run together (`energies._screen_both`, `matrices.frequency_stage_both`), $K$, $S$, and the tail trial
-vectors $t$ (with the carriers in them) are evaluated once per imaginary frequency, and RPA reuses $g_s$ times the carrier omitted-band pull
-`carrier_pull` by exact linearity of `solvers.moment_tail.pull` (adding any $\Gamma$-cell head pull strictly to RPA).
+energy. In ${\rm Tr}[S_s\,dL_s]$ they are the carriers, and $\Sigma_x$ joins them as one more term. With `rpa_forces` and
+`gw_density_file` in one run the two energies come one after the other, each with its own $t$. With the carriers in the $t$ of the RPA energy $E_c$
+would no longer be at its best value, and its force would miss a term of first order: for an exciton in a cell of 184 atoms they are off by 17 meV and
+by up to 0.012 eV/Å, on the two sulfur atoms.
 
 **Next to the real axis** $K=K_R+iK_I$ and $S=S_R+iS_I$ with four Hermitian matrices. With $L_R$ and $L_I$ the sums
 that stand with $S_R$ and $S_I$,

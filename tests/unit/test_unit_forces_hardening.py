@@ -572,6 +572,7 @@ def test_meanfield_force_applies_space_group_symmetrization(tmp_path, monkeypatc
 
     # End-to-end driver.run_forces: RPA uses symmetrize=True, carriers uses symmetrize=False!
     force_calls: list[tuple[str, bool]] = []
+    order: list[str] = []
 
     class _StubPrep:
         def __init__(self, *_a, **_kw):
@@ -593,6 +594,7 @@ def test_meanfield_force_applies_space_group_symmetrization(tmp_path, monkeypatc
 
         def force(self, slope, *, symmetrize: bool = True):
             force_calls.append((slope, bool(symmetrize)))
+            order.append(slope)
             return np.zeros_like(asym_force) if symmetrize else asym_force.copy()
 
     class _StubWork:
@@ -626,8 +628,8 @@ def test_meanfield_force_applies_space_group_symmetrization(tmp_path, monkeypatc
         mp.setattr("gw.forces.kernel.read_kernel", lambda *_a, **_kw: None)
         mp.setattr(forces_prep, "Preparation", _StubPrep)
         mp.setattr(energies, "Workspace", _StubWork)
-        mp.setattr(energies, "rpa_and_carrier_energies",
-                   lambda *_a, **_kw: ((0.1, "rpa_corr_slope"), ({"e_DFT": 0.2}, "carrier_slope")))
+        mp.setattr(energies, "rpa_correlation", lambda *_a: order.append("E_c") or (0.1, "rpa_corr_slope"))
+        mp.setattr(energies, "carrier_energy", lambda *_a, **_kw: order.append("carriers") or ({"e_DFT": 0.2}, "carrier_slope"))
         mp.setattr(energies, "exchange_minus_xc", lambda *_a, **_kw: (0.05, "rpa_exch_slope"))
         mp.setattr(driver, "write_forces", lambda *_a, **_kw: None)
         res = driver.run_forces(None, wfn_stub, meta_stub, cfg, sym=sym_stub, V_q=None,
@@ -638,6 +640,7 @@ def test_meanfield_force_applies_space_group_symmetrization(tmp_path, monkeypatc
         ("rpa_exch_slope", True),
         ("carrier_slope", False),
     ]
+    assert order == ["E_c", "rpa_corr_slope", "rpa_exch_slope", "carriers", "carrier_slope"]     # one is done before the next starts
     np.testing.assert_array_equal(res["rpa"], np.zeros_like(asym_force))
     np.testing.assert_array_equal(res["carriers"], asym_force)
 

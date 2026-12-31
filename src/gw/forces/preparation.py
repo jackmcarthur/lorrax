@@ -35,8 +35,6 @@ _LONG = 20.0
 #: Share of the device budget the matrices of a few samples may take, and the matrices that a stage works on
 #: beside them, the sums over the samples included: :meth:`Preparation.blocks`.
 _BLOCK, _WORK = 0.2, 30
-#: Tighter block share and workspace reserve during dual RPA + carrier screening (``both=True``).
-_BLOCK_BOTH, _WORK_BOTH = 0.12, 45
 
 
 @lru_cache(maxsize=2)
@@ -617,19 +615,17 @@ class Preparation:
         return memory.room(bucketed=False) - size > max(
             FORCES_FREE * self.device_budget, FORCES_RESERVE * self.matrix(self.groups[0]))
 
-    def short(self, rows, held: int, *, both: bool = False) -> bool:
+    def short(self, rows, held: int) -> bool:
         """Whether there is no room for the work of a stage, of which ``held`` matrices of these q are there already."""
         from lxkit import memory
         room = memory.room_or_none(bucketed=True)
-        return room is not None and room < ((_WORK_BOTH if both else _WORK) - held) * self.matrix(rows)
+        return room is not None and room < (_WORK - held) * self.matrix(rows)
 
-    def blocks(self, n: int, rows, held: int, *, both: bool = False) -> list:
+    def blocks(self, n: int, rows, held: int) -> list:
         """``n`` samples in blocks; ``held`` matrices of these q per sample may be on the devices at once."""
         from lxkit import memory
         matrix = self.matrix(rows)
-        share = _BLOCK_BOTH if both else _BLOCK
-        work = _WORK_BOTH if both else _WORK
-        room = min(share * self.device_budget, memory.room(bucketed=False) - work * matrix)
+        room = min(_BLOCK * self.device_budget, memory.room(bucketed=False) - _WORK * matrix)
         size = max(1, int(room / (held * matrix)))
         return [np.arange(i, min(i + size, n)) for i in range(0, n, size)]
 

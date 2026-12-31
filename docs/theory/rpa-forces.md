@@ -188,18 +188,7 @@ P_{-1}&=-\nu^2\,t_0C t_0^\dagger .
 $$
 
 $P_{-1}$ goes through the same formulas once more, at $\nu=0$ and with the $t$ of $\nu=0$, and leaves four matrices.
-In $K$, $C=(2g_s/\Delta)\,\bar K$. When both `rpa_forces` and `gw_density_file` run together (`energies._screen_both`,
-`matrices.frequency_stage_both`), $t$, $K$, the Cholesky factor of $1+K$, and $S=(1+K)^{-1}K$ are computed once per
-frequency. Because $C_{\rm RPA}=-(2g_sw_\nu/\Delta)\,S+(2g_s/\Delta)\,\bar K_{\rm head}$ while the carriers' omitted-band
-cotangent is $C_{\rm car}=-(2w_\nu/\Delta)\,S$ [(EF 4)](exciton-forces.md#line), exact linearity of `pull` gives
-
-$$
-{\rm pull}_{\rm RPA}=g_s\,{\rm pull}_{\rm car}+{\rm pull}_{\rm head} ,
-\tag{RF 11a}
-$$
-
-saving five $N_\mu^3$ products per frequency and q, with ${\rm pull}_{\rm head}$ the rank-three $\Gamma$-cell term
-(present only at $q=0$ when `head_correction = full`). Summed over the frequencies, each q keeps four matrices $s_\kappa$
+In $K$, $C=(2g_s/\Delta)\,\bar K$, at $q=0$ with the $\bar K$ of rank three from the [cell around Γ](#head). Summed over the frequencies, each q keeps four matrices $s_\kappa$
 per set of outer states. They multiply the changes of the moments $M_\kappa$, in Ry, a closure over all bands minus the
 stored ones:
 
@@ -256,9 +245,8 @@ energies, and one in the projectors inside the velocity (`gw.forces.head`). Two 
   $b$, occupied or empty, then gets
   $-\sum_i\bigl(\langle b\vert v\vert i\rangle^*P\vert\bar r_i\rangle+\langle b\vert\bar r_i\rangle^*\vert r_i\rangle\bigr)$. The second part comes from the wings alone, whose
   slope overlaps with the stored bands. It is small where the wings are, 0.01 % of this slope in the hBN sheet. With it the slope of a small model
-  with random orbitals agrees with differences of its energy to $10^{-6}$ (`tests/unit/test_unit_forces_vnl_wire.py`). Its size in a large cell
-  has not been measured on its own: in 184 atoms of hackmanite it changes the RPA force, together with other trial vectors of the omitted bands, by up to
-  0.014 eV/Å in one component.
+  with random orbitals agrees with differences of its energy to $10^{-6}$ (`tests/unit/test_unit_forces_vnl_wire.py`). In 184 atoms
+  of hackmanite it changes no component of the RPA force by more than 0.0006 eV/Å.
 * **Empty bands follow the atoms through the omitted ones** as well, by one linear solve. They make the static response, and
   a low band that moves with its atom needs high ones for it. Without this the slope is 1.9 % off in silicon and 25 % in the hBN sheet, with it
   0.02 and 0.6 %. Silicon folded to 16 atoms, at Γ alone, gives every atom the same force to $4\cdot10^{-5}$ eV/Å.
