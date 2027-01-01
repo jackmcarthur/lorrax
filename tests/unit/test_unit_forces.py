@@ -2711,10 +2711,11 @@ def test_carrier_tail_derivative_fd_with_share(monkeypatch, share, iso):
         assert abs(ana - fd) / abs(fd) < 1.0e-6, f"share={share} iso={iso} tag={tag}: rel={abs(ana - fd)/abs(fd):.3e}"
 
 
-def test_sublever_4a_last_use_release(cpu_mesh_2x2, monkeypatch):
+@pytest.mark.parametrize("follow", [False, True])
+def test_sublever_4a_last_use_release(cpu_mesh_2x2, monkeypatch, follow):
     """Sub-lever 4a: carrier line/near/pairs release before closing_stage/settle, and release_forward=True
     releases work.chi (chi_tau) and prep.stored right after screening while respecting _keep_handoff."""
-    monkeypatch.setattr(matrices, "FOLLOW_TRIAL", True)
+    monkeypatch.setattr(matrices, "FOLLOW_TRIAL", follow)
     from gw import band_tail_algebra as algebra
     from gw.forces import energies
 
@@ -2776,10 +2777,11 @@ def test_sublever_4a_last_use_release(cpu_mesh_2x2, monkeypatch):
                 st.release()
 
 
-def test_closing_stage_preserves_caller_operands_and_tiny_mbare_fd(cpu_mesh_2x2, monkeypatch):
+@pytest.mark.parametrize("follow", [False, True])
+def test_closing_stage_preserves_caller_operands_and_tiny_mbare_fd(cpu_mesh_2x2, monkeypatch, follow):
     """P0-1 (caller-owned operands survive closing_stage), P1-2 (kept == kept_c on tiny m_bare ~ 1e-15),
     and P2-5 (prep.short accounts for transient trial_acc matrices with the right sign)."""
-    monkeypatch.setattr(matrices, "FOLLOW_TRIAL", True)
+    monkeypatch.setattr(matrices, "FOLLOW_TRIAL", follow)
     from gw import band_tail_algebra as algebra
     from gw.forces import energies
     from gw.forces.preparation import Stack
@@ -2902,9 +2904,10 @@ def test_closing_stage_preserves_caller_operands_and_tiny_mbare_fd(cpu_mesh_2x2,
     z_s.release()
     p_s.release()
     monkeypatch.setattr(prep, "blocks", orig_blocks)
-    # After 1st frequency, len(sums) == 5 and n_extra == 2 => held_arg == 3 (NOT 7!).
-    assert any(h_arg == 3 for h_arg in short_calls), f"expected held_arg == 3 (5 - 2), got {short_calls}"
-    assert max(short_calls) <= 3
+    # After 1st frequency, len(sums) == 5 and n_extra == 2 => held_arg == 3 (NOT 7!); with fixed trial vectors n_extra == 0.
+    held = 3 if follow else 5
+    assert any(h_arg == held for h_arg in short_calls), f"expected held_arg == {held}, got {short_calls}"
+    assert max(short_calls) <= held
 
     w_tiny.release()
     for st in (prep.frame, prep.closure, prep.stored):
