@@ -379,7 +379,7 @@ def test_stack_device_fused_spread_and_collect_parity_and_fixed_arity(cpu_mesh_2
         return p
 
     p_dev, p_host = _make_prep(True), _make_prep(False)
-    s_dev = Stack(p_dev, n_rows)
+    s_dev = Stack(p_dev, n_rows, waits=False)
     s_host = Stack(p_host, n_rows, readonly_ok=True)
     assert s_dev.store.tier == "device" and s_host.store.tier == "host"
 
@@ -442,7 +442,7 @@ def test_stack_device_fused_spread_and_collect_parity_and_fixed_arity(cpu_mesh_2
                 np.testing.assert_allclose(np.asarray(got_dev[r]), np.asarray(got_host[r]), atol=1e-13, rtol=1e-13)
 
         # 2. Mixed-tier Joined (host + device): one mixture uses host combine + fused _spread_program for the device remainder
-        s_dev_b = Stack(p_dev, 2)
+        s_dev_b = Stack(p_dev, 2, waits=False)
         for l_idx in range(2):
             s_dev_b.put(l_idx, range(0, 3), _face(raw[l_idx, 0:3], mesh))
         w_join = rng.normal(size=(3, n_rows + 2))
@@ -456,7 +456,7 @@ def test_stack_device_fused_spread_and_collect_parity_and_fixed_arity(cpu_mesh_2
         s_dev_b.release()
 
         # 3. Tier-1 device Stack.add: fixed arity n_parts=4 across ALL active columns regardless of nnz!
-        acc_dev = Stack(p_dev, n_rows)
+        acc_dev = Stack(p_dev, n_rows, waits=False)
         acc_host = Stack(p_host, n_rows)
         w_add = rng.normal(size=(4, n_rows))
         w_add[:, 5] = 0.0                                           # inactive column

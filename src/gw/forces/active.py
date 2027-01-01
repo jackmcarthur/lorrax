@@ -27,7 +27,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
-from .bands import Backward, Outer, power_terms
+from .bands import Backward, Outer, _raw_rows, _raw_split, _rows_shape, _temp_rows_ctx, power_terms
 from .kernel import Kernel
 from .planewaves import (
     REP, ROWS, Orbitals, _compiled, at_points, combine, device_face, everywhere, imaginary_part, load_orbitals,
@@ -106,10 +106,11 @@ class States:
         bands = load_orbitals(prep.wfn, stored.spheres, prep.energy, (self.first, self.first + n), prep.meta, mesh)
         phase = np.ones(self.mix.shape[:2], complex)
         if stored.real_gamma:
-            doubled = np.asarray(_doubled_phases_program(mesh)(bands.rows, everywhere(stored.spheres.partner, mesh)))[:, :n]
-            turn = np.ones(bands.rows.shape[:2], complex)
-            turn[:, :n] = np.exp(-0.5j * np.angle(doubled))
-            rows = bands.rows * everywhere(turn[..., None], mesh)
+            with _temp_rows_ctx(bands) as b_rows:
+                doubled = np.asarray(_doubled_phases_program(mesh)(b_rows, everywhere(stored.spheres.partner, mesh)))[:, :n]
+                turn = np.ones(_rows_shape(bands)[:2], complex)
+                turn[:, :n] = np.exp(-0.5j * np.angle(doubled))
+                rows = b_rows * everywhere(turn[..., None], mesh)
             if imaginary_part(rows, stored.spheres, n, mesh) < _REAL:
                 phase = np.conj(turn[:, :n])
                 bands = make_real_gamma_orbitals(rows, stored.spheres, prep.energy, self.first, n, prep.meta, mesh)
@@ -145,7 +146,9 @@ def rotated(stored, bands: Orbitals, mix, energy, first: int = 0) -> Orbitals:
     mesh, n, real = stored.mesh, mix.shape[2], bands.real_gamma and np.abs(mix.imag).max() < _REAL
     size = -(-n // mesh.size) * mesh.size
     mix = mix.real if real else mix
-    rows = combine(device_face(_padded(np.swapaxes(mix, 1, 2), size, bands.rows.shape[1]), mesh), bands.rows, mesh)
+    n_b_pad = int(_rows_shape(bands)[1])
+    with _temp_rows_ctx(bands) as b_rows:
+        rows = combine(device_face(_padded(np.swapaxes(mix, 1, 2), size, n_b_pad), mesh), b_rows, mesh)
     if real:
         return make_real_gamma_orbitals(rows, stored.spheres, np.pad(np.asarray(energy, float), ((0, 0), (first, 0))), first, n,
                                         stored.prep.meta, mesh)
@@ -202,22 +205,26 @@ def follow(work, kernel: Kernel, states: States, window: Orbitals, phase, outer:
     tail = Outer(window, mesh)
     mine = _outer_slope(work, power_terms(prep.energy - prep.shift, p, first_power), z, pulls, row, tail, window.pad(p) / n_k, back)
     # The energies at which Sigma_c is read are <a|H|a> and <i|H|i>.
-    chi_states, chi = (_on_rows(0.5 * _diagonal(x.mixing) * x.orbitals.live, x.orbitals.rows, mesh)
-                       for x in (outer, tail))
+    def _scaled_rows(x):
+        with _temp_rows_ctx(x.orbitals) as x_rows:
+            return _on_rows(0.5 * _diagonal(x.mixing) * x.orbitals.live, x_rows, mesh)
+
+    chi_states, chi = _scaled_rows(outer), _scaled_rows(tail)
     # Exchange and attraction: slopes on the quasiparticle states of the exciton.
-    size = window.rows.shape[1]
+    size = int(_rows_shape(window)[1])
     qp = rotated(stored, window, u, kernel.rotation_energy, states.first)
     opened = None
     try:
         opened = kernel.opened(qp, stored.spheres, prep.meta.mu_basis, mesh)
         expected = kernel.on_rows(qp, kernel.virial, 1)
-        error = np.abs(row_products(qp.rows, opened, mesh) - expected).max() / max(float(np.abs(expected).max()), 1.0e-30)
-        if not error < own_orbitals:
-            raise ValueError(
-                f"GATE exciton_gradient_orbitals: got: slopes in {kernel.path} that fit the quasiparticle states of this run "
-                f"to {error:.0e}; want: {own_orbitals:.0e}; why: they belong to single orbitals, phases included; fix: a BSE "
-                "run on the restart file and the qp_rotations_file of this GW run, with the same WFN and centroids.")
-        r = np.asarray(gather_to_host(overlaps(qp.rows, opened, mesh)))[:, :n, :n]
+        with _temp_rows_ctx(qp) as qp_rows:
+            error = np.abs(row_products(qp_rows, opened, mesh) - expected).max() / max(float(np.abs(expected).max()), 1.0e-30)
+            if not error < own_orbitals:
+                raise ValueError(
+                    f"GATE exciton_gradient_orbitals: got: slopes in {kernel.path} that fit the quasiparticle states of this run "
+                    f"to {error:.0e}; want: {own_orbitals:.0e}; why: they belong to single orbitals, phases included; fix: a BSE "
+                    "run on the restart file and the qp_rotations_file of this GW run, with the same WFN and centroids.")
+            r = np.asarray(gather_to_host(overlaps(qp_rows, opened, mesh)))[:, :n, :n]
         e, state = kernel.rotation_energy, states.first + np.arange(n)
         inside = (state >= kernel.first) & (state < kernel.stop)
         kind = np.where(inside, np.where(state < prep.n_occ, 1, 2), 0)                  # hole, electron, none of the exciton's
@@ -239,5 +246,5 @@ def follow(work, kernel: Kernel, states: States, window: Orbitals, phase, outer:
         tail.open = tail.open + combine(device_face(_padded(np.conj(states.mix), size, outer.open.shape[1]), mesh), outer.open, mesh)
         tail.open = tail.open + combine(device_face(_padded(np.conj(u), size, opened.shape[1]), mesh), opened, mesh)
     finally:
-        safe_delete(qp.rows, qp.points, qp.split, opened)
+        safe_delete(_raw_rows(qp), qp.points, _raw_split(qp), opened)
     return mine, chi_states, (window, chi + _following(work, tail, back))

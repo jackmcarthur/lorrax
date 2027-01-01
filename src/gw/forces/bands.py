@@ -20,7 +20,7 @@ matrices.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import groupby
@@ -30,21 +30,146 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
+from jax.sharding import NamedSharding
 
 from common import collectives
+from common.q_sweep import ParkedArraySet
 
 from ..band_tail_crystal import here
 from ..degen_average import TOL_DEGENERACY_RY
 from ..wave_rows import real_rows_sharded_program
 from .planewaves import (
     FACE, REP, ROWS, Convolution, Orbitals, RealGammaGauge, _compiled, _concat_rows_local_program,
-    _contiguous_to_cyclic_rows, _energy_diff_program, _multiplet_groups, _padded, _part_program,
+    _contiguous_to_cyclic_rows, _energy_diff_program, _multiplet_groups, _padded, _part_padded_program,
+    _part_program, _scatter_face_cols_program,
     _slice_mirrored_local_program, _slice_rows_local_program, _wave_chunks,
     at_points, build_real_gamma_gauge, combine, combine_all, complex_rows, device_face, device_rows, everywhere,
     is_hybrid_occ_prefix,
     join, load_orbital_rows, load_orbitals, make_real_gamma_orbitals, mirror_rows, overlaps, part,
     part_spin_up, partners, parts, piece, project_out_rows, read_spheres, row_products, split, zeros)
 from .quadrature import N_POWERS, CarrierRule, channels
+
+
+def _aside_needed(prep) -> bool:
+    if hasattr(prep, "aside_needed"):
+        return bool(prep.aside_needed())
+    roomy_fn = getattr(prep, "roomy", None)
+    return not (callable(roomy_fn) and roomy_fn())
+
+
+def _eff_target(prep) -> float:
+    budget = float(getattr(prep, "device_budget", 0.0) or 0.0)
+    target = float(getattr(prep, "dyson_target_bytes", budget) or budget)
+    return min(budget, target) if budget > 0.0 else target
+
+
+def _rows_shape(orbitals) -> tuple[int, int, int]:
+    if hasattr(orbitals, "rows_shape"):
+        return tuple(int(d) for d in orbitals.rows_shape)
+    return tuple(int(d) for d in orbitals.rows.shape)
+
+
+def _raw_rows(orbitals):
+    return orbitals.raw_rows if hasattr(orbitals, "raw_rows") else getattr(orbitals, "rows", None)
+
+
+def _raw_split(orbitals):
+    return orbitals.raw_split if hasattr(orbitals, "raw_split") else getattr(orbitals, "split", None)
+
+
+def _temp_rows_ctx(orbitals):
+    return orbitals.temp_rows() if hasattr(orbitals, "temp_rows") else nullcontext(orbitals.rows)
+
+
+def _temp_split_ctx(orbitals):
+    return orbitals.temp_split() if hasattr(orbitals, "temp_split") else nullcontext(orbitals.split)
+
+
+def _detach_occupied_view(bands, occupied):
+    """If ``occupied`` is a lazy view of ``bands``, materialize its slice onto ``occupied`` before parking ``bands``."""
+    if occupied is None or occupied is bands or getattr(occupied, "_parent", None) is not bands:
+        return None
+    had_r = occupied.__dict__.get("rows") is not None
+    had_s = occupied.__dict__.get("split") is not None
+    if had_r or had_s:
+        return None
+    if occupied.real_gamma:
+        sp = occupied._materialize_split()
+        object.__setattr__(occupied, "split", sp)
+        return (occupied, False, True)
+    r = occupied._materialize_rows()
+    sp = occupied._materialize_split()
+    object.__setattr__(occupied, "rows", r)
+    if sp is not None:
+        object.__setattr__(occupied, "split", sp)
+    return (occupied, r is not None, sp is not None)
+
+
+def _reattach_occupied_view(info) -> None:
+    """Drop temporary slices materialized by :func:`_detach_occupied_view` back to a zero-byte lazy view."""
+    if info is None:
+        return
+    from common.host_spill import safe_delete
+    occupied, made_r, made_s = info
+    if made_r:
+        r = occupied.__dict__.get("rows")
+        object.__setattr__(occupied, "rows", None)
+        safe_delete(r)
+    if made_s:
+        sp = occupied.__dict__.get("split")
+        object.__setattr__(occupied, "split", None)
+        safe_delete(sp)
+
+
+def _park_target_arrays(prep, targets: list[tuple[object, str]], *, tag: str):
+    """Park live ``jax.Array`` attributes listed in ``targets`` via ``prep._park_arrays`` / ``ParkedArraySet``."""
+    slots: list[tuple[object, str, int]] = []
+    unique: list[jax.Array] = []
+    seen: dict[int, int] = {}
+    for owner, attr in targets:
+        if owner is None:
+            continue
+        d = getattr(owner, "__dict__", None)
+        val = d.get(attr) if isinstance(d, dict) else getattr(owner, attr, None)
+        if not (isinstance(val, jax.Array) and not val.is_deleted()):
+            continue
+        uid = id(val)
+        idx = seen.get(uid)
+        if idx is None:
+            idx = len(unique)
+            seen[uid] = idx
+            unique.append(val)
+        slots.append((owner, attr, idx))
+    if not unique:
+        return None
+    for owner, attr, _ in slots:
+        object.__setattr__(owner, attr, None)
+    try:
+        if hasattr(prep, "_park_arrays"):
+            parked, host_b = prep._park_arrays(unique, tag=tag, kind="other")
+            use_prep = True
+        else:
+            parked = ParkedArraySet.park(
+                unique, mesh=getattr(prep, "mesh", None), live_host_bytes=0.0, tag=tag, delete=True,
+            )
+            host_b = float(parked.host_bytes)
+            use_prep = False
+    except BaseException:
+        for owner, attr, idx in slots:
+            if not unique[idx].is_deleted():
+                object.__setattr__(owner, attr, unique[idx])
+        raise
+    del unique
+    return (parked, host_b, slots, use_prep)
+
+
+def _restore_target_arrays(prep, handle) -> None:
+    if handle is None:
+        return
+    parked, host_b, slots, use_prep = handle
+    restored = prep._restore_arrays(parked, host_b, kind="other") if use_prep else parked.restore(consume=True)
+    for owner, attr, idx in slots:
+        object.__setattr__(owner, attr, restored[idx])
 
 
 # ---------------------------------------------------------------------------
@@ -155,13 +280,14 @@ class Outer:
         self.by_point = collectives.transpose_xy(orbitals.points, mesh)
         n_k, n = orbitals.energy.shape
         self.mixing = zeros((n_k, n, n), FACE, mesh)
-        self.open = jnp.zeros_like(orbitals.rows)
+        self.open = zeros(_rows_shape(orbitals), ROWS, mesh)
 
     def add(self, rows, f, df, *, ov=None) -> None:
         """``sum_n f(e_n) <n|O|n>`` with ``rows = O|n>`` (optionally reusing precomputed ``ov = <n|O|m>``)."""
         o = self.orbitals
         if ov is None:
-            ov = overlaps(o.rows, rows, self.mesh)
+            with _temp_rows_ctx(o) as o_rows:
+                ov = overlaps(o_rows, rows, self.mesh)
         self.mixing = add_mixing(self.mixing, ov, o.energy, f, df, self.mesh)
         self.open = self.open + rows * everywhere(np.asarray(f)[..., None], self.mesh)
 
@@ -360,7 +486,7 @@ def _real_gamma_gauge_compatible(energy, count: int, n_occ: int, *, carriers=Non
 def _active_local_range(g_arr, bands: Orbitals, n_occ: int, ranks: int) -> tuple[int, int]:
     """Two-width active rank-local band slice: ``(0, l_occ)`` when all active bands are occupied, else ``(0, l_tot)``."""
     ranks_i = max(1, int(ranks))
-    nb_pad = int(bands.rows.shape[1])
+    nb_pad = int(_rows_shape(bands)[1])
     l_tot = nb_pad // ranks_i
     l_occ = min(l_tot, -(-int(n_occ) // ranks_i))
     if l_tot <= 1 or l_occ <= 0 or l_occ >= l_tot:
@@ -474,27 +600,38 @@ class StoredBands:
             all_energy = np.asarray(prep.energy, float)[:, e_idx]
             occ_energy = np.asarray(prep.energy, float)[:, np.minimum(np.arange(ranks * l_occ), n_occ - 1)]
             zero_i32 = everywhere(np.int32(0), self.mesh)
+            all_shape = tuple(int(d) for d in all_rows.shape)
+            occ_shape = tuple(int(d) for d in occ_use.shape)
+            partner_dev = None if spheres.partner is None else everywhere(spheres.partner, self.mesh)
             if self.real_gamma:
                 all_pts = at_points(all_rows, spheres, prep.meta, self.mesh, real_gamma=True)
                 all_split = real_rows_sharded_program(self.mesh, ROWS)(all_rows)
-                occ_split = _slice_rows_local_program(self.mesh, l_occ)(all_split, zero_i32)
+                # L6: drop duplicate c128 bands.rows & occupied.rows and view occupied as leading slice of bands.
+                safe_delete(all_rows, occ_use)
+                occ_pts = _part_program(self.mesh, 1, l_occ)(all_pts, zero_i32)
+                self.bands = Orbitals(
+                    None, all_pts, all_energy, 0, n_stored, all_split, real_gamma=True, order=order,
+                    _partner=partner_dev, _mesh=self.mesh, _rows_shape=all_shape,
+                )
+                self.occupied = Orbitals(
+                    None, occ_pts, occ_energy, 0, n_occ, None, real_gamma=True, order=None,
+                    _partner=partner_dev, _mesh=self.mesh,
+                    _parent=self.bands, _parent_local_rows=l_occ, _rows_shape=occ_shape,
+                )
             else:
                 all_pts = at_points(all_rows, spheres, prep.meta, self.mesh)
-                all_split = (
-                    None if spheres.partner is None
-                    else split(all_rows, everywhere(spheres.partner, self.mesh), self.mesh)
+                all_split = None if partner_dev is None else split(all_rows, partner_dev, self.mesh)
+                occ_pts = _part_program(self.mesh, 1, l_occ)(all_pts, zero_i32)
+                safe_delete(occ_use)
+                self.bands = Orbitals(
+                    all_rows, all_pts, all_energy, 0, n_stored, all_split, real_gamma=False, order=order,
+                    _partner=partner_dev, _mesh=self.mesh, _rows_shape=all_shape,
                 )
-                occ_split = (
-                    None if all_split is None
-                    else _slice_rows_local_program(self.mesh, 2 * l_occ)(all_split, zero_i32)
+                self.occupied = Orbitals(
+                    None, occ_pts, occ_energy, 0, n_occ, None, real_gamma=False, order=None,
+                    _partner=partner_dev, _mesh=self.mesh,
+                    _parent=self.bands, _parent_local_rows=l_occ, _rows_shape=occ_shape,
                 )
-            occ_pts = _part_program(self.mesh, 1, l_occ)(all_pts, zero_i32)
-            self.bands = Orbitals(
-                all_rows, all_pts, all_energy, 0, n_stored, all_split, real_gamma=self.real_gamma, order=order,
-            )
-            self.occupied = Orbitals(
-                occ_use, occ_pts, occ_energy, 0, n_occ, occ_split, real_gamma=self.real_gamma, order=None,
-            )
         self.by_point = collectives.transpose_xy(self.bands.points, self.mesh)
         self.frame, potentials = prep.frame.all_q(0), prep.potentials
         q, g, live = potentials.q, np.moveaxis(potentials.g, 1, 2), potentials.live
@@ -509,22 +646,109 @@ class StoredBands:
         _fields_ng = int(prep.fields.shape[2])
         self.opposite = None if _fields_complex else tuple(
             everywhere(x, self.mesh) for x in (spheres.partner, partners(q, g, live, self.convolution.grid)))
-        # Points at a time for one term, which holds five functions per point: a tenth of the memory for these.  A
-        # second set overlaps with them, and the work space of the products comes on top.
+        # L7-f: anchor act_ws (chunk & wide) to min(device_budget, dyson_target_bytes).
+        eff_budget = _eff_target(prep)
         n_k, per_rank = len(spheres.k_crys), prep.n_mu // self.mesh.size
         fields = 16.0 * prep.n_q * _fields_ng
         others = 16.0 * 4 * n_k * spheres.spins**2 * spheres.g.shape[1]
-        self.chunk = max(1, min(per_rank, int(0.1 * prep.device_budget / (fields + others))))
+        self.chunk = max(1, min(per_rank, int(0.1 * eff_budget / (fields + others))))
         #: Points at a time for the product with the fields, which sends all of them around.
-        self.wide = max(1, int(0.1 * prep.device_budget / fields))
+        self.wide = max(1, int(0.1 * eff_budget / fields))
         self._mirrored_fields = None
         self._mirrored_fields_src = None
+        self._resident_fields_cache = None
+        self._resident_fields_src = None
+
+    def _live_orbitals_bytes(self) -> float:
+        p_sz = max(1, int(self.mesh.size))
+        bands = getattr(self, "bands", None)
+        occ = getattr(self, "occupied", None)
+        seen: set[int] = set()
+        total = 0.0
+        for obj in (
+            getattr(bands, "raw_rows", None),
+            getattr(bands, "raw_split", None),
+            getattr(bands, "points", None),
+            getattr(occ, "raw_rows", None),
+            getattr(occ, "raw_split", None),
+            getattr(occ, "points", None),
+            getattr(self, "by_point", None),
+            getattr(self, "frame", None),
+        ):
+            if isinstance(obj, jax.Array) and not obj.is_deleted() and id(obj) not in seen:
+                seen.add(id(obj))
+                total += float(obj.nbytes) / float(p_sz)
+        return total
+
+    @contextmanager
+    def resident_fields_scope(self):
+        """Keep ``prep.fields`` resident in ``_potentials`` when ``live + fields + act_ws <= min(budget, dyson_target)``."""
+        from common.host_spill import safe_delete
+        from lxkit import memory
+        if getattr(self, "_resident_fields_cache", None) is not None:
+            yield
+            return
+        fields = getattr(self.prep, "fields", None)
+        if fields is None or not hasattr(fields, "get_device") or getattr(fields, "is_resident", False):
+            yield
+            return
+        eff_target = _eff_target(self.prep)
+        p_sz = max(1, int(self.mesh.size))
+        fields_bytes = float(fields.nbytes_total()) / float(p_sz)
+        act_ws = 0.2 * eff_target
+        live_b = self._live_orbitals_bytes()
+        room = memory.room_or_none(bucketed=True)
+        fits_target = eff_target > 0.0 and (live_b + fields_bytes + act_ws <= eff_target)
+        fits_room = room is None or (fields_bytes + act_ws <= float(room))
+        if not (fits_target and fits_room):
+            yield
+            return
+        mat = fields.materialize_device(consume=False)
+        self._resident_fields_cache = mat
+        self._resident_fields_src = fields
+        try:
+            yield
+        finally:
+            if getattr(self, "_mirrored_fields_src", None) is mat:
+                self.release_mirrored_fields()
+            self._resident_fields_cache = None
+            self._resident_fields_src = None
+            safe_delete(mat)
+
+    @contextmanager
+    def aside(self, *, keep_occupied: bool = False):
+        """Park ``StoredBands`` arrays off GPU (all orbitals, or keeping ``occupied`` live for MeanField CG)."""
+        if not _aside_needed(self.prep):
+            yield
+            return
+        if keep_occupied and self.bands is self.occupied:
+            yield
+            return
+        self.release_mirrored_fields()
+        detach_info = _detach_occupied_view(self.bands, self.occupied) if keep_occupied else None
+        targets: list[tuple[object, str]] = [
+            (self.bands, "rows"), (self.bands, "split"), (self.bands, "points"), (self, "by_point"),
+        ]
+        if not keep_occupied and self.occupied is not self.bands:
+            targets.extend([
+                (self.occupied, "rows"), (self.occupied, "split"), (self.occupied, "points"),
+            ])
+        handle = None
+        try:
+            handle = _park_target_arrays(self.prep, targets, tag="forces_bands_aside")
+            yield
+        finally:
+            _restore_target_arrays(self.prep, handle)
+            _reattach_occupied_view(detach_info)
 
     def acquire_mirrored_fields(self) -> bool:
-        """Cache ``y``-mirrored ``prep.fields`` when ``p * shard_bytes <= 0.25 * room`` and safe headroom holds."""
+        """Cache ``y``-mirrored ``prep.fields`` when ``p * shard_bytes <= 0.25 * room`` under Dyson ceiling."""
         from lxkit import memory
         p = int(self.mesh.shape["x"])
         fields = getattr(self.prep, "fields", None)
+        cached = getattr(self, "_resident_fields_cache", None)
+        if cached is not None and not cached.is_deleted() and getattr(self, "_resident_fields_src", None) is fields:
+            fields = cached
         if p <= 1 or fields is None or hasattr(fields, "get_device"):
             return False
         cur = getattr(self, "_mirrored_fields", None)
@@ -532,15 +756,18 @@ class StoredBands:
             if getattr(self, "_mirrored_fields_src", None) is fields and not cur.is_deleted():
                 return True
             self.release_mirrored_fields()
+        eff_budget = _eff_target(self.prep)
         room = memory.room_or_none(bucketed=True)
         if room is None:
-            room = getattr(self.prep, "device_budget", None)
+            room = eff_budget
+        elif eff_budget > 0.0:
+            room = min(float(room), eff_budget)
         if room is None or float(room) <= 0.0:
             return False
         room_f = float(room)
         shard_bytes = float(fields.nbytes) / max(1, int(self.mesh.size))
         need = float(p) * shard_bytes
-        budget = float(getattr(self.prep, "device_budget", 0.0) or 0.0)
+        budget = eff_budget
         floor_min = float(_MIRRORED_FIELDS_SAFETY_FLOOR_BYTES)
         if 0.0 < budget < floor_min:
             room_frac = _MIRRORED_ROWS_ROOM_FRAC
@@ -549,6 +776,10 @@ class StoredBands:
             room_frac = _MIRRORED_FIELDS_ROOM_FRAC
             safety_floor = max(_MIRRORED_FIELDS_SAFETY_FLOOR_FRAC * budget, floor_min)
         if need > room_frac * room_f or room_f - need < safety_floor:
+            return False
+        live_b = self._live_orbitals_bytes() if hasattr(self, "_live_orbitals_bytes") else 0.0
+        act_ws = 0.2 * eff_budget
+        if eff_budget > 0.0 and (live_b + shard_bytes + need + act_ws > eff_budget):
             return False
         self._mirrored_fields = mirror_rows(fields, self.mesh)
         self._mirrored_fields_src = fields
@@ -637,11 +868,11 @@ class StoredBands:
 
         ranks = int(mesh.size)
         n_k = len(bands.energy)
-        l_tot = int(bands.rows.shape[1]) // ranks
+        l_tot = int(_rows_shape(bands)[1]) // ranks
         l_occ = min(l_tot, -(-int(self.occupied.count) // ranks))
         occ_prefix_ok = bool(
             (hybrid_occ or (ranks == 1 and slice_occ))
-            and int(self.occupied.rows.shape[1]) == ranks * l_occ
+            and int(_rows_shape(self.occupied)[1]) == ranks * l_occ
             and occ_rg == bands_rg
         )
         g_groups_map: dict[tuple[int, int], list[int]] = {}
@@ -652,6 +883,37 @@ class StoredBands:
         g_specs = []
         owned_slices = []
         try:
+            bands_rows_once = None
+            outer_rows_once = outer_split_once = None
+            if not real:
+                if g_groups_map:
+                    raw_b = _raw_rows(bands)
+                    if raw_b is not None:
+                        bands_rows_once = raw_b
+                    else:
+                        bands_rows_once = bands.rows
+                        owned_slices.append(bands_rows_once)
+                if need_t:
+                    if outer.orbitals is bands and bands_rows_once is not None:
+                        outer_rows_once = bands_rows_once
+                    else:
+                        raw_o = _raw_rows(outer.orbitals)
+                        if raw_o is not None:
+                            outer_rows_once = raw_o
+                        else:
+                            outer_rows_once = outer.orbitals.rows
+                            owned_slices.append(outer_rows_once)
+            else:
+                if need_t or (ov_out is not None and outer_rg):
+                    raw_os = _raw_split(outer.orbitals)
+                    if raw_os is not None:
+                        outer_split_once = raw_os
+                    else:
+                        cand_os = outer.orbitals.split
+                        if cand_os is not None:
+                            outer_split_once = cand_os
+                            owned_slices.append(outer_split_once)
+
             for (j_lo, k_w), idxs in g_groups_map.items():
                 use_occ_direct = bool(j_lo == 0 and k_w == l_occ and k_w < l_tot and occ_prefix_ok)
                 use_outer_bp = bool(use_occ_direct and outer.orbitals is self.occupied)
@@ -673,22 +935,26 @@ class StoredBands:
                     elif use_outer_bp and mirrored_outer is not None:
                         mir_g = mirrored_outer
                     else:
+                        occ_raw_sp = _raw_split(self.occupied)
                         if k_w == l_tot:
                             split_g = bands.split
-                        elif use_occ_direct and self.occupied.split is not None:
-                            split_g = self.occupied.split
+                        elif use_occ_direct and occ_raw_sp is not None:
+                            split_g = occ_raw_sp
                         else:
                             split_g = _slice_rows_local_program(mesh, k_s)(
                                 bands.split, everywhere(np.int32(j_lo_s), mesh),
                             )
                             owned_slices.append(split_g)
                 else:
+                    occ_raw_r = _raw_rows(self.occupied)
                     if k_w == l_tot:
-                        rows_g = bands.rows
-                    elif use_occ_direct:
-                        rows_g = self.occupied.rows
+                        rows_g = bands_rows_once
+                    elif use_occ_direct and occ_raw_r is not None:
+                        rows_g = occ_raw_r
                     else:
-                        rows_g = _slice_rows_local_program(mesh, k_w)(bands.rows, j_lo_dev)
+                        rows_g = _slice_rows_local_program(mesh, k_w)(
+                            bands_rows_once, everywhere(np.int32(j_lo), mesh),
+                        )
                         owned_slices.append(rows_g)
                 w_grp = []
                 for idx_g in idxs:
@@ -733,7 +999,7 @@ class StoredBands:
                     inner = cut(outer.by_point, 1) if need_outer_bp else None
                     final = cut(self.by_point, 1) if need_self_bp else None
                 f_sums = (
-                    sums(outer.orbitals.rows, outer.orbitals.split, inner, f_weights, outer_rg, mirrored_outer)
+                    sums(outer_rows_once, outer_split_once, inner, f_weights, outer_rg, mirrored_outer)
                     if need_t else ()
                 )
                 g_sums = [None] * len(g)
@@ -769,39 +1035,41 @@ class StoredBands:
                     total[i] = found if start == 0 else _add_into_program()(total[i], found)
                     jax.block_until_ready(total[i])
                 inner = final = final_g = f_sums = g_sums = out_grp = t = y = spreads = what = found = None
+            n_t = len(g) * len(t_targets) if need_t else 0
+            t_list, y_list = ([total[i] for i in at] for at in (range(n_t), range(n_t, len(total))))
+            total.clear()
+            if real:
+                from distrib_la import adjoint_face
+                use_mir_b = mirrored_bands is not None and not jnp.iscomplexobj(mirrored_bands)
+                use_mir_o = mirrored_outer is not None and not jnp.iscomplexobj(mirrored_outer)
+
+                def _ov_with_mirrored(basis_split, mirrored_basis, rows_in, use_mir: bool):
+                    if use_mir:
+                        try:
+                            return adjoint_face(
+                                overlaps(rows_in, mirrored_basis, mesh, mirrored_right=True),
+                                mesh=mesh,
+                            )
+                        except TypeError:
+                            pass
+                    return overlaps(basis_split, rows_in, mesh)
+
+                if ov_out is not None and need_t and bands_rg and bands.split is not None:
+                    ov_out["t"] = [
+                        _ov_with_mirrored(bands.split, mirrored_bands, x, use_mir_b)
+                        for x in t_list[::len(t_targets)]
+                    ]
+                if ov_out is not None and outer_rg and outer_split_once is not None:
+                    ov_out["y"] = [
+                        _ov_with_mirrored(outer_split_once, mirrored_outer, x, use_mir_o)
+                        for x in y_list
+                    ]
+                y_list = [(complex_rows if outer_rg else join)(x, self.opposite[0], mesh) for x in y_list]
         finally:
             if owned_slices:
-                safe_delete(*owned_slices)
-        n_t = len(g) * len(t_targets) if need_t else 0
-        t_list, y_list = ([total[i] for i in at] for at in (range(n_t), range(n_t, len(total))))
-        total.clear()
-        if real:
-            from distrib_la import adjoint_face
-            use_mir_b = mirrored_bands is not None and not jnp.iscomplexobj(mirrored_bands)
-            use_mir_o = mirrored_outer is not None and not jnp.iscomplexobj(mirrored_outer)
-
-            def _ov_with_mirrored(basis_split, mirrored_basis, rows_in, use_mir: bool):
-                if use_mir:
-                    try:
-                        return adjoint_face(
-                            overlaps(rows_in, mirrored_basis, mesh, mirrored_right=True),
-                            mesh=mesh,
-                        )
-                    except TypeError:
-                        pass
-                return overlaps(basis_split, rows_in, mesh)
-
-            if ov_out is not None and need_t and bands_rg and bands.split is not None:
-                ov_out["t"] = [
-                    _ov_with_mirrored(bands.split, mirrored_bands, x, use_mir_b)
-                    for x in t_list[::len(t_targets)]
-                ]
-            if ov_out is not None and outer_rg and outer.orbitals.split is not None:
-                ov_out["y"] = [
-                    _ov_with_mirrored(outer.orbitals.split, mirrored_outer, x, use_mir_o)
-                    for x in y_list
-                ]
-            y_list = [(complex_rows if outer_rg else join)(x, self.opposite[0], mesh) for x in y_list]
+                seen_ids: set[int] = set()
+                uniq = [a for a in owned_slices if a is not None and not (id(a) in seen_ids or seen_ids.add(id(a)))]
+                safe_delete(*uniq)
 
         def results():
             """The complex rows of one ``g`` when they are asked for: all of them at once would not fit."""
@@ -817,7 +1085,7 @@ class StoredBands:
         """The rows of the occupied bands out of those of all, where these begin with them."""
         if self.occupied is self.bands:
             return rows
-        count = int(self.occupied.rows.shape[1])
+        count = int(_rows_shape(self.occupied)[1])
         if is_hybrid_occ_prefix(self.bands, self.occupied, self.mesh):
             return _slice_rows_local_program(self.mesh, count // int(self.mesh.size))(rows, everywhere(np.int32(0), self.mesh))
         return _slice_leading_rows(rows, int(self.occupied.count), count, self.mesh)
@@ -825,43 +1093,86 @@ class StoredBands:
     def _potentials(self, halves, real: bool) -> list:
         """``sum_nu conj(half[mu, nu]) F_nu`` for every ``half``: real rows if they are real, else complex ones."""
         mesh, fields = self.mesh, self.prep.fields                      # not kept: they may have been on the host
+        cached = getattr(self, "_resident_fields_cache", None)
+        if cached is not None and not cached.is_deleted() and getattr(self, "_resident_fields_src", None) is fields:
+            fields = cached
         if hasattr(fields, "get_device"):
             from common.host_spill import safe_delete, safe_delete_owned
             from common.q_store import concat_q_arrays, slice_q_span
             per_half = [[] for _ in halves]
             fields_raw = getattr(fields, "raw", None)
+            use_chunks = bool(hasattr(self.prep, "fields_chunks"))
+            n_loc = int(self.prep.n_mu) // max(1, int(mesh.size))
             try:
                 for iq in range(int(self.prep.n_q)):
-                    f_q = (
-                        self.prep.fields_for(range(iq, iq + 1))
-                        if hasattr(self.prep, "fields_for")
-                        else fields.get_device(iq, iq + 1, copy_if_resident=True)
-                    )
-                    h_q = hc_q = p_q = raw_q = opp_q = None
+                    h_q = hc_q = p_q = opp_q = None
+                    acc_q: list = [None] * len(halves)
                     try:
                         h_q = [slice_q_span(h, iq, 1, mesh) for h in halves]
-                        if real or self.opposite is None:
-                            out_q = combine_all(h_q, f_q, mesh, conj=not real)
-                        else:
+                        need_join = not (real or self.opposite is None)
+                        if need_join:
                             opp_q = slice_q_span(self.opposite[1], iq, 1, mesh)
                             hc_q = [jnp.conj(h) for h in h_q]
                             p_q = [parts(hc, 1, mesh) for hc in hc_q]
-                            raw_q = combine_all(p_q, f_q, mesh)
+                            mats_base = p_q
+                            conj_flag = False
+                        else:
+                            mats_base = h_q
+                            conj_flag = not real
+                        if use_chunks:
+                            chunk_iter = self.prep.fields_chunks(iq)
+                        else:
+                            f_q_one = (
+                                self.prep.fields_for(range(iq, iq + 1))
+                                if hasattr(self.prep, "fields_for")
+                                else fields.get_device(iq, iq + 1, copy_if_resident=True)
+                            )
+                            chunk_iter = ((0, n_loc, n_loc, f_q_one, True),)
+                        for c_lo, _valid_loc, chunk_loc, f_c, owned in chunk_iter:
+                            mats_c = part_out = None
+                            try:
+                                if chunk_loc < n_loc:
+                                    c_lo_dev = everywhere(np.int32(c_lo), mesh)
+                                    slicer = _part_padded_program(mesh, 2, chunk_loc)
+                                    mats_c = [slicer(m, c_lo_dev) for m in mats_base]
+                                    part_out = combine_all(mats_c, f_c, mesh, conj=conj_flag)
+                                else:
+                                    part_out = combine_all(mats_base, f_c, mesh, conj=conj_flag)
+                                for idx, p_arr in enumerate(part_out):
+                                    if acc_q[idx] is None:
+                                        acc_q[idx] = p_arr
+                                    else:
+                                        acc_q[idx] = _add_into_program()(acc_q[idx], p_arr)
+                                        safe_delete_owned(p_arr, acc_q[idx])
+                                part_out = None
+                            finally:
+                                if part_out is not None:
+                                    owned_acc = {id(a) for a in acc_q if a is not None}
+                                    safe_delete(*(p for p in part_out if p is not None and id(p) not in owned_acc))
+                                if mats_c is not None:
+                                    safe_delete(*mats_c)
+                                if owned:
+                                    safe_delete_owned(f_c, fields_raw)
+                        if need_join:
                             out_q = []
                             try:
-                                for x in raw_q:
+                                for x in acc_q:
                                     out_q.append(join(x, opp_q, mesh))
                             except BaseException:
                                 safe_delete(*out_q)
                                 raise
+                            finally:
+                                safe_delete(*acc_q)
+                                acc_q = []
+                        else:
+                            out_q, acc_q = acc_q, []
                         for idx, oq in enumerate(out_q):
                             per_half[idx].append(oq)
                     finally:
-                        safe_delete_owned(f_q, fields_raw)
+                        if acc_q:
+                            safe_delete(*(a for a in acc_q if a is not None))
                         if opp_q is not None:
                             safe_delete(opp_q)
-                        if raw_q is not None:
-                            safe_delete(*raw_q)
                         if p_q is not None:
                             safe_delete(*p_q)
                         if hc_q is not None:
@@ -940,28 +1251,27 @@ class Backward:
     def __init__(self, stored: StoredBands):
         self.stored, bands = stored, stored.bands
         self.mixing = zeros((*bands.energy.shape, bands.energy.shape[1]), FACE, stored.mesh)
-        self.final = jnp.zeros_like(stored.occupied.rows)
-        self.open = jnp.zeros_like(bands.rows)
+        self.final = zeros(_rows_shape(stored.occupied), ROWS, stored.mesh)
+        self.open = zeros(_rows_shape(bands), ROWS, stored.mesh)
 
     @contextmanager
     def aside(self):
-        """All stored bands, and what they were given so far, wait on the host if the omitted ones need the room."""
-        from common.host_spill import restore_from_host, spill_to_host
+        """All stored bands, and what they were given so far, wait off GPU when another stage needs room."""
         stored, bands = self.stored, self.stored.bands
-        if stored.prep.roomy() or bands is stored.occupied:
+        if not _aside_needed(stored.prep) or bands is stored.occupied:
             yield
             return
-        rows_h = spill_to_host(bands.rows, delete=True)
-        split_h = None if bands.split is None else spill_to_host(bands.split, delete=True)
-        open_h = None if self.open is None else spill_to_host(self.open, delete=True)
+        detach_info = _detach_occupied_view(bands, getattr(stored, "occupied", None))
+        targets: list[tuple[object, str]] = [
+            (bands, "rows"), (bands, "split"), (bands, "points"), (stored, "by_point"), (self, "open"),
+        ]
+        handle = None
         try:
+            handle = _park_target_arrays(stored.prep, targets, tag="forces_backward_aside")
             yield
-        finally:                                                    # into the same object: slopes that are done hold it too
-            object.__setattr__(bands, "rows", restore_from_host(rows_h, consume=True))
-            if split_h is not None:
-                object.__setattr__(bands, "split", restore_from_host(split_h, consume=True))
-            if open_h is not None:
-                self.open = restore_from_host(open_h, consume=True)
+        finally:
+            _restore_target_arrays(stored.prep, handle)
+            _reattach_occupied_view(detach_info)
 
     def add(self, terms, matrices, outer: Outer, *, capture_y: dict | None = None) -> None:
         """``matrices``: a :class:`gw.forces.preparation.Stack` between fields, weights of q included."""
@@ -976,79 +1286,85 @@ class Backward:
         need_real = any(t.sin is None for t in terms)
         own_cache = False
         mir_bands = mir_outer = None
-        try:
-            if hasattr(s, "acquire_mirrored_fields") and getattr(s, "_mirrored_fields", None) is None:
-                own_cache = True
-                s.acquire_mirrored_fields()
-            if need_real and getattr(s, "opposite", None) is not None and getattr(bands, "split", None) is not None:
-                room = memory.room_or_none(bucketed=True)
-                if room is None:
-                    room = getattr(s.prep, "device_budget", None)
-                mir_bands = _maybe_mirror_rows(bands.split, mesh, room)
-                outer_split = getattr(outer.orbitals, "split", None)
-                if outer_split is bands.split:
-                    mir_outer = mir_bands
-                else:
-                    mir_outer = _maybe_mirror_rows(outer_split, mesh, room)
-            for _, block in groupby(terms, key=lambda t: t.cos if t.block is None else t.block):
-                block = list(block)
-                of_matrix = {t.cos: t for t in block}                   # one term of every matrix
-                (f, i), (g, j) = (_distinct([getattr(t, x) for t in block]) for x in ("f", "g"))
-                df, dg = ([next(getattr(t, d) for t in block if getattr(t, x) is y) for y in ys]
-                          for d, x, ys in (("df", "f", f), ("dg", "g", g)))
-                table = tuple((list(of_matrix).index(t.cos), *at, float(t.share)) for *at, t in zip(i, j, block))
-                all_real_herm = all(t.sin is None for t in block) and _weights_are_real((*f, *g))
-                made_groups = (
-                    s.halves_batch(list(of_matrix.values()), matrices)
-                    if (len(of_matrix) > 1 and hasattr(s, "halves_batch"))
-                    else list(zip(*(s.halves(t, matrices) for t in of_matrix.values())))
-                )
-                for made in made_groups:
-                    halves, (turned, *_), (share, *_) = zip(*made)
-                    turn, scale = np.conj if turned else np.asarray, share / len(s.spheres.k_crys)
-                    ov_out: dict = {}
-                    inner, y = s.act(
-                        halves, outer, [turn(x) for x in f], [turn(x) for x in g], table,
-                        trs_spinor_ok=all_real_herm,
-                        mirrored_bands=mir_bands, mirrored_outer=mir_outer,
-                        ov_out=ov_out,
+        res_ctx = s.resident_fields_scope() if hasattr(s, "resident_fields_scope") else nullcontext()
+        with res_ctx:
+            try:
+                if hasattr(s, "acquire_mirrored_fields") and getattr(s, "_mirrored_fields", None) is None:
+                    own_cache = True
+                    s.acquire_mirrored_fields()
+                if need_real and getattr(s, "opposite", None) is not None and getattr(bands, "split", None) is not None:
+                    eff = _eff_target(s.prep)
+                    room = memory.room_or_none(bucketed=True)
+                    if room is None:
+                        room = eff
+                    elif eff > 0.0:
+                        room = min(float(room), eff)
+                    mir_bands = _maybe_mirror_rows(bands.split, mesh, room)
+                    if outer.orbitals is bands:
+                        mir_outer = mir_bands
+                    else:
+                        with _temp_split_ctx(outer.orbitals) as outer_split:
+                            mir_outer = _maybe_mirror_rows(outer_split, mesh, room)
+                for _, block in groupby(terms, key=lambda t: t.cos if t.block is None else t.block):
+                    block = list(block)
+                    of_matrix = {t.cos: t for t in block}                   # one term of every matrix
+                    (f, i), (g, j) = (_distinct([getattr(t, x) for t in block]) for x in ("f", "g"))
+                    df, dg = ([next(getattr(t, d) for t in block if getattr(t, x) is y) for y in ys]
+                              for d, x, ys in (("df", "f", f), ("dg", "g", g)))
+                    table = tuple((list(of_matrix).index(t.cos), *at, float(t.share)) for *at, t in zip(i, j, block))
+                    all_real_herm = all(t.sin is None for t in block) and _weights_are_real((*f, *g))
+                    made_groups = (
+                        s.halves_batch(list(of_matrix.values()), matrices)
+                        if (len(of_matrix) > 1 and hasattr(s, "halves_batch"))
+                        else list(zip(*(s.halves(t, matrices) for t in of_matrix.values())))
                     )
-                    t_ovs, y_ovs, inner = ov_out.get("t"), ov_out.get("y"), iter(inner)
-                    for idx_g in range(len(g)):                     # zip would hold the rows it has handed out
-                        x, dx, (t_bands, t_occupied) = g[idx_g], dg[idx_g], next(inner)
-                        tx = bands.pad(turn(x))
-                        tdx = bands.pad(turn(dx))
-                        # NOTE: T is NOT Hermitian (exact grid on left leg, ISDF points on right leg),
-                        # so full overlaps(bands.rows, t_bands) must be evaluated across all stored bands.
-                        ov = (
-                            t_ovs[idx_g]
-                            if (t_ovs is not None and idx_g < len(t_ovs))
-                            else overlaps(bands.rows, t_bands, mesh)
+                    for made in made_groups:
+                        halves, (turned, *_), (share, *_) = zip(*made)
+                        turn, scale = np.conj if turned else np.asarray, share / len(s.spheres.k_crys)
+                        ov_out: dict = {}
+                        inner, y = s.act(
+                            halves, outer, [turn(x) for x in f], [turn(x) for x in g], table,
+                            trs_spinor_ok=all_real_herm,
+                            mirrored_bands=mir_bands, mirrored_outer=mir_outer,
+                            ov_out=ov_out,
                         )
-                        self.mixing = add_mixing(self.mixing, ov, bands.energy, scale * tx, scale * tdx, mesh)
-                        self.final = _add_weighted_program()(
-                            self.final, t_occupied, everywhere((scale * s.occupied.pad(turn(x)))[..., None], mesh))
-                        self.open = _add_weighted_program()(self.open, t_bands, everywhere((scale * tx)[..., None], mesh))
-                        t_bands = t_occupied = ov = None
-                    if capture_y is not None and len(of_matrix) == 1 and not turned and len(y) > 0:
-                        ch_only = next(iter(of_matrix))
-                        if ch_only in capture_y:
-                            capture_y[ch_only] = row_products(outer.orbitals.rows, y[0], mesh)
-                    for idx_f, (x, dx, rows) in enumerate(zip(f, df, y)):
-                        y_ov = y_ovs[idx_f] if (y_ovs is not None and idx_f < len(y_ovs)) else None
-                        outer.add(rows, *(scale * np.conj(outer.orbitals.pad(turn(w))) for w in (x, dx)), ov=y_ov)
-                    # A rank that ran out of memory fails here; else the others wait for it in a collective.
-                    jax.block_until_ready((self.mixing, self.final, self.open, outer.open))
-                    # The next block needs the room of what this one leaves: as much as all stored bands take, and more.
-                    inner = y = ov_out = t_ovs = y_ovs = ov = y_ov = t_bands = t_occupied = rows = halves = made = None
-                made_groups = None
-        finally:
-            if mir_outer is not None and mir_outer is not mir_bands:
-                safe_delete(mir_outer)
-            if mir_bands is not None:
-                safe_delete(mir_bands)
-            if own_cache and hasattr(s, "release_mirrored_fields"):
-                s.release_mirrored_fields()
+                        t_ovs, y_ovs, inner = ov_out.get("t"), ov_out.get("y"), iter(inner)
+                        for idx_g in range(len(g)):                     # zip would hold the rows it has handed out
+                            x, dx, (t_bands, t_occupied) = g[idx_g], dg[idx_g], next(inner)
+                            tx = bands.pad(turn(x))
+                            tdx = bands.pad(turn(dx))
+                            # NOTE: T is NOT Hermitian (exact grid on left leg, ISDF points on right leg),
+                            # so full overlaps(bands.rows, t_bands) must be evaluated across all stored bands.
+                            if t_ovs is not None and idx_g < len(t_ovs):
+                                ov = t_ovs[idx_g]
+                            else:
+                                with _temp_rows_ctx(bands) as b_rows:
+                                    ov = overlaps(b_rows, t_bands, mesh)
+                            self.mixing = add_mixing(self.mixing, ov, bands.energy, scale * tx, scale * tdx, mesh)
+                            self.final = _add_weighted_program()(
+                                self.final, t_occupied, everywhere((scale * s.occupied.pad(turn(x)))[..., None], mesh))
+                            self.open = _add_weighted_program()(self.open, t_bands, everywhere((scale * tx)[..., None], mesh))
+                            t_bands = t_occupied = ov = None
+                        if capture_y is not None and len(of_matrix) == 1 and not turned and len(y) > 0:
+                            ch_only = next(iter(of_matrix))
+                            if ch_only in capture_y:
+                                with _temp_rows_ctx(outer.orbitals) as o_rows:
+                                    capture_y[ch_only] = row_products(o_rows, y[0], mesh)
+                        for idx_f, (x, dx, rows) in enumerate(zip(f, df, y)):
+                            y_ov = y_ovs[idx_f] if (y_ovs is not None and idx_f < len(y_ovs)) else None
+                            outer.add(rows, *(scale * np.conj(outer.orbitals.pad(turn(w))) for w in (x, dx)), ov=y_ov)
+                        # A rank that ran out of memory fails here; else the others wait for it in a collective.
+                        jax.block_until_ready((self.mixing, self.final, self.open, outer.open))
+                        # The next block needs the room of what this one leaves: as much as all stored bands take, and more.
+                        inner = y = ov_out = t_ovs = y_ovs = ov = y_ov = t_bands = t_occupied = rows = halves = made = None
+                    made_groups = None
+            finally:
+                if mir_outer is not None and mir_outer is not mir_bands:
+                    safe_delete(mir_outer)
+                if mir_bands is not None:
+                    safe_delete(mir_bands)
+                if own_cache and hasattr(s, "release_mirrored_fields"):
+                    s.release_mirrored_fields()
 
     def takes_few(self, terms, outer: Outer) -> bool:
         """Whether :meth:`few` can do these terms and is the cheaper way: fewer states than matrices, all real, at Gamma."""
@@ -1064,26 +1380,64 @@ class Backward:
 
             T|a> = sum_n f_n sum_nu phi_nu B[nu, a],     Y|n> = sum_nu F_nu sum_a g_a B[nu, a] psi_a .
 
-        The weights of all terms are added up in ``B``, so the large products do not grow with their number.
+        Streams ``fields`` in ``K`` ``mu``-row chunks when ``fields`` is a chunked or non-resident ``QStore``
+        to eliminate the ``2 x fields`` peak in ``with_state`` and ``combine``.
         """
         from common.collectives import gather_to_host
         from common.host_spill import safe_delete, safe_delete_owned
         from distrib_la import adjoint_face, matmul
         from .. import band_tail_algebra as algebra
         s, mesh, bands, o = self.stored, self.stored.mesh, self.stored.bands, outer.orbitals
-        fields_raw = getattr(s.prep.fields, "raw", s.prep.fields)
-        fields = s.prep.fields_for(range(1)) if hasattr(s.prep, "fields_for") else s.prep.fields
+        fields_obj = s.prep.fields
+        fields_chunked = bool(hasattr(s.prep, "fields_is_chunked") and s.prep.fields_is_chunked())
+        stream_chunks = bool(hasattr(s.prep, "fields_chunks") and fields_chunked)
+        fields_raw = getattr(fields_obj, "raw", fields_obj)
+        fields = None if stream_chunks else (
+            s.prep.fields_for(range(1)) if hasattr(s.prep, "fields_for") else fields_obj
+        )
         partner, n_o = s.opposite[0], int(o.count)
+        n_b_pad = int(_rows_shape(bands)[1])
+        n_mu = int(s.prep.n_mu)
+        n_loc = n_mu // max(1, int(mesh.size))
         try:
             by_matrix: dict = {}
             for t in terms:
                 by_matrix.setdefault(t.cos, []).append(t)
-            rows, points = (np.asarray(gather_to_host(x)).real[:, :n_o] for x in (o.split, o.points))
+            with _temp_split_ctx(o) as o_sp:
+                rows = np.asarray(gather_to_host(o_sp)).real[:, :n_o]
+            points = np.asarray(gather_to_host(o.points)).real[:, :n_o]
             h_dag, energy = adjoint_face(s.frame, mesh=mesh), o.energy[0, :n_o]
 
-            def times_state(n):                                     # as large as the fields: made twice, not kept
-                return s.convolution.with_state(fields, everywhere(rows[:, n:n + 1], mesh))
-            between = [jax.block_until_ready(overlaps(bands.split, times_state(n), mesh)) for n in range(n_o)]  # <a|F_nu|n>, (1, a, nu)
+            if stream_chunks:
+                between = []
+                for n in range(n_o):
+                    state_n = everywhere(rows[:, n:n + 1], mesh)
+                    b_n = jnp.zeros((1, n_b_pad, n_mu), np.float64, device=NamedSharding(mesh, FACE))
+                    try:
+                        for c_lo, _valid_loc, chunk_loc, f_c, owned in s.prep.fields_chunks(0):
+                            phi_c = ov_c = None
+                            try:
+                                phi_c = s.convolution.with_state(f_c, state_n)
+                                ov_c = overlaps(bands.split, phi_c, mesh)
+                                if chunk_loc < n_loc:
+                                    b_n = _scatter_face_cols_program(mesh, chunk_loc)(
+                                        b_n, ov_c, everywhere(np.int32(c_lo), mesh),
+                                    )
+                                else:
+                                    safe_delete(b_n)
+                                    b_n, ov_c = ov_c, None
+                            finally:
+                                safe_delete(phi_c, ov_c)
+                                if owned:
+                                    safe_delete_owned(f_c, fields_raw)
+                        between.append(jax.block_until_ready(b_n))
+                    except BaseException:
+                        safe_delete(b_n, *between)
+                        raise
+            else:
+                def times_state(n):                                     # as large as the fields: made twice, not kept
+                    return s.convolution.with_state(fields, everywhere(rows[:, n:n + 1], mesh))
+                between = [jax.block_until_ready(overlaps(bands.split, times_state(n), mesh)) for n in range(n_o)]
             turned = [adjoint_face(x, mesh=mesh) for x in between]
             mixing, opened = np.zeros(o.energy.shape + o.energy.shape[1:]), np.zeros((1, o.energy.shape[1], rows.shape[2]))
             for n in range(n_o):
@@ -1110,31 +1464,82 @@ class Backward:
                             kept = capture_y[cos] if capture_y[cos] is not None else np.zeros(o.energy.shape)
                             kept[0, n] = float(np.sum(y))
                             capture_y[cos] = kept
-                more = complex_rows(combine(adjoint_face(total, mesh=mesh), times_state(n), mesh), partner, mesh)
-                self.open, self.final = self.open + more, self.final + s.occupied_of(more)
-                opened[:, n] = np.asarray(here(s.convolution.added_up(fields, combine(total, bands.split, mesh))))[:, 0]
+                if stream_chunks:
+                    total_dag = adjoint_face(total, mesh=mesh)
+                    state_n = everywhere(rows[:, n:n + 1], mesh)
+                    more_r = None
+                    opened_n = np.zeros((1, rows.shape[2]), dtype=np.float64)
+                    try:
+                        for c_lo, _valid_loc, chunk_loc, f_c, owned in s.prep.fields_chunks(0):
+                            phi_c = td_c = more_delta = t_c = theta_c = None
+                            try:
+                                c_lo_dev = everywhere(np.int32(c_lo), mesh)
+                                phi_c = s.convolution.with_state(f_c, state_n)
+                                if chunk_loc < n_loc:
+                                    td_c = _part_padded_program(mesh, 2, chunk_loc)(total_dag, c_lo_dev)
+                                    more_delta = combine(td_c, phi_c, mesh)
+                                else:
+                                    more_delta = combine(total_dag, phi_c, mesh)
+                                if more_r is None:
+                                    more_r, more_delta = more_delta, None
+                                else:
+                                    more_r = _add_into_program()(more_r, more_delta)
+                                    safe_delete_owned(more_delta, more_r)
+                                    more_delta = None
+                                safe_delete(phi_c, td_c)
+                                phi_c = td_c = None
+                                if chunk_loc < n_loc:
+                                    t_c = _part_padded_program(mesh, 1, chunk_loc)(total, c_lo_dev)
+                                    theta_c = combine(t_c, bands.split, mesh)
+                                else:
+                                    theta_c = combine(total, bands.split, mesh)
+                                opened_n += np.asarray(here(s.convolution.added_up(f_c, theta_c)))[:, 0]
+                            finally:
+                                safe_delete(phi_c, td_c, more_delta, t_c, theta_c)
+                                if owned:
+                                    safe_delete_owned(f_c, fields_raw)
+                        more = complex_rows(more_r, partner, mesh)
+                        safe_delete(more_r)
+                        more_r = None
+                        self.open, self.final = self.open + more, self.final + s.occupied_of(more)
+                        opened[:, n] = opened_n
+                    finally:
+                        safe_delete(total_dag, more_r)
+                else:
+                    more = complex_rows(combine(adjoint_face(total, mesh=mesh), times_state(n), mesh), partner, mesh)
+                    self.open, self.final = self.open + more, self.final + s.occupied_of(more)
+                    opened[:, n] = np.asarray(here(s.convolution.added_up(fields, combine(total, bands.split, mesh))))[:, 0]
                 safe_delete(between[n])
                 jax.block_until_ready((self.mixing, self.final, self.open))
             safe_delete(*turned)
             outer.mixing = outer.mixing + device_face(mixing, mesh)
             outer.open = outer.open + complex_rows(device_rows(opened, mesh), partner, mesh)
         finally:
-            safe_delete_owned(fields, fields_raw)
+            if fields is not None:
+                safe_delete_owned(fields, fields_raw)
 
     def rotation(self, orbitals: Orbitals, mixing):
         """``chi`` with ``sum_n 2 Re <n|dH|chi_n> = sum_mn mixing[m, n] <n|dH|m>``."""
         from distrib_la import hermitian_part
         mesh = self.stored.mesh
-        return 0.5 * combine(hermitian_part(mixing, mesh=mesh), orbitals.rows, mesh, conj=True)
+        with _temp_rows_ctx(orbitals) as o_rows:
+            return 0.5 * combine(hermitian_part(mixing, mesh=mesh), o_rows, mesh, conj=True)
 
     def outside(self, x, *, mirrored_basis=None, real_gamma_partner=None):
         """The part of rows above all stored bands."""
         mesh = self.stored.mesh
         if real_gamma_partner is not None:
             x_r = real_rows_sharded_program(mesh, ROWS)(x)
-            y_r = project_out_rows(x_r, self.stored.bands.split, mesh, mirrored_basis=mirrored_basis)
+            if mirrored_basis is not None:
+                y_r = project_out_rows(x_r, None, mesh, mirrored_basis=mirrored_basis)
+            else:
+                with _temp_split_ctx(self.stored.bands) as b_sp:
+                    y_r = project_out_rows(x_r, b_sp, mesh)
             return complex_rows(y_r, real_gamma_partner, mesh)
-        return project_out_rows(x, self.stored.bands.rows, mesh, mirrored_basis=mirrored_basis)
+        if mirrored_basis is not None:
+            return project_out_rows(x, None, mesh, mirrored_basis=mirrored_basis)
+        with _temp_rows_ctx(self.stored.bands) as b_rows:
+            return project_out_rows(x, b_rows, mesh)
 
 
 def __getattr__(name: str):

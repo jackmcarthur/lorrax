@@ -800,10 +800,11 @@ def test_preparation_extract_handoff_detachment_and_tier_trimming(cpu_mesh_2x2, 
     prep.levels = NS(window=None)
 
     # Create frame (1 row), stored (8 rows: set0 + carriers), closure (8 rows: set0 + carriers).
-    prep.frame = Stack(prep, 1, readonly_ok=True)
-    prep._frame_h_inv = Stack(prep, 1, readonly_ok=True)
-    prep.stored = Stack(prep, 8, readonly_ok=True)
-    prep.closure = Stack(prep, 8, readonly_ok=True)
+    waits_flag = (tier != "device")
+    prep.frame = Stack(prep, 1, readonly_ok=True, waits=waits_flag)
+    prep._frame_h_inv = Stack(prep, 1, readonly_ok=True, waits=waits_flag)
+    prep.stored = Stack(prep, 8, readonly_ok=True, waits=waits_flag)
+    prep.closure = Stack(prep, 8, readonly_ok=True, waits=waits_flag)
     assert prep.stored.store.tier == tier
 
     eye_np = np.broadcast_to(np.eye(n_mu, dtype=np.complex128), (n_q, n_mu, n_mu)).copy()

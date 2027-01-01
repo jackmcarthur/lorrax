@@ -682,8 +682,8 @@ def test_blocks_and_early_z_release(cpu_mesh_2x2, monkeypatch):
     prep_s.receipt, prep_s.stacks = {"seconds": {}}, set()
     prep_s.roomy = lambda size=0.0: True
     prep_s.lap = lambda *a, **kw: None
-    z_stack = Stack(prep_s, 2)
-    pulls_stack = Stack(prep_s, 4)
+    z_stack = Stack(prep_s, 2, waits=False)
+    pulls_stack = Stack(prep_s, 4, waits=False)
 
     events = []
     orb = pw.Orbitals(

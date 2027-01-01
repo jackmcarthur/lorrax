@@ -138,7 +138,7 @@ def test_stack_on_the_host_adds_and_mixes_like_one_on_the_devices(cpu_mesh_2x2, 
 
     p_host, p_dev = _make_prep(False), _make_prep(True)
     s_host_a, s_host_b = Stack(p_host, 4, readonly_ok=True), Stack(p_host, 2, readonly_ok=True)
-    s_dev_a, s_dev_b = Stack(p_dev, 4), Stack(p_dev, 2)
+    s_dev_a, s_dev_b = Stack(p_dev, 4, waits=False), Stack(p_dev, 2, waits=False)
     assert s_host_a.store.tier == "host" and s_host_a.store.readonly_ok is True
     assert s_dev_a.store.tier == "device"
 
@@ -182,13 +182,14 @@ def test_stack_on_the_host_adds_and_mixes_like_one_on_the_devices(cpu_mesh_2x2, 
 
     # Test Stack.add on host vs device (including first write to unwritten slots + subsequent accumulation)
     acc_host = Stack(p_host, n_rows)
-    acc_dev = Stack(p_dev, n_rows)
+    acc_dev = Stack(p_dev, n_rows, waits=False)
     full_promised = acc_host.host_bytes
     assert acc_host.promised == pytest.approx(full_promised)
 
     put_dev_calls = []
-    orig_put = acc_host.store.put_device
-    monkeypatch.setattr(acc_host.store, "put_device", lambda *a, **kw: (put_dev_calls.append(1), orig_put(*a, **kw))[1])
+    acc_base = getattr(acc_host.store, "base", acc_host.store)
+    orig_put = acc_base.put_device
+    monkeypatch.setattr(acc_base, "put_device", lambda *a, **kw: (put_dev_calls.append(1), orig_put(*a, **kw))[1])
 
     w_add = rng.normal(size=(2, n_rows))
     parts_g0 = [_face(raw[0, 0:1], mesh), _face(raw[1, 0:1], mesh)]
