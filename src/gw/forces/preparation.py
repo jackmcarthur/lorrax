@@ -886,7 +886,9 @@ class Stack:
                     some = parts[i:i + most]
                     nxt = parts[i + most:i + 2 * most]
                     for _, held_n, r_n in nxt:
-                        held_n._prefetch_row(r_n, rows)
+                        pf = getattr(held_n, "_prefetch_row", None)
+                        if callable(pf):
+                            pf(r_n, rows)
                     p_batch = [
                         held._get_raw(r, rows) if all_packed else held.get(r, rows)
                         for _, held, r in some
