@@ -671,9 +671,9 @@ the sampled response of the stored bands agree to $10^{-5}$ to $10^{-4}$ of thei
   27 bands, where no model is fitted, 25.9 s against 33.1 s.
 - *Memory.* The eight $D_p$ of every q wait between the stages in the place of the pole model's matrices. In the
   TiO$_2$ run (6 q) the peak on the device is 12.4 GB against 10.3 GB for the pole model with whole matrices per
-  device, and 9.3 against 8.3 GB on faces. The store of the stored response ($8N_qN_\mu^2$, 1.4 GB there) stays on the
+  device, and 9.3 against 8.3 GB on faces. The store of the stored response ($8N_qN_\mu^2$, 1.0 GB there) stays on the
   device where it fits; on faces the stage reads it one frequency at a time. With whole matrices the second stage
-  holds about 76 matrices per q (12.4 GB against 2.5 GB for the pole stage), just below the 80 that
+  holds about 76 complex matrices per q more than the pole stage (12.4 GB against 2.5 GB), just below the 80 that
   `band_tail_algebra.MATRICES_PER_Q` assumes when it sizes the groups of q; on faces it equals the pole stage (2.6 GB).
 - Levels far from the gap, self-consistency, magnets and the $q\to0$ head keep the pole model.
 
