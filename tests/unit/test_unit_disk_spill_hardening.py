@@ -1834,3 +1834,65 @@ def test_o1_critic_p1_qstore_getitem_async_writer_and_validation(tmp_path, monke
             (2, 8, 8), np.complex128, sh_face, force_disk=False, as_q_store=False, hermitian_pack=True,
         )
 
+
+def test_staged_q_sweep_single_end_of_sweep_disk_agreement_and_zero_fallback(tmp_path, monkeypatch):
+    """staged_q_sweep runs O(1) disk agreement at sweep end (not O(nq) KV RPCs) and keeps lockstep zeros on EIO."""
+    from common import collectives as coll, host_spill as hs, q_store, q_sweep
+
+    mesh = _mesh_2x2()
+    sh3 = NamedSharding(mesh, P(None, "x", "y"))
+    rng = np.random.default_rng(7099)
+    ref = (rng.standard_normal((4, 8, 8)) + 1j * rng.standard_normal((4, 8, 8))).astype(np.complex128)
+    st = q_store.allocate_q_store(ref.shape, ref.dtype, sh3, tier="disk", scratch_dir=str(tmp_path), tag="o1_1agr")
+    try:
+        for q in range(4):
+            st.put_device(q, _put_sharded_local(ref[q : q + 1], sh3), delete=True)
+        st.flush(agree=True)
+
+        # 1) Healthy 4-chunk sweep (batch_q=1) invokes agree_io_error ONCE per sweep (not 4x!).
+        for obj in (st, st.raw):
+            agree_calls: list[str] = []
+            orig_agree = hs._agree_disk_spill_io
+
+            def _spy_agree(spill, stage, *, context_error=None, full_stage=None):
+                agree_calls.append(str(full_stage or stage))
+                return orig_agree(spill, stage, context_error=context_error, full_stage=full_stage)
+
+            seen_qs: list[int] = []
+            with monkeypatch.context() as mp:
+                mp.setattr(hs, "_agree_disk_spill_io", _spy_agree)
+                q_sweep.staged_q_sweep(
+                    [0, 1, 2, 3],
+                    mesh_xy=mesh,
+                    batch_q=1,
+                    inputs=(obj,),
+                    step_fn=lambda ch, qc, _pc, _rl: seen_qs.append(int(qc[0])),
+                )
+            assert seen_qs == [0, 1, 2, 3]
+            assert len(agree_calls) == 1, f"Expected 1 end-of-sweep agree call, got {agree_calls}"
+
+        # 2) Fault on q=1: rank stays in lockstep with zero fallback for q=1..3, then raises once at end!
+        step_norms: list[float] = []
+        orig_slice = coll.slice_host_spill
+
+        def _fail_q1(sp, q0, q1, **kw):
+            if int(q0) == 1:
+                raise OSError(errno.EIO, "injected_q1_eio")
+            return orig_slice(sp, q0, q1, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(coll, "slice_host_spill", _fail_q1)
+            with pytest.raises(OSError, match="injected_q1_eio"):
+                q_sweep.staged_q_sweep(
+                    [0, 1, 2, 3],
+                    mesh_xy=mesh,
+                    batch_q=1,
+                    inputs=(st.raw,),
+                    step_fn=lambda ch, _qc, _pc, _rl: step_norms.append(float(np.linalg.norm(np.asarray(ch[0])))),
+                )
+        assert len(step_norms) == 4, f"Expected lockstep execution of all 4 chunks, got {step_norms}"
+        assert step_norms[0] > 0.0 and step_norms[1:] == [0.0, 0.0, 0.0]
+    finally:
+        st.release()
+
+

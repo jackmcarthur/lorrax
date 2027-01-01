@@ -227,11 +227,52 @@ def _prefetch_chunk(inp, next_qs: list[int]) -> None:
         pf(int(next_qs[0]))
 
 
-def _read_input_chunk(inp, q_chunk: list[int], mesh_xy):
+def _is_deferrable_disk_input(inp) -> bool:
+    """True for disk-backed sweep inputs that can safely defer agreement to one end-of-sweep barrier.
+
+    ``PackedHermitianQStore`` is excluded because unpacking performs an NCCL ``to_transpose_partner``
+    collective that must not run on an unagreed disk read.
+    """
+    if inp is None:
+        return False
+    if q_store.is_q_store(inp):
+        return bool(inp.tier == "disk" and not getattr(inp, "is_packed", False))
+    return bool(collectives.is_disk_spill(inp))
+
+
+def _disk_zero_fallback(inp, qn: int):
+    """Allocate a zero-filled sharded chunk matching ``inp`` for lockstep disk-fault recovery."""
+    tail = tuple(int(d) for d in inp.shape[1:])
+    return q_store.zeros_sharded((int(qn), *tail), inp.dtype, inp.sharding)
+
+
+def _read_input_chunk(inp, q_chunk: list[int], mesh_xy, *, defer_disk_error: list | None = None):
     if inp is None:
         return None, False
     qn = len(q_chunk)
     is_contig = (qn == 1) or (q_chunk == list(range(q_chunk[0], q_chunk[0] + qn)))
+    if defer_disk_error is not None and _is_deferrable_disk_input(inp):
+        if defer_disk_error[0] is not None:
+            return _disk_zero_fallback(inp, qn), True
+        try:
+            if q_store.is_q_store(inp):
+                if is_contig:
+                    arr = inp.get_device(q_chunk[0], q_chunk[-1] + 1, mesh_xy=mesh_xy, agree=False)
+                else:
+                    arr = inp.select_rows(q_chunk).get_device(0, qn, mesh_xy=mesh_xy, agree=False)
+                owned = (not inp.is_resident) or (arr is not inp.raw)
+                return arr, owned
+            if is_contig:
+                return collectives.slice_host_spill(inp, q_chunk[0], q_chunk[-1] + 1, agree=False), True
+            parts = [collectives.slice_host_spill(inp, q_i, q_i + 1, agree=False) for q_i in q_chunk]
+            return concat_face_q(parts, mesh_xy, release_parts=True), True
+        except OSError as exc:
+            defer_disk_error[0] = exc
+            raw_sp = _raw_disk_spill(inp)
+            _hs._drop_disk_prefetch(raw_sp)
+            if callable(clr := getattr(raw_sp, "clear_row_slab_cache", None)):
+                clr()
+            return _disk_zero_fallback(inp, qn), True
     if q_store.is_q_store(inp):
         is_disk = (inp.tier == "disk")
         if is_contig:
@@ -434,6 +475,10 @@ def staged_q_sweep(
                 for inp in inputs_t:
                     _prefetch_chunk(inp, first_qs)
 
+            deferred_disk_inputs = [inp for inp in inputs_t if _is_deferrable_disk_input(inp)]
+            sweep_disk_err: list = [None]
+            defer_slot = sweep_disk_err if deferred_disk_inputs else None
+
             try:
                 for start in range(0, nq, b_q):
                     stop = min(nq, start + b_q)
@@ -452,7 +497,7 @@ def staged_q_sweep(
                     try:
                         with _tsec("h2d"):
                             for inp in inputs_t:
-                                raw, owns = _read_input_chunk(inp, q_chunk, mesh_xy)
+                                raw, owns = _read_input_chunk(inp, q_chunk, mesh_xy, defer_disk_error=defer_slot)
                                 if raw is not None and target_b > qn:
                                     padded = pad_face_q(raw, target_b, mesh_xy, mode=pad_mode)
                                     if owns and padded is not raw:
@@ -470,7 +515,7 @@ def staged_q_sweep(
 
                         def _reload(idx: int | None = None, _qc=q_chunk, _tb=target_b, _qn=qn):
                             def _one(i: int):
-                                r, o = _read_input_chunk(inputs_t[i], _qc, mesh_xy)
+                                r, o = _read_input_chunk(inputs_t[i], _qc, mesh_xy, defer_disk_error=defer_slot)
                                 if r is not None and _tb > _qn:
                                     pd = pad_face_q(r, _tb, mesh_xy, mode=pad_mode)
                                     if o and pd is not r:
@@ -563,6 +608,24 @@ def staged_q_sweep(
                 if writer is not None:
                     with _tsec("d2h"):
                         writer.flush()
+                if deferred_disk_inputs and nq > 0:
+                    # Single end-of-sweep error agreement (O(1) KV/MPI RPC instead of O(nq))
+                    # paired with lockstep zero-fallback inside _read_input_chunk.
+                    err_out = sweep_disk_err[0]
+                    if err_out is None:
+                        for _di in deferred_disk_inputs:
+                            _we = getattr(_raw_disk_spill(_di), "worker_err", None)
+                            if _we is not None:
+                                err_out = _we
+                                break
+                    _hs._agree_disk_spill_io(
+                        _raw_disk_spill(deferred_disk_inputs[0]),
+                        "slice",
+                        context_error=err_out,
+                        full_stage="q_disk_spill.slice",
+                    )
+                    if err_out is not None:
+                        raise err_out
                 if prog is not None:
                     prog.finish()
             except BaseException:
