@@ -203,28 +203,17 @@ def first_order(ops, y, s, h, *, scale: float):
     return ops.lin((2.0, ops.herm(z)))
 
 
-def _good_size(n: int) -> int:
-    while True:
-        m = n
-        for f in (2, 3, 5, 7):
-            while m % f == 0:
-                m //= f
-        if m == 1:
-            return n
-        n += 1
-
-
 class FilledPairs:
     """The filled orbitals on their spheres and at the points; :meth:`subtract` corrects the closure of one q."""
 
     def __init__(self, fields, wfn, meta, levels, mesh, *, n_moments: int, moments=None):
         from common.collectives import device_put_process_local
         from runtime.tiles import static_cap_bytes
-        from .band_tail_exact import _values_program
+        from .band_tail_exact import _good_size, _values_program
         from .band_tail_orbitals import load_orbital_blocks
 
         started = time.monotonic()
-        self.mesh, self.fields = mesh, fields
+        self.mesh = mesh
         self._kept, self._rows_room = {}, None                           # rows of q that were made ahead
         self.places = tuple(k for k in (MOMENTS if moments is None else moments) if k < int(n_moments))
         self.terms, self.n_w = pair_terms(self.places), max(self.places) + 1
