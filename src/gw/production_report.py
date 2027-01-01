@@ -616,10 +616,13 @@ def memory_budget_table_lines(
     band_tail_moments: int = 4,
     band_tail_outside: bool = False,
     band_tail_exact: bool = False,
+    band_tail_indicators: bool = False,
     forces_rpa: bool = False,
     forces_carriers: bool = False,
     forces_only: bool = False,
+    forces_outside: bool = False,
     force_frequencies: int = 0,
+    n_occ: int | None = None,
 ) -> tuple[list[str], list[dict]]:
     """Build decimal-GB MEMORY & ROUTING PLAN tables (<= 92 cols) via ``common.memory_plan``."""
     import inspect
@@ -628,9 +631,12 @@ def memory_budget_table_lines(
     _plan_params = inspect.signature(build_gw_memory_plan).parameters
     _bt_extra = {
         k: v for k, v in (
+            ("n_occ", n_occ),
             ("band_tail_moments", int(band_tail_moments)),
             ("band_tail_outside", bool(band_tail_outside)),
             ("band_tail_exact", bool(band_tail_exact)),
+            ("band_tail_indicators", bool(band_tail_indicators)),
+            ("forces_outside", bool(forces_outside)),
         )
         if k in _plan_params
     }
@@ -2727,6 +2733,8 @@ class GWProductionReport(ProductionReport):
         nq_irr = int(len(getattr(sym, "q_irr_full_idx", (1,))) or 1)
         nb_sigma = max(1, int(band_slices.b3) - int(band_slices.b0))
         nb_chi = max(1, int(getattr(meta, "b_id_4_chi_user", band_slices.b4_logical)) - int(band_slices.b0))
+        _b2_raw = getattr(band_slices, "b2", None)
+        n_occ = max(1, int(_b2_raw) - int(band_slices.b0)) if _b2_raw is not None else None
         n_mu = int(getattr(meta, "n_rmu_padded", None) or getattr(meta, "n_rmu", 1) or 1)
         n_mu_t = int(getattr(meta, "n_rmu_transverse", 0) or getattr(meta, "n_rmu_T", 0) or 0)
         nspinor = int(getattr(meta, "nspinor", 1) or 1)
@@ -2845,6 +2853,7 @@ class GWProductionReport(ProductionReport):
         _forces_rpa = bool(getattr(_forces_cfg, "rpa", False))
         _forces_carriers = bool(getattr(_forces_cfg, "density_file", ""))
         _forces_only = bool(getattr(_forces_cfg, "only", False)) and (_forces_rpa or _forces_carriers)
+        _forces_outside = bool(getattr(_forces_cfg, "outside", False))
         _force_freqs = int(getattr(_forces_cfg, "frequencies", 0) or 0)
         if _forces_only:
             stream_samples = 0
@@ -2853,9 +2862,12 @@ class GWProductionReport(ProductionReport):
         _plan_params = _inspect.signature(build_gw_memory_plan).parameters
         _bt_extra = {
             k: v for k, v in (
+                ("n_occ", n_occ),
                 ("band_tail_moments", int(getattr(_sig_cfg, "band_tail_moments", 4) or 4)),
                 ("band_tail_outside", bool(getattr(_sig_cfg, "band_tail_outside", False))),
                 ("band_tail_exact", bool(getattr(_sig_cfg, "band_tail_exact", False))),
+                ("band_tail_indicators", bool(getattr(_sig_cfg, "band_tail_indicators", False))),
+                ("forces_outside", _forces_outside),
             )
             if k in _plan_params
         }

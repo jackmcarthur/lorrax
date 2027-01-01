@@ -61,18 +61,14 @@ FACES_PER_Q = 18
 # ---------------------------------------------------------------------------
 
 @lru_cache(maxsize=32)
-def _lin_program(mesh, count: int, with_one: bool, donate_first: bool = False):
+def _lin_program(mesh, count: int, donate_first: bool = False):
     from distrib_la import face_diagonal_mask
 
     def _lin_local(*args):
-        weights = args[:count]
-        if with_one:
-            one, tiles = args[count], args[count + 1:]
-        else:
-            one, tiles = None, args[count:]
+        weights, one, tiles = args[:count], args[count], args[count + 1:]
         out = sum(w[:, None, None] * t for w, t in zip(weights, tiles))
-        return out + one[:, None, None] * face_diagonal_mask(out.shape[1], out.shape[2]) if with_one else out
-    n_rep = count + (1 if with_one else 0)
+        return out + one[:, None, None] * face_diagonal_mask(out.shape[1], out.shape[2])
+    n_rep = count + 1
     in_specs = (*([P()] * n_rep), *([_FACE] * count))
     fn = shard_map(_lin_local, mesh=mesh, in_specs=in_specs, out_specs=_FACE, check_vma=False)
     out_sh = NamedSharding(mesh, _FACE)
@@ -327,23 +323,17 @@ def face_ops(mesh) -> DenseOps:
             and all(t.dtype == tiles[0].dtype for t in tiles[1:])
             and getattr(getattr(tiles[0], "sharding", None), "spec", None) == _FACE
         )
-        if isinstance(one, jax.Array):
-            return _lin_program(mesh, len(terms), True, can_donate)(*w_vecs, _dev_vec(one), *tiles)
-        o_host = _host_vec(one)
-        if bool(np.any(o_host != 0.0)):
-            return _lin_program(mesh, len(terms), True, can_donate)(
-                *w_vecs, device_put_process_local_cached(o_host, rep), *tiles)
-        return _lin_program(mesh, len(terms), False, can_donate)(*w_vecs, *tiles)
+        return _lin_program(mesh, len(terms), can_donate)(*w_vecs, _dev_vec(one), *tiles)
 
     def lift(a, x):
         return _lift_program(mesh)(a, device_put_process_local_cached(np.float64(x), rep))
 
-    def first_sound(f, values, like=None, x=1.0):
+    def first_sound(f, values, like=None, x=1.0, *, return_index: bool = False):
         top_prog = _top_program(mesh)
         fin_prog = _finite_one_program(mesh)
         like_limit = None if like is None else float(x) * np.asarray(top_prog(like))
-        kept, done = None, False
-        for value in values:
+        kept = done = picked = None
+        for idx_v, value in enumerate(values):
             out = f(value)
             leaves = jax.tree.leaves(out)
             flags_dev = [fin_prog(a) for a in leaves if a.ndim == 3]
@@ -356,12 +346,14 @@ def face_ops(mesh) -> DenseOps:
             if check_top:
                 top0_h, *flags_h = jax.device_get((top_prog(leaves[0]), *flags_dev))
                 all_flags = [np.asarray(fl, dtype=bool) for fl in flags_h] + flags_1d
-                sound = np.all(np.stack(all_flags, axis=0), axis=0)
-                sound = sound & (np.asarray(top0_h) <= like_limit)
+                sound = np.all(np.stack(all_flags, axis=0), axis=0) & (np.asarray(top0_h) <= like_limit)
             else:
-                flags_h = jax.device_get(flags_dev)
+                flags_h = jax.device_get(flags_dev) if flags_dev else []
                 all_flags = [np.asarray(fl, dtype=bool) for fl in flags_h] + flags_1d
                 sound = np.all(np.stack(all_flags, axis=0), axis=0)
+            if done is None:
+                done = np.zeros(sound.shape, dtype=bool)
+                picked = np.full(sound.shape, -1, dtype=np.int32)
             if kept is not None and np.any(done):
                 mask = device_put_process_local(done, rep)
                 old_leaves = jax.tree.leaves(kept)
@@ -373,8 +365,10 @@ def face_ops(mesh) -> DenseOps:
 
                 def _pick(new, old):
                     if old.ndim == 1:
-                        return device_put_process_local(
-                            np.where(done, np.asarray(old), np.asarray(new)), rep)
+                        vals = np.where(done, np.asarray(old), np.asarray(new))
+                        if isinstance(old, np.ndarray) and isinstance(new, np.ndarray):
+                            return vals
+                        return device_put_process_local(vals, rep)
                     can_donate = (
                         old is not new
                         and id(old) not in new_ids
@@ -390,10 +384,23 @@ def face_ops(mesh) -> DenseOps:
                     return _pick_program(mesh, can_donate)(mask, old, new)
 
                 out = jax.tree.map(_pick, out, kept)
+            picked = np.where((~done) & sound, np.int32(idx_v), picked)
             kept, done = out, done | sound
             if np.all(done):
                 break
-        return kept
+        if done is not None and not np.all(done):
+            poison_w = np.where(done, 1.0, np.nan)
+
+            def _poison(a):
+                if not np.issubdtype(a.dtype, np.inexact):
+                    return a
+                if a.ndim == 1:
+                    vals = np.where(done, np.asarray(a), np.nan).astype(a.dtype, copy=False)
+                    return vals if isinstance(a, np.ndarray) else device_put_process_local(vals, rep)
+                return lin((poison_w, a))
+
+            kept = jax.tree.map(_poison, kept)
+        return (kept, picked) if return_index else kept
     return DenseOps(mm=mm, inv=partial(distrib_la.block_inverse, mesh=mesh),
                     cholesky=partial(distrib_la.block_cholesky, mesh=mesh), lin=lin, lift=lift,
                     herm=partial(distrib_la.hermitian_part, mesh=mesh), first_sound=first_sound,
@@ -470,9 +477,22 @@ def _regular_functional(ops: DenseOps, regular, trial, *, nu: float = 0.0, delta
     return ops.herm(out)
 
 
+def _merge_picks(dst: dict, src: dict) -> dict:
+    """Merge per-q ``int32`` pick dicts, preserving ``-1`` failures and the highest fallback index."""
+    for k, v in src.items():
+        if k not in dst:
+            dst[k] = v
+        else:
+            a = dst[k]
+            lib = jnp if (isinstance(a, jax.Array) or isinstance(v, jax.Array)) else np
+            dst[k] = lib.where((a < 0) | (v < 0), lib.int32(-1), lib.maximum(a, v))
+    return dst
+
+
 def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=None,
                     return_static: bool = False, h_dag=None, return_kept: bool = False,
-                    return_choice: bool = False, return_t0: bool = False) -> tuple:
+                    return_choice: bool = False, return_t0: bool = False,
+                    return_picks: bool = False) -> tuple:
     """Moments of the omitted bands, energies over ``unit``, ready to be inverted.
 
     ``closure[kappa]`` counts all bands, between orthonormal fields; ``stored[kappa]`` the
@@ -554,12 +574,16 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
                 mk = [ops.lin((kept, a), (spread[kappa], regular))
                       for kappa, a in enumerate(bare)]
                 mk[3] = consistent_third(ops, mk)
-                mk[0] = confine_zeroth(ops, mk)
+                if return_picks:
+                    mk[0], clip_p = confine_zeroth(ops, mk, return_index=True)
+                else:
+                    mk[0] = confine_zeroth(ops, mk)
+                clip_t = (clip_p,) if return_picks else ()
                 if factor is None:
                     if return_t0:
                         t0 = ritz_vectors(ops, mk, 0.0, assume_hermitian=True)
-                        return (*mk, regular, t0[0], t0[1])
-                    return (*mk, regular)
+                        return (*mk, regular, t0[0], t0[1], *clip_t)
+                    return (*mk, regular, *clip_t)
                 a0_t, t0 = ritz_value_and_vectors(ops, mk, 0.0, assume_hermitian=True)
                 j0 = _regular_functional(ops, regular, t0)
                 resp = ops.lin((factor, a0_t), (-factor, j0))
@@ -570,29 +594,33 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
                     ok_resp = ops.hpd_check(resp_shifted)
                 resp = ops.lin((jnp.where(ok_resp, 1.0, jnp.nan), resp))
                 if return_t0:
-                    return (*mk, regular, resp, a0_t, t0[0], t0[1])
-                return (*mk, regular, resp, a0_t)
+                    return (*mk, regular, resp, a0_t, t0[0], t0[1], *clip_t)
+                return (*mk, regular, resp, a0_t, *clip_t)
 
             def _drop_branch(_):
                 md = [ops.lin((spread[kappa], reg_typed)) for kappa in range(4)]
+                clip_t = (jnp.full((nb,), -1, dtype=jnp.int32),) if return_picks else ()
                 if factor is None:
                     if return_t0:
                         t0 = ritz_vectors(ops, md, 0.0, assume_hermitian=True)
-                        return (*md, regular, t0[0], t0[1])
-                    return (*md, regular)
+                        return (*md, regular, t0[0], t0[1], *clip_t)
+                    return (*md, regular, *clip_t)
                 if return_t0:
                     t0 = ritz_vectors(ops, md, 0.0, assume_hermitian=True)
-                    return (*md, regular, ops.lin((0.0, reg_typed)), ops.lin((_REG_INV_SUM, reg_typed)), t0[0], t0[1])
-                return (*md, regular, ops.lin((0.0, reg_typed)), ops.lin((_REG_INV_SUM, reg_typed)))
+                    return (*md, regular, ops.lin((0.0, reg_typed)), ops.lin((_REG_INV_SUM, reg_typed)),
+                            t0[0], t0[1], *clip_t)
+                return (*md, regular, ops.lin((0.0, reg_typed)), ops.lin((_REG_INV_SUM, reg_typed)), *clip_t)
 
             return (*lax.cond(kept == 0.0, _drop_branch, _kept_branch, operand=None), *meta_tail)
 
         if float(kept) == 0.0:
             m = [ops.lin((spread[kappa], reg_typed)) for kappa in range(4)]
             t0_tail = ritz_vectors(ops, m, 0.0, assume_hermitian=True) if return_t0 else ()
+            clip_t = (np.full((nb,), -1, dtype=np.int32),) if return_picks else ()
             if factor is None:
-                return (*m, regular, *t0_tail, *meta_tail)
-            return (*m, regular, ops.lin((0.0, reg_typed)), ops.lin((_REG_INV_SUM, reg_typed)), *t0_tail, *meta_tail)
+                return (*m, regular, *t0_tail, *clip_t, *meta_tail)
+            return (*m, regular, ops.lin((0.0, reg_typed)), ops.lin((_REG_INV_SUM, reg_typed)),
+                    *t0_tail, *clip_t, *meta_tail)
 
         m = [ops.lin((kept, a), (spread[kappa], regular)) for kappa, a in enumerate(bare)]
         traced = any(isinstance(x, jax.core.Tracer) for x in (kept, regular))
@@ -600,16 +628,21 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
             last.update(weight=weight, isotropic=isotropic, regular=regular, m={kappa: m[kappa] for kappa in range(3)})
             bare[:3], removed = [None] * 3, None
         m[3] = consistent_third(ops, m)
-        m[0] = confine_zeroth(ops, m)
+        if return_picks:
+            m[0], clip_p = confine_zeroth(ops, m, return_index=True)
+            clip_t = (clip_p,)
+        else:
+            m[0] = confine_zeroth(ops, m)
+            clip_t = ()
         if factor is None:
             t0_tail = ritz_vectors(ops, m, 0.0, assume_hermitian=True) if return_t0 else ()
-            return (*m, regular, *t0_tail, *meta_tail)
+            return (*m, regular, *t0_tail, *clip_t, *meta_tail)
         if ops.all_finite is not None and not isinstance(m[0], jax.core.Tracer):
             f3, f0 = ops.all_finite(m[3]), ops.all_finite(m[0])
             ok_m = np.asarray(f3).astype(bool) & np.asarray(f0).astype(bool)
             if not bool(np.any(ok_m)):
                 t0_bad = (m[3], m[0]) if return_t0 else ()
-                return (*m, regular, m[3], m[0], *t0_bad, *meta_tail)
+                return (*m, regular, m[3], m[0], *t0_bad, *clip_t, *meta_tail)
         a0_tot, t0 = ritz_value_and_vectors(ops, m, 0.0, assume_hermitian=True)
         j0 = _regular_functional(ops, regular, t0)
         t0_tail = (t0[0], t0[1]) if return_t0 else ()
@@ -626,8 +659,11 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
         del resp_shifted
         mask = jnp.where(ok_resp, 1.0, jnp.nan)
         response = ops.lin((mask, response))
-        return (*m, regular, response, a0_tot, *t0_tail, *meta_tail)
-    out = ops.first_sound(safe, _REGULAR_CHOICES)
+        return (*m, regular, response, a0_tot, *t0_tail, *clip_t, *meta_tail)
+    if return_picks:
+        out, reg_pick = ops.first_sound(safe, _REGULAR_CHOICES, return_index=True)
+    else:
+        out = ops.first_sound(safe, _REGULAR_CHOICES)
     last.clear()
     bare.clear()
     removed = None
@@ -641,6 +677,10 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
     if return_t0:
         t0_val = (out[idx], out[idx + 1])
         idx += 2
+    clip_val = None
+    if return_picks:
+        clip_val = out[idx]
+        idx += 1
     kept_val = None
     if return_kept:
         kept_val = out[idx]
@@ -658,6 +698,8 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
         res.append(choice_val)
     if return_t0:
         res.append(t0_val)
+    if return_picks:
+        res.append({"clip": clip_val, "regular": reg_pick})
     return tuple(res)
 
 
@@ -727,7 +769,8 @@ def tail_kernels(ops: DenseOps, moments, regular, k0, factor: float, *,
 
 
 def trial_stage(ops: DenseOps, closure1, stored1, h_sub, *, edge: float, first: float,
-                return_trials: bool = True, fourth: tuple | None = None) -> dict:
+                return_trials: bool = True, fourth: tuple | None = None,
+                return_picks: bool = False) -> dict:
     """Confined external-state moment window ``M_0..M_3``, optional trial pairs, and trial check.
 
     Consumes ``closure1`` and ``stored1`` when supplied as lists.  When ``return_trials=False``,
@@ -738,7 +781,9 @@ def trial_stage(ops: DenseOps, closure1, stored1, h_sub, *, edge: float, first: 
     """
     c1 = closure1 if isinstance(closure1, list) else list(closure1)
     s1 = stored1 if isinstance(stored1, list) else list(stored1)
-    window, regular1, _ = omitted_moments(ops, c1, s1, h_sub, first * edge)
+    om = omitted_moments(ops, c1, s1, h_sub, first * edge, return_picks=return_picks)
+    window, regular1 = om[0], om[1]
+    picks = om[3] if return_picks else None
     last = None
     if fourth is not None:
         m4_raw = fourth_moment(ops, window, regular1, h_sub, *fourth, first * edge)
@@ -758,11 +803,14 @@ def trial_stage(ops: DenseOps, closure1, stored1, h_sub, *, edge: float, first: 
     prod = ops.conj_mul_add(window[0], t0, window[1], t1)
     if not return_trials:
         del t0, t1
-    return dict(window=window + ([] if last is None else [last]), trials=trials, check=[prod, window[0]])
+    out = dict(window=window + ([] if last is None else [last]), trials=trials, check=[prod, window[0]])
+    if return_picks:
+        out["picks"] = picks
+    return out
 
 
 def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: float,
-                 first: float, return_trials: bool = True) -> dict:
+                 first: float, return_trials: bool = True, return_picks: bool = False) -> dict:
     """``operands`` = closure moments, stored moments (set by set), ``h_sub`` (and optional ``v``).
 
     The second set, if there is one, is the average external state; its lowest excitation is
@@ -790,14 +838,20 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: 
                        for n in (0, n_sets))
     operands.clear()                                                # each is used once
     parts = list(omitted_moments(
-        ops, closure[0], stored[0], h_sub, edge, factor=factor, return_static=True))
+        ops, closure[0], stored[0], h_sub, edge, factor=factor, return_static=True,
+        return_picks=return_picks))
+    picks = parts.pop() if return_picks else None
     a0_tot, k0, regular = ([parts.pop()] for _ in range(3))         # handed over: nobody else holds them
     moments = parts.pop()
     values = None
     if fourth is not None:
         m4 = fourth_moment(ops, moments, regular[0], h_sub, *fourth[0], edge)
         fourth[0] = None
-        values = response_mean(ops, [*moments, m4], regular[0])
+        if return_picks:
+            values, rm_picks = response_mean(ops, [*moments, m4], regular[0], return_picks=True)
+            _merge_picks(picks, rm_picks)
+        else:
+            values = response_mean(ops, [*moments, m4], regular[0])
         _free_device(m4)
     weak, change = tail_kernels(ops, moments, regular, k0, factor, static_total=a0_tot, values=values)
     del moments, regular, k0, a0_tot, values
@@ -816,11 +870,16 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: 
     if n_sets == 2:
         tr = trial_stage(ops, closure[1], stored[1], h_sub,
                          edge=edge, first=first, return_trials=return_trials,
-                         fourth=None if fourth is None else fourth[1])
+                         fourth=None if fourth is None else fourth[1],
+                         return_picks=return_picks)
         del fourth
         out["window"] = tr["window"]
         out["trials"] = tr["trials"]
         out["check"] = tr["check"]
+        if return_picks:
+            _merge_picks(picks, tr["picks"])
+    if return_picks:
+        out["picks"] = picks
     return out
 
 
@@ -838,7 +897,7 @@ _LIFTS = ((0.0,), (1.0e-5,), (1.0e-3,), (1.0e-1,))
 _RESPONSE_TRIES = ((0.98, 0.0), (0.98, 1.0e-5), (0.98, 1.0e-3), (0.5, 0.0), (0.5, 1.0e-3))
 
 
-def moments_above(ops: DenseOps, m, a) -> list:
+def moments_above(ops: DenseOps, m, a, *, return_picks: bool = False):
     """Four moments ``M_(l+1) - a M_l`` of ``(x - a) dM`` from the five of ``dM``, made those of a positive measure.
 
     ``M_4`` is raised to the bound that ``M_0 .. M_3`` set, the fourth moment of their two-point quadrature.
@@ -854,7 +913,11 @@ def moments_above(ops: DenseOps, m, a) -> list:
         _free_if_distinct(m[0], k11)
         return (val,)
 
-    least = ops.first_sound(_least, _LIFTS)[0]
+    if return_picks:
+        least_t, lift_pick = ops.first_sound(_least, _LIFTS, return_index=True)
+        least = least_t[0]
+    else:
+        least = ops.first_sound(_least, _LIFTS)[0]
     diff4 = ops.lin((1.0, m[4]), (-1.0, least))
     pos4 = positive_part(ops, diff4)
     _free_if_distinct(pos4, diff4)
@@ -878,7 +941,7 @@ def moments_above(ops: DenseOps, m, a) -> list:
         updated = ops.lin((1.0, bound), (1.0, pos))
         _free_device(bound, pos, out[l])
         out[l] = updated
-    return out
+    return (out, {"lifts": lift_pick}) if return_picks else out
 
 
 #: Upper end of the support, number of real shifts and place of the last one in :func:`_axis_table`.
@@ -948,7 +1011,8 @@ def _regular_at(ops: DenseOps, regular, trial, parts, z):
     return res
 
 
-def response_mean(ops: DenseOps, m, regular, *, nodes: tuple = WIDE_NODES) -> list:
+def response_mean(ops: DenseOps, m, regular, *, nodes: tuple = WIDE_NODES,
+                  return_picks: bool = False):
     """Mean of the two bounds of ``int dmu x / (x^2 + nu^2)`` at ``nodes`` (:data:`WIDE_NODES`), omitted bands only.
 
     ``m``: ``M_0 .. M_4`` with the regular part in them, energies over the lowest one.  Lower bound: the
@@ -962,7 +1026,10 @@ def response_mean(ops: DenseOps, m, regular, *, nodes: tuple = WIDE_NODES) -> li
         a = choice[0]
         m0_lift = ops.lift(given[0], choice[1])
         m_cur = [m0_lift, *given[1:]]
-        shifted = moments_above(ops, m_cur, a)
+        if return_picks:
+            shifted, m_picks = moments_above(ops, m_cur, a, return_picks=True)
+        else:
+            shifted = moments_above(ops, m_cur, a)
         parts = [(x, c * (x - a)) for x, c in _REGULAR]
         # The omitted bands alone: the moments without the regular part.
         out = [ops.lin(*((c, y) for c, y in zip(row, m_cur)),
@@ -990,7 +1057,10 @@ def response_mean(ops: DenseOps, m, regular, *, nodes: tuple = WIDE_NODES) -> li
         res = tuple(ops.herm(x) for x in out)
         for r, x in zip(res, out):
             _free_if_distinct(r, x)
-        return res
+        return (*res, m_picks["lifts"]) if return_picks else res
+    if return_picks:
+        got, resp_pick = ops.first_sound(mean, _RESPONSE_TRIES, return_index=True)
+        return list(got[:-1]), {"lifts": got[-1], "response": resp_pick}
     return list(ops.first_sound(mean, _RESPONSE_TRIES))
 
 
@@ -1033,7 +1103,7 @@ def fourth_moment(ops: DenseOps, moments, regular, h_sub, closure4, stored4, uni
 
 
 def upper_moments(ops: DenseOps, window, v, energies, residues, *, first, poles: tuple = WIDE_POLES,
-                  vector_trials: int | None = None) -> list:
+                  vector_trials: int | None = None, return_picks: bool = False):
     """Five matrices ``S_l`` of an upper bound, from the moments ``M_0 .. M_4`` of a representative measure.
 
     :func:`stationary_moments` is a lower bound of ``int Tr[dnu(x) B(x)]`` for every measure ``dnu``.  With
@@ -1053,7 +1123,10 @@ def upper_moments(ops: DenseOps, window, v, energies, residues, *, first, poles:
 
     def bound(choice):
         a = choice[0] * first
-        shifted = moments_above(ops, window, a)
+        if return_picks:
+            shifted, m_picks = moments_above(ops, window, a, return_picks=True)
+        else:
+            shifted = moments_above(ops, window, a)
         pairs = [ritz_vectors(ops, shifted, g, assume_hermitian=True) for g in (0.0, *poles)]
         _free_device(*shifted)
         del shifted
@@ -1078,7 +1151,10 @@ def upper_moments(ops: DenseOps, window, v, energies, residues, *, first, poles:
                *(ops.lin((-1.0, s[l - 1]), (a, s[l])) for l in (1, 2, 3)),
                ops.lin((-1.0, s[3])))
         _free_device(static, *s)
-        return res
+        return (*res, m_picks["lifts"]) if return_picks else res
+    if return_picks:
+        got, low_pick = ops.first_sound(bound, _LOWEST, return_index=True)
+        return list(got[:-1]), {"lifts": got[-1], "lowest": low_pick}
     return list(ops.first_sound(bound, _LOWEST))
 
 
@@ -1127,7 +1203,8 @@ def common_pole_samples(ops: DenseOps, weak, kernel_change, stored) -> list:
 
 
 def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | None = None,
-               reach: tuple | None = None, spread: bool = False) -> dict:
+               reach: tuple | None = None, spread: bool = False,
+               return_picks: bool = False) -> dict:
     """``operands`` = ``h_sub, h_inv, weak, change (2 or 3), b`` and optional ``window`` (4 or 5) or ``trials`` (8, 6).
 
     With ``first``, the lowest energy of the omitted electrons over the edge, ``change`` has 3 matrices, the
@@ -1171,7 +1248,7 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | N
         del hd
         return res if isinstance(scale, float) and scale == 1.0 else ops.lin((scale, res))
 
-    pull, low, kept, half = [], [], None, []
+    pull, low, kept, half, picks = [], [], None, [], {}
     window = list(tail_ops) if first is not None and len(tail_ops) == 5 else None
     tail_ops = tail_ops[:4] if window is not None else tail_ops
     energies = jnp.sqrt(jnp.maximum(poles2, 0.0)) / edge
@@ -1194,7 +1271,12 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | N
             energies=energies,
             residues=parts, residue_nodes=poles)
         if window is not None:
-            upper = upper_moments(ops, window, v_scaled, energies, parts, first=first)
+            if return_picks:
+                upper, u_picks = upper_moments(ops, window, v_scaled, energies, parts, first=first,
+                                               return_picks=True)
+                _merge_picks(picks, u_picks)
+            else:
+                upper = upper_moments(ops, window, v_scaled, energies, parts, first=first)
             blended = []
             for idx_b in range(len(s)):
                 s_old = s[idx_b]
@@ -1243,6 +1325,8 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | N
             edge=edge, filled=reach[0], empty=reach[1])
         _free_device(kept[0], *kept[1])
         del kept
+    if return_picks:
+        out["picks"] = picks
     return out
 
 
@@ -1384,7 +1468,11 @@ def trial_stats_program(mesh):
 
 def all_finite_dev(arrays, mesh):
     """Device finiteness flags for ``arrays`` on ``_FACE`` via the fixed 1-array checker."""
-    leaves = list(arrays)
+    items = list(arrays)
+    leaves = [t for t in items if getattr(t, "ndim", 0) == 3 and np.issubdtype(t.dtype, np.inexact)]
+    other = [t for t in items if getattr(t, "ndim", 0) != 3 and np.issubdtype(getattr(t, "dtype", np.int32), np.inexact)]
+    if any(not bool(np.all(np.isfinite(np.asarray(t)))) for t in other):
+        return False
     if not leaves:
         return True
     check = _finite_one_program(mesh)

@@ -144,6 +144,9 @@ class Deck:
     forces_carriers: bool = False
     forces_only: bool = False
     force_frequencies: int = 0
+    n_occ: int | None = None
+    band_tail_indicators: bool = False
+    forces_outside: bool = False
 
 
 def _pad(n: int, p: int) -> int:
@@ -395,6 +398,9 @@ def band_tail_plan(
     five = int(getattr(d, "band_tail_moments", 4)) == 5
     use_outside = bool(getattr(d, "band_tail_outside", False)) and n_sets >= 2
     use_exact = bool(getattr(d, "band_tail_exact", False)) and n_sets >= 2
+    use_indicators = bool(getattr(d, "band_tail_indicators", False)) and n_sets >= 2
+    ind_spread = use_indicators and five
+    ind_outside = use_indicators and use_outside
     n_mom = 5 if five else 4
     px, py = _mesh_shape(P, mesh_shape)
     u = _units(d, P, mesh_shape=mesh_shape)
@@ -415,7 +421,11 @@ def band_tail_plan(
     theta_g_bytes = 8.0 * n_2zeta * float(theta_fields * n_sets) / float(P)
     fft_tables = theta_g_bytes + atoms_sharded
     crystal_keep = atoms_sharded if n_sets >= 2 else 0.0
-    acc_fields = BAND_TAIL_ACC_FIELDS + (105 if five else 0) + (5 if use_outside else 0)
+    acc_fields = (
+        BAND_TAIL_ACC_FIELDS + (105 if five else 0) + (5 if use_outside else 0)
+        + ((BAND_TAIL_ACC_FIELDS + 105) if ind_spread else 0)
+        + (26 if ind_outside else 0)
+    )
     acc_bytes = float(acc_fields) * 8.0 * n_2zeta / float(P) if n_sets >= 2 else 0.0
 
     # Host RAM caps, remaining HBM budget, unclamped orbital-table cap (band_tail_orbitals.tables),
@@ -514,8 +524,39 @@ def band_tail_plan(
     park_host = 0.0 if park_to_disk else park_b
     park_disk = park_b if park_to_disk else 0.0
 
-    s1_host = stored_host + v_scr_host + park_host + crystal_keep
-    s1_disk = stored_disk + v_scr_disk + park_disk
+    # Stage-1 exact filled-pairs (band_tail_filled): sharded O(1/P) psi & at + work tile +
+    # N_q==1 fused zero-rows vs N_q>1 3-tier rows/S stores.
+    filled_persist_dev = filled_work_ws = filled_store_host = filled_store_disk = 0.0
+    if use_exact:
+        n_occ_eff = (
+            max(1, int(d.n_occ))
+            if (getattr(d, "n_occ", None) is not None and int(d.n_occ) > 0)
+            else max(1, min(int(d.nb_qp), int(d.nb)))
+        )
+        n_occ_pad = _pad(n_occ_eff, P)
+        filled_psi = C16 * float(d.nk) * float(n_occ_pad) * float(d.ns) * float(d.ng) / float(P)
+        filled_at = C16 * float(d.nk) * float(n_occ_pad) * float(d.ns) * mu / float(P)
+        filled_room = float(static_cap_bytes(0.15, floor=1 << 30, ceil=6 << 30, budget_bytes=eff_budget))
+        every_f = 16.0 * n_r * float(d.ns * d.ns)
+        stream_f = every_f * float(d.nk) > 0.5 * filled_room
+        size_f1 = every_f * (2.0 if stream_f else float(d.nk)) + 16.0 * n_r * (3.0 + 2.0 * float(d.ns * d.ns))
+        n_loc_f = max(1, -(-int(mu) // int(P)))
+        filled_work_ws = max(size_f1, min(float(n_loc_f) * size_f1, filled_room), 2.0 * real * M)
+        filled_store_dev = 0.0
+        if int(d.nq) > 1:
+            filled_store_b = C16 * real * float(d.nq) * mu * float(ng_z) / float(P) + real * QM
+            filled_rows_cap = float(static_cap_bytes(1.0 / 6.0, floor=1 << 30, ceil=16 << 30, budget_bytes=eff_budget))
+            dev_cap_f = min(filled_rows_cap, max(0.0, 0.5 * avail_hbm - filled_psi - filled_at - filled_work_ws))
+            if avail_hbm > 0.0 and filled_store_b <= dev_cap_f:
+                filled_store_dev = filled_store_b
+            elif h_cap_75 is not None and (stored_host + v_scr_host + park_host + crystal_keep + filled_store_b) > h_cap_75:
+                filled_store_disk = filled_store_b
+            else:
+                filled_store_host = filled_store_b
+        filled_persist_dev = filled_psi + filled_at + filled_store_dev
+
+    s1_host = stored_host + v_scr_host + park_host + crystal_keep + filled_store_host
+    s1_disk = stored_disk + v_scr_disk + park_disk + filled_store_disk
 
     # Stage 2 coordinated allocation of 3 (or 4 for 5-moment) common-pole residues (waits=True -> host/disk)
     # plus 4 (or 5 for 5-moment) low-moment stores when n_sets >= 2 (waits=False -> device if < 6% dev_left,
@@ -534,7 +575,7 @@ def band_tail_plan(
             s2_stores_host += QM
     if n_sets >= 2:
         dev_left = max(0.0, avail_hbm - crystal_keep - acc_bytes)
-        for _ in range(n_mom):
+        for _ in range(n_mom + (5 if ind_spread else 0)):
             if dev_left > 0.0 and QM < BAND_TAIL_V_DEV_FRAC * dev_left:
                 low_dev += QM
                 dev_left = max(0.0, dev_left - QM)
@@ -595,16 +636,22 @@ def band_tail_plan(
         + sym_g_ws
     )
     # V~ gets its place when it is made, at the end of the matrix stage; the tables stay for the q that follow.
-    s1_closure = stored_dev + outside_s1_hbm + max(
-        fft_tables + max(steps["fields"], steps["moments"]),
+    s1_closure = stored_dev + outside_s1_hbm + filled_persist_dev + max(
+        fft_tables + max(steps["fields"], steps["moments"], filled_work_ws),
         s1_dense + (fft_tables if int(d.nq) > 1 else 0.0),
     )
     s1_hbm = max(s1_orbitals, s1_closure)
 
     # Stage 2 (finish_band_tail): restored sharded crystal + acc_G + device-resident low
     # stores plus max(pole_stage, pull, exact_finish) when n_sets == 2.
-    s2_dense = (float(FACES_PER_Q) * real + (6.0 * real if n_sets >= 2 else 0.0)) * M
-    n_pull_faces = float(n_mom) + (2.0 if use_outside else 0.0)
+    s2_dense = (float(FACES_PER_Q) * real + (6.0 * real if n_sets >= 2 else 0.0)
+                + (10.0 * real if ind_spread else 0.0)) * M
+    n_pull_faces = (
+        float(n_mom)
+        + (2.0 if use_outside else 0.0)
+        + (5.0 if ind_spread else 0.0)
+        + (2.0 if ind_outside else 0.0)
+    )
     turned = min(n_pull_faces * fields_1q, float(static_cap_bytes(
         BAND_TAIL_TURNED_FRAC, ceil=BAND_TAIL_TURNED_CEIL, budget_bytes=eff_budget)))
     s2_pull = (
@@ -762,6 +809,7 @@ def forces_plan(
 
     p_ranks = max(1, int(P))
     carriers = bool(d.forces_carriers)
+    use_forces_outside = bool(getattr(d, "forces_outside", False)) and bool(d.forces_rpa)
     n_sets = 2 if carriers else 1
     u = _units(d, p_ranks, mesh_shape=mesh_shape)
     real = 0.5 if all(int(n) <= 2 for n in d.kgrid) else 1.0
@@ -787,15 +835,21 @@ def forces_plan(
     px, py = _mesh_shape(p_ranks, mesh_shape)
     herm_factor = 0.5 if (px == py and int(u["mu"]) // max(1, px) >= 2) else 1.0
     n_stacks = (2 * n_tau_eff + 2 * n_line_eff + 21) if carriers else (2 * n_tau_eff + 10)
-    # Closure + stored moments (8 or 16 Hermitian faces) are waits=True Host/Disk Stacks -> mirror-half packed.
-    moments_host = herm_factor * 8.0 * n_sets * QM_eff
+    # Closure + stored moments (8 or 16 Hermitian faces, +2 local closures for rpa_forces_outside)
+    # are waits=True Host/Disk Stacks -> mirror-half packed.
+    moments_host = herm_factor * (8.0 * n_sets + (2.0 if use_forces_outside else 0.0)) * QM_eff
     stack_pool_bytes = float(n_stacks) * QM_eff
+    ext_grids_b = 64.0 * n_r if use_forces_outside else 0.0
 
     # Persistent device pools: fields (q, mu, ng_zeta)/P and stored/occupied orbitals.
     real_fields = 0.5 if (real < 1.0 and int(d.ns) == 1) else 1.0
     fields_dev = C16 * real_fields * float(d.nq) * mu * float(ng_z) / float(p_ranks)
 
-    n_occ_raw = max(1, min(int(d.nb_qp), int(d.nb)))
+    n_occ_raw = (
+        max(1, int(d.n_occ))
+        if (getattr(d, "n_occ", None) is not None and int(d.n_occ) > 0)
+        else max(1, min(int(d.nb_qp), int(d.nb)))
+    )
     n_occ_pad = _pad(n_occ_raw, p_ranks)
     nb_rows_b = C16 * float(d.nk) * float(nb_g) * float(d.ns) * float(d.ng) / float(p_ranks)
     nb_pts_b = C16 * float(d.nk) * float(nb_face) * float(d.ns) * mu / float(p_ranks)
@@ -830,7 +884,7 @@ def forces_plan(
     # Preparation.fields_aside parks fields_dev on host during forces.matrices.
     roomy_floor = max(FORCES_FREE * eff_budget, FORCES_RESERVE * group_m)
     atoms_kept = 8.0 * n_r * float(FORCES_ATOMS) / float(p_ranks)   # wait on the host with the fields
-    persist_base = max(0.0, float(resident_bytes)) + fields_dev + orbitals_dev + QM_eff + atoms_kept
+    persist_base = max(0.0, float(resident_bytes)) + fields_dev + orbitals_dev + QM_eff + atoms_kept + ext_grids_b
     if for_min_p or float(budget_bytes) <= 0.0:
         stacks_dev = 0.0
         fields_aside = not is_cpu
@@ -888,7 +942,8 @@ def forces_plan(
     ))
     if 0.0 < float(tile_bytes) < float(1 << 30):
         r_super_cap = min(r_super_cap, float(tile_bytes))
-    untiled_r = C16 * real * mu * ng_z * (4.0 * n_sets) / float(p_ranks)
+    n_faces_out = 4 * n_sets + (2 if use_forces_outside else 0)
+    untiled_r = C16 * real * mu * ng_z * float(n_faces_out) / float(p_ranks)
     sym_g_ws = min(float(128 << 20), 16.0 * n_2zeta * 18.0) if spatial_sym else 0.0
     s_orb_tables = (
         max(orbital_tables_rbox, theta_g_bytes if spatial_sym else 0.0)
@@ -896,17 +951,17 @@ def forces_plan(
         + sym_g_ws
     )
     s_orb_fields = (
-        fields_dev + theta_g_bytes + atoms_sharded
+        fields_dev + theta_g_bytes + atoms_sharded + (480.0 * n_r if use_forces_outside else 0.0)
         + max(5.0 * M, *_closure_work_bytes(
             face=real * M, fields=C16 * real * mu * ng_z / float(p_ranks), n_sets=n_sets,
             right=min(untiled_r, r_super_cap),
             kept=_kept_tables_bytes(n_sets, n_r, slab_cap, untiled_r / r_super_cap, eff_budget),
-            slab=slab_tile, tile=float(tile_bytes)).values())
+            slab=slab_tile, tile=float(tile_bytes), n_faces_out=n_faces_out).values())
     )
     s_orbitals = max(s_orb_tables, s_orb_fields)
 
     # 2. forces.matrices: _screen (tail_stage, frequency_stage, near_axis_stage, closing_stage).
-    mat_base = orbitals_dev + QM_eff + stacks_dev + fields_in_matrices_dev
+    mat_base = orbitals_dev + QM_eff + stacks_dev + fields_in_matrices_dev + ext_grids_b
     mat_work = (35.0 if carriers else 30.0) * group_m
     held_per_sample = 2.0 if carriers else 1.0
     if for_min_p:
@@ -940,27 +995,31 @@ def forces_plan(
             + min(per_rank_mu * per_pt_fields, 0.10 * eff_budget),
         )
     s_bands = (fields_dev + orbitals_dev + QM_eff + stacks_dev + backward_acc + 2.0 * QM_eff + act_ws
-               + (0.0 if fields_aside else atoms_kept))
+               + ext_grids_b + (0.0 if fields_aside else atoms_kept))
 
     # 4. forces.closure: rows of some fields times the matrices, the atoms between the points of their spheres and their
     # bases (3 powers), the table and the orbital functions, in shares of the room that is left; and MeanField CG, which
     # has the occupied orbitals on the grid.
-    closure_base = fields_dev + orbitals_dev + QM_eff + stacks_dev + atoms_kept
+    closure_base = fields_dev + orbitals_dev + QM_eff + stacks_dev + atoms_kept + ext_grids_b
     closure_room = min(eff_budget, max(0.0, avail_hbm - closure_base) / FORCES_CLOSURE_FREE)
     turned_b = 1.25 * min(4.0 * fields_dev, float(static_cap_bytes(
         BAND_TAIL_TURNED_FRAC, ceil=BAND_TAIL_TURNED_CEIL, budget_bytes=eff_budget)))
     closure_table = 8.0 * float(BAND_TAIL_RBOX_TABLES) * n_r
+    ext_acc_g = (
+        float(BAND_TAIL_ACC_FIELDS) * 8.0 * n_2zeta / float(p_ranks) + 4.0 * M_eff
+        if use_forces_outside else 0.0
+    )
     orb_diff_1 = 16.0 * 20.0 * 16.0 * float(d.ns) * n_r
     if for_min_p:
-        s_closure_eval = closure_base + closure_table + max(turned_b, orb_diff_1)
+        s_closure_eval = closure_base + closure_table + ext_acc_g + max(turned_b, orb_diff_1)
     else:
         orb_diff_b = min(float(max(1, n_occ_pad // p_ranks)) * orb_diff_1, max(orb_diff_1, 0.25 * eff_budget))
         pass_b = min(3.0 * 8.0 * n_r * float(FORCES_BASES) / float(p_ranks),
                      FORCES_PASS_FRAC * max(0.0, avail_hbm - closure_base))
-        s_closure_eval = (closure_base + closure_table + pass_b
+        s_closure_eval = (closure_base + closure_table + ext_acc_g + pass_b
                           + max(turned_b + 1.4 * pass_b, FORCES_ATOMS_FRAC * closure_room, orb_diff_b))
     s_meanfield = (
-        fields_dev + orbitals_dev + QM_eff + stacks_dev + 4.0 * occ_rows_b
+        fields_dev + orbitals_dev + QM_eff + stacks_dev + ext_grids_b + 4.0 * occ_rows_b
         + (0.5 if split_mult > 1.0 else 1.0) * occ_psi_grid_b
     )
     s_closure = max(s_closure_eval, s_meanfield)

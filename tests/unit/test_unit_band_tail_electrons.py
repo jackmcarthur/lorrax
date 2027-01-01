@@ -930,3 +930,53 @@ def test_closure_orbital_pull_remat_orbital_parity_all_modes(cpu_mesh_2x2, monke
                 np.testing.assert_allclose(got[nm], ref[nm], rtol=1e-12, atol=1e-12 * scale, err_msg=f"{tag} {mode} {nm}")
             if tag == "replicated":
                 assert_same(got, hoisted_ref[mode], 1e-12, f"replicated_vs_hoisted {mode}")
+
+
+@pytest.mark.parametrize("nspinor", [1, 2])
+def test_atom_matrices_program_with_envelope_and_kernel_none_fold(cpu_mesh_2x2, nspinor):
+    """``atom_matrices_program(..., with_envelope=True)`` matches ``with_envelope=False`` to <1e-14;
+    ``_finish_and_fold_pull`` skips atom folding when ``acc.kernel is None``; default stream cap is dynamic."""
+    from tests._closure_tools import by_atom
+
+    assert bte._TABLE_RBOX_STREAM_BYTES is None
+
+    pb = closure_problem(cpu_mesh_2x2, nspinor=nspinor, seed=71)
+    mesh = pb.mesh
+    on_mesh, e_ref = operands(pb), put(mesh, np.float64(pb.e_ref))
+    env_np = np.asarray(btm._envelope_weights(jnp.asarray(pb.b)), dtype=np.float64)
+    local_np = pb.tilde * env_np[:, None, :]
+    index, position, basis, local, b, c, half, env_f = (by_atom(mesh, x) for x in (
+        pb.index, pb.position, pb.basis, local_np, pb.b, pb.c, pb.half, env_np,
+    ))
+    n_own = int(index.shape[0]) // int(mesh.size)
+    first = put(mesh, np.int32(0))
+    rho = bte.closure_on_atoms(
+        mesh, *on_mesh, e_ref, first, n_own, (index, position, local), int(c.shape[2]), **how(pb),
+    )
+    const = put(mesh, pb.constant)
+    ref = bte.atom_matrices_program(mesh, pb.n_r, n_own)(
+        first, first, half, const, index, basis, b, c, local, rho,
+    )
+    got = bte.atom_matrices_program(mesh, pb.n_r, n_own, with_envelope=True)(
+        first, first, half, const, index, basis, b, c, local, rho, env_f,
+    )
+    for g_a, r_a in zip(got, ref, strict=True):
+        scale = max(1.0, float(np.max(np.abs(np.asarray(r_a)))))
+        np.testing.assert_allclose(np.asarray(g_a), np.asarray(r_a), rtol=1e-14, atol=1e-14 * scale)
+
+    # _finish_and_fold_pull with crystal.atoms != None and acc.kernel == None (acc_outside indicators path).
+    if nspinor == 1:
+        atoms_sh = btf.build_sharded_atoms(
+            pb.index, pb.basis, pb.count, mesh, grid=pb.grid, n_atoms=pb.n_at,
+        )
+        crys_with_atoms = SimpleNamespace(
+            g_grid=pb.g_grid, g_tables=pb.g_tables, atoms=atoms_sh, grid=pb.grid, long_waves=1.8,
+        )
+        crys_no_atoms = SimpleNamespace(
+            g_grid=pb.g_grid, g_tables=pb.g_tables, atoms=None, grid=pb.grid, long_waves=1.8,
+        )
+        acc_no_ker = btf.empty_pull_for_crystal(mesh, crys_no_atoms)
+        assert acc_no_ker.kernel is None
+        tab, ker = bte._finish_and_fold_pull(acc_no_ker, crys_with_atoms, mesh)
+        assert ker is None and np.isfinite(np.asarray(tab)).all()
+
