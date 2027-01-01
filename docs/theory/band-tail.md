@@ -642,6 +642,11 @@ the stored bands alone ($K_t=0$, no closure of the internal states) $\Sigma_c$ d
 14 bands of MgO by 0.26 meV on average (pole model: 0.32). The pole sum of the pole model at the eight frequencies and
 the sampled response of the stored bands agree to $10^{-5}$ to $10^{-4}$ of their norm in silicon.
 
+With four moments (`band_tail_moments = 4`) the response of the omitted bands is its lower bound at every frequency,
+and both forms lose accuracy alike: MgO with 14 bands 16.1 (35.7) meV in this form and 14.6 (37.1) meV with the pole
+model, silicon with 26 bands 6.2 (9.6) and 5.9 (9.4), NaCl with 27 bands 6.8 (14.3) and 5.5 (14.5). Five moments are
+the setting to use.
+
 **Limits.**
 
 - *Band diagonal only.* (BT 19) is formed for $\langle\tilde c_{nj}\vert\cdot\vert\tilde c_{nj}\rangle$, not between two
