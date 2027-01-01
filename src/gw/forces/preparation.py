@@ -117,8 +117,8 @@ def _measure_prior_device_peak_bytes(mesh) -> float:
         try:
             st = ms_fn() or {}
             local_peak = max(local_peak, float(st.get("peak_bytes_in_use", 0) or 0))
-        except Exception:  # noqa: BLE001
-            pass
+        except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+            log.debug("memory_stats unavailable during prior peak probe: %s", exc)
     if int(collectives.process_count()) > 1:
         vals = collectives.all_gather_processes(np.array([local_peak], dtype=np.float64))
         return float(np.max(vals))
@@ -429,8 +429,8 @@ class _Laps(bt.Laps):
                     peak_gb = float(st.get("peak_bytes_in_use", 0) or 0) / 1e9
                     if peak_gb > 0.0:
                         mem_note = f" (GPU live {live_gb:.2f} GB, peak {peak_gb:.2f} GB)"
-            except Exception:  # noqa: BLE001
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                log.debug("memory_stats unavailable in _Laps: %s", exc)
             log.info(f"    {name}: {self.last - before:.0f} s{mem_note}")
 
 

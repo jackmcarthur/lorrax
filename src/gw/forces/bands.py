@@ -774,8 +774,10 @@ class StoredBands:
         if need > room_frac * room_f or room_f - need < safety_floor:
             return False
         live_b = self._live_orbitals_bytes() if hasattr(self, "_live_orbitals_bytes") else 0.0
+        alloc_live = max(0.0, budget - room_f) if raw_room is not None else 0.0
+        total_live = max(live_b + shard_bytes, alloc_live)
         act_ws = 0.2 * eff_budget
-        if eff_budget > 0.0 and (live_b + shard_bytes + need + act_ws > eff_budget):
+        if eff_budget > 0.0 and (total_live + need + act_ws > eff_budget):
             return False
         self._mirrored_fields = mirror_rows(fields, self.mesh)
         self._mirrored_fields_src = fields

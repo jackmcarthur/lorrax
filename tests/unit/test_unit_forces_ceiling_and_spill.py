@@ -1049,6 +1049,9 @@ def test_lever_l7f_dyson_anchored_table_share_and_mirrored_fields(cpu_mesh_2x2):
     with _patch.object(_mem, "room_or_none", return_value=int(46.0e9)):
         assert sb_184.acquire_mirrored_fields() is True
     sb_184.release_mirrored_fields()
+    # When actual allocator live usage (budget - raw_room = 21 GB) + act_ws (4.95 GB) > 24.77 GB, skip mirroring!
+    with _patch.object(_mem, "room_or_none", return_value=int(31.0e9)):
+        assert sb_184.acquire_mirrored_fields() is False
 
 
 def test_dyson_ceiling_prior_peak_and_blocks_short_caps(cpu_mesh_2x2):

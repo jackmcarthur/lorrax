@@ -377,11 +377,12 @@ class Closure:
         parked_bytes = self._resident_targets_bytes(pulled_targets) if park_for_pulled else 0.0
         free_raw = memory.room_or_none(bucketed=True)               # the least of all ranks, in steps: it sets compiled shapes
         free_body = eff_budget if free_raw is None else min(eff_budget, free_raw)
-        # Guardrail #2: keep k_pass = 1 whenever it fits after parking (local, b, c) & orbitals.
+        # Guardrail #2: keep k_pass = 1 whenever it fits after parking (local, b, c) & orbitals,
+        # while anchoring half's pass ceiling to eff_budget (GW Dyson ceiling).
         free_pass = (
             eff_budget
             if free_raw is None
-            else min(float(prep.device_budget), free_raw + parked_bytes)
+            else min(eff_budget, free_raw + parked_bytes)
         )
         self.room = min(eff_budget, free_body / FORCES_CLOSURE_FREE)
         # Atoms of a rank in one pass over the fields, and of these at a time in the passes over the orbitals.
