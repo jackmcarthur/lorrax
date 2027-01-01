@@ -1702,7 +1702,11 @@ def test_r4_lane_f_build_band_tail_static_group_width_dtype_and_routing_decision
 def test_b2_hermitian_mirror_half_pack_unpack_bit_exact(request, mesh_name, b_tile, dtype):
     """Mirror-half Hermitian pack -> unpack round-trip is BIT-EXACT (0.0) on 1x1 and 2x2
     square meshes for even & odd local tile sizes B >= 2 and both float64 & complex128."""
-    from gw import band_tail
+    from common.hermitian_pack import (
+        hermitian_pack_shape,
+        pack_hermitian_face_program,
+        unpack_hermitian_face_program,
+    )
 
     mesh = request.getfixturevalue(mesh_name)
     px = int(mesh.shape["x"])
@@ -1720,9 +1724,9 @@ def test_b2_hermitian_mirror_half_pack_unpack_bit_exact(request, mesh_name, b_ti
 
     face = NamedSharding(mesh, P(None, "x", "y"))
     a_dev = jax.device_put(jnp.asarray(herm), face)
-    pack_shape = band_tail._hermitian_pack_shape(n, mesh)
+    pack_shape = hermitian_pack_shape(n, mesh)
     assert pack_shape is not None
-    packed = band_tail._pack_hermitian_face_program(mesh)(a_dev)
+    packed = pack_hermitian_face_program(mesh)(a_dev)
     assert packed.shape == (nq, pack_shape[0], pack_shape[1])
     assert packed.dtype == a_dev.dtype
     # Every rank holds exactly B * (B + 1) // 2 elements per q (exact minimum uniform tile).
@@ -1730,12 +1734,12 @@ def test_b2_hermitian_mirror_half_pack_unpack_bit_exact(request, mesh_name, b_ti
     assert shard_shape[1] * shard_shape[2] == b_tile * (b_tile + 1) // 2
     assert packed.nbytes < a_dev.nbytes
 
-    unpacked = band_tail._unpack_hermitian_face_program(mesh)(packed)
+    unpacked = unpack_hermitian_face_program(mesh)(packed)
     assert unpacked.shape == a_dev.shape and unpacked.dtype == a_dev.dtype
     np.testing.assert_array_equal(np.asarray(unpacked), herm)
 
     # Tiny B < 2 returns None (graceful unpacked fallback).
-    assert band_tail._hermitian_pack_shape(px, mesh) is None
+    assert hermitian_pack_shape(px, mesh) is None
 
 
 @pytest.mark.parametrize("real", [True, False])
@@ -1852,11 +1856,7 @@ def test_b2_stage1_stage2_levers_1_to_4_parity_and_zeta_restream(
         )
         stored.release()
         tail.groups.append(grp)
-        for st in (
-            tail._held_store, tail._held_real_store,
-            tail._frame_store, tail._frame_real_store,
-            tail._fields_store, tail._fields_real_store,
-        ):
+        for st in tail._park_stores.values():
             if st is not None:
                 st.flush(agree=True)
         tail.receipt["q_per_group"] = n_q if whole else 1
@@ -1864,16 +1864,19 @@ def test_b2_stage1_stage2_levers_1_to_4_parity_and_zeta_restream(
         assert 0.0 < tail.receipt["trial_range"][0] <= tail.receipt["trial_range"][1] < 1.0
         if zeta_path is not None:
             # File-backed zeta_q.h5 parks ZERO fields in Stage 1.
-            assert tail._fields_store is None and tail._fields_real_store is None
+            assert ("fields", True) not in tail._park_stores and ("fields", False) not in tail._park_stores
             assert all(isinstance(f_ref, int) for f_ref, _ in grp.fields)
-        if use_disk and real and zeta_path is None:
-            # Multi-q & single-q real TRIM fields park natively as float64 (zero complex128 upcast).
-            assert tail._fields_real_store is not None and tail._fields_store is None
-        if use_disk and real:
-            assert tail._held_real_store is not None and tail._held_store is None
+        if real and zeta_path is None:
+            # Multi-q & single-q real TRIM fields park natively as float64 in canonical QStore.
+            assert ("fields", True) in tail._park_stores and ("fields", False) not in tail._park_stores
+            assert tail._park_stores[("fields", True)].tier == ("disk" if use_disk else "host")
+        if real:
+            assert ("held", True) in tail._park_stores and ("held", False) not in tail._park_stores
+            assert tail._park_stores[("held", True)].tier == ("disk" if use_disk else "host")
+            assert getattr(tail._park_stores[("held", True)], "is_packed", False) is True
         if defer_frame:
-            assert tail._frame_store is None and tail._frame_real_store is None
-            assert "h_sub" not in grp.held and "h_inv" not in grp.held
+            assert ("frame", True) not in tail._park_stores and ("frame", False) not in tail._park_stores
+            assert grp.held.get("frame_ref") is None
 
         # Stage 2: run finish_band_tail with synthetic tangential W vectors.
         b_dev = jax.device_put(jnp.asarray(vectors, dtype=np.complex128), face)

@@ -58,15 +58,15 @@ def _pair_real_dot(ha, hb, *, is_c: bool, ns: int):
     return sum(ha[:, sp] * hb[:, sp] for sp in range(ns))
 
 
-def _fifth_channel_chunks(ch_blk: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
-    """Padded ``(n_ch_blk, ch_blk)`` ``(rows, cols, mask)`` tables for channel-tiled ``M_4`` sweeps."""
+def _channel_pair_chunks(n_items: int, a_idx, b_idx, ch_blk: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int]:
+    """Build padded ``(n_chunks, blk)`` schedules ``(ia, ib, mask, n_chunks, pad)`` for even channel tiles."""
     blk = max(2, (int(ch_blk) // 2) * 2)
-    n_ch_blk = -(-N_TABLE // blk)
-    pad = n_ch_blk * blk - N_TABLE
-    rows = np.pad(np.asarray(_ROW, dtype=np.int32), (0, pad), constant_values=0).reshape(n_ch_blk, blk)
-    cols = np.pad(np.asarray(_COL, dtype=np.int32), (0, pad), constant_values=0).reshape(n_ch_blk, blk)
-    mask = (np.arange(n_ch_blk * blk, dtype=np.int32) < N_TABLE).astype(np.float64).reshape(n_ch_blk, blk)
-    return np.ascontiguousarray(rows), np.ascontiguousarray(cols), np.ascontiguousarray(mask), n_ch_blk
+    n_chunks = -(-int(n_items) // blk)
+    pad = n_chunks * blk - int(n_items)
+    ia = np.pad(np.asarray(a_idx, dtype=np.int32), (0, pad), constant_values=0).reshape(n_chunks, blk)
+    ib = np.pad(np.asarray(b_idx, dtype=np.int32), (0, pad), constant_values=0).reshape(n_chunks, blk)
+    mask = (np.arange(n_chunks * blk, dtype=np.int32) < int(n_items)).astype(np.float64).reshape(n_chunks, blk)
+    return np.ascontiguousarray(ia), np.ascontiguousarray(ib), np.ascontiguousarray(mask), n_chunks, pad
 
 
 # ---------------------------------------------------------------------------
@@ -174,14 +174,12 @@ def _table_g_program(
     and accumulates into ``acc_g[c]``.
     """
     from common.wfn_layout import band_sphere_spec
-    from lxkit import ordered_psum_scatter
 
     plan_2z = g_grid.sphere_plan_2z
     grid_t = g_grid.grid
     n_2z_loc = int(g_grid.n_2z_loc)
     blk = max(2, (int(ch_blk) // 2) * 2)
-    half_blk = blk // 2
-    row_chunks_np, col_chunks_np, mask_chunks_np, _ = _fifth_channel_chunks(blk)
+    row_chunks_np, col_chunks_np, mask_chunks_np, _, _ = _channel_pair_chunks(N_TABLE, _ROW, _COL, blk)
 
     def local(acc_g, g_tables, psi, index, k_crys, eps, weight, ham_t):
         ns = int(psi.shape[2])
@@ -207,15 +205,10 @@ def _table_g_program(
                     return None, m_i * jnp.matmul(w, _pair_real_dot(h[a_i], h[b_i], is_c=is_c, ns=ns))
 
                 _, rows_ch = lax.scan(one_ch, None, (r_b, c_b, m_b))        # (blk, n_sets, n_r)
-                delta_blk = jnp.swapaxes(rows_ch, 0, 1)                     # (n_sets, blk, n_r)
-                cplx = lax.complex(delta_blk[:, 0::2], delta_blk[:, 1::2]).reshape(
-                    n_sets * half_blk, *grid_t)
-                g_box = plan_2z.rbox_to_compact(cplx, norm="forward")
-                g_all = jnp.swapaxes(
-                    plan_2z.gather_from_compact(g_box, cell_all, compact_index=True), 0, 1)
-                g_loc = ordered_psum_scatter(g_all, ("x", "y"), scatter_dimension=0, tiled=True)
-                rr = btf._paired_complex_to_real_rows(
-                    g_loc, g_tables.partner_loc, n_sets * blk).reshape(n_2z_loc, n_sets, blk)
+                delta_blk = jnp.swapaxes(rows_ch, 0, 1).reshape(n_sets * blk, -1)
+                rr = btf._rbox_real_to_g_psum_scatter(
+                    delta_blk, cell_all, g_tables.partner_loc, plan_2z, grid_t,
+                ).reshape(n_2z_loc, n_sets, blk)
                 return None, acc_c + rr
 
             _, carry_new = lax.scan(ch_step, None, (carry_g, *ch_sched))
@@ -418,17 +411,6 @@ def _expand_program(mesh, g_grid):
                              check_vma=False))
 
 
-def _state_channel_chunks(n_items: int, a_idx: np.ndarray, b_idx: np.ndarray, c_blk: int):
-    """Build padded ``(n_chunks, c_blk)`` schedules ``(ia, ib, mask, n_chunks, pad)``."""
-    blk = max(2, (int(c_blk) // 2) * 2)
-    n_chunks = -(-int(n_items) // blk)
-    pad = n_chunks * blk - int(n_items)
-    ia = np.pad(np.asarray(a_idx, dtype=np.int32), (0, pad), constant_values=0).reshape(n_chunks, blk)
-    ib = np.pad(np.asarray(b_idx, dtype=np.int32), (0, pad), constant_values=0).reshape(n_chunks, blk)
-    mask = (np.arange(n_chunks * blk, dtype=np.int32) < int(n_items)).astype(np.float64).reshape(n_chunks, blk)
-    return np.ascontiguousarray(ia), np.ascontiguousarray(ib), np.ascontiguousarray(mask), n_chunks, pad
-
-
 @lru_cache(maxsize=16)
 def _values_from_g_program(
     mesh, plan, g_grid, n_bchunks: int, bw: int, nb_loc: int, n_req: int,
@@ -440,9 +422,9 @@ def _values_from_g_program(
     plan_2z, n_r = g_grid.sphere_plan_2z, g_grid.n_r
     blk = max(2, (int(c_blk) // 2) * 2)
     n_slp = btf.N_LEFT * N_FUNC
-    v_ia_np, v_ib_np, v_m_np, n_val_ch, pad_val = _state_channel_chunks(N_TABLE, _ROW, _COL, blk)
+    v_ia_np, v_ib_np, v_m_np, n_val_ch, pad_val = _channel_pair_chunks(N_TABLE, _ROW, _COL, blk)
     s_a_raw, s_b_raw = np.divmod(np.arange(n_slp, dtype=np.int32), N_FUNC)
-    s_ia_np, s_ib_np, s_m_np, n_slp_ch, pad_slp = _state_channel_chunks(n_slp, s_a_raw, s_b_raw, blk)
+    s_ia_np, s_ib_np, s_m_np, n_slp_ch, pad_slp = _channel_pair_chunks(n_slp, s_a_raw, s_b_raw, blk)
 
     def local(tables_g, g_tables, psi, index, k_crys, eps, ham_t):
         ns, n_loc = int(psi.shape[2]), int(tables_g.shape[0])

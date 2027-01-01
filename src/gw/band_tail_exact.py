@@ -26,7 +26,6 @@ from __future__ import annotations
 
 from functools import lru_cache
 from math import comb
-import math
 
 import jax
 import jax.numpy as jnp
@@ -35,9 +34,14 @@ from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.fft_helpers import SphereBoxPlan
-from common.host_spill import release_spill_tree, safe_delete
+from common.host_spill import safe_delete
 from lxkit import ordered_psum, ordered_psum_scatter
 
+from .stage_inventory import (
+    BAND_TAIL_EXACT_ROWS_CEIL,
+    BAND_TAIL_EXACT_ROWS_DEV_FRAC,
+    BAND_TAIL_EXACT_ROWS_FLOOR,
+)
 from .wave_rows import apply_face_to_wave_rows, compiled, from_real_rows
 
 _BY_ROW = P(None, ("x", "y"), None)
@@ -48,6 +52,8 @@ N_POWER = 3
 N_MATRIX = 1 + 2 * N_POWER
 #: Floor on polynomial energy span (units of ``edge``) so single-band systems never invert a singular Vandermonde.
 _MIN_REACH = 1.0e-3
+#: Transient batch cap (bytes/GPU) for streaming external bands inside :func:`_pair_program` (Lever L8).
+_EXT_BATCH_BYTES = 32 << 20
 
 
 def polynomial(energies, reach):
@@ -91,27 +97,34 @@ def interactions(ops, h, v, energies, residues, nodes, pull, *, edge: float, fil
 
 
 @lru_cache(maxsize=4)
-def _rows_program(mesh, paired: bool):
+def _rows_program(mesh, paired: bool, as_complex: bool = False):
     """``Xi_mu`` of every matrix, rows split over the ranks as the fields: ``sum_nu conj(h K)_(mu nu) F_nu``.
 
-    Of real functions (``paired``) the real rows, as the fields themselves come.
+    Of real functions (``paired`` and not ``as_complex``) the real rows in ``float32``; otherwise ``complex64``
+    (converting paired real rows via ``from_real_rows`` on device so mixed-q grids share one canonical ``QStore``).
     """
-    p, dtype = int(mesh.shape["x"]), jnp.float32 if paired else jnp.complex64
+    p = int(mesh.shape["x"])
+    want_real = bool(paired and not as_complex)
+    dtype = jnp.float32 if want_real else jnp.complex64
 
-    def local(field, mats):
-        return lax.map(lambda mat: apply_face_to_wave_rows(mat, field[0], p).astype(dtype), mats)
-    return compiled(mesh, local, (_BY_ROW, _FACE), _BY_ROW)
+    def local(field, mats, partner):
+        def _one(mat):
+            row = apply_face_to_wave_rows(mat, field[0], p)
+            if paired and as_complex and not jnp.iscomplexobj(row):
+                row = from_real_rows(row, partner)
+            return row.astype(dtype)
+        return lax.map(_one, mats)
+
+    return compiled(mesh, local, (_BY_ROW, _FACE, P()), _BY_ROW)
 
 
-def _good_size(n: int) -> int:
-    while True:
-        m = n
-        for f in (2, 3, 5, 7):
-            while m % f == 0:
-                m //= f
-        if m == 1:
-            return n
-        n += 1
+@lru_cache(maxsize=4)
+def _promote_real_rows_to_c64_program(mesh):
+    """Convert stored ``float32`` real rows ``(n_mat, mu, n_G)`` on ``_BY_ROW`` -> ``complex64`` via ``partner``."""
+    def local(rows, partner):
+        return from_real_rows(rows, partner).astype(jnp.complex64)
+
+    return compiled(mesh, local, (_BY_ROW, P()), _BY_ROW)
 
 
 @lru_cache(maxsize=4)
@@ -132,28 +145,12 @@ def _values_program(mesh, plan, lattice: tuple, n_tile: int):
     return jax.jit(shard_map(local, mesh=mesh, in_specs=(bands, rep, rep, rep), out_specs=bands, check_vma=False))
 
 
-@lru_cache(maxsize=8)
-def _ext_and_cast_psi_program(mesh, n_ext: int):
-    """Extract replicated ``ext = psi[:, :n_ext]`` and cast ``(psi, ext)`` to ``complex64`` inside ``shard_map``."""
-    p_y = int(mesh.shape["y"])
-    n_e = int(n_ext)
+@lru_cache(maxsize=4)
+def _cast_psi_program(mesh):
+    """Cast sharded ``psi`` to ``complex64`` on ``P(None, ('x','y'), None, None)`` (0 replicated ``ext_c64``)."""
     bands = P(None, ("x", "y"), None, None)
-
-    def local(psi):
-        n_k, nb_loc, ns, n_g = psi.shape
-        psi_c64 = psi.astype(jnp.complex64)
-        r_idx = lax.axis_index("x") * p_y + lax.axis_index("y")
-        b_ids = r_idx * nb_loc + jnp.arange(nb_loc, dtype=jnp.int32)
-        dst = jnp.where(b_ids < n_e, b_ids, jnp.int32(n_e))
-
-        def one_k(p_k):
-            buf = jnp.zeros((n_e, ns, n_g), dtype=jnp.complex64).at[dst].set(p_k, mode="drop")
-            return ordered_psum(buf, ("x", "y"))
-
-        ext_c64 = lax.map(one_k, psi_c64)
-        return psi_c64, ext_c64
-
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=(bands,), out_specs=(bands, P()), check_vma=False))
+    return jax.jit(shard_map(lambda psi: psi.astype(jnp.complex64), mesh=mesh, in_specs=(bands,),
+                             out_specs=bands, check_vma=False))
 
 
 @lru_cache(maxsize=8)
@@ -184,18 +181,18 @@ def _ext_mu_and_cast_program(mesh, n_ext: int):
     return jax.jit(shard_map(local, mesh=mesh, in_specs=(bands,), out_specs=(bands, mu_sh), check_vma=False))
 
 
-@lru_cache(maxsize=8)
-def _slice_1q_tile_program(mesh, b: int, to_complex: bool):
-    """Slice ``b`` rank-local rows from one disk-restored q-point ``(N_MATRIX, n_mu, n_G)`` on ``_BY_ROW``."""
-    def local(rows, first, counted, mirror_all, iq):
-        part = lax.dynamic_slice_in_dim(rows, first, int(b), axis=1)
-        if to_complex and not jnp.iscomplexobj(part):
-            part = from_real_rows(part, mirror_all[iq])
-        return jnp.where((jnp.arange(int(b)) >= counted)[:, None], part, 0)
+@lru_cache(maxsize=16)
+def _strip_to_xi_program(mesh, n_q: int, n_mat: int, b: int):
+    """Reshape a ``get_row_strip_device`` strip ``(n_q * n_mat, P*b, n_G)`` -> ``(n_mat, n_q, P*b, n_G)`` and mask ``< counted``."""
+    nq_i, nm_i, b_i = int(n_q), int(n_mat), int(b)
 
-    rep = P()
+    def local(strip, counted):
+        xi = jnp.swapaxes(strip.reshape(nq_i, nm_i, b_i, int(strip.shape[2])), 0, 1)
+        return jnp.where((jnp.arange(b_i, dtype=jnp.int32) >= counted)[None, None, :, None], xi, 0)
+
     return jax.jit(shard_map(
-        local, mesh=mesh, in_specs=(_BY_ROW, rep, rep, rep, rep), out_specs=_BY_ROW, check_vma=False))
+        local, mesh=mesh, in_specs=(_BY_ROW, P()),
+        out_specs=P(None, None, ("x", "y"), None), check_vma=False))
 
 
 def _phase(g, grid):
@@ -204,24 +201,32 @@ def _phase(g, grid):
     return e[0][:, None, None] * e[1][:, None] * e[2]
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=16)
 def _pair_program(mesh, plan, plan_z, b: int, n_loc: int, ns: int, pairs: tuple, n_w: int, n_mat: int,
-                  real: bool, stream_dens: bool = False):
+                  real: bool, n_ext: int, ext_blk: int, stream_dens: bool = False):
     """The sums of :data:`pairs` ``(output, weight, matrix, factor)`` for ``b`` points of every rank.
 
     ``xi`` ``(matrix, q, b, n_G)`` are their rows, ``first`` the place of the first one on its rank;
-    ``at_mu`` and ``ext_mu`` the values at the points of the stored and of the external orbitals.  ``real``: every q
-    has real functions ``exp(i q r) Xi(r)``, given by their real rows, and two of them share a transform.
-    ``stream_dens``: evaluate ``D^(k+q)`` on demand inside ``(k, q)`` instead of materializing all ``n_k`` grids
-    simultaneously (guards large-``n_k`` HBM).
+    ``at_mu`` and ``ext_mu`` the values at the points of the stored and of the external orbitals.  External
+    plane-wave bands are streamed directly from sharded ``psi`` in ``ext_blk`` batches (0 replicated
+    ``ext_c64``).  ``real``: every q has real functions ``exp(i q r) Xi(r)``, given by their real rows,
+    and two of them share a transform.  ``stream_dens``: evaluate ``D^(k+q)`` on demand inside ``(k, q)``
+    instead of materializing all ``n_k`` grids simultaneously (guards large-``n_k`` HBM).
     """
-    p, grid, n_out = int(mesh.size), plan.fft_grid, N_POWER + 1
+    p, p_y, grid, n_out = int(mesh.size), int(mesh.shape["y"]), plan.fft_grid, N_POWER + 1
+    n_e, eb = int(n_ext), max(1, min(int(ext_blk), int(n_ext)))
+    n_ext_steps = -(-n_e // eb)
+    ext_starts_np = np.arange(n_ext_steps, dtype=np.int32) * eb
 
     def up(plan_i, coef, index):
         return plan_i.compact_to_rbox(plan_i.scatter_to_compact(coef, index, compact_index=True), norm="forward")
 
-    def local(psi, at_mu, weights, xi, ext, ext_mu, first, live, index_k, index_q, partner, q_crys, target, shift, star):
-        n_k, n_q = int(psi.shape[0]), int(xi.shape[1])
+    def local(psi, at_mu, weights, xi, ext_mu, first, live, index_k, index_q, partner, q_crys, target, shift, star):
+        n_k, nb_loc, _, n_g = (int(d) for d in psi.shape)
+        n_q = int(xi.shape[1])
+        r_idx = lax.axis_index("x") * p_y + lax.axis_index("y")
+        b_ids = r_idx * nb_loc + jnp.arange(nb_loc, dtype=jnp.int32)
+        ext_starts = lax.optimization_barrier(jnp.asarray(ext_starts_np))
         mine = lax.dynamic_slice_in_dim(jnp.arange(n_loc), first, b)
         chunk = (jnp.arange(p)[:, None] * n_loc + mine[None]).reshape(-1)           # of every rank
 
@@ -230,7 +235,7 @@ def _pair_program(mesh, plan, plan_z, b: int, n_loc: int, ns: int, pairs: tuple,
             a = at_mu[k][:, :, chunk] * live[chunk]
             part = jnp.einsum("wj,jsm,jtg->wmstg", weights[:, k], jnp.conj(a), psi[k])
             part = ordered_psum_scatter(part, ("x", "y"), scatter_dimension=1, tiled=True)
-            return up(plan, part.reshape(-1, int(psi.shape[-1])), index_k[k]).reshape(n_w, b, ns, ns, *grid)
+            return up(plan, part.reshape(-1, n_g), index_k[k]).reshape(n_w, b, ns, ns, *grid)
 
         def field(a):
             """``Xi`` of one q ``(mat, b, *grid)``, complex, or real without its Bloch phase."""
@@ -255,55 +260,40 @@ def _pair_program(mesh, plan, plan_z, b: int, n_loc: int, ns: int, pairs: tuple,
             z = plan.gather_from_compact(plan.rbox_to_compact(
                 jnp.conj(total).reshape(-1, *grid), norm="forward"), index_k[k], compact_index=True)
             z = jnp.conj(z).reshape(n_out, b, ns, ns, -1)
-            here = jnp.conj(ext_mu[k][:, :, mine])                                    # (n, s, b)
-            half = jnp.einsum("ntg,pmstg->pnms", ext[k], z)
-            return jnp.einsum("pnms,nsm->pn", half.astype(jnp.complex128), here)
+            psi_k = psi[k]
+            ext_mu_k = ext_mu[k]
+
+            def ext_step(_, e0):
+                loc_dst = b_ids - e0
+                in_blk = (loc_dst >= 0) & (loc_dst < eb) & (b_ids < n_e)
+                safe_dst = jnp.where(in_blk, loc_dst, jnp.int32(eb))
+                buf = jnp.zeros((eb, ns, n_g), dtype=jnp.complex64).at[safe_dst].set(psi_k, mode="drop")
+                ext_b = ordered_psum(buf, ("x", "y"))                                # (eb, ns, n_g)
+                idx_e = e0 + jnp.arange(eb, dtype=jnp.int32)
+                here = jnp.conj(jnp.take(ext_mu_k, idx_e, axis=0, mode="fill", fill_value=0)[:, :, mine])
+                half = jnp.einsum("ntg,pmstg->pnms", ext_b, z)
+                return None, jnp.einsum("pnms,nsm->pn", half.astype(jnp.complex128), here)
+
+            _, parts = lax.scan(ext_step, None, ext_starts, unroll=1)                # (n_ext_steps, n_out, eb)
+            return jnp.transpose(parts, (1, 0, 2)).reshape(n_out, n_ext_steps * eb)[:, :n_e]
         out = lax.map(one_k, jnp.arange(n_k))
         return ordered_psum(jnp.moveaxis(out, 0, 1), ("x", "y"))
     rep, bands = P(), P(None, ("x", "y"), None, None)
     return jax.jit(shard_map(
         local, mesh=mesh,
-        in_specs=(bands, bands, P(None, None, ("x", "y")), P(None, None, ("x", "y"), None), rep,
+        in_specs=(bands, bands, P(None, None, ("x", "y")), P(None, None, ("x", "y"), None),
                   P(None, None, None, ("x", "y")), *([rep] * 9)),
         out_specs=rep, check_vma=False))
-
-
-@lru_cache(maxsize=4)
-def _tile_program(mesh, b: int, n_q: int, real: bool):
-    """``b`` rows of every rank from ``first`` on, of every q: ``(matrix, q, b, n_G)``, without the ``counted`` first ones."""
-    def local(rows, first, counted, mirror):
-        parts = [lax.dynamic_slice_in_dim(x, first, b, axis=1) for x in rows]
-        if not real:
-            parts = [x if jnp.iscomplexobj(x) else from_real_rows(x, mirror[iq]) for iq, x in enumerate(parts)]
-        return jnp.where((jnp.arange(b) >= counted)[:, None], jnp.stack(parts, axis=1), 0)
-    rep = P()
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=((_BY_ROW,) * n_q, rep, rep, rep),
-                             out_specs=P(None, None, ("x", "y"), None), check_vma=False))
-
-
-@lru_cache(maxsize=4)
-def _stack_q_tiles_program(mesh, n_q: int):
-    """Stack ``n_q`` per-q row tiles ``(N_MATRIX, P*b, n_G)`` on ``_BY_ROW`` into ``(N_MATRIX, n_q, P*b, n_G)``."""
-    def local(*parts):
-        return jnp.stack(parts, axis=1)
-
-    return jax.jit(shard_map(
-        local, mesh=mesh, in_specs=(_BY_ROW,) * int(n_q),
-        out_specs=P(None, None, ("x", "y"), None), check_vma=False))
-
-
-def _complex_rows(rows, mirror) -> np.ndarray:
-    """:func:`gw.wave_rows.from_real_rows` in host memory."""
-    m = rows[..., mirror]
-    return (0.5 * ((rows + m) + 1j * (m - rows))).astype(np.complex64)
 
 
 class ExactProduct:
     """Collects the matrices q by q in the second stage, then sums over the stored bands."""
 
-    def __init__(self, tail, wfn, meta, mesh, n_q: int):
+    def __init__(self, tail, wfn, meta, mesh, n_q: int, *, scratch_dir: str | None = None):
+        from common import collectives
         levels = tail.crystal.levels
         self.tail, self.wfn, self.meta, self.mesh, self.n_q = tail, wfn, meta, mesh, n_q
+        self.scratch_dir = collectives.resolve_scratch_dir(scratch_dir, tail)
         e, f = levels.band_energy, levels.occupation
         self.f = np.zeros_like(e)
         self.f[:, : f.shape[1]] = f
@@ -319,92 +309,153 @@ class ExactProduct:
         r_f = (top - float(e[filled].min())) / tail.edge_ry
         r_e = (float(e[empty].max()) - bottom) / tail.edge_ry
         self.reach = (max(float(r_f), _MIN_REACH), max(float(r_e), _MIN_REACH))
-        self.rows, self.real, self.on_device = [], [], True
-        self._rows_to_disk = False
-        self._rows_real_store = None
-        self._rows_cplx_store = None
+        self.real: list[bool] = []
+        self._rows_store = None
+        self._rows_real: bool = True
         self._row_shape: tuple[int, int, int] | None = None
         #: The matrices between centroids, one store for each; the second stage fills them.
         self.stores: list = []
 
+    @property
+    def rows_store(self):
+        return self._rows_store
+
     def release(self) -> None:
         """Idempotently release all device, host-spill, and disk resources held by this object."""
-        if self.rows:
-            release_spill_tree(self.rows)
-            self.rows = []
-        for attr in ("_rows_real_store", "_rows_cplx_store"):
-            st = getattr(self, attr, None)
-            if st is not None:
-                st.release()
-                setattr(self, attr, None)
+        if self._rows_store is not None:
+            self._rows_store.release()
+            self._rows_store = None
+        self.real = []
         if self.stores:
             for st in self.stores:
                 if st is not None:
                     st.release()
             self.stores = []
 
-    def _get_or_alloc_rows_disk_store(self, paired: bool, shape_1q: tuple[int, int, int]):
+    def _uncommitted_host_bytes(self) -> float:
+        """Uncommitted (not-yet-written) per-device host bytes promised by lazy host stores."""
+        ranks = max(1, int(self.mesh.size))
+        n_loc = max(1, len(self.mesh.local_devices))
+        uncommitted = 0.0
+        for st in (*self.stores, *(getattr(self.tail, "residues", ()) or ())):
+            if st is not None and getattr(st, "tier", None) == "host":
+                planned = float(st.nbytes_total()) / float(ranks)
+                committed = float(st.host_resident_bytes()) / float(n_loc)
+                uncommitted += max(0.0, planned - committed)
+        return uncommitted
+
+    def _alloc_rows_store(self, shape_1q: tuple[int, int, int], *, as_real: bool):
+        from common import collectives
+        from common.collectives import reduce_scalar_processes
+        from common.q_store import allocate_q_store
         from common.q_sweep import allocate_q_spill_output
-        attr, dtype, tag = (
-            ("_rows_real_store", np.float32, "band_tail_exact_rows_real")
-            if paired else
-            ("_rows_cplx_store", np.complex64, "band_tail_exact_rows")
-        )
-        st = getattr(self, attr)
-        if st is None:
-            st = allocate_q_spill_output(
-                (self.n_q * N_MATRIX, int(shape_1q[1]), int(shape_1q[2])),
-                dtype, NamedSharding(self.mesh, _BY_ROW), force_disk=True, tag=tag, as_q_store=True,
-            )
-            setattr(self, attr, st)
-        return st
-
-    def add(self, f, dressed, paired: bool) -> None:
-        """Rows ``Xi`` of the next q from its fields; ``dressed`` ``(matrix, mu, nu)``.
-
-        Stays on device when all-q rows fit within 1/6 of the static budget (agreed across ranks);
-        otherwise spills via strip-chunked :func:`common.collectives.spill_to_host` or rank-local
-        disk scratch (:class:`common.q_store.DiskQStore`) when host RAM headroom is tight.
-        """
-        from common.collectives import reduce_scalar_processes, spill_to_host
-        from common.gpu_utils import host_bytes_per_process
         from runtime.tiles import static_cap_bytes
 
-        iq = len(self.rows)
-        x = _rows_program(self.mesh, bool(paired))(f, dressed)
-        self.real.append(bool(paired))
-        if iq == 0:
-            self._row_shape = tuple(int(d) for d in x.shape)
-            every = float(x.nbytes) * (2.0 if paired else 1.0) * self.n_q / int(self.mesh.size)
-            all_fixed = all(map(self.tail.potentials.fixed, range(self.n_q)))
-            est_bytes = every * (0.5 if all_fixed else 1.0)
-            local_on_dev = bool(est_bytes <= static_cap_bytes(1.0 / 6.0, floor=1 << 30, ceil=16 << 30))
-            self.on_device = bool(reduce_scalar_processes(local_on_dev, "and"))
-            if not self.on_device:
-                host_avail = host_bytes_per_process()
-                n_loc_devs = max(1, len(self.mesh.local_devices))
-                tight_host = (
-                    host_avail is not None
-                    and math.isfinite(float(host_avail))
-                    and (est_bytes * float(n_loc_devs)) > 0.5 * float(host_avail)
+        dtype = np.float32 if as_real else np.complex64
+        store_shape = (self.n_q * N_MATRIX, int(shape_1q[1]), int(shape_1q[2]))
+        row_sh = NamedSharding(self.mesh, _BY_ROW)
+        est_bytes = float(np.dtype(dtype).itemsize) * float(np.prod(store_shape)) / max(1, int(self.mesh.size))
+        dev_cap = static_cap_bytes(
+            BAND_TAIL_EXACT_ROWS_DEV_FRAC,
+            floor=BAND_TAIL_EXACT_ROWS_FLOOR,
+            ceil=BAND_TAIL_EXACT_ROWS_CEIL,
+        )
+        tpin = collectives.tier_pin_policy()
+        local_on_dev = bool(
+            collectives.disk_q_spill_policy() != "on"
+            and tpin not in ("host", "disk")
+            and not getattr(self.tail, "_park_to_disk", False)
+            and est_bytes <= float(dev_cap)
+        )
+        on_device = bool(reduce_scalar_processes(local_on_dev, "and"))
+        if on_device:
+            return allocate_q_store(store_shape, dtype, row_sh, tier="device", tag="band_tail_exact_rows")
+        return allocate_q_spill_output(
+            store_shape, dtype, row_sh,
+            qm_bytes=est_bytes,
+            live_host_bytes=self._uncommitted_host_bytes(),
+            force_disk=(True if getattr(self.tail, "_park_to_disk", False) else None),
+            scratch_dir=self.scratch_dir,
+            tag="band_tail_exact_rows",
+            as_q_store=True,
+        )
+
+    def _partner_dev(self, iq: int, n_g: int, *, waves=None):
+        if waves is not None and getattr(waves, "partner", None) is not None:
+            return waves.partner, False
+        w_fn = getattr(self.tail.potentials, "waves", None)
+        if callable(w_fn):
+            w_iq = w_fn(iq)[0]
+            partner = w_iq.partner
+            safe_delete(*(a for a in jax.tree.leaves(w_iq) if a is not partner))
+            return partner, True
+        from common.collectives import device_put_process_local
+        return device_put_process_local(np.arange(int(n_g), dtype=np.int32), NamedSharding(self.mesh, P())), True
+
+    def _promote_store_to_complex(self, n_written: int) -> None:
+        old_st = self._rows_store
+        new_st = self._alloc_rows_store(self._row_shape, as_real=False)
+        if not old_st.is_resident:
+            old_st.flush(agree=True)
+        try:
+            for prev_iq in range(n_written):
+                prev_rows = old_st.get_device(
+                    prev_iq * N_MATRIX, (prev_iq + 1) * N_MATRIX,
+                    mesh_xy=self.mesh, agree=(old_st.tier == "disk"),
                 )
-                local_disk = bool(getattr(self.tail, "_park_to_disk", False) or tight_host)
-                self._rows_to_disk = bool(reduce_scalar_processes(local_disk, "or"))
-        if self.on_device:
-            self.rows.append(x)
-            return
-        if not self._rows_to_disk:
-            self.rows.append(spill_to_host(x))
-            return
-        st = self._get_or_alloc_rows_disk_store(bool(paired), tuple(int(d) for d in x.shape))
-        st.put_device(iq * N_MATRIX, x, delete=True)
-        self.rows.append(("real_disk" if paired else "cplx_disk", iq))
+                partner_d, owns_p = self._partner_dev(prev_iq, self._row_shape[2])
+                try:
+                    c_rows = _promote_real_rows_to_c64_program(self.mesh)(prev_rows, partner_d)
+                finally:
+                    safe_delete(prev_rows)
+                    if owns_p:
+                        safe_delete(partner_d)
+                new_st.put_device(prev_iq * N_MATRIX, c_rows, delete=True)
+        except BaseException:
+            new_st.release()
+            raise
+        old_st.release()
+        self._rows_store = new_st
+        self._rows_real = False
+
+    def add(self, f, dressed, paired: bool, *, waves=None) -> None:
+        """Rows ``Xi`` of the next q from its fields; ``dressed`` ``(matrix, mu, nu)``.
+
+        Stores all q-points in ONE canonical :class:`common.q_store.QStore` (``float32`` when all q are
+        paired real TRIM, else ``complex64`` converted on device).  Stays on device only below
+        ``0.06`` of static budget (agreed across ranks); otherwise spills via ``allocate_q_spill_output``
+        (``HostQStore`` or ``DiskQStore`` respecting ``scratch_dir``).
+        """
+        iq = len(self.real)
+        if iq == 0:
+            all_fixed = bool(paired and all(map(self.tail.potentials.fixed, range(self.n_q))))
+            self._rows_real = all_fixed
+        elif self._rows_real and not paired:
+            self._promote_store_to_complex(iq)
+
+        as_complex = not self._rows_real
+        if paired and as_complex:
+            partner_d, owns_p = self._partner_dev(iq, int(f.shape[2]), waves=waves)
+        else:
+            from common.collectives import device_put_process_local_cached
+            partner_d = device_put_process_local_cached(np.zeros((1,), dtype=np.int32), NamedSharding(self.mesh, P()))
+            owns_p = False
+        try:
+            x = _rows_program(self.mesh, bool(paired), as_complex=as_complex)(f, dressed, partner_d)
+        finally:
+            if owns_p:
+                safe_delete(partner_d)
+        if self._rows_store is None:
+            self._row_shape = tuple(int(d) for d in x.shape)
+            self._rows_store = self._alloc_rows_store(self._row_shape, as_real=self._rows_real)
+        self._rows_store.put_device(iq * N_MATRIX, x, delete=True)
+        self.real.append(bool(paired))
 
     def finish(self, wfns, sym, *, room_bytes=None, force_stream_dens: bool | None = None) -> dict:
         """``2 (mixed - fitted)`` of every external state ``(k, n)`` in Ry: exchange and ``Sigma_c``."""
-        from common.collectives import (
-            device_put_process_local, device_put_process_local_cached, device_put_process_tiles,
-        )
+        from scipy.fft import next_fast_len
+        from common.collectives import device_put_process_local, device_put_process_local_cached
+        from common.kpoint_utils import match_kpoints_periodic
         from runtime.tiles import static_cap_bytes
         from . import cohsex_sigma
         from .band_tail_electrons import symmetrized
@@ -433,7 +484,7 @@ class ExactProduct:
         g = np.where(live[..., None], (g + full // 2) % full - full // 2, 0)
         z_live = np.asarray(fields.live) & (np.asarray(fields.v) > 0.0)
         g_z = np.where(z_live[:, None, :], fields.g, 0)
-        grid = tuple(_good_size(int(2 * np.abs(g[..., c]).max() + np.abs(g_z[:, c]).max() + 2)) for c in range(3))
+        grid = tuple(int(next_fast_len(int(2 * np.abs(g[..., c]).max() + np.abs(g_z[:, c]).max() + 2))) for c in range(3))
         plan = SphereBoxPlan.from_gvecs(g[..., 0], g[..., 1], g[..., 2], grid, mask=live)
         plan_z = SphereBoxPlan.from_gvecs(g_z[:, 0], g_z[:, 1], g_z[:, 2], grid, mask=z_live)
 
@@ -444,10 +495,11 @@ class ExactProduct:
                             size + np.arange(g_i.shape[-2])).astype(np.int32)
         k_crys = np.asarray(self.wfn.kvecs(k="full_bz"), dtype=np.float64)
         moved = k_crys[:, None] + np.asarray(fields.q)[None]                          # (k, q, 3)
-        apart = moved[:, :, None] - k_crys[None, None]
-        target = np.argmin(np.sum(np.abs(apart - np.rint(apart)), axis=-1), axis=-1)
+        idx_flat, shift_err = match_kpoints_periodic(
+            moved.reshape(-1, 3), k_crys, sign=-1, tol=None, require_bijection=False,
+        )
+        target = idx_flat.reshape(moved.shape[:2])
         shift = moved - k_crys[target]
-        shift_err = float(np.abs(shift - np.rint(shift)).max()) if shift.size else 0.0
         if not shift_err < 1.0e-6:
             raise ValueError(
                 f"GATE band_tail_exact_kgrid: got: k + q misses the k-grid by {shift_err:.2e}; "
@@ -455,15 +507,14 @@ class ExactProduct:
                 "D^(k+q) indexes stored orbitals at k + q mod G; fix: use a commensurate k/q grid "
                 "or set band_tail_exact = false.")
 
-        for st in (self._rows_real_store, self._rows_cplx_store):
-            if st is not None and not st.is_resident:
-                st.flush(agree=True)
+        if self._rows_store is not None and not self._rows_store.is_resident:
+            self._rows_store.flush(agree=True)
 
-        # ---- orbitals: all stored bands split over the ranks, the external ones on every rank
+        # ---- orbitals: all stored bands split over the ranks (external bands streamed in ext_blk batches)
         blocks = load_orbital_blocks(self.wfn, e[:, : levels.n_internal], mesh=mesh, grid=tuple(full),
                                      per_orbital_bytes=1.0e6)
         psi_raw, owned = blocks.acquire_resident_psi_g(blocks.n_bands, keep_cached=False)
-        psi = at_mu = ext = ext_mu = weights_dev = None
+        psi = at_mu = ext_mu = weights_dev = None
         fixed = ()
         try:
             nb = int(psi_raw.shape[1])
@@ -483,7 +534,7 @@ class ExactProduct:
                     psi_raw, pts_d, idx_w_d, k_d)
             finally:
                 safe_delete(pts_d, idx_w_d, k_d)
-            psi, ext = _ext_and_cast_psi_program(mesh, n_ext)(psi_raw)
+            psi = _cast_psi_program(mesh)(psi_raw)
             if owned:
                 safe_delete(psi_raw)
             psi_raw = None
@@ -491,10 +542,10 @@ class ExactProduct:
             safe_delete(at_mu_raw)
             del at_mu_raw
 
-            n_mu_glob, n_g_row = int(self._row_shape[1]), int(self._row_shape[2])
+            n_mu_glob = int(self._row_shape[1])
             n_loc = n_mu_glob // int(mesh.size)
-            real = all(self.real)                                       # else all rows are made complex
-            if any(self.real):
+            real = bool(self._rows_real and all(self.real))
+            if real:
                 partner_rows = []
                 for iq in range(self.n_q):
                     w_iq = fields.waves(iq)[0]
@@ -514,62 +565,36 @@ class ExactProduct:
                 ns * ns * (dens_factor + 3 * (N_POWER + 1)) + self.n_q * (N_MATRIX + 1) * (0.5 if real else 1.0))
             b = max(1, min(n_loc, int(room // max(size, 1.0))))
             b = -(-n_loc // -(-n_loc // b))                             # equal tiles
-            run = _pair_program(mesh, plan, plan_z, b, n_loc, ns, tuple(pairs), len(w), N_MATRIX, real, stream_dens)
+            ext_blk = max(1, min(n_ext, int(_EXT_BATCH_BYTES) // max(1, 8 * ns * int(psi.shape[-1]))))
+            run = _pair_program(
+                mesh, plan, plan_z, b, n_loc, ns, tuple(pairs), len(w), N_MATRIX, real,
+                n_ext, ext_blk, stream_dens,
+            )
+            strip_to_xi = _strip_to_xi_program(mesh, self.n_q, N_MATRIX, b)
             fixed = (put(np.asarray(basis.active_mask, np.float32)), put(compact(plan, g, live)),
                      put(compact(plan_z, np.moveaxis(g_z, 1, 2), z_live)), put(mirror),
                      put(np.asarray(fields.q, float)), put(target.astype(np.int32)),
                      put(np.rint(shift)), put(np.asarray(tail.wedge.star_sizes(), float)))
             weights_dev = put(weights, P(None, None, ("x", "y")))
-            spec = NamedSharding(mesh, P(None, None, ("x", "y"), None))
-            shape = (N_MATRIX, len(self.rows), int(mesh.size) * b, n_g_row)
-            first = sorted(ix[2].start or 0 for ix in spec.addressable_devices_indices_map(shape).values())
 
-            host_shards = None
-            if (not self.on_device) and (not self._rows_to_disk):
-                row_spec = NamedSharding(mesh, _BY_ROW)
-                row_idx_map = row_spec.addressable_devices_indices_map(self._row_shape)
-                host_shards = [
-                    [buf for _, buf in sorted(sp.shards, key=lambda pair_db: row_idx_map[pair_db[0]][1].start or 0)]
-                    for sp in self.rows
-                ]
-
+            st = self._rows_store
+            is_disk = bool(st.tier == "disk")
             total = 0.0
             for done in range(0, n_loc, b):
                 at = min(done, n_loc - b)                # the last tile overlaps: what was counted is set to zero
                 counted = done - at
                 at_dev = device_put_process_local_cached(np.int32(at), rep)
                 cnt_dev = device_put_process_local_cached(np.int32(counted), rep)
-                if self.on_device:
-                    xi = _tile_program(mesh, b, len(self.rows), real)(
-                        tuple(self.rows), at_dev, cnt_dev, fixed[3])
-                elif not self._rows_to_disk:
-                    def tile(ix, at=at, counted=counted):
-                        dev_i = first.index(ix[2].start or 0)
-                        part = [hs[dev_i][:, at: at + b] for hs in host_shards]
-                        if not real:
-                            part = [_complex_rows(x, mirror[iq]) if self.real[iq] else x for iq, x in enumerate(part)]
-                        stacked = np.stack(part, axis=1)
-                        stacked[:, :, :counted] = 0.0
-                        return stacked
-                    xi = device_put_process_tiles(shape, spec, tile)
-                else:
-                    parts_q = []
-                    try:
-                        for iq, (kind, q_slot) in enumerate(self.rows):
-                            st = self._rows_real_store if kind == "real_disk" else self._rows_cplx_store
-                            full_q = st.get_device(q_slot * N_MATRIX, (q_slot + 1) * N_MATRIX)
-                            iq_dev = device_put_process_local_cached(np.int32(iq), rep)
-                            try:
-                                part_q = _slice_1q_tile_program(mesh, b, not real)(
-                                    full_q, at_dev, cnt_dev, fixed[3], iq_dev)
-                            finally:
-                                safe_delete(full_q)
-                            parts_q.append(part_q)
-                        xi = _stack_q_tiles_program(mesh, len(parts_q))(*parts_q)
-                    finally:
-                        safe_delete(*parts_q)
+                strip = st.get_row_strip_device(
+                    0, at, at + b, q1=self.n_q * N_MATRIX, mesh_xy=mesh, agree=is_disk,
+                )
                 try:
-                    step_val = run(psi, at_mu, weights_dev, xi, ext, ext_mu, at_dev, *fixed)
+                    xi = strip_to_xi(strip, cnt_dev)
+                finally:
+                    if strip is not st.raw:
+                        safe_delete(strip)
+                try:
+                    step_val = run(psi, at_mu, weights_dev, xi, ext_mu, at_dev, *fixed)
                 finally:
                     safe_delete(xi)
                 if isinstance(total, jax.Array):
@@ -583,15 +608,10 @@ class ExactProduct:
         finally:
             if owned and psi_raw is not None:
                 safe_delete(psi_raw)
-            safe_delete(ext, weights_dev, at_mu, ext_mu, psi, *fixed)
-            if self.rows:
-                release_spill_tree(self.rows)
-                self.rows = []
-            for attr in ("_rows_real_store", "_rows_cplx_store"):
-                st = getattr(self, attr, None)
-                if st is not None:
-                    st.release()
-                    setattr(self, attr, None)
+            safe_delete(weights_dev, at_mu, ext_mu, psi, *fixed)
+            if self._rows_store is not None:
+                self._rows_store.release()
+                self._rows_store = None
             if hasattr(blocks, "release_device_cache"):
                 blocks.release_device_cache()
 
