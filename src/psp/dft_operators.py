@@ -585,6 +585,25 @@ def compute_V_H_and_V_xc(
 
 
 @functools.partial(jax.jit, static_argnames=("truncation_2d",))
+def compute_E_xc(
+    rho_val: jax.Array,
+    rho_core: jax.Array | None,
+    rhog_core: jax.Array | None,
+    G_cart: jax.Array,
+    bdot: jax.Array,
+    bvec: jax.Array,
+    blat: float | jax.Array,
+    *,
+    truncation_2d: bool = False,
+) -> jax.Array:
+    """The PBE energy (Ry, times the volume of a grid point) whose slope is ``V_xc`` of :func:`compute_V_H_and_V_xc`."""
+    from psp.xc import compute_E_xc as energy, pbe_functional
+    _, rho, rho_G, G_cart = _prepare_vh_and_total_density(
+        rho_val, rho_core, rhog_core, G_cart, bdot, bvec, blat, truncation_2d=truncation_2d)
+    return energy(rho, rho_G, G_cart, pbe_functional()[0])
+
+
+@functools.partial(jax.jit, static_argnames=("truncation_2d",))
 def compute_V_H_and_V_xc_jvp(
     delta_rho: jax.Array,
     rho_val: jax.Array,

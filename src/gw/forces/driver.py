@@ -204,7 +204,7 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
             e_c, slope = rpa_correlation(work)
             out["rpa_correlation"] = gradient("RPA correlation force", slope)
             del slope
-            e_x, slope = exchange_minus_xc(work)
+            (e_x, slope), xc = exchange_minus_xc(work), work.field.e_xc() * RYD_TO_EV
             out["rpa_exchange"] = gradient("force of E_x - E_xc", slope)
             del slope
             out["rpa"] = out["rpa_correlation"] + out["rpa_exchange"]
@@ -214,7 +214,11 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 "Forces of the RPA energy at the PBE orbitals, eV/Angstrom: E_DFT - E_xc + E_x + E_c.",
                 "Not in the file: the forces of the DFT run itself.",
                 f"E_c = {e_c * RYD_TO_EV:.8f} eV per cell, E_x = {e_x * RYD_TO_EV:.8f} eV without its "
-                "q + G = 0 term", "The cell around q = 0, for E_x and E_c together, "
+                "q + G = 0 term",
+                f"To add to the energy of the DFT run: E_x - E_xc + E_c = {(e_x + e_c) * RYD_TO_EV - xc:.8f} eV per cell, where "
+                f"E_xc = {xc:.8f} eV is that of the valence density" + (
+                    " alone; E_DFT keeps what the core charge adds to it" if work.field.nlcc else " and the core charge"),
+                "The cell around q = 0, for E_x and E_c together, "
                 + (f"is in E_c: {prep.receipt['cell_energy_ev']:.7f} eV" if "cell_energy_ev" in prep.receipt
                    else "is left out: head_correction = off"),
                 *([f"The DFT run had other local potentials: {prep.receipt['start_ev']:.8f} eV per cell to add to its "

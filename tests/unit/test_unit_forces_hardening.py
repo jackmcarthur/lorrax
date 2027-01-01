@@ -35,6 +35,7 @@ jax.config.update("jax_enable_x64", True)
 from tests.conftest import host_ffi_available as _host_ffi_available  # noqa: E402
 from common import host_spill as hs  # noqa: E402
 from common.q_store import HostQStore, allocate_q_store  # noqa: E402
+from common.units import RYD_TO_EV  # noqa: E402
 from gw.forces import bands, meanfield, planewaves as pw, quadrature  # noqa: E402
 from gw.forces.kernel import Kernel  # noqa: E402
 from gw.forces.preparation import Joined, Preparation, Stack, _bind_live_stages  # noqa: E402
@@ -591,7 +592,10 @@ def test_meanfield_force_applies_space_group_symmetrization(tmp_path, monkeypatc
             pass
 
     class _StubField:
-        other = None
+        other, nlcc = None, True
+
+        def e_xc(self):
+            return -1.0
 
         def force(self, slope, *, symmetrize: bool = True):
             force_calls.append((slope, bool(symmetrize)))
@@ -632,7 +636,8 @@ def test_meanfield_force_applies_space_group_symmetrization(tmp_path, monkeypatc
         mp.setattr(energies, "rpa_correlation", lambda *_a: order.append("E_c") or (0.1, "rpa_corr_slope"))
         mp.setattr(energies, "carrier_energy", lambda *_a, **_kw: order.append("carriers") or ({"e_DFT": 0.2}, "carrier_slope"))
         mp.setattr(energies, "exchange_minus_xc", lambda *_a, **_kw: (0.05, "rpa_exch_slope"))
-        mp.setattr(driver, "write_forces", lambda *_a, **_kw: None)
+        heads = []
+        mp.setattr(driver, "write_forces", lambda _path, _wfn, _columns, head: heads.append(" ".join(head)))
         res = driver.run_forces(None, wfn_stub, meta_stub, cfg, sym=sym_stub, V_q=None,
                                 zeta_source=None, mesh_xy=None)
 
@@ -642,6 +647,8 @@ def test_meanfield_force_applies_space_group_symmetrization(tmp_path, monkeypatc
         ("carrier_slope", False),
     ]
     assert order == ["E_c", "rpa_corr_slope", "rpa_exch_slope", "carriers", "carrier_slope"]     # one is done before the next starts
+    # The file says which energy its forces belong to: 0.05 + 0.1 - (-1) Ry, without the core charge in E_xc.
+    assert f"E_x - E_xc + E_c = {1.15 * RYD_TO_EV:.8f} eV" in heads[0] and "valence density alone" in heads[0]
     np.testing.assert_array_equal(res["rpa"], np.zeros_like(asym_force))
     np.testing.assert_array_equal(res["carriers"], asym_force)
 

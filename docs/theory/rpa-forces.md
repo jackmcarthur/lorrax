@@ -37,7 +37,8 @@ x=\varepsilon_a-\varepsilon_i,\qquad b_{ai,\mu}=\langle a\vert F_\mu\vert i\rang
 \tag{RF 2}
 $$
 
-with $E_{\rm DFT}$ and $E_{xc}$ the total and the xc energy of the DFT run, $E_x$ the exact exchange of its occupied
+with $E_{\rm DFT}$ the total energy of the DFT run, $E_{xc}$ the xc energy of its valence electrons ([with a core charge](#slope) not all of the xc energy
+that `pw.x` prints), $E_x$ the exact exchange of its occupied
 orbitals, and $i\nu$ an imaginary frequency. The second energy belongs to the carriers,
 
 $$
@@ -88,6 +89,10 @@ With `nlcc = true`, the default, the energies keep $E_{xc}[\rho_{\rm val}+\rho_{
 exact exchange and correlation replace $E_{xc}[\rho_{\rm val}]$ only. The $V_{xc}$ taken out in $\vert R_i\rangle$
 and in (RF 3) is then that of $\rho_{\rm val}$, and so is $K_{xc}[\bar V_{xc}]$ in (RF 18). It does not see the
 core charge: $\bar\rho=0$, and $\bar V_{xc}$ drops out of the factor of $d\rho_{\rm core}$ in (RF 19).
+
+The energy that belongs to the forces is therefore $E_{\rm DFT}-E_{xc}[\rho_{\rm val}]+E_x+E_c$. The head of `rpa_forces.dat` holds $E_{xc}[\rho_{\rm val}]$ and what
+has to be added to the energy of the DFT run. The "xc contribution" in the output of `pw.x` is $E_{xc}[\rho_{\rm val}+\rho_{\rm core}]$. In a CO molecule its slope along the
+bond differs by 1.2 eV/Å at 1.21 Å and by 2.0 eV/Å at 1.13 Å, where that of $E_x-E_{xc}[\rho_{\rm val}]$ is 4.6 and 4.2 eV/Å.
 
 ## 3 Frequencies and times {#quadrature}
 
@@ -333,7 +338,8 @@ products with each other would square the sizes and lose what is below $3\cdot10
 by what is left of it after the stored bands. In a cell of 184 atoms (hackmanite) this moved the RPA forces on the oxygen atoms by up to 0.006 eV/Å, and by 0.009 in a run with an
 exciton. A sharper tolerance alone does not show it. With QR the tolerances $10^{-5}$ and $10^{-7}$ agree within 0.0007 eV/Å.
 The value that JAX differentiates and the one the energy is made of come from two programs. They agree to about
-$10^{-7}$, and the run refuses above 1 % (`GATE forces_closure`).
+$10^{-7}$ in crystals and to $5\cdot10^{-4}$ or better in a CO molecule. The run refuses above 1 % of the values of all orbitals, added without their signs (`GATE forces_closure`): those of the hole
+and the electron of an exciton nearly cancel, and their sum is no measure.
 
 ### Spinors {#spinors}
 
@@ -445,6 +451,8 @@ Together this is $O(N^3N_k)$, plus $N^2N_k\log N_k$ for the convolutions over k.
 nothing is stored for pairs (k, q). Where every k equals its opposite, as in a large cell at $\Gamma$, the fields and all sums
 over orbitals are real functions. The stored bands then run in real arithmetic, which takes a quarter of the operations in
 the largest product and half in the others, and two points share a transform.
+A carrier deeper than $0.75\,E_{\rm gap}$ has [complex times](exciton-forces.md#rule), and of each term only one of two conjugate halves is summed. What its stored bands have to follow is then a complex function. Only the
+real part meets $dH$, and the linear solves take that part before they go on with real rows.
 
 The lowest exciton of a defect in hackmanite at $\Gamma$, 14 frequencies, without the ground state, `memory_per_device_gb = 60`, on A100 with 80 GB,
 in seconds (30 December 2026):

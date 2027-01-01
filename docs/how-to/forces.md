@@ -206,7 +206,7 @@ Text files beside the deck, one line per atom in the order of the WFN, forces in
 
 | file | columns after atom number and Z |
 |---|---|
-| `rpa_forces.dat` | x, y, z of the sum to add to the DFT forces; of its part $E_x-E_{xc}$; of its part $E_c$ |
+| `rpa_forces.dat` | x, y, z of the sum to add to the DFT forces; of its part $E_x-E_{xc}$; of its part $E_c$. The header has the energy that belongs to them, what to add to the total energy of the DFT run. Do not build it with the "xc contribution" of `pw.x`, which contains the [core charge](../theory/rpa-forces.md#slope) |
 | `gw_density_forces.dat` | x, y, z of the force of the carriers, or of the excitons. The header lists the parts of the energy and their sum, in eV: weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$, $\Sigma_c$ and the head of `head_correction = full`, and with a BSE file exchange and attraction instead of the head. `H - levels` is what $\langle H\rangle$ of the ground state, whose slope the force is, has more than the levels in the WFN: up to 0.3 eV for a state in an empty cage, because QE cuts the core charge at its density cutoff and the force pass does not |
 
 Neither file contains the DFT forces. Quantum ESPRESSO prints those in Ry/bohr, 1 Ry/bohr = 25.711 eV/Å.

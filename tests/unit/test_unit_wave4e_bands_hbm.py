@@ -20,6 +20,7 @@ from common import collectives  # noqa: E402
 from common.units import RYD_TO_EV  # noqa: E402
 from gw.forces import bands, driver, energies, head, planewaves as pw, quadrature  # noqa: E402
 from gw.forces.kernel import Kernel  # noqa: E402
+from gw.forces.meanfield import MeanField  # noqa: E402
 from gw.forces.preparation import Preparation, Stack  # noqa: E402
 
 
@@ -546,7 +547,8 @@ def test_need_t_false_and_captured_bare_exchange_parity(cpu_mesh_2x2, real_gamma
 def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch, real):
     """Active-band sliced CG on hybrid cyclic-empty bands runs on k_act < L and matches full-band CG < 1e-13.
 
-    ``real``: all functions are real at Gamma, and the solver works on their real rows; the reference is complex."""
+    ``real``: the orbitals are real at Gamma, and the solver works on real rows.  What the bands have to follow is not real
+    (terms with complex times leave one of two conjugate halves), and its real part is what counts; the reference is complex."""
     rng, mesh = np.random.default_rng(606), cpu_mesh_2x2
     n_occ, n_b = 3, 15
     spheres, c_all, energy, meta, n_mu = _make_gamma_system(rng, n_b, n_occ, real_gamma=True, n_k=1)
@@ -579,12 +581,16 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch, real):
     h_diag = 0.5 * (h_diag + h_diag[mirrored])
 
     def random_functions(shape):
-        x = _random(rng, *shape)
-        return _rows(0.5 * (x + np.conj(x[..., mirrored])), mesh)
+        return _rows(_random(rng, *shape), mesh)
+
+    def counts(x):
+        """The real part of the functions, where the orbitals are real."""
+        x = np.asarray(x)
+        return _rows(0.5 * (x + np.conj(x[..., mirrored])), mesh) if real else x
     field = NS(
         short_waves=pw.everywhere((1.0 / h_diag)[None, None, :], mesh),
         shifted=lambda x, orb: x * pw.everywhere(h_diag[None, None, :] - orb.energy[..., None], mesh),
-        _real_gamma=real, real=lambda x: _rows(np.asarray(x).real - np.asarray(x).imag, mesh),
+        _real_gamma=real, real=lambda x: MeanField.real(NS(mesh=mesh, _real_gamma=real, _partner=partner), x),
         as_complex=lambda x: x if jnp.iscomplexobj(x) else pw.complex_rows(x, partner, mesh),
     )
     work = NS(prep=prep, stored=sb, field=field)
@@ -622,13 +628,13 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch, real):
     low = live & (place >= n_occ) & (sb.bands.energy < float(sb.bands.energy[:, live].max(axis=1).min()) - energies._BELOW_BORDER)
     chi_ref, steps_ref = orig_cg(
         lambda x: back.outside(field.shifted(x, sb.bands)),
-        -1.0 * back.outside(back.open * pw.everywhere((low * 1.0)[..., None], mesh)),
+        -1.0 * back.outside(counts(back.open) * pw.everywhere((low * 1.0)[..., None], mesh)),
         lambda r: back.outside(r * field.short_waves), mesh,
         what="reference full-band CG",
     )
     assert work.prep.receipt["steps_border"][-1] == steps_ref
     np.testing.assert_allclose(np.asarray(slope_sliced.pairs[-1][1]), np.asarray(chi_ref), atol=1e-13, rtol=1e-13)
-    np.testing.assert_allclose(np.asarray(slope_sliced.rhs), np.asarray(back.outside(back.final)), atol=1e-13)
+    np.testing.assert_allclose(np.asarray(slope_sliced.rhs), np.asarray(back.outside(counts(back.final))), atol=1e-13)
 
 
 # ---------------------------------------------------------------------------

@@ -108,6 +108,29 @@ def test_without_a_core_charge_nothing_changes(tmp_path):
     np.testing.assert_array_equal(same, plain)
 
 
+@pytest.mark.parametrize("with_core", (False, True))
+def test_the_slope_of_the_xc_energy_is_its_potential(with_core):
+    """Central difference of ``compute_E_xc`` along a change of the valence density against ``V_xc``."""
+    import jax.numpy as jnp
+    from psp.dft_operators import compute_E_xc, compute_V_H_and_V_xc
+    from vcoul import fft_box_g_cart
+    n, blat = 15, 2.0 * np.pi / 7.0
+    at = np.stack(np.meshgrid(*[np.arange(n) / n] * 3, indexing="ij"))
+
+    def wave(*m):
+        return np.cos(2.0 * np.pi * np.tensordot(np.array(m, float), at, 1))
+    rho, change = 0.05 * (1.5 + wave(1, 0, 0) * wave(0, 1, 0) + 0.3 * wave(1, 1, 1)), 0.01 * (wave(0, 1, 1) + wave(2, 0, 0))
+    core = 0.03 * (1.2 + wave(0, 0, 1)) if with_core else None
+    rest = (core, None if core is None else jnp.asarray(np.fft.fftn(core)),
+            fft_box_g_cart((n, n, n), blat * np.eye(3), device=True, layout="channels_last"),
+            jnp.asarray(blat**2 * np.eye(3)), jnp.asarray(np.eye(3)), jnp.asarray(blat))
+    h = 1.0e-3
+    up, down = (float(compute_E_xc(jnp.asarray(rho + s * h * change), *rest)) for s in (1.0, -1.0))
+    want = float(np.sum(np.asarray(compute_V_H_and_V_xc(jnp.asarray(rho), *rest)[1]) * change))
+    assert abs(want) > 1.0e-2
+    assert (up - down) / (2.0 * h) == pytest.approx(want, rel=1e-6)
+
+
 @pytest.mark.parametrize("line, wanted", (("", True), ("nlcc = false\n", False), ("nlcc = true\n", True)))
 def test_the_key_in_both_deck_formats(tmp_path, line, wanted):
     from gw.gw_config import LorraxConfig

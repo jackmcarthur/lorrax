@@ -33,7 +33,7 @@ from jax import lax
 from common.fft_helpers import SphereBoxPlan
 
 from ..band_tail_crystal import _compute_density_via_qsgw, everywhere, here
-from ..wave_rows import pack_real_pairs, pair_real_rows, real_rows_sharded_program, unpack_real_pairs, unpair_rows
+from ..wave_rows import pack_real_pairs, pair_real_rows, real_part_rows, unpack_real_pairs, unpair_rows
 from .planewaves import (
     REP, ROWS, Orbitals, _compiled, _equal_parts, _slice_rows_local_program, complex_rows, project_out_rows)
 
@@ -218,6 +218,13 @@ def _grid_programs(mesh, plan):
         return 2.0 * ordered_psum(total, ("x", "y"))
     return (_compiled(mesh, to_grid, (ROWS, REP), ROWS), _compiled(mesh, times, (ROWS, REP, REP), ROWS),
             _compiled(mesh, density, (ROWS, ROWS, REP), REP))
+
+
+@lru_cache(maxsize=2)
+def _real_part_program(mesh):
+    def local(x, partner):
+        return jax.vmap(real_part_rows)(x, partner) if partner.ndim == 2 else real_part_rows(x, partner)
+    return _compiled(mesh, local, (ROWS, REP), ROWS)
 
 
 @lru_cache(maxsize=2)
@@ -416,8 +423,13 @@ class MeanField:
     # -- Rows of real functions ------------------------------------------------
 
     def real(self, rows):
-        """Rows as real ones, half the memory and a quarter of the work in a product, if they are real functions of r."""
-        return real_rows_sharded_program(self.mesh, ROWS)(rows) if self._real_gamma else rows
+        """Where the orbitals are real functions of r: the real part of ``rows`` as real rows, half the memory and a quarter
+        of the work in a product.
+
+        Only that part of an adjoint meets the orbitals and ``dH``.  Terms with complex times leave an imaginary one as well,
+        because they come as one of two conjugate halves (:meth:`gw.forces.bands.StoredBands.halves`).
+        """
+        return _real_part_program(self.mesh)(rows, self._partner) if self._real_gamma else rows
 
     def as_complex(self, rows):
         return rows if jnp.iscomplexobj(rows) else complex_rows(rows, self._partner, self.mesh)
@@ -565,6 +577,11 @@ class MeanField:
         """The xc potential that Sigma replaces."""
         from psp.dft_operators import compute_V_H_and_V_xc
         return np.asarray(compute_V_H_and_V_xc(*self.replaced_density, truncation_2d=self.slab)[1]).reshape(-1)
+
+    def e_xc(self) -> float:
+        """The xc energy (Ry per cell) that E_x and E_c replace: with ``nlcc`` that of the valence density alone."""
+        from psp.dft_operators import compute_E_xc
+        return float(compute_E_xc(*self.replaced_density, truncation_2d=self.slab)) * self.volume_element
 
     def on(self, v, orbitals: Orbitals):
         """``v psi_n`` as rows for one function ``v`` ``(n_r,)`` of the grid."""

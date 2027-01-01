@@ -350,12 +350,12 @@ force of 9.36 eV/Å along the bond, 1.62 of it from the kernel:
 
 | stored bands up to | interpolation points | force along the bond | sum of the forces on C and O, eV/Å |
 |---|---|---|---|
-| 35 eV (60 bands) | 1500 | 2.9 % too large | 0.47 |
-| 62 eV (150 bands) | 1500 | 0.3 % too small | 0.21 |
-| 62 eV (150 bands) | 3000 | 0.4 % too small | 0.20 |
+| 35 eV (60 bands) | 1500 | 0.3 % too large | 0.05 |
+| 62 eV (150 bands) | 1500 | 0.4 % too small | 0.06 |
+| 62 eV (150 bands) | 3000 | 0.5 % too small | 0.05 |
 
-The GW energies of the bands alone leave a sum of 0.22 eV/Å. With the slope of the kernel at the interpolation points only, the first two rows were 8.7 and 3.5 % too large, with sums of 1.23 and 0.93 eV/Å.
-Here every part is known from differences: bands 7.75 eV/Å, their mixing 2.60, orbitals in the kernel −0.96 and $W(0)$ −0.02.
+A hole in the highest filled orbital and an electron in the two lowest empty ones, without kernel: 6.62 eV/Å, and 6.63 from the differences of the GW energies.
+Every part of the four singlets is known from differences as well: bands 7.75 eV/Å, their mixing 2.60, orbitals in the kernel −0.96 and $W(0)$ −0.02.
 
 **Weights alone.** All 23 states of the displaced silicon cell within 3.2 eV of the band edges, 17 holes and 6 electrons, one at a time against exact slopes
 with all bands and no interpolation:

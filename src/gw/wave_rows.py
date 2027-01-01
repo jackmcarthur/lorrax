@@ -44,6 +44,12 @@ def real_rows(f):
     return f.real - f.imag
 
 
+def real_part_rows(x, partner):
+    """The :func:`real_rows` of ``Re f(r)`` for any functions ``f``; ``partner``: the place of ``-G - 2q``."""
+    m = jnp.take(x, partner, axis=-1)
+    return 0.5 * ((x.real - x.imag) + (m.real + m.imag))
+
+
 def pair_rows(x):
     """``(2 b, n_G)`` complex rows of real fields to ``b`` complex fields."""
     return x[..., 0::2, :] + 1j * x[..., 1::2, :]
