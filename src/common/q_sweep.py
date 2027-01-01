@@ -123,6 +123,11 @@ def allocate_q_spill_output(
     hermitian_pack: bool = False,
 ):
     """Allocate a :class:`QDiskSpill`, :class:`QHostSpill`, or :class:`QStore` via unified 3-tier policy."""
+    if hermitian_pack and not as_q_store:
+        raise ValueError(
+            "allocate_q_spill_output(hermitian_pack=True) requires as_q_store=True "
+            "(returning a raw packed spill without PackedHermitianQStore would silently misshape callers)"
+        )
     shape_t = tuple(int(s) for s in shape)
     dt = np.dtype(dtype)
     pack_shape = q_store._resolve_hermitian_pack_shape(shape_t, sharding) if hermitian_pack else None
@@ -233,13 +238,10 @@ def _read_input_chunk(inp, q_chunk: list[int], mesh_xy):
             arr = inp.get_device(q_chunk[0], q_chunk[-1] + 1, mesh_xy=mesh_xy, agree=is_disk)
             owned = (not inp.is_resident) or (arr is not inp.raw)
             return arr, owned
-        disk_agree = bool(is_disk and collectives.is_disk_spill(inp.raw))
-
-        def _gather_qs():
-            parts = [inp.get_device(q_i, q_i + 1, mesh_xy=mesh_xy, agree=(False if disk_agree else is_disk)) for q_i in q_chunk]
-            return concat_face_q(parts, mesh_xy, release_parts=True)
-
-        arr = _hs._run_agreed_disk_read(inp.raw, "slice", "q_disk_spill.slice", _gather_qs) if disk_agree else _gather_qs()
+        # Delegate non-contiguous q_chunk through QStoreRowView (handles PackedHermitianQStore
+        # safely by reading packed rows inside one agreed disk boundary and unpacking once after,
+        # and avoids 2x HBM concat_face_q on all store types).
+        arr = inp.select_rows(q_chunk).get_device(0, qn, mesh_xy=mesh_xy, agree=is_disk)
         return arr, True
     if hasattr(inp, "read_q_span"):
         if is_contig:
@@ -578,14 +580,25 @@ def staged_q_sweep(
         raise
 
 
+def _per_device_array_bytes(arr) -> float:
+    """Exact per-device byte footprint of ``arr`` (never undercounts replicated or 1D-sharded arrays)."""
+    sh = getattr(arr, "sharding", None)
+    if sh is not None and hasattr(sh, "shard_shape"):
+        try:
+            return float(math.prod(int(s) for s in sh.shard_shape(arr.shape)) * int(np.dtype(arr.dtype).itemsize))
+        except Exception:  # noqa: BLE001
+            pass
+    return float(arr.nbytes)
+
+
 class ParkedArraySet:
     """Agreed host-or-disk parking container for a heterogeneous sequence of sharded arrays.
 
     Decides host vs disk ONCE across all ranks using the combined per-device byte footprint
     of ``arrays`` so every parked array lands on the same agreed tier (``"host"`` or
-    ``"disk"``).  Arrays whose leading axis is sharded (e.g. ``P(('x', 'y'), None, None)``)
-    or 0-D scalars are donated-expanded to ``(1, *shape)`` via
-    :func:`common.q_store.reshape_lead_axis0` so :class:`HostQStore` / :class:`DiskQStore`
+    ``"disk"``).  Arrays whose leading axis is sharded (e.g. ``P(('x', 'y'), None, None)``),
+    0-D/1-D arrays, or 0-length leading-axis arrays are donated-expanded to ``(1, *shape)``
+    via :func:`common.q_store.reshape_lead_axis0` so :class:`HostQStore` / :class:`DiskQStore`
     handle arbitrary layouts uniformly.  Disk writes flush with ``flush(agree=True)`` on
     :meth:`park`, and disk restores agree errors across ranks on :meth:`restore`.
     """
@@ -621,29 +634,39 @@ class ParkedArraySet:
         arrs = list(arrays)
         if not arrs:
             return cls(entries=[], mesh=mesh, tier="host", host_bytes=0.0)
-        p_sz = max(1, int(mesh.size)) if mesh is not None else 1
-        total_bytes = sum(float(a.nbytes) / float(p_sz) for a in arrs)
+        # Track last occurrence of each array id so delete=True never deletes an aliased [a, a] early.
+        last_idx = {id(a): idx for idx, a in enumerate(arrs)}
+        sharded_total_bytes = sum(
+            _per_device_array_bytes(a)
+            for a in arrs
+            if mesh is not None and isinstance(getattr(a, "sharding", None), NamedSharding)
+        )
+        legacy_host_bytes = 0.0
         entries: list[tuple] = []
         chosen_tier: str | None = None
         try:
-            for arr in arrs:
+            for idx, arr in enumerate(arrs):
+                del_this = bool(delete) and (idx == last_idx[id(arr)])
                 sh = getattr(arr, "sharding", None)
                 if mesh is None or not isinstance(sh, NamedSharding):
-                    held = collectives.spill_to_host(arr, delete=bool(delete))
+                    held = collectives.spill_to_host(arr, delete=del_this)
                     entries.append((held, None, False, True))
-                    if chosen_tier is None:
-                        chosen_tier = "host"
+                    legacy_host_bytes += _per_device_array_bytes(arr)
                     continue
                 spec = P(*sh.spec)
-                needs_expand = bool(int(arr.ndim) == 0 or (len(spec) > 0 and spec[0] is not None))
+                needs_expand = bool(
+                    int(arr.ndim) <= 1
+                    or int(arr.shape[0]) == 0
+                    or (len(spec) > 0 and spec[0] is not None)
+                )
                 store_shape = (1, *arr.shape) if needs_expand else tuple(int(s) for s in arr.shape)
                 sh_store = NamedSharding(mesh, P(None, *spec)) if needs_expand else sh
                 store = allocate_q_spill_output(
                     store_shape,
                     arr.dtype,
                     sh_store,
-                    qm_bytes=(total_bytes if chosen_tier is None else None),
-                    live_host_bytes=float(live_host_bytes),
+                    qm_bytes=(sharded_total_bytes if chosen_tier is None else None),
+                    live_host_bytes=(float(live_host_bytes) + legacy_host_bytes),
                     host_fraction=float(host_fraction),
                     force_disk=(force_disk if chosen_tier is None else None),
                     scratch_dir=scratch_dir,
@@ -657,12 +680,12 @@ class ParkedArraySet:
                     store.readonly_ok = True
                 entries.append((store, sh, needs_expand, False))
                 if needs_expand:
-                    src = arr if delete else q_store.copy_q_array(arr, mesh)
+                    src = arr if del_this else q_store.copy_q_array(arr, mesh)
                     arr_use = q_store.reshape_lead_axis0(src, sh_store, expand=True)
                 else:
                     arr_use = arr
                 try:
-                    store.put_device(0, arr_use, delete=(True if needs_expand else bool(delete)))
+                    store.put_device(0, arr_use, delete=(True if needs_expand else del_this))
                 except BaseException:
                     if needs_expand:
                         _hs.safe_delete(arr_use)
@@ -679,7 +702,7 @@ class ParkedArraySet:
                         obj.release()
             raise
         tier_out = chosen_tier or "host"
-        host_bytes = total_bytes if tier_out == "host" else 0.0
+        host_bytes = legacy_host_bytes + (sharded_total_bytes if tier_out == "host" else 0.0)
         return cls(entries=entries, mesh=mesh, tier=tier_out, host_bytes=host_bytes)
 
     def restore(self, *, consume: bool = True) -> list[jax.Array]:

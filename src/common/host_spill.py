@@ -181,6 +181,8 @@ def _run_disk_read_boundary(spill, stage: str, full_stage: str, body_fn: Callabl
                 _agree_disk_spill_io(spill, stage, context_error=err, full_stage=full_stage)
         except BaseException:
             _drop_disk_prefetch(spill)
+            if callable(clr := getattr(spill, "clear_row_slab_cache", None)):
+                clr()
             _safe_delete(out)
             raise
         if err is not None:
@@ -1508,12 +1510,12 @@ class QHostSpill(QSpillBase):
         if flags is None:
             return
         q_i = int(q_idx)
-        if 0 <= q_i < len(flags) and flags[q_i]:
-            flags[q_i] = False
-            sb = int(getattr(self, "_host_promise_slot_bytes", 0))
-            state = getattr(self, "_host_promise_state", None)
-            if state is not None and sb > 0:
-                with _HOST_PROMISE_LOCK:
+        sb = int(getattr(self, "_host_promise_slot_bytes", 0))
+        state = getattr(self, "_host_promise_state", None)
+        with _HOST_PROMISE_LOCK:
+            if 0 <= q_i < len(flags) and flags[q_i]:
+                flags[q_i] = False
+                if state is not None and sb > 0:
                     dec = min(sb, int(state[0]))
                     if dec > 0:
                         state[0] -= dec
@@ -1521,12 +1523,19 @@ class QHostSpill(QSpillBase):
 
     def _release_host_promise(self) -> None:
         flags = getattr(self, "_host_promise_uncommitted", None)
-        if flags is not None:
-            for i in range(len(flags)):
-                flags[i] = False
         state = getattr(self, "_host_promise_state", None)
-        if state is not None:
-            _release_host_promise_state(state)
+        with _HOST_PROMISE_LOCK:
+            if flags is not None:
+                for i in range(len(flags)):
+                    flags[i] = False
+            if state is not None:
+                rem = int(state[0])
+                if rem > 0:
+                    state[0] = 0
+                    _HOST_PROMISED[0] = max(0, _HOST_PROMISED[0] - rem)
+        fin = getattr(self, "_host_promise_finalizer", None)
+        if fin is not None:
+            fin.detach()
 
     def put_slot_host(self, q_idx: int, slot_map) -> None:
         q_i = int(q_idx)
@@ -2118,6 +2127,7 @@ def write_q_host_slice(spill: QHostSpill, q0: int, arr, *, delete: bool = True) 
                             slot = spill.q_shards[q_idx] = {}
                         for dev, sub in subs:
                             slot[dev] = _spill_shard_strip_chunked(sub, strip_cap=strip_cap, min_axis=1, dst=slot.get(dev))
+                        spill._commit_host_promise_slot(q_idx)
                 finally:
                     if w > 1:
                         _delete_subs(subs)

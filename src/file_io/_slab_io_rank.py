@@ -71,8 +71,8 @@ from ._rank_local_scratch import (
     _cached_lfs_quota_room,
     _dev_of_path,
     _nvme_nodes_fit,
+    _register_shard_bucket_for_atexit,
     _should_evict_page_cache,
-    _try_prune_empty_shard_bucket,
     acquire_shared_nvme_stripe_pool,
     acquire_shared_stripe_pool,
     capped_stripe_workers,
@@ -514,6 +514,7 @@ class StreamedBank(CollectiveIOGuard):
         self._ahead, self._free, self._checks, self._read_error = {}, [], [], None
         self.digests = {d: np.zeros((self.n_out, len(self.shapes), self.q), np.uint64) for d in self.devices}
         self.written = np.zeros((self.n_out, len(self.shapes)), bool)
+        self._host_promise_committed = np.zeros((self.n_out, len(self.shapes)), bool)
         self.stores, self._inflight = {}, deque()
         self._write_bufs = []
         self._row_scratch_lock = threading.Lock()
@@ -552,6 +553,7 @@ class StreamedBank(CollectiveIOGuard):
                                     f"{node_promised} promised",
                                 )
                 os.makedirs(self._store_dir, exist_ok=True)
+                _register_shard_bucket_for_atexit(str(self._store_dir))
             for d in self.devices:
                 self.stores[d] = _Store(
                     self._store_dir / f"{label}.{d.id:05d}",
@@ -786,11 +788,13 @@ class StreamedBank(CollectiveIOGuard):
             for d in self.devices:
                 for row, o in outputs:
                     self.digests[d][o, p] = digests[d][row]
-            newly_written = sum(1 for _, o in outputs if not self.written[o, p])
-            for _, o in outputs:
+            unique_os = {o for _, o in outputs}
+            newly_committed = [o for o in unique_os if not self._host_promise_committed[o, p]]
+            for o in unique_os:
                 self.written[o, p] = True
-            if newly_written > 0 and self._host_promise_state is not None:
-                committed_b = newly_written * int(self.records[p]) * len(self.devices)
+                self._host_promise_committed[o, p] = True
+            if newly_committed and self._host_promise_state is not None:
+                committed_b = len(newly_committed) * int(self.records[p]) * len(self.devices)
                 with _HOST_PROMISE_LOCK:
                     dec = min(committed_b, int(self._host_promise_state[0]))
                     if dec > 0:
@@ -963,10 +967,13 @@ class StreamedBank(CollectiveIOGuard):
         self.seconds["wait"] += time.monotonic() - started
 
     def reset_group(self) -> None:
-        """Reset per-group write tracking (``written`` bitmask, digests, and read-ahead) for multi-group reuse."""
+        """Reset per-group write tracking (``written`` bitmask, digests, checks, and read-ahead) for multi-group reuse."""
         while self._inflight:
             self._retire()
         self._drop_ahead()
+        checks, self._checks = self._checks, []
+        for _, _, dig in checks:
+            safe_delete(dig)
         self.written[:] = False
         for arr in self.digests.values():
             arr.fill(0)
@@ -1344,7 +1351,5 @@ class StreamedBank(CollectiveIOGuard):
         stores, self.stores = self.stores, {}
         for store in stores.values():
             store.close()
-        if getattr(self, "kind", None) == "file":
-            _try_prune_empty_shard_bucket(str(getattr(self, "_store_dir", "")))
 
 

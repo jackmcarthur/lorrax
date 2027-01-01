@@ -439,7 +439,9 @@ class QStoreBase(abc.ABC):
     def nbytes_total(self) -> int: return self.size * int(np.dtype(self.dtype).itemsize)
 
     def __getitem__(self, key):
-        """Index along leading q axis (``int``, ``slice``, or ``(int|slice|..., ...)``), delegating to ``get_device``."""
+        """Index along leading q axis (``int``, ``slice``, ``Ellipsis``, or tuple), delegating to ``get_device``."""
+        if key is Ellipsis:
+            return self[:]
         if isinstance(key, slice):
             start, stop, step = key.indices(self.n_q)
             if step != 1:
@@ -447,7 +449,7 @@ class QStoreBase(abc.ABC):
             if stop <= start:
                 return _zeros_sharded((0, *self.shape[1:]), self.dtype, self.sharding)
             return self.get_device(start, stop, copy_if_resident=False)
-        if isinstance(key, (int, np.integer)):
+        if isinstance(key, (int, np.integer)) and not isinstance(key, bool):
             idx = int(key)
             if idx < 0:
                 idx += self.n_q
@@ -464,24 +466,45 @@ class QStoreBase(abc.ABC):
         if isinstance(key, tuple):
             if not key:
                 return self[:]
+            if sum(1 for k in key if k is Ellipsis) > 1:
+                raise IndexError("an index can only have a single ellipsis ('...')")
+            non_ell = sum(1 for k in key if k is not Ellipsis and k is not None)
+            if non_ell > self.ndim:
+                raise IndexError(
+                    f"too many indices for {type(self).__name__}: store is {self.ndim}-dimensional, "
+                    f"but {non_ell} were indexed"
+                )
             first, rest = key[0], key[1:]
             if first is Ellipsis:
                 if not rest:
                     return self[:]
                 full = self[:]
-                out = full[key]
-                if full is not self.raw and out is not full:
-                    collectives.release_host_spill(full)
-                return out
-            if isinstance(first, (int, np.integer, slice)):
+                out = None
+                try:
+                    out = full[key]
+                    return out
+                finally:
+                    if full is not self.raw and out is not full:
+                        collectives.release_host_spill(full)
+            is_first_int = isinstance(first, (int, np.integer)) and not isinstance(first, bool)
+            if isinstance(first, slice) or is_first_int:
+                rest_non_ell = sum(1 for r in rest if r is not Ellipsis and r is not None)
+                if rest_non_ell > (self.ndim - 1):
+                    raise IndexError(
+                        f"too many indices for {type(self).__name__}: store is {self.ndim}-dimensional, "
+                        f"but {1 + rest_non_ell} were indexed"
+                    )
                 base = self[first]
                 if not rest or all((isinstance(r, slice) and r == slice(None)) or r is Ellipsis for r in rest):
                     return base
-                sub_key = tuple(rest) if isinstance(first, (int, np.integer)) else (slice(None), *rest)
-                out = base[sub_key]
-                if base is not self.raw and out is not base:
-                    collectives.release_host_spill(base)
-                return out
+                sub_key = tuple(rest) if is_first_int else (slice(None), *rest)
+                out = None
+                try:
+                    out = base[sub_key]
+                    return out
+                finally:
+                    if base is not self.raw and out is not base:
+                        collectives.release_host_spill(base)
             raise TypeError(f"Unsupported {type(self).__name__} index type: {type(first).__name__}")
         raise TypeError(f"Unsupported {type(self).__name__} index type: {type(key).__name__}")
 
@@ -658,7 +681,17 @@ class _SpillQStoreBase(QStoreBase):
     def release(self) -> None: collectives.release_host_spill(self._read_target())
     def get_host(self, q: int, *, agree: bool = True) -> dict[Any, np.ndarray]: return self._spill.get_slot_host(int(q), agree=agree)
     def put_host(self, q: int, slot_map) -> None: self._spill.put_slot_host(int(q), slot_map)
-    def materialize_device(self, *, consume: bool = False) -> jax.Array: return collectives.restore_any_host_spill(self._read_target(), consume=consume)
+    def materialize_device(self, *, consume: bool = False) -> jax.Array:
+        if self.n_q == 0:
+            if self.tier == "disk":
+                if consume:
+                    _hs._close_disk_spill(self._read_target(), suppress_error=False, agree=True)
+                else:
+                    self.check_errors(agree=True, stage="q_disk_spill.restore")
+            elif consume:
+                self.release()
+            return _zeros_sharded(self.shape, self.dtype, self.sharding)
+        return collectives.restore_any_host_spill(self._read_target(), consume=consume)
 
     def release_slot(self, q0: int, q1: int | None = None) -> None:
         q0_i = max(0, int(q0))
@@ -962,7 +995,13 @@ class DiskQStore(_SpillQStoreBase):
         rows = list(range(self.n_q)) if q_rows is None else list(_normalize_row_indices(self.n_q, q_rows))
         sh_out = sharding_out if sharding_out is not None else self._sharding
         mesh, (_, tail) = _resolve_mesh(sh_out, self._mesh_xy), _subtile_tail_shape(self._shape, sh_out, self._mesh_xy, sm_i, sn_i)
-        n_p, mu_loc, nu_loc = int(loc[1]), int(loc[2]), int(loc[3])
+        raw_in_spec = getattr(self._sharding, "spec", None)
+        spec_in = P(*raw_in_spec) if raw_in_spec is not None else _spec_from_sharding(self._sharding)
+        if _spec_axis_factor(self._mesh_xy, spec_in, 1) != 1:
+            raise ValueError(
+                f"DiskQStore._get_subtile_4d requires unsharded axis 1, got sharding={self._sharding!r}"
+            )
+        n_p, mu_loc, nu_loc = int(self._shape[1]), int(loc[2]), int(loc[3])
         out_shape = (len(rows), n_p, *tail)
         if not rows or sm_i == 0 or sn_i == 0:
             out = _zeros_sharded(out_shape, self._dtype, sh_out)
@@ -1190,6 +1229,33 @@ class QStoreRowView(QStoreBase):
             return arr if ((not copy_if_resident) and sub_rows == tuple(range(self._base.n_q))) else take_q_rows(arr, sub_rows, mesh)
         if len(sub_rows) == 1 or sub_rows == tuple(range(sub_rows[0], sub_rows[0] + len(sub_rows))):
             return self._base.get_device(sub_rows[0], sub_rows[-1] + 1, mesh_xy=mesh, copy_if_resident=copy_if_resident, agree=eff_agree)
+        if isinstance(self._base, PackedHermitianQStore):
+            # Stream PACKED rows inside the agreed disk boundary (zero NCCL collectives during
+            # disk I/O), then run unpack_hermitian_face_program ONCE after all ranks agree!
+            from common.hermitian_pack import unpack_hermitian_face_program
+
+            packed_base = self._base._base
+            p = int(mesh.shape["x"]) if (mesh is not None and "x" in mesh.shape) else 1
+            packed_agree = True if (self.tier == "disk" and p >= 2) else eff_agree
+            disk_agree = bool(packed_agree and collectives.is_disk_spill(packed_base.raw))
+            packed_shape = (len(sub_rows), *self._base.pack_shape)
+
+            def _stream_packed():
+                return _stream_rows_into_buffer(
+                    sub_rows,
+                    lambda r: packed_base.get_device(r, r + 1, mesh_xy=mesh, agree=(False if disk_agree else packed_agree)),
+                    packed_shape, self.dtype, packed_base.sharding, mesh, owned_check=packed_base.raw,
+                )
+
+            packed_arr = (
+                _hs._run_agreed_disk_read(packed_base.raw, "slice", "q_disk_spill.slice", _stream_packed)
+                if disk_agree else _stream_packed()
+            )
+            try:
+                return unpack_hermitian_face_program(mesh)(packed_arr)
+            finally:
+                if packed_arr is not packed_base.raw:
+                    collectives.release_host_spill(packed_arr)
         out_shape, disk_agree = (len(sub_rows), *self._shape[1:]), bool(eff_agree and collectives.is_disk_spill(self._base.raw))
 
         def _stream():
@@ -1213,6 +1279,14 @@ class QStoreRowView(QStoreBase):
             if eff_agree and collectives.is_disk_spill(self._base.raw):
                 self._base.check_errors(agree=True, stage="q_disk_spill.read_row_strip")
             return _zeros_sharded(out_shape, self.dtype, self.sharding)
+        if isinstance(self._base, PackedHermitianQStore):
+            # Read packed rows under agreed disk boundary + unpack once via get_device, then slice axis 1.
+            full = self.get_device(q0_i, q1_i, mesh_xy=mesh, copy_if_resident=False, agree=eff_agree)
+            try:
+                return _slice_q_axis1(full, 0, q1_i - q0_i, r0_i, r1_i - r0_i, mesh)
+            finally:
+                if full is not self._base.raw:
+                    collectives.release_host_spill(full)
         if len(sub_rows) == 1 or sub_rows == tuple(range(sub_rows[0], sub_rows[0] + len(sub_rows))):
             return self._base.get_row_strip_device(
                 sub_rows[0], r0_i, r1_i, q1=sub_rows[-1] + 1, mesh_xy=mesh, agree=eff_agree,
@@ -1287,6 +1361,15 @@ class PackedHermitianQStore(QStoreBase):
         mesh = _resolve_mesh(base.sharding, mesh_xy if mesh_xy is not None else base.mesh_xy)
         if mesh is None or "x" not in mesh.shape or "y" not in mesh.shape:
             raise ValueError("PackedHermitianQStore requires a 2D square ('x', 'y') mesh")
+        expected_sh = NamedSharding(mesh, _FACE_SPEC_3D)
+        base_sh = base.sharding
+        if base_sh is None or not (
+            base_sh == expected_sh
+            or (hasattr(base_sh, "is_equivalent_to") and base_sh.is_equivalent_to(expected_sh, 3))
+        ):
+            raise ValueError(
+                f"PackedHermitianQStore requires base sharding equivalent to {expected_sh!r}, got {base_sh!r}"
+            )
         base_pack = (int(base.shape[1]), int(base.shape[2]))
         resolved_n = _infer_hermitian_n_mu(base_pack, mesh) if n_mu is None else int(n_mu)
         expected_pack = hermitian_pack_shape(resolved_n, mesh)
@@ -1297,7 +1380,7 @@ class PackedHermitianQStore(QStoreBase):
         self._base = base
         self.tier = base.tier
         self.writable = bool(base.writable)
-        self._init_meta((int(base.n_q), resolved_n, resolved_n), base.dtype, NamedSharding(mesh, _FACE_SPEC_3D), mesh)
+        self._init_meta((int(base.n_q), resolved_n, resolved_n), base.dtype, expected_sh, mesh)
 
     base = property(lambda self: self._base)
     pack_shape = property(lambda self: (int(self._base.shape[1]), int(self._base.shape[2])))
@@ -1366,7 +1449,11 @@ class PackedHermitianQStore(QStoreBase):
         from common.hermitian_pack import unpack_hermitian_face_program
 
         mesh = self._mesh_xy if mesh_xy is None else mesh_xy
-        packed = self._base.get_device(q0, q1, mesh_xy=mesh, consume=consume, copy_if_resident=False, agree=agree)
+        # At p >= 2 unpack_hermitian_face_program runs to_transpose_partner (NCCL collective):
+        # NEVER allow an unagreed disk read before entering that collective!
+        p = int(mesh.shape["x"]) if (mesh is not None and "x" in mesh.shape) else 1
+        eff_agree = True if (self.tier == "disk" and p >= 2) else agree
+        packed = self._base.get_device(q0, q1, mesh_xy=mesh, consume=consume, copy_if_resident=False, agree=eff_agree)
         try:
             out = unpack_hermitian_face_program(mesh)(packed)
         finally:
@@ -1374,7 +1461,7 @@ class PackedHermitianQStore(QStoreBase):
                 collectives.release_host_spill(packed)
         return out
 
-    def put_device(self, q0: int, arr: jax.Array, *, delete: bool = True, writer=None, overlap: bool = True) -> None:
+    def _pack_for_write(self, arr: jax.Array, *, delete: bool) -> jax.Array:
         from common.hermitian_pack import pack_hermitian_face_program
 
         if not self.writable:
@@ -1386,6 +1473,10 @@ class PackedHermitianQStore(QStoreBase):
         packed = pack_hermitian_face_program(self._mesh_xy)(arr)
         if delete and arr is not packed:
             collectives.release_host_spill(arr)
+        return packed
+
+    def put_device(self, q0: int, arr: jax.Array, *, delete: bool = True, writer=None, overlap: bool = True) -> None:
+        packed = self._pack_for_write(arr, delete=delete)
         try:
             self._base.put_device(int(q0), packed, delete=True, writer=writer, overlap=overlap)
         except BaseException:
@@ -1399,7 +1490,11 @@ class PackedHermitianQStore(QStoreBase):
         by_dev = {dev: np.ascontiguousarray(buf, dtype=self._dtype) for dev, buf in (slot_map.items() if isinstance(slot_map, dict) else list(slot_map))}
         ordered = [(dev, by_dev[dev]) for dev in _local_devices_for(self._sharding, self._mesh_xy) if dev in by_dev] or list(by_dev.items())
         arr = collectives.restore_from_host(collectives.HostSpill((1, *self._shape[1:]), self._sharding, ordered), consume=True)
-        self.put_device(q_i, arr, delete=True)
+        try:
+            self.put_device(q_i, arr, delete=True)
+        except BaseException:
+            collectives.release_host_spill(arr)
+            raise
 
     def get_subtile(self, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out, *, q_rows: Sequence[int] | None = None, consume: bool = False) -> jax.Array:
         if q_rows is None:
@@ -1423,7 +1518,12 @@ class PackedHermitianQStore(QStoreBase):
 
     def materialize_device(self, *, consume: bool = False) -> jax.Array:
         if self.n_q == 0:
-            if consume and self.tier == "device":
+            if self.tier == "disk":
+                if consume:
+                    _hs._close_disk_spill(self._base.raw, suppress_error=False, agree=True)
+                else:
+                    self._base.check_errors(agree=True, stage="q_disk_spill.restore")
+            elif consume:
                 self._base.release()
             return _zeros_sharded(self._shape, self._dtype, self._sharding)
         out = self.get_device(0, self.n_q, consume=consume)
@@ -1496,7 +1596,12 @@ class AsyncQStoreWriter:
 
     def submit(self, store, q0: int, arr: jax.Array, *, delete: bool = True, overlap: bool = True, flush_prior: bool = True) -> None:
         if isinstance(store, PackedHermitianQStore):
-            store.put_device(q0, arr, delete=delete, writer=self, overlap=overlap)
+            packed = store._pack_for_write(arr, delete=delete)
+            try:
+                self.submit(store._base, q0, packed, delete=True, overlap=overlap, flush_prior=flush_prior)
+            except BaseException:
+                collectives.release_host_spill(packed)
+                raise
             return
         if isinstance(store, QStoreBase):
             if not store.writable:

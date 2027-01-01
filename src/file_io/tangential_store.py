@@ -2651,7 +2651,7 @@ class ResidentBankPayload(CollectiveIOGuard):
             if self.header_json is None:
                 # At initialization: the caller takes the shared scratch file.
                 self.fits = False
-            else:
+            elif self.memory_kind == "file":
                 # A field created after initialization (a line panel, a contact
                 # field) has no file route left to change: fall back to host RAM
                 # ONLY when agreed host headroom can hold it, else refuse cleanly
@@ -2672,12 +2672,30 @@ class ResidentBankPayload(CollectiveIOGuard):
                         f"fix: free scratch space, increase node count P, or reduce tangential line panels."
                     )
                 store = self._tier_store(name, stored, "host")
+                if not store.fits:
+                    refused = getattr(store, "_refused", "host store creation failed")
+                    store.release()
+                    raise RuntimeError(
+                        f"GATE streamed_bank_capacity: late dataset {name!r} host fallback failed; "
+                        f"got: {refused}; want: store.fits == True; "
+                        f"why: cannot allocate host fallback bank; "
+                        f"fix: free host RAM or scratch space, or increase node count P."
+                    )
                 if jax.process_index() == 0 and not self._late_host:
                     # A RuntimeWarning, so the production report's WARNINGS block keeps it.
                     import warnings
                     warnings.warn(f"{self}: {name} and any later field the filesystem refuses "
                                   "(capacity) are held in host memory", RuntimeWarning, stacklevel=2)
                 self._late_host = True
+            else:
+                refused = getattr(store, "_refused", "store creation failed")
+                store.release()
+                raise RuntimeError(
+                    f"GATE streamed_bank_capacity: late dataset {name!r} failed on tier "
+                    f"{self.memory_kind!r}; got: {refused}; want: store.fits == True; "
+                    f"why: late dataset allocation refused on {self.memory_kind!r} tier; "
+                    f"fix: increase host RAM / node count P or reduce tangential line panels."
+                )
         self._fields[name] = store
         self._logical[name] = shape
         self._stored[name] = stored
@@ -2844,6 +2862,7 @@ class ResidentBankPayload(CollectiveIOGuard):
         logical = self._logical[name]
         if (np.dtype(dtype) != np.dtype(np.complex128) or len(shape) != len(stored)
                 or shape[-2:] != stored[-2:] or any(o != 0 for o in offset[-2:])
+                or any(o < 0 for o in offset)
                 or valid[:-2] != shape[:-2] or valid[-2:] != logical[-2:]
                 or any(o + s > n for o, s, n in zip(offset, shape, stored))):
             _refuse(f"resident bank {name} read must request full-carrier spans")
@@ -2854,7 +2873,7 @@ class ResidentBankPayload(CollectiveIOGuard):
                     else pack_kind)
         if self.memory_kind == "device":
             full_lead = (tuple(shape[:-2]) == stored[:-2]
-                         and all(o == 0 for o in offset[-2:]))
+                         and all(o == 0 for o in offset[:-2]))
             if layout == "face":
                 value = (store if full_lead
                          else _resident_slice(self.mesh, len(stored), shape[:-2])(

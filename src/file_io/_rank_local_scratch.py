@@ -147,6 +147,7 @@ _STAGE_HOOK_REGISTERED = False
 _SCRATCH_LOCK = threading.Lock()
 _SCRATCH_SEQ = itertools.count(1)
 _ATEXIT_UNLINK_PATHS: set[str] = set()
+_ATEXIT_SHARD_BUCKETS: set[str] = set()
 _ACTIVE_SCRATCH_COUNT = 0
 _STRIPE_POOL_REFS = 0
 _IO_POOL_REFS = 0
@@ -393,17 +394,21 @@ def _release_idle_shared_executors() -> None:
 
 
 def _atexit_cleanup_scratch() -> None:
-    """Last-resort teardown at process exit: drain pools and unlink non-unlinked paths."""
+    """Last-resort teardown at process exit: drain pools, unlink paths, prune empty shard buckets."""
     _shutdown_shared_executors()
     with _SCRATCH_LOCK:
         paths = list(_ATEXIT_UNLINK_PATHS)
         _ATEXIT_UNLINK_PATHS.clear()
+        buckets = list(_ATEXIT_SHARD_BUCKETS)
+        _ATEXIT_SHARD_BUCKETS.clear()
     for p in paths:
         try:
             if os.path.lexists(p):
                 os.unlink(p)
         except OSError:
             pass
+    for bdir in buckets:
+        _try_prune_empty_shard_bucket(bdir)
 
 
 atexit.register(_atexit_cleanup_scratch)
@@ -956,7 +961,7 @@ _MAX_DIRTY_EXTENTS = 256            # Hard upper bound on tracked disjoint dirty
 
 
 def _try_prune_empty_shard_bucket(directory: str | None) -> bool:
-    """Best-effort atomic ``os.rmdir`` on an empty 2-level shard bucket (``b00/..``)."""
+    """Best-effort atomic ``os.rmdir`` on an empty 2-level shard bucket (``b00/..``) at process exit."""
     if not directory:
         return False
     norm = os.path.normpath(os.fspath(directory))
@@ -967,6 +972,16 @@ def _try_prune_empty_shard_bucket(directory: str | None) -> bool:
         return True
     except OSError:
         return False
+
+
+def _register_shard_bucket_for_atexit(directory: str | None) -> None:
+    """Record a 2-level shard bucket (``b00/..``) for safe process-exit pruning (zero mid-run TOCTOU)."""
+    if not directory:
+        return
+    norm = os.path.normpath(os.fspath(directory))
+    if _SHARD_BUCKET_RE.match(os.path.basename(norm)):
+        with _SCRATCH_LOCK:
+            _ATEXIT_SHARD_BUCKETS.add(norm)
 
 
 def capped_stripe_workers(
@@ -1817,8 +1832,6 @@ def _close_fd_state(state: list) -> None:
             except OSError:
                 pass
             state[2] = True
-        if created_file:
-            _try_prune_empty_shard_bucket(os.path.dirname(path))
     if state[3]:
         state[3] = False
         global _ACTIVE_SCRATCH_COUNT
@@ -2172,40 +2185,56 @@ class RankLocalScratchFile(CollectiveIOGuard):
                 return self._fd
             try:
                 self._validate_and_check_space(self._total_bytes)
-                os.makedirs(self._scratch_dir, exist_ok=True)
-                existed_before = os.path.lexists(self.path)
-                if self._total_bytes > 0:
-                    try:
-                        sc, ss = rank_local_stripe_policy()
-                        if self._stripe_count_explicit is None:
-                            self._stripe_count = max(1, int(sc))
-                            if not self._is_nvme_local_fs:
-                                self._stripe_workers = capped_stripe_workers(
-                                    min(self._stripe_workers, min(4, self._stripe_count)),
-                                    path=self._scratch_dir,
-                                    mounts=self._mounts,
-                                )
-                        _dispatch_prestripe(self.path, stripe_count=sc, stripe_size=ss)
-                    except (OSError, RuntimeError, ValueError):
-                        pass
                 flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC
                 direct_ok = False
-                try:
-                    if self._want_direct and hasattr(os, "O_DIRECT"):
+                fd = -1
+                existed_before = False
+                for attempt in range(3):
+                    os.makedirs(self._scratch_dir, exist_ok=True)
+                    _register_shard_bucket_for_atexit(self._scratch_dir)
+                    existed_before = os.path.lexists(self.path)
+                    if self._total_bytes > 0:
                         try:
-                            fd, direct_ok = os.open(self.path, flags | os.O_DIRECT, 0o600), True
-                        except OSError:
-                            record_io_health("o_direct_open_fallbacks")
-                            fd = os.open(self.path, flags, 0o600)
-                    else:
-                        fd = os.open(self.path, flags, 0o600)
-                except BaseException:
-                    if not existed_before and os.path.lexists(self.path):
-                        try:
-                            os.unlink(self.path)
-                        except OSError:
+                            sc, ss = rank_local_stripe_policy()
+                            if self._stripe_count_explicit is None:
+                                self._stripe_count = max(1, int(sc))
+                                if not self._is_nvme_local_fs:
+                                    self._stripe_workers = capped_stripe_workers(
+                                        min(self._stripe_workers, min(4, self._stripe_count)),
+                                        path=self._scratch_dir,
+                                        mounts=self._mounts,
+                                    )
+                            _dispatch_prestripe(self.path, stripe_count=sc, stripe_size=ss)
+                        except (OSError, RuntimeError, ValueError):
                             pass
-                    raise
+                    try:
+                        if self._want_direct and hasattr(os, "O_DIRECT"):
+                            try:
+                                fd, direct_ok = os.open(self.path, flags | os.O_DIRECT, 0o600), True
+                            except OSError as o_exc:
+                                if o_exc.errno == errno.ENOENT and attempt < 2:
+                                    raise
+                                record_io_health("o_direct_open_fallbacks")
+                                fd, direct_ok = os.open(self.path, flags, 0o600), False
+                        else:
+                            fd, direct_ok = os.open(self.path, flags, 0o600), False
+                        break
+                    except OSError as open_exc:
+                        if open_exc.errno == errno.ENOENT and attempt < 2:
+                            continue
+                        if not existed_before and os.path.lexists(self.path):
+                            try:
+                                os.unlink(self.path)
+                            except OSError:
+                                pass
+                        raise
+                    except BaseException:
+                        if not existed_before and os.path.lexists(self.path):
+                            try:
+                                os.unlink(self.path)
+                            except OSError:
+                                pass
+                        raise
                 unlinked = False
                 try:
                     reserved = self._reserve_or_truncate(fd, self._total_bytes)
@@ -2780,7 +2809,7 @@ __all__ = [
     "_dispatch_pread_exact", "_dispatch_pread_parallel", "_dispatch_prestripe",
     "_dispatch_pwrite_exact", "_dispatch_pwrite_parallel", "_get_shared_hint_exec",
     "_get_shared_io_pool", "_get_shared_nvme_stripe_pool", "_get_shared_stripe_pool", "_is_native_byteorder",
-    "_nvme_nodes_fit", "_should_evict_page_cache", "_try_prune_empty_shard_bucket", "_under_page_cache_pressure", "acquire_shared_io_pool_ref",
+    "_nvme_nodes_fit", "_register_shard_bucket_for_atexit", "_should_evict_page_cache", "_try_prune_empty_shard_bucket", "_under_page_cache_pressure", "acquire_shared_io_pool_ref",
     "acquire_shared_nvme_stripe_pool", "acquire_shared_stripe_pool", "advise_dontneed_ranges", "advise_willneed_bounded",
     "align_bytes", "capped_stripe_workers", "check_scratch_free_space", "choose_rank_local_scratch_dir",
     "detach_host_array", "evict_written_range",

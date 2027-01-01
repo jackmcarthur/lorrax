@@ -1247,8 +1247,8 @@ def test_o1_p0_5_resident_bank_late_capacity_gate_and_immediate_agree_reads(tmp_
 # ---------------------------------------------------------------------------
 
 
-def test_o1_p2_1_tmp_dir_forwarding_and_shard_bucket_pruning(tmp_path):
-    """QDiskSpill forwards tmp_dir into validate_scratch_dir; empty b00/ shard buckets are pruned on close()."""
+def test_o1_p2_1_tmp_dir_forwarding_and_shard_bucket_pruning(tmp_path, monkeypatch):
+    """QDiskSpill forwards tmp_dir into validate_scratch_dir; b00/ buckets prune at atexit (not mid-run) + ENOENT retry."""
     from file_io import _rank_local_scratch as rls
     from file_io._disk_spill import QDiskSpill
 
@@ -1270,14 +1270,16 @@ def test_o1_p2_1_tmp_dir_forwarding_and_shard_bucket_pruning(tmp_path):
     )
     assert os.path.abspath(chosen) == os.path.abspath(fake_disk)
 
-    # 3) Empty shard bucket b00/ is pruned on close(); non-empty b01/ is preserved.
+    # 3) P0-2: Mid-run close() MUST NOT rmdir shared b00/ buckets (prevents P>=64 Lustre TOCTOU ENOENT);
+    # instead buckets register in _ATEXIT_SHARD_BUCKETS and are pruned cleanly at _atexit_cleanup_scratch().
     b00 = tmp_path / "b00"
     b00.mkdir()
     with rls.RankLocalScratchFile(
         scratch_dir=str(b00), tag="prune_ok", total_bytes=4096, collective_close=False,
     ) as sc:
         assert sc.ensure_open(record_err=False) is not None
-    assert not b00.exists(), "empty shard bucket b00/ should be pruned on close()"
+    assert b00.exists(), "mid-run close() must NOT rmdir shard bucket b00/ (P0-2 TOCTOU guard)"
+    assert os.path.normpath(str(b00)) in rls._ATEXIT_SHARD_BUCKETS
 
     b01 = tmp_path / "b01"
     b01.mkdir()
@@ -1287,7 +1289,36 @@ def test_o1_p2_1_tmp_dir_forwarding_and_shard_bucket_pruning(tmp_path):
         scratch_dir=str(b01), tag="prune_keep", total_bytes=4096, collective_close=False,
     ) as sc2:
         assert sc2.ensure_open(record_err=False) is not None
-    assert b01.exists() and keep.exists(), "non-empty shard bucket b01/ must be preserved"
+    assert b01.exists() and keep.exists()
+
+    # Running atexit cleanup prunes empty b00/ and preserves non-empty b01/.
+    rls._atexit_cleanup_scratch()
+    assert not b00.exists(), "empty shard bucket b00/ should be pruned at process exit"
+    assert b01.exists() and keep.exists(), "non-empty shard bucket b01/ must be preserved at process exit"
+
+    # 4) Belt-and-suspenders ENOENT retry in RankLocalScratchFile.ensure_open()
+    b02 = tmp_path / "b02"
+    orig_open = os.open
+    open_attempts = [0]
+
+    def _flaky_open(path, flags, mode=0o777, *args, **kwargs):
+        if str(path).startswith(str(b02)) and open_attempts[0] == 0:
+            open_attempts[0] += 1
+            if b02.exists():
+                b02.rmdir()
+            raise OSError(errno.ENOENT, "simulated peer rmdir race", str(path))
+        open_attempts[0] += 1
+        return orig_open(path, flags, mode, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "open", _flaky_open)
+        with rls.RankLocalScratchFile(
+            scratch_dir=str(b02), tag="enoent_retry", total_bytes=4096, collective_close=False,
+        ) as sc3:
+            fd = sc3.ensure_open(record_err=False)
+            assert fd is not None
+            assert open_attempts[0] >= 2
+            assert b02.exists()
 
     # QDiskSpill accepts tmp_dir cleanly
     mesh = _mesh_1x1()
@@ -1353,4 +1384,453 @@ def test_o1_p2_2_host_promised_ledger_lazy_qhostspill_and_streamed_bank(tmp_path
         assert hs.promised_host_bytes() == base_prom
     finally:
         carry.delete()
+
+
+# ---------------------------------------------------------------------------
+# 7. Critic O1 Adversarial Review Regression Tests (P0-1, P0-3, P1-1..P1-6)
+# ---------------------------------------------------------------------------
+
+
+def test_o1_critic_p0_1_packed_hermitian_disk_noncontig_no_nccl_mpi_deadlock(tmp_path, monkeypatch):
+    """Non-contiguous reads on PackedHermitianQStore(DiskQStore) agree disk I/O BEFORE calling NCCL unpack (1x total)."""
+    from common import collectives as coll, hermitian_pack as hp, q_store, q_sweep
+
+    mesh = _mesh_2x2()
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+    rng = np.random.default_rng(7101)
+    nq, n_mu = 4, 8
+    raw = (rng.standard_normal((nq, n_mu, n_mu)) + 1j * rng.standard_normal((nq, n_mu, n_mu))).astype(np.complex128)
+    ref = 0.5 * (raw + np.conj(np.swapaxes(raw, -1, -2)))
+
+    st = q_store.allocate_q_store(
+        (nq, n_mu, n_mu), np.complex128, sh, tier="disk",
+        scratch_dir=str(tmp_path), tag="critic_p01", hermitian_pack=True,
+    )
+    try:
+        assert isinstance(st, q_store.PackedHermitianQStore)
+        st.put_device(0, _put_sharded_local(ref, sh), delete=True)
+        st.flush(agree=True)
+
+        events: list[str] = []
+        orig_agree = coll.agree_io_error
+        orig_unpack_prog = hp.unpack_hermitian_face_program
+
+        def _spy_agree(err, *, path, stage):
+            events.append(f"agree:{stage}:{type(err).__name__ if err else 'ok'}")
+            return orig_agree(err, path=path, stage=stage)
+
+        def _spy_unpack_prog(m):
+            fn = orig_unpack_prog(m)
+
+            def _wrapped(arr):
+                events.append(f"unpack:nq={int(arr.shape[0])}")
+                return fn(arr)
+
+            return _wrapped
+
+        monkeypatch.setattr(coll, "agree_io_error", _spy_agree)
+        monkeypatch.setattr(hp, "unpack_hermitian_face_program", _spy_unpack_prog)
+
+        # 1) QStoreRowView non-contiguous get_device: agree BEFORE unpack, unpack called ONCE for 3 rows!
+        rows = [3, 0, 2]
+        events.clear()
+        got = st.select_rows(rows).get_device(0, 3)
+        try:
+            np.testing.assert_allclose(np.asarray(got), ref[rows], atol=1e-13, rtol=1e-13)
+        finally:
+            got.delete()
+        assert events == ["agree:q_disk_spill.slice:ok", "unpack:nq=3"], f"Unexpected order: {events}"
+
+        # 2) QStoreRowView non-contiguous get_row_strip_device: agree BEFORE unpack, unpack called ONCE!
+        events.clear()
+        got_strip = st.select_rows([2, 0]).get_row_strip_device(0, 1, 3, q1=2)
+        try:
+            exp_strip = q_store.DeviceQStore(_put_sharded_local(ref, sh)).select_rows([2, 0]).get_row_strip_device(0, 1, 3, q1=2)
+            try:
+                np.testing.assert_allclose(np.asarray(got_strip), np.asarray(exp_strip), atol=1e-13, rtol=1e-13)
+            finally:
+                exp_strip.delete()
+        finally:
+            got_strip.delete()
+        assert events == ["agree:q_disk_spill.slice:ok", "unpack:nq=2"], f"Unexpected order: {events}"
+
+        # 3) PackedHermitianQStore.get_subtile with non-contiguous q_rows: agree BEFORE unpack!
+        events.clear()
+        sub = st.get_subtile(0, 2, 1, 3, sh, q_rows=[3, 1])
+        try:
+            exp_sub = q_store.DeviceQStore(_put_sharded_local(ref, sh)).get_subtile(0, 2, 1, 3, sh, q_rows=[3, 1])
+            try:
+                np.testing.assert_allclose(np.asarray(sub), np.asarray(exp_sub), atol=1e-13, rtol=1e-13)
+            finally:
+                exp_sub.delete()
+        finally:
+            sub.delete()
+        assert events == ["agree:q_disk_spill.slice:ok", "unpack:nq=2"], f"Unexpected order: {events}"
+
+        # 4) staged_q_sweep on non-contiguous q_order with PackedHermitianQStore(DiskQStore): agree BEFORE unpack!
+        events.clear()
+        out_rows = []
+        q_sweep.staged_q_sweep(
+            [3, 0],
+            mesh_xy=mesh,
+            batch_q=2,
+            inputs=(st,),
+            step_fn=lambda ch, qc, _pc, _rl: out_rows.append((list(qc), np.asarray(ch[0]))),
+        )
+        assert len(out_rows) == 1 and out_rows[0][0] == [3, 0]
+        np.testing.assert_allclose(out_rows[0][1], ref[[3, 0]], atol=1e-13, rtol=1e-13)
+        assert events == ["agree:q_disk_spill.slice:ok", "unpack:nq=2"], f"Unexpected order: {events}"
+
+        # 5) Local slot-0 disk OSError MUST NEVER reach unpack_hermitian_face_program (zero NCCL↔MPI deadlock!)
+        def _fail_slot0(q_idx, *a, **kw):
+            if int(q_idx) == 0:
+                raise OSError(errno.EIO, "slot0_disk_deadlock_probe")
+            raise AssertionError("should not read further after slot0 error")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(st.base.raw, "get_slot_host", _fail_slot0)
+            events.clear()
+            with pytest.raises((OSError, RuntimeError), match="slot0_disk_deadlock_probe"):
+                st.select_rows([0, 2]).get_device(0, 2)
+            assert not any(e.startswith("unpack:") for e in events), f"NCCL unpack called on failed disk read: {events}"
+            assert any("agree:q_disk_spill.slice:OSError" in e for e in events)
+        st.base.raw._io_err = None
+
+        # 6) Explicit agree=False on PackedHermitianQStore(DiskQStore).get_device at p >= 2 STILL forces agree=True
+        # so peer rank failure aborts before NCCL to_transpose_partner!
+        with monkeypatch.context() as mp:
+            def _peer_fail(err, *, path, stage):
+                events.append(f"peer_fail:{stage}")
+                raise RuntimeError(f"GATE io_global_commit: stage={stage}; failing rank=1; OSError: peer_eio")
+
+            mp.setattr(coll, "agree_io_error", _peer_fail)
+            events.clear()
+            with pytest.raises(RuntimeError, match="peer_eio"):
+                st.get_device(0, 2, agree=False)
+            assert events == ["peer_fail:q_disk_spill.slice"], f"unpack must not run when peer failed: {events}"
+    finally:
+        st.base.raw._io_err = None
+        st.release()
+
+
+def test_o1_critic_p0_3_parked_array_set_edge_cases(tmp_path):
+    """ParkedArraySet: exact replicated/1D bytes, non-NamedSharding first w/ force_disk, [a, a] alias, 1D & shape[0]==0."""
+    from common import q_store, q_sweep
+
+    mesh = _mesh_2x2()
+    sh_rep = NamedSharding(mesh, P())
+    sh_1d_sh = NamedSharding(mesh, P("x", None))
+    sh_face = NamedSharding(mesh, P(None, "x", "y"))
+    sh_1d_rep = NamedSharding(mesh, P(None))
+    rng = np.random.default_rng(7103)
+
+    # (a) Replicated P() and 1D-sharded P('x', None) byte accounting (NEVER divided by mesh.size!)
+    a_rep = _put_sharded_local(rng.standard_normal((2, 8, 8)).astype(np.float64), sh_rep)
+    a_1d = _put_sharded_local(rng.standard_normal((8, 6)).astype(np.float64), sh_1d_sh)
+    exp_rep_bytes = float(2 * 8 * 8 * 8)          # full copy on every device
+    exp_1d_bytes = float((8 // 2) * 6 * 8)        # sharded across 'x' (2), replicated across 'y' (2)
+    p_bytes = q_sweep.ParkedArraySet.park(
+        [a_rep, a_1d], mesh=mesh, live_host_bytes=0.0, tag="p03a", force_disk=False, delete=False,
+    )
+    try:
+        assert p_bytes.tier == "host"
+        assert p_bytes.host_bytes == pytest.approx(exp_rep_bytes + exp_1d_bytes)
+    finally:
+        p_bytes.release()
+        a_rep.delete()
+        a_1d.delete()
+
+    # (b) Non-NamedSharding legacy array placed FIRST must NOT override force_disk=True for subsequent NamedSharding arrays!
+    legacy_np = rng.standard_normal((4, 4)).astype(np.float64)
+    legacy_arr = jax.device_put(legacy_np, jax.local_devices()[0])
+    face_np = rng.standard_normal((2, 8, 8)).astype(np.float64)
+    face_arr = _put_sharded_local(face_np, sh_face)
+    p_mix = q_sweep.ParkedArraySet.park(
+        [legacy_arr, face_arr], mesh=mesh, live_host_bytes=0.0,
+        tag="p03b", force_disk=True, scratch_dir=str(tmp_path), delete=True,
+    )
+    try:
+        assert p_mix.tier == "disk", "legacy array at index 0 must not force subsequent sharded arrays onto host"
+        assert p_mix.host_bytes == pytest.approx(float(legacy_np.nbytes))
+        restored = p_mix.restore(consume=True)
+        try:
+            np.testing.assert_array_equal(np.asarray(restored[0]), legacy_np)
+            np.testing.assert_array_equal(np.asarray(restored[1]), face_np)
+        finally:
+            for r in restored:
+                r.delete()
+    finally:
+        p_mix.release()
+
+    # (c) Aliased [a, a] with delete=True (both unexpanded and expanded sharded-axis-0 arrays)
+    for force_disk in (False, True):
+        u_np = rng.standard_normal((2, 8, 8)).astype(np.float64)
+        e_np = rng.standard_normal((8, 6)).astype(np.float64)
+        u_arr = _put_sharded_local(u_np, sh_face)
+        e_arr = _put_sharded_local(e_np, NamedSharding(mesh, P(("x", "y"), None)))
+        p_alias = q_sweep.ParkedArraySet.park(
+            [u_arr, u_arr, e_arr, e_arr], mesh=mesh, live_host_bytes=0.0,
+            tag=f"p03c_{int(force_disk)}", force_disk=force_disk, scratch_dir=str(tmp_path), delete=True,
+        )
+        try:
+            assert u_arr.is_deleted() and e_arr.is_deleted()
+            rest = p_alias.restore(consume=True)
+            try:
+                assert len(rest) == 4
+                np.testing.assert_array_equal(np.asarray(rest[0]), u_np)
+                np.testing.assert_array_equal(np.asarray(rest[1]), u_np)
+                np.testing.assert_array_equal(np.asarray(rest[2]), e_np)
+                np.testing.assert_array_equal(np.asarray(rest[3]), e_np)
+            finally:
+                for r in rest:
+                    r.delete()
+        finally:
+            p_alias.release()
+
+    # (d) 1D (1000,) array expands to n_q=1 (no 1000-slot explosion) & shape[0]==0 roundtrips on host & disk;
+    # plus direct empty HostQStore/DiskQStore (n_q=0) materialize_device works cleanly.
+    for force_disk in (False, True):
+        v1d_np = rng.standard_normal((1000,)).astype(np.float64)
+        z0_np = np.zeros((0, 8, 8), dtype=np.float64)
+        v1d = _put_sharded_local(v1d_np, sh_1d_rep)
+        z0 = _put_sharded_local(z0_np, sh_face)
+        p_edge = q_sweep.ParkedArraySet.park(
+            [v1d, z0], mesh=mesh, live_host_bytes=0.0,
+            tag=f"p03d_{int(force_disk)}", force_disk=force_disk, scratch_dir=str(tmp_path), delete=True,
+        )
+        try:
+            # Both entries were expanded to n_q == 1!
+            assert p_edge._entries[0][0].n_q == 1 and p_edge._entries[0][2] is True
+            assert p_edge._entries[1][0].n_q == 1 and p_edge._entries[1][2] is True
+            rest = p_edge.restore(consume=True)
+            try:
+                assert tuple(rest[0].shape) == (1000,)
+                assert tuple(rest[1].shape) == (0, 8, 8)
+                np.testing.assert_array_equal(np.asarray(rest[0]), v1d_np)
+                np.testing.assert_array_equal(np.asarray(rest[1]), z0_np)
+            finally:
+                for r in rest:
+                    r.delete()
+        finally:
+            p_edge.release()
+
+    for tier in ("host", "disk"):
+        empty_st = q_store.allocate_q_store(
+            (0, 8, 8), np.float64, sh_face, tier=tier,
+            scratch_dir=(str(tmp_path) if tier == "disk" else None), tag=f"empty_{tier}",
+        )
+        try:
+            m1 = empty_st.materialize_device(consume=False)
+            assert tuple(m1.shape) == (0, 8, 8)
+            m1.delete()
+            m2 = empty_st.materialize_device(consume=True)
+            assert tuple(m2.shape) == (0, 8, 8)
+            m2.delete()
+        finally:
+            empty_st.release()
+
+
+def test_o1_critic_p1_tangential_streamed_bank_and_host_spill(tmp_path, monkeypatch):
+    """Regressions for Critic P1-1 (offset[:-2] & <0), P1-2/P2-3 (reset_group _checks & host promise),
+    P1-3/P2-6 (non-3D strip-chunked _HOST_PROMISED & finalizer detach), P1-6 (non-file / not-fits GATE)."""
+    from common import collectives as coll, gpu_utils, host_spill as hs
+    from file_io import _slab_io_rank as sir, tangential_store as ts
+
+    mesh = _mesh_2x2()
+    sh3 = NamedSharding(mesh, P(None, "x", "y"))
+    sh4 = NamedSharding(mesh, P(None, None, "x", "y"))
+
+    # P1-1: ResidentBankPayload(memory_kind="device") read_slab_packed slices non-zero leading offset & rejects < 0
+    dev_bank = ts.ResidentBankPayload(mesh, carrier=4, label="p1_1", memory_kind="device")
+    try:
+        dev_bank.create_dataset("M", shape=(2, 4, 4), dtype=np.complex128)
+        ref = np.stack([
+            np.full((4, 4), 1.0 + 0j, dtype=np.complex128),
+            np.full((4, 4), 7.0 + 2j, dtype=np.complex128),
+        ], axis=0)
+        arr = _put_sharded_local(ref, sh3)
+        dev_bank.write_slab("M", arr, offset=(0, 0, 0))
+        arr.delete()
+        sl1 = dev_bank.read_slab_packed(
+            "M", shape=(1, 4, 4), offset=(1, 0, 0),
+            dtype=np.complex128, partition_spec=P(None, "x", "y"),
+        )
+        try:
+            assert tuple(sl1.shape) == (1, 4, 4)
+            np.testing.assert_array_equal(np.asarray(sl1), ref[1:2])
+        finally:
+            sl1.delete()
+        with pytest.raises(ValueError, match="full-carrier spans"):
+            dev_bank.read_slab_packed(
+                "M", shape=(1, 4, 4), offset=(-1, 0, 0),
+                dtype=np.complex128, partition_spec=P(None, "x", "y"),
+            )
+    finally:
+        dev_bank.release()
+
+    # P1-6: Late dataset on memory_kind="host" refuses when not store.fits; memory_kind="file" refuses when host fallback not store.fits
+    for mk in ("host", "file"):
+        b = ts.ResidentBankPayload(mesh, carrier=4, label=f"p1_6_{mk}", memory_kind=mk, root=str(tmp_path))
+        try:
+            b.create_dataset("M1", shape=(2, 4, 4), dtype=np.complex128)
+            b.header_json = "{}"
+            orig_tier = b._tier_store
+
+            def _fail_all_tiers(name, stored, kind, _orig=orig_tier):
+                st = _orig(name, stored, kind)
+                st.fits = False
+                st._refused = f"injected_{kind}_oom"
+                return st
+
+            monkeypatch.setattr(b, "_tier_store", _fail_all_tiers)
+            with monkeypatch.context() as mp:
+                mp.setattr(gpu_utils, "host_bytes_per_process", lambda fraction=0.9: float(64 << 20))
+                with pytest.raises(RuntimeError, match="GATE streamed_bank_capacity"):
+                    b.create_dataset("late_panel", shape=(2, 4, 4), dtype=np.complex128)
+                assert "late_panel" not in b._fields
+        finally:
+            b.release()
+
+    # P1-2 + P2-3: StreamedBank(kind="host") reset_group clears & deletes _checks and never double-decrements _HOST_PROMISED;
+    # duplicate output index in _put_host_direct decrements once.
+    base_prom = hs.promised_host_bytes()
+    segs = ((4, 4, ((0, 0, 0, 0, 4, 4),)),)
+    carry = _put_sharded_local(np.ones((2, 1, 8, 8), dtype=np.complex128), sh4)
+    try:
+        with sir.StreamedBank(
+            mesh, root=str(tmp_path), label="p1_2", kind="host", n_out=2, q=1, segments=segs, tile=(4, 4),
+        ) as bank:
+            bank_total = int(bank.nbytes) * len(bank.stores)
+            # Duplicate o=0 in single put() decrements once (P2-3)
+            bank.put(0, carry, [(0, 0), (1, 0)])
+            assert hs.promised_host_bytes() == base_prom + bank_total // 2
+            # Add a synthetic stale _checks entry and verify reset_group() drains & deletes it!
+            stale_dig = _put_sharded_local(np.ones((1, 4, 4), dtype=np.float64), sh3)
+            bank._checks.append((0, 1, stale_dig))
+            bank.reset_group()
+            assert bank._checks == []
+            assert stale_dig.is_deleted()
+            # Group 2 rewriting o=0 MUST NOT double-decrement _HOST_PROMISED!
+            bank.put(0, carry, [(0, 0)])
+            assert hs.promised_host_bytes() == base_prom + bank_total // 2
+            # Writing o=1 for the first time in Group 2 decrements the second half cleanly to base_prom!
+            bank.put(0, carry, [(1, 1)])
+            assert hs.promised_host_bytes() == base_prom
+        assert hs.promised_host_bytes() == base_prom
+    finally:
+        carry.delete()
+
+    # P1-3 + P2-6: Non-3D (4D) QHostSpill(preallocate=False) strip-chunked path commits _HOST_PROMISED & detaches finalizer
+    qh4 = coll.allocate_q_host_spill((2, 2, 8, 8), np.float64, sh4, preallocate=False)
+    expected_4d = 2 * 2 * 8 * 8 * 8
+    assert hs.promised_host_bytes() == base_prom + expected_4d
+    arr4 = _put_sharded_local(np.ones((2, 2, 8, 8), dtype=np.float64), sh4)
+    with monkeypatch.context() as mp:
+        # Force strip-chunked path (shard bytes = 2*4*4*8 = 256 B > burst cap 128 B)
+        mp.setattr(hs, "_pinned_burst_cap", lambda: 128)
+        coll.write_q_host_slice(qh4, 0, arr4, delete=True)
+    assert hs.promised_host_bytes() == base_prom, "4D strip-chunked host write must commit _HOST_PROMISED slots"
+    coll.release_host_spill(qh4)
+    assert qh4._host_promise_finalizer is None or not qh4._host_promise_finalizer.alive
+    assert hs.promised_host_bytes() == base_prom
+
+
+def test_o1_critic_p1_qstore_getitem_async_writer_and_validation(tmp_path, monkeypatch):
+    """Regressions for Critic P1-4 (__getitem__ Ellipsis/bool/excess/cleanup),
+    P1-5 (AsyncQStoreWriter flush_prior, PackedHermitianQStore sharding check, 4D axis-1 sharding check), P2-4."""
+    from common import q_store, q_sweep
+
+    mesh = _mesh_2x2()
+    sh_face = NamedSharding(mesh, P(None, "x", "y"))
+    sh_rep = NamedSharding(mesh, P())
+    rng = np.random.default_rng(7105)
+    raw = (rng.standard_normal((3, 8, 8)) + 1j * rng.standard_normal((3, 8, 8))).astype(np.complex128)
+    ref = 0.5 * (raw + np.conj(np.swapaxes(raw, -1, -2)))
+
+    # P1-4: QStoreBase.__getitem__ edge cases & exception cleanup
+    hst = q_store.allocate_q_store(ref.shape, ref.dtype, sh_face, tier="host")
+    try:
+        hst.put_device(0, _put_sharded_local(ref, sh_face), delete=True)
+        # Bare Ellipsis returns full array
+        full = hst[...]
+        try:
+            np.testing.assert_array_equal(np.asarray(full), ref)
+        finally:
+            full.delete()
+        # Bool rejected (not treated as 0/1)
+        with pytest.raises(TypeError):
+            _ = hst[True]
+        with pytest.raises(TypeError):
+            _ = hst[False]
+        with pytest.raises(TypeError):
+            _ = hst[True, :]
+        # Excess trailing indices & double ellipsis rejected BEFORE reading
+        with pytest.raises(IndexError):
+            _ = hst[0, :, :, :]
+        with pytest.raises(IndexError):
+            _ = hst[..., ..., 0]
+        # Exception during trailing slice releases temporary base array!
+        created_bases: list[jax.Array] = []
+        orig_get = hst.get_device
+
+        def _track_get(*a, **kw):
+            out = orig_get(*a, **kw)
+            created_bases.append(out)
+            return out
+
+        with monkeypatch.context() as mp:
+            mp.setattr(hst, "get_device", _track_get)
+            with pytest.raises(TypeError):
+                _ = hst[0, "bad_index"]
+        assert len(created_bases) == 1 and created_bases[0].is_deleted()
+    finally:
+        hst.release()
+
+    # P1-5a: AsyncQStoreWriter.submit on PackedHermitianQStore forwards flush_prior!
+    pst = q_store.allocate_q_store(
+        ref.shape, ref.dtype, sh_face, tier="host", hermitian_pack=True,
+    )
+    try:
+        seen_flush_prior: list[bool] = []
+        with q_store.AsyncQStoreWriter([pst]) as w:
+            orig_inner_submit = w._inner.submit
+
+            def _spy_inner_submit(*a, **kw):
+                seen_flush_prior.append(bool(kw.get("flush_prior", True)))
+                return orig_inner_submit(*a, **kw)
+
+            monkeypatch.setattr(w._inner, "submit", _spy_inner_submit)
+            w.submit(pst, 0, _put_sharded_local(ref[0:1], sh_face), delete=True, flush_prior=False)
+            w.submit(pst, 1, _put_sharded_local(ref[1:3], sh_face), delete=True, flush_prior=True)
+        assert seen_flush_prior == [False, True]
+        got = pst.get_device(0, 3)
+        try:
+            np.testing.assert_allclose(np.asarray(got), ref, atol=1e-13, rtol=1e-13)
+        finally:
+            got.delete()
+    finally:
+        pst.release()
+
+    # P1-5b: PackedHermitianQStore rejects non-face base sharding
+    bad_base = q_store.allocate_q_store((2, 8, 6), np.complex128, sh_rep, tier="host")
+    try:
+        with pytest.raises(ValueError, match="base sharding"):
+            q_store.PackedHermitianQStore(bad_base, n_mu=8, mesh_xy=mesh)
+    finally:
+        bad_base.release()
+
+    # P1-5c: DiskQStore._get_subtile_4d rejects sharded axis 1
+    sh4_bad = NamedSharding(mesh, P(None, "x", "y", None))
+    d4_bad = q_store.allocate_q_store((2, 4, 8, 8), np.float64, sh4_bad, tier="disk", scratch_dir=str(tmp_path), tag="p1_5c")
+    try:
+        with pytest.raises(ValueError, match="unsharded axis 1"):
+            d4_bad.get_subtile(0, 2, 0, 2, sh4_bad)
+    finally:
+        d4_bad.release()
+
+    # P2-4: allocate_q_spill_output(hermitian_pack=True, as_q_store=False) refuses cleanly
+    with pytest.raises(ValueError, match="as_q_store=True"):
+        q_sweep.allocate_q_spill_output(
+            (2, 8, 8), np.complex128, sh_face, force_disk=False, as_q_store=False, hermitian_pack=True,
+        )
 
