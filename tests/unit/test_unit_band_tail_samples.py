@@ -491,3 +491,77 @@ def test_stored_response_is_the_sum_over_transitions(monkeypatch, room):
     wrong = np.einsum("kia,kiamn->mn", np.where(pair | (np.arange(5)[None, :, None] == 2) & (np.arange(5)[None, None, :] > 2),
                                                  x / (x**2 + rule.nodes[1]**2), 0.0), m[0])
     assert np.abs(rows[1 * n_q] - wrong).max() > 1.0e-2 * np.abs(wrong).max()
+
+
+def _closure_operands(rng, b, n, five):
+    """Moments of a positive measure of omitted bands plus stored bands, a frame h, a Coulomb matrix, and the stored
+    bands' response at eight frequencies (falling along the axis), as the first stage gets them."""
+    def draw(*shape):
+        return rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+    dagger = lambda a: np.conj(np.swapaxes(a, 1, 2))
+    edge = 2.5
+    a = draw(b, n, 2 * n)
+    h = np.linalg.cholesky(a @ dagger(a) / n)
+    x, low = 1.0 + rng.gamma(2.0, 0.5, 200), draw(b, n, 30)
+    f = draw(b, n, 200) * np.exp(-0.3 * x) / 8
+    top = 5 if five else 4
+    closure = [((f * (edge * x) ** k) @ dagger(f) + dagger(h) @ (low @ dagger(low)) * 0.02**k @ h) for k in range(top)]
+    stored = [(low @ dagger(low)) * 0.02**k for k in range(top)]
+    v = h @ dagger(h)
+    rule = bts.sample_rule(80.0)
+    nodes = tuple(float(u) / (edge * EV) for u in rule.nodes)
+    between = [(low / (0.02 + 0.5 * u**2)) @ dagger(low) * 0.01 for u in nodes]
+    operands = [*closure[:4], *stored[:4], h, v, *((closure[4], stored[4]) if five else ()), *between]
+    kw = dict(n_sets=1, g_s=2.0, edge=edge, first=0.8, nodes=nodes, with_v=True,
+              weights=tuple(tuple(float(c) for c in row) for row in rule.weights))
+    return operands, kw
+
+
+@pytest.mark.parametrize("five", [False, True])
+@pytest.mark.parametrize("whole", [False, True])
+def test_samples_stage_on_a_mesh_equals_one_device(cpu_mesh_2x2, whole, five):
+    """The first stage with the closure of four and of five moments through algebra.run_stage on a 2x2 mesh, on faces
+    (where the stored bands' matrices may be functions) and with whole matrices per device, against the local algebra."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    operands, kw = _closure_operands(np.random.default_rng(8), 2, 12, five)
+    want = bts.samples_stage(local_ops(), [jax.numpy.asarray(a) for a in operands], **kw)
+    on_mesh = [jax.device_put(jax.numpy.asarray(a), face) for a in operands]
+    if not whole:                                                   # as the run hands them over on faces
+        on_mesh[-8:] = [(lambda x=x: x) for x in on_mesh[-8:]]
+    got = algebra.run_stage(bts.samples_stage, cpu_mesh_2x2, on_mesh, whole=whole, **kw)
+    assert jax.tree.structure(want) == jax.tree.structure(got)
+    for x, y in zip(jax.tree.leaves(want), jax.tree.leaves(got)):
+        np.testing.assert_allclose(np.asarray(y), np.asarray(x), atol=1.0e-8 * np.abs(np.asarray(x)).max())
+    # The D_p are those of samples S = (1 + K)^-1 K with 0 <= S < 1: their sum over p is S(0).
+    s0 = sum(np.asarray(d) for d in [want["weak"]] + want["change"])
+    eig = np.linalg.eigvalsh(s0)
+    assert eig.min() > -1.0e-8 and eig.max() < 1.0
+
+
+def test_response_lower_gives_the_kernels_of_the_static_stage():
+    """With four moments the response of the omitted bands at the common nodes must be the one the pole model's
+    first stage builds its kernels from (band_tail_algebra.tail_kernels): the same weak matrix and the same changes."""
+    from gw.band_tail_algebra import COMMON_NODES, omitted_moments, response_lower, tail_kernels
+    ops = local_ops()
+    operands, kw = _closure_operands(np.random.default_rng(9), 2, 12, False)
+    edge, factor = kw["edge"], 2.0 * kw["g_s"] / kw["edge"]
+
+    def moments():
+        arrays = [jax.numpy.asarray(a) for a in operands]
+        return omitted_moments(ops, arrays[:4], arrays[4:8], arrays[8], edge, factor=factor, return_static=True)
+    m, regular, k0, static = moments()
+    weak, change = tail_kernels(ops, list(m), regular, k0, factor, static_total=static)
+    m, regular, k0, static = moments()
+    values = response_lower(ops, m, regular, k0, static, factor, tuple(COMMON_NODES))
+    assert len(values) == len(COMMON_NODES) == len(change) + 1
+    k = [bts.positive_part(ops, ops.lin((factor, values[0])))]
+    for value in values[1:]:
+        k.append(bts.cap_psd(ops, k[-1], ops.lin((factor, value))))
+    n = np.asarray(k[0]).shape[-1]
+    mine = np.linalg.inv(np.eye(n)[None] + np.asarray(k[0]))
+    assert np.abs(mine - np.asarray(weak)).max() < 1.0e-9 * np.abs(np.asarray(weak)).max()
+    for s, d in enumerate(change):
+        got = np.asarray(k[s + 1]) - np.asarray(k[0])
+        assert np.abs(got - np.asarray(d)).max() < 1.0e-9 * max(np.abs(np.asarray(d)).max(), 1.0e-12), s
+        assert np.abs(np.asarray(d)).max() > 1.0e-4 * np.abs(np.asarray(k[0])).max(), s      # the changes are not zero
