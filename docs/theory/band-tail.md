@@ -408,6 +408,22 @@ The limit $a$ of the internal electrons is counted from the lowest empty level. 
 which $\Sigma$ is wanted, it is up to 10 eV too low for the states near the gap; their upper bound is then loose and
 the mean 2 to 5 meV too low.
 
+Both limits, of the internal electrons and of the response, end at the mean energy over $\mathbf k$ of the first omitted band. The
+two bounds err by 5 to 18 meV each with 3.5 bands per occupied band, and they cancel if the node of the second one lies at
+$a^*=(\langle x\rangle-\omega)/2$, where $\langle x\rangle$ is the mean energy of what the first rule misses. This is a few eV above the
+lowest omitted energy, which only a few $\mathbf k$ points reach. The lowest energy of the highest *stored* band, used before, lies up to
+9 eV below it and makes the levels too low and the gap too small: Si with 14 bands is then off by 7.8 meV instead of 1.0, MgO with
+14 by 5.4 instead of 0.6, SiC with 14 by 2.4 instead of 0.8 meV. The file with the orbitals should therefore hold at least
+one band more than `number_bands`; if it does not, the mean energy of the highest stored band is used. With six bands per occupied
+band the change is below 0.3 meV, and in a large cell the energies coincide.
+
+The average over the external states has to include all states within 10 eV of the gap. With 4 eV hackmanite (450 bands, 4000 points) is
+off by 13 instead of 1.3 meV. The window shrinks by itself only where the omitted bands begin less than 5 eV above its end.
+
+One rule for all occupied levels describes transitions that begin at the gap and others that begin 20 to 50 eV below it less well: with
+semicore electrons NaCl with 27 bands is off by 6.6 meV and TiO$_2$ with 48 bands by 6.3 meV. A closure of its own for each occupied shell
+gives 2.6 and 2.9 meV in a prototype, but it shifts the levels of MgO, GaAs and hackmanite by 4 to 5 meV and is not built in.
+
 For the response the mean of the two bounds is good as long as the omitted bands resemble plane waves. With $d$
 electrons it needs more stored bands: in rutile TiO$_2$ with bands up to 23 eV above the gap in $W$ the response is
 3 % too large and the gap 13 meV too small; with bands up to 60 eV the levels near the gap are within 1 to 3 meV.
