@@ -2271,6 +2271,7 @@ def _well_spread_measure(rng, n: int, *, n_lines: int = 24, lo: float = 1.3, hi:
 def test_frequency_stage_trial_derivative_fd(cpu_mesh_2x2, monkeypatch, kind):
     """Exact trial_pull FD (< 1e-10 algebraic; ~1e-7 at production FLOOR=1e-6), distributed 2x2 block
     recursion parity (< 1e-12), pull_sink streaming, and ops.tri_solve=None fallback."""
+    monkeypatch.setattr(matrices, "FOLLOW_TRIAL", True)
     from dataclasses import replace
     import importlib
     from gw import band_tail_algebra as algebra
@@ -2435,6 +2436,7 @@ def test_frequency_stage_trial_derivative_fd(cpu_mesh_2x2, monkeypatch, kind):
 def test_rpa_tail_derivative_fd_across_regular_choices(cpu_mesh_2x2, monkeypatch, distributed):
     """End-to-end RPA tail_stage -> frequency_stage (multi-nu) -> closing_stage + r0_bar FD parity
     across w in (0.003, 0.01, 0.03) + iso=1e-3, negative control without trial_pull, and O(w^2) insensitivity."""
+    monkeypatch.setattr(matrices, "FOLLOW_TRIAL", True)
     import importlib
     from gw import band_tail_algebra as algebra
     from solvers import moment_tail as mt
@@ -2594,6 +2596,7 @@ def test_rpa_tail_derivative_fd_across_regular_choices(cpu_mesh_2x2, monkeypatch
 def test_carrier_tail_derivative_fd_with_share(monkeypatch, share, iso):
     """End-to-end carrier tail FD parity (< 1e-6) across share in (0, 0.5, 1.0) and iso=1e-3,
     including near_axis_stage static_pull and perturbations to both occupied and carrier moments."""
+    monkeypatch.setattr(matrices, "FOLLOW_TRIAL", True)
     from gw import band_tail_algebra as algebra
 
     rng, ops, n = np.random.default_rng(757 + int(10 * share) + int(iso > 0.0)), local_ops(), 6
@@ -2711,6 +2714,7 @@ def test_carrier_tail_derivative_fd_with_share(monkeypatch, share, iso):
 def test_sublever_4a_last_use_release(cpu_mesh_2x2, monkeypatch):
     """Sub-lever 4a: carrier line/near/pairs release before closing_stage/settle, and release_forward=True
     releases work.chi (chi_tau) and prep.stored right after screening while respecting _keep_handoff."""
+    monkeypatch.setattr(matrices, "FOLLOW_TRIAL", True)
     from gw import band_tail_algebra as algebra
     from gw.forces import energies
 
@@ -2775,6 +2779,7 @@ def test_sublever_4a_last_use_release(cpu_mesh_2x2, monkeypatch):
 def test_closing_stage_preserves_caller_operands_and_tiny_mbare_fd(cpu_mesh_2x2, monkeypatch):
     """P0-1 (caller-owned operands survive closing_stage), P1-2 (kept == kept_c on tiny m_bare ~ 1e-15),
     and P2-5 (prep.short accounts for transient trial_acc matrices with the right sign)."""
+    monkeypatch.setattr(matrices, "FOLLOW_TRIAL", True)
     from gw import band_tail_algebra as algebra
     from gw.forces import energies
     from gw.forces.preparation import Stack

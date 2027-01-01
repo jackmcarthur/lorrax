@@ -129,6 +129,16 @@ def without_small(p, share: float = 2.0e-3, *, n_occ: int | None = None) -> np.n
     return out
 
 
+def _shallow(p, energy, n_occ: int) -> bool:
+    """True if no state with a weight lies so deep that it can emit an excitation; ``energy`` (Ry) from the valence edge."""
+    from .quadrature import REACH
+    n = min(int(np.shape(p)[1]), int(energy.shape[1]))
+    if n_occ >= energy.shape[1] or n < np.shape(p)[1]:
+        return False
+    gap, held, e = float(energy[:, n_occ:].min()), np.asarray(p)[:, :n] != 0.0, energy[:, :n]
+    return gap > 0.0 and float(np.max(np.where(held, np.maximum(e - gap, -e), 0.0))) <= REACH * gap
+
+
 def _normalize_weights_array(
     p_in, k_in, *, path: str, k_crys, energy, has_kernel: bool = False, has_rotation: bool = False,
 ) -> np.ndarray:
@@ -395,6 +405,8 @@ def resolve_state_specs(config, wfns, wfn, meta, sym, *, mesh_xy) -> list[ForceS
                 else:
                     _refuse_split_kernel_window(kernel, energy)
                     _refuse_split_kernel_degeneracy(kernel, energy)
+                    if not _shallow(p, e_arr - top_ry, n_occ_d):    # one small weight deep in the bands decides the quadrature of all
+                        p = without_small(p, n_occ=n_occ_d)
             else:
                 p = without_small(p, n_occ=n_occ_d)
             _refuse_empty_weights(p, path)
