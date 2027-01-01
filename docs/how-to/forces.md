@@ -184,6 +184,26 @@ A BSE file gives a weight to every band of the BSE window. The run leaves out th
 of the electrons or of the holes. One of the others deeper than 0.75 of the gap makes it take W next to the real axis and
 broaden every pair ([why](../theory/exciton-forces.md#rule)).
 
+## Dynamics {#dynamics}
+
+A trajectory is a loop over complete runs: SCF, NSCF, points, and for an exciton GW, BSE and its gradient, then one force pass with `rpa_forces = true` and `gw_density_file`. What a CO molecule needed to conserve energy
+([ground state](../theory/rpa-forces.md#accuracy), [exciton](../theory/exciton-forces.md#accuracy)):
+
+1. **The total energy** is that of `pw.x`, plus what the header of `rpa_forces.dat` tells to add, plus the energy of the exciton (`eigenvalues.dat`), plus the kinetic energy of the atoms.
+2. **The same numbers of points and stored bands and the same `force_frequencies` at every step**, all given by hand. Choose the points anew at every step, for the bands of the run. Store bands up to 60 eV.
+    With 35 eV the force of the exciton is as good, but the energy of the ground state drifts by 4 to 8 % of the kinetic energy and can jump.
+3. **Take the common force of all atoms out,** with the masses as weights. The code prints it and leaves it in.
+4. **Follow an exciton by its character, not by its number.** Excitons of other symmetry cross it. The next one is that with the largest
+
+    $$
+    \Bigl|\sum_{cv,c'v'}A_{cv}^*\,\langle c\vert c'\rangle\,A'_{c'v'}\,\langle v'\vert v\rangle\Bigr|^2 ,
+    $$
+
+    with the amplitudes $A$ and $A'$ from `eigenvectors.h5` (`write_eigenvectors`; valence bands count from the top down) and the orbitals from the WFN of both steps. Give its place to `exciton_weights`, `[0.0, 1.0]` for the second.
+5. **Leave deep bands such as O 2s out of the BSE window** (`number_val_bands_fine`). A hole there needs $W$ next to the real axis over 20 eV, whatever its weight, and stops the run.
+
+Several runs side by side on one node need CPU cores of their own, 16 per GPU. `srun --overlap` with a small `-c` gives all of them the same cores, and the integration rules then take a minute instead of two seconds.
+
 ## Size {#size}
 
 About 100 atoms with 28,000 interpolation points fit on four nodes with 16 A100. The number of GPUs must be a square.

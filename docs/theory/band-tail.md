@@ -150,6 +150,9 @@ $\vert s\vert\le0.9$). $U$ gets 2 % of $M_1$ as room, because errors of the high
 it below $L$; if it still is, 10 % and then 50 %. Silicon does not need the clip; localized
 shells do (MgO with 1 % error in the stored pairs: 115 meV without, 1 meV with).
 
+Steps 1 to 3 try fixed strengths in turn, and the first that works is taken. With few stored bands this can change between two close geometries, and the energies jump: $E_c$ of a CO molecule by 45 meV with bands
+to 35 eV, and not with bands to 62 eV ([trajectories](rpa-forces.md#accuracy)).
+
 ## 3 The tail's response {#response}
 
 The Rayleigh–Ritz value in the trial space $\{F_\nu\psi_i,\,(H-\varepsilon_i)F_\nu\psi_i\}$ is

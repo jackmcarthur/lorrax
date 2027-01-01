@@ -357,6 +357,19 @@ force of 9.36 eV/Å along the bond, 1.62 of it from the kernel:
 A hole in the highest filled orbital and an electron in the two lowest empty ones, without kernel: 6.62 eV/Å, and 6.63 from the differences of the GW energies.
 Every part of the four singlets is known from differences as well: bands 7.75 eV/Å, their mixing 2.60, orbitals in the kernel −0.96 and $W(0)$ −0.02.
 
+**Conservation of energy.** The same molecule with its bond along a face diagonal, where excitons of different symmetry cross without mixing. It starts at rest at 1.140 Å, close to the equilibrium of the ground state, in the lowest bright singlet
+($5\sigma\to2\pi^*$, 8.97 eV), and follows $E_{\rm RPA}+\Omega$ by velocity Verlet in steps of 0.5 fs. Every step has a DFT, a GW and a BSE run of its own; the exciton is the one most like that of the step before (overlap squared 0.9985 or more),
+the first of the spectrum at the start and the fourth from 1.35 Å on. The bond goes out to 1.512 Å in 15 fs and back to 1.345 Å in 23 fs, with up to 0.59 eV of kinetic energy. Largest changes of the total energy, and of its
+parts against the work of their own forces, in meV:
+
+| stored bands up to | total energy | time step | $E_x-E_{xc}$ | $E_c$ | exciton |
+|---|---|---|---|---|---|
+| 62 eV (150 bands) | 10.9 | 3.2 | 2.7 | 5.7 | 10.3 |
+| 35 eV (60 bands) | 71.4 | 3.1 | 1.5 | 81.1 | 12.9 |
+
+With 150 bands the change belongs to the bond length, not to the time: at the same length it is the same on the way out and back to 1 or 2 meV. The part of the exciton is 0.3 % of its force of 8.1 to 9.8 eV/Å. The forces of the exciton on C and O agree to 0.07 eV/Å at every step,
+also where band 2, with 6 % of the hole, comes to lie deeper than $0.75\,E_{\rm gap}$. With 60 bands the exciton does as well, but $E_c$ of the ground state does not: its force along the bond is 1 to 3 % too small, and it [jumps](rpa-forces.md#accuracy) by 45 meV at 1.39 Å.
+
 **Weights alone.** All 23 states of the displaced silicon cell within 3.2 eV of the band edges, 17 holes and 6 electrons, one at a time against exact slopes
 with all bands and no interpolation:
 

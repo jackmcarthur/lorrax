@@ -581,7 +581,21 @@ $E_x-E_{xc}$ is −4.26:
 | 62 eV (150 bands) | 0.09, 1.6 % | 0.08 |
 
 With 600 points instead of 1500 the second row is half as large again. $E_x-E_{xc}$ is right to 0.01 to 0.03 eV/Å in all of them. Differences of the program's own $E_c$ agree with its force to 0.02 eV/Å with 150 bands. With
-60 bands $E_c$ jumps by 0.04 eV between bond lengths 0.02 bohr apart, while the force keeps the error of the table: do not judge a force, or the conservation of energy along a trajectory, by such energies.
+60 bands $E_c$ jumps by 0.045 eV at a bond length of 1.39 Å, while the force keeps the error of the table: do not judge a force by such differences. The cause is the closure. It tries a few ways to make the moments of the omitted
+bands [safe to invert](band-tail.md#regular) and takes the first that works, and with few stored bands that can be another one at the next geometry. Below 1.39 Å it raised $M_3$ strongly, above it added an isotropic part of $10^{-4}$. With 150 bands it took the
+second way at all geometries.
+
+**Conservation of energy.** The same molecule, its bond along a face diagonal, starts at rest at 1.222 Å, 0.08 Å longer than in equilibrium. Newton's equations are solved with these forces by velocity Verlet in steps of 0.5 fs for
+17 fs, one period. Every step has a DFT run, interpolation points and a force pass of its own, with the same numbers of points, bands and frequencies. The bond runs between 1.222 and 1.076 Å, and the atoms have up to 0.28 eV of kinetic
+energy. Changes of the total energy, in meV:
+
+| stored bands up to | largest | rms | after one period | of the largest: time step | $E_x-E_{xc}$ | $E_c$ |
+|---|---|---|---|---|---|---|
+| 62 eV (150 bands) | 5.1 | 1.8 | 0.4 | 2.5 | 1.5 | 3.9 |
+| 35 eV (60 bands) | 21.5 | 6.3 | 5.9 | 2.5 | 1.2 | 21.4 |
+
+The last three columns are the largest contributions, not all at the same time: what the integrator does with exact forces, and the energy of each part against the work of its own force. The points are chosen anew at every step, which
+makes the energies scatter by 1 to 2 meV. With a time step of 1 fs the integrator alone would change the energy by 10 meV, with 2 fs by 31.
 
 **What the trial vectors of the omitted bands leave open** is smaller. They are made from moments with a [regular part](band-tail.md#regular) of 1 %, and the slope keeps
 them fixed (section 4), also where the band tail [repairs](band-tail.md#consistent) $M_3$. So the force misses terms of first order in both. With them the slope of a small model agrees
