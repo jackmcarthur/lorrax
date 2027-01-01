@@ -902,6 +902,15 @@ def refuse_unsupported_forces(config) -> None:
     """``GATE forces_*``: the forces are derivatives of the closed band sums (:mod:`gw.forces`)."""
     group = config.forces
     has_density = bool(group.density_file or getattr(group, "density_files", ()))
+    asked = [key for key, on in (("rpa_forces", group.rpa), ("gw_density_file", has_density),
+                                 ("exciton_weights", getattr(config, "_exciton_weights", False))) if on]
+    more = getattr(config, "_band_tail_additions", ())
+    if asked and more:
+        raise ValueError(
+            f"GATE band_tail_outside_forces: got: {', '.join(more)} with {' and '.join(asked)}; want: band_tail_moments = 4, "
+            "band_tail_outside = false, band_tail_exact = false; why: the force pass differentiates the closure of four moments "
+            "without these additions, so they would be ignored, and the W(0) of an exciton would come from another closure; "
+            "fix: remove the keys (band_tail = true leaves them out by itself in a deck with forces), or drop the forces.")
     if not (group.rpa or has_density):
         if group.only:
             raise ValueError(
@@ -3111,6 +3120,10 @@ def _assemble_input_config(
         _pseudo_dir=params.get("_pseudo_dir"),
         _expert_keys=frozenset(params.get("_expert_keys", ())),
         _band_tail_note=str(params.get("_band_tail_note", "")),
+        _band_tail_additions=tuple(
+            f"{key} = {str(params[key]).lower()}" for key, plain in (
+                ("band_tail_outside", False), ("band_tail_moments", 4), ("band_tail_exact", False)) if params[key] != plain),
+        _exciton_weights=bool(str(params.get("exciton_weights") or "").strip()),
         restart_mode=_restart_mode,
         do_preprocessing=_do_preproc,
         nband=int(_bands.isdf),
@@ -5289,6 +5302,8 @@ class LorraxConfig:
     _pseudo_dir: str | None = None
     _expert_keys: frozenset = frozenset()
     _band_tail_note: str = ""           # what band_tail = true set, for the log
+    _band_tail_additions: tuple[str, ...] = ()      # "key = value" of what the deck adds to the closure of four moments
+    _exciton_weights: bool = False      # the deck asks the BSE for the file that the forces of excitons need
     #: Structured restart policy (``OFF | ON | AUTO | DO_PREPROCESSING``).
     restart_mode: RestartMode = RestartMode.OFF
     #: Run missing preprocessing in-process before Stage 1 (from ``do_preprocessing = true`` or ``restart = do_preprocessing``).

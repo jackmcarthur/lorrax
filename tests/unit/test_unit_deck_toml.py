@@ -1108,6 +1108,25 @@ def test_band_tail_switch_sets_what_the_deck_does_not_name(tmp_path, form):
         assert flat == four and cfg.forces is not None
 
 
+@pytest.mark.parametrize("force", ["rpa_forces = true\nforces_only = true", "gw_density_file = w.h5", "exciton_weights = 1.0"])
+@pytest.mark.parametrize("key", ["band_tail_moments = 5", "band_tail_outside = true", "band_tail_exact = true"])
+def test_forces_refuse_the_additions_to_the_closure(tmp_path, key, force):
+    """Each addition with each force key is refused by name, also beside ``band_tail = true``; either alone is read."""
+    deck = tmp_path / "deck.in"
+
+    def read(*lines):
+        deck.write_text("[cohsex]\nsys_dim = 3\nbispinor = false\ncompute_mode = tangential\nqp_solver = one_shot_dft\n"
+                        "number_bands = 60\nnval = 4\nncond = 4\n" + "\n".join(lines) + "\n", encoding="utf-8")
+        return LorraxConfig.from_input_file(str(deck), resolve_hardware=False, print_fn=lambda *a: None)
+    both = "w_band_tail = true\nsigma_band_tail = true"
+    for base in (both, "band_tail = true") + (() if "moments" in key else ("w_band_tail = true",)):
+        with pytest.raises(ValueError, match=f"GATE band_tail_outside_forces: got: {key} with {force.split()[0]}; want: .*why: .*fix: "):
+            read(base, key, force)
+    read(both, key)
+    read(both, force)
+    read("band_tail = true", force)
+
+
 def test_band_tail_five_outside_exact_and_fine_toml_roundtrip(tmp_path):
     """[gw] band_tail_exact, band_tail_outside, band_tail_moments=5 and [expert] fine tier round-trip cleanly."""
     from gw.gw_config import band_tail_identity
