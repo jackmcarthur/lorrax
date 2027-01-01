@@ -67,6 +67,7 @@ class SampleRule:
     weights: np.ndarray                 # (n, n): D_p = sum_a weights[p, a] S(i u_a)
     window: float                       # range on each side of the gap that Sigma_c is fitted in
     n_energy: int                       # energies of that fit on each side
+    ceiling: float | None = None        # excitations of W below it are single poles of a W model
 
 
 def markov_energies(nodes, lowest: float, highest: float) -> np.ndarray:
@@ -88,11 +89,13 @@ def markov_energies(nodes, lowest: float, highest: float) -> np.ndarray:
     return np.sqrt(np.sort(0.5 * (np.cos(at) * (b - a) + a + b)))
 
 
-def sample_rule(cutoff_ry: float, window_ev: float = WINDOW_EV, n: int = N_SAMPLES) -> SampleRule:
+def sample_rule(cutoff_ry: float, window_ev: float = WINDOW_EV, n: int = N_SAMPLES, *,
+                poles: bool = False) -> SampleRule:
     """The rule for orbitals with the plane-wave cutoff ``cutoff_ry`` and states within ``window_ev`` of the gap.
 
     Frequencies: zero and a geometric series from 4 eV to 0.4 cutoffs.  Energies: from 2.5 eV above the
-    window to 1.08 cutoffs.  Nothing depends on the material.
+    window to 1.08 cutoffs.  Nothing depends on the material.  ``poles``: the excitations below the lowest
+    energy are single poles.
     """
     cutoff_ev = float(cutoff_ry) * RYD_TO_EV
     if not _LAST * cutoff_ev > 2.0 * _FIRST_EV:
@@ -106,15 +109,17 @@ def sample_rule(cutoff_ry: float, window_ev: float = WINDOW_EV, n: int = N_SAMPL
     scale = 1.0 / np.abs(value).max(axis=1)
     weights = np.linalg.inv(value * scale[:, None]) * scale
     return SampleRule(nodes, energies, weights, (float(window_ev) + _REACH_EV) / RYD_TO_EV,
-                      5 + 2 * int(np.ceil(max(float(window_ev) - WINDOW_EV, 0.0) / WINDOW_EV)))
+                      5 + 2 * int(np.ceil(max(float(window_ev) - WINDOW_EV, 0.0) / WINDOW_EV)),
+                      (float(window_ev) + _MARGIN_EV) / RYD_TO_EV if poles else None)
 
 
 def rule_for_run(wfns, wfn, meta, config, *, five: bool) -> SampleRule:
     """The rule of a run; refuses what the samples do not describe.
 
-    A state farther from its band edge than the lowest excitation of W can emit it.  That needs the single
-    poles of W below the window half width plus 2.5 eV, which this form does not build yet: such windows and
-    metals refuse (``w_samples_without_poles`` accepts the missing term for comparisons).
+    A state farther from its band edge than the lowest excitation of W can emit it.  Where the window is wider
+    than the lowest transition energy, the excitations below the window half width plus 2.5 eV are therefore
+    taken as single poles from the W model of the run and subtracted from the samples
+    (``w_samples_without_poles`` leaves them out, for comparisons).  Metals refuse.
     """
     if not five:
         raise ValueError(
@@ -126,15 +131,8 @@ def rule_for_run(wfns, wfn, meta, config, *, five: bool) -> SampleRule:
     window = sigma.w_qp_window_ev if bool(getattr(sigma, "w_qp_window_given", False)) else (-WINDOW_EV, WINDOW_EV)
     window_ev = max(abs(float(e)) for e in window)
     lowest_ev = transitions(wfns, meta)[3] * RYD_TO_EV
-    if window_ev > lowest_ev and not bool(getattr(screening, "w_samples_without_poles", False)):
-        raise ValueError(
-            f"GATE w_imaginary_samples_window: got: states up to {window_ev:.2f} eV from the band edges and a "
-            f"lowest transition energy of {lowest_ev:.2f} eV; want: a window (sigma_w_qp_window_ev) inside that "
-            "energy; why: a state farther from its band edge than an excitation of W can emit it, and the "
-            "single poles that describe this are not built in this form; fix: set sigma_w_qp_window_ev = "
-            f"-{0.95 * lowest_ev:.2f}:{0.95 * lowest_ev:.2f} (with sigma_w_accuracy = fine), or set "
-            "w_imaginary_samples = false; w_samples_without_poles = true runs without the term.")
-    return sample_rule(float(wfn.ecutwfc), window_ev)
+    poles = window_ev > lowest_ev and not bool(getattr(screening, "w_samples_without_poles", False))
+    return sample_rule(float(wfn.ecutwfc), window_ev, poles=poles)
 
 
 def line_weights(rule: SampleRule, x, filled, eta: float) -> np.ndarray:
@@ -267,23 +265,26 @@ def screened(ops: DenseOps, k):
 
 
 def samples_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: float, first: float,
-                  nodes: tuple, return_trials: bool = True) -> dict:
+                  nodes: tuple, with_v: bool = False, return_trials: bool = True) -> dict:
     """The samples ``S(i u_a)`` of a group of q, in the place of :func:`gw.band_tail_algebra.static_stage`.
 
-    ``operands``: closure moments and stored moments (set by set) and ``h_sub`` as there, the fifth moments
-    of the closure and of the stored bands (set by set), then the stored bands' ``X(i u_a)`` between
-    centroids.  ``nodes``: the frequencies over the edge.  ``weak`` is the first sample, ``change`` the
-    others (they take the places of the static stage's matrices between the stages); ``tail`` the size of
-    the static response of the omitted bands of every q.
+    ``operands``: closure moments and stored moments (set by set) and ``h_sub`` as there, with ``with_v`` the
+    Coulomb matrix ``V`` or a function that returns it, the fifth moments of the closure and of the stored
+    bands (set by set), then the stored bands' ``X(i u_a)`` between centroids.  ``nodes``: the frequencies
+    over the edge.  ``weak`` is the first sample, ``change`` the others (they take the places of the static
+    stage's matrices between the stages); ``tail`` the size of the static response of the omitted bands of
+    every q; ``v_screen`` (with ``with_v``) the Coulomb matrix ``V~ = V - h_sub K_t(0) [1 + K_t(0)]^-1 h_sub^+``
+    a W model for the single poles is built with, as in the static stage.
     """
     from .band_tail_algebra import fourth_moment, omitted_moments, response_mean, trial_stage
-    n = len(nodes)
+    n, at = len(nodes), 8 * n_sets + (2 if with_v else 1)
     between = list(operands[len(operands) - n:])
-    more = list(operands[8 * n_sets + 1:len(operands) - n])
+    more = list(operands[at:len(operands) - n])
     if len(more) != 2 * n_sets:
         raise ValueError(f"samples_stage: expected {2 * n_sets} fifth-moment operands, got {len(more)}")
     fourth = [tuple(more[i::n_sets]) for i in range(n_sets)]
     h_sub = operands[8 * n_sets]
+    v = operands[8 * n_sets + 1] if with_v else None
     factor = 2.0 * g_s / edge
     closure, stored = ([operands[4 * (k + i):4 * (k + i + 1)] for i in range(n_sets)] for k in (0, n_sets))
     operands.clear()                                                # each is used once
@@ -299,6 +300,11 @@ def samples_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge:
     while values:
         k_tail.append(cap_psd(ops, k_tail[-1], ops.lin((factor, values.pop(0)))))
     tail = ops.top(k_tail[0])
+    v_screen = None
+    if with_v:
+        hw = ops.mm(h_sub, screened(ops, k_tail[0]))
+        v_screen = ops.herm(ops.mm(hw, h_sub, tb="C", alpha=-1.0, c=ops.lin((1.0, v() if callable(v) else v))))
+        del hw, v
     h_dag, samples = ops.adj(h_sub), []
     for a in range(n):
         xh = ops.mm(between[a], h_sub)
@@ -312,6 +318,8 @@ def samples_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge:
         del k
     del h_dag
     out = dict(weak=samples[0], change=samples[1:], tail=tail, window=[], trials=[], check=[])
+    if with_v:
+        out["v_screen"] = v_screen
     if n_sets == 2:
         tr = trial_stage(ops, closure[1], stored[1], h_sub, edge=edge, first=first,
                          return_trials=return_trials, fourth=fourth[1])
@@ -319,22 +327,43 @@ def samples_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge:
     return out
 
 
-def linear_stage(ops: DenseOps, operands, *, edge: float, first: float, poles: tuple, weights: tuple,
-                 reach: tuple | None = None) -> dict:
+def linear_stage(ops: DenseOps, operands, poles2=None, *, edge: float, first: float, poles: tuple,
+                 weights: tuple, nodes: tuple = (), ceiling: float = 0.0, reach: tuple | None = None) -> dict:
     """What Sigma_c reads of the samples, in the place of :func:`gw.band_tail_algebra.pole_stage`.
 
     ``operands``: ``h_sub``, the samples ``S(i u_a)``, and the five matrices of the window.  ``poles``: the
     energies ``g_p`` over the edge; ``weights[p][a]``: ``C_pa``.  ``residues[a]`` is the sample between
     centroids, ``h S h^+``, for the stored internal states; ``pull`` and ``low`` are the five matrices of
     the omitted internal states, mean of the two bounds, and ``dressed``, ``between`` the interactions of
-    :mod:`gw.band_tail_exact` (with ``reach``), all with ``D_p`` at ``g_p`` and no single poles.
+    :mod:`gw.band_tail_exact` (with ``reach``), all with ``D_p`` at ``g_p``.
+
+    With ``poles2`` ``(q, m)`` (Ry^2) of a W model, ``h_inv`` and its vectors ``b`` ``(q, n, m)`` follow
+    ``h_sub``: the poles below ``ceiling`` (Ry) are taken out of the samples (at ``nodes``, over the edge)
+    and enter the omitted internal states and the exact product as single poles; the stored internal states
+    read them from the model itself.  ``n_low`` is their number for every q.
     """
     from .band_tail_algebra import upper_moments
     n = len(poles)
-    h, samples, window = operands[0], list(operands[1:1 + n]), list(operands[1 + n:])
+    h = operands[0]
+    vectors = energies = n_low = None
+    if poles2 is not None:
+        v = ops.mm(operands[1], operands[2])
+        del operands[1:3]
+        low = (poles2 > 0.0) & (poles2 < ceiling**2)
+        n_low = jnp.sum(low, axis=1).astype(jnp.float64)
+        safe = jnp.where(low, poles2, 1.0)
+    samples, window = list(operands[1:1 + n]), list(operands[1 + n:])
     if len(window) != 5:
         raise ValueError(f"linear_stage: expected the 5 matrices of the window, got {len(window)}")
     operands.clear()
+    if poles2 is not None:
+        for a, nu in enumerate(nodes):
+            part = ops.mm(ops.col_scale(v, jnp.where(low, 1.0 / (safe + (nu * edge) ** 2), 0.0)), v, tb="C")
+            samples[a] = ops.lin((1.0, samples[a]), (-1.0, ops.herm(part)))
+            del part
+        vectors = ops.lin((1.0 / edge, ops.col_scale(v, jnp.where(low, 1.0, 0.0))))
+        energies = jnp.where(low, jnp.sqrt(safe), 0.0) / edge
+        del v
     parts = [ops.lin(*zip(map(float, row), samples)) for row in weights]
 
     def between_centroids(d):
@@ -346,20 +375,22 @@ def linear_stage(ops: DenseOps, operands, *, edge: float, first: float, poles: t
         residues.append(between_centroids(samples.pop(0)))
     trial_nodes = (0.0, *poles)
     pairs = [ritz_vectors(ops, window[:4], g, assume_hermitian=True) for g in trial_nodes]
-    s = stationary_moments(ops, pairs, trial_nodes, vectors=None, energies=None, residues=parts,
+    s = stationary_moments(ops, pairs, trial_nodes, vectors=vectors, energies=energies, residues=parts,
                            residue_nodes=poles)
     del pairs
-    upper = upper_moments(ops, window, None, None, parts, first=first, poles=poles)
+    upper = upper_moments(ops, window, vectors, energies, parts, first=first, poles=poles)
     del window
     s = [ops.lin((0.5, x), (0.5, y)) for x, y in zip(s, upper)] + [ops.lin((0.5, upper[4]))]
     del upper
     pull = [x if power == 0 else ops.lin((edge ** -power, x)) for power, x in enumerate(s)]
     del s
     out = dict(residues=residues, pull=pull, low=[between_centroids(x) for x in pull])
+    if n_low is not None:
+        out["n_low"] = n_low
     if reach is not None:
         from .band_tail_exact import interactions
         out["dressed"], out["between"] = interactions(
-            ops, h, None, None, parts, poles, pull, edge=edge, filled=reach[0], empty=reach[1])
+            ops, h, vectors, energies, parts, poles, pull, edge=edge, filled=reach[0], empty=reach[1])
     return out
 
 

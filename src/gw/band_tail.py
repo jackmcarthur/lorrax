@@ -1090,7 +1090,8 @@ def _finish_first_stage_group(
     """Shared static_stage, optional deferred trial_stage, validation, V~ write, and parking.
 
     ``between``: the stored bands' response at the frequencies of ``tail.samples``; then the samples of W take
-    the place of the static response, and no ``V~`` is written (:mod:`gw.band_tail_samples`).
+    the place of the static response, and ``V~`` is written only where a W model gives the single poles
+    (:mod:`gw.band_tail_samples`).
     """
     line = tail.n_external > 0
     n_sets = len(levels.sets)
@@ -1104,9 +1105,12 @@ def _finish_first_stage_group(
         stage, more = algebra.static_stage, {}
     else:
         from .band_tail_samples import samples_stage
-        operands = [*closure_stage, *stored_ops, h_sub, *fourth_stage, *between]
+        with_v = tail._v_screen_store is not None
+        operands = [*closure_stage, *stored_ops, h_sub,
+                    *(([v_op() if (whole and not defer_set1) else v_op]) if with_v else []), *fourth_stage, *between]
         between.clear()
-        stage, more = samples_stage, dict(nodes=tuple(float(u) / tail.edge_ry for u in tail.samples.nodes))
+        stage = samples_stage
+        more = dict(nodes=tuple(float(u) / tail.edge_ry for u in tail.samples.nodes), with_v=with_v)
     closure_stage.clear()
     stored_ops.clear()
     out = algebra.run_stage(
@@ -1163,9 +1167,9 @@ def _finish_first_stage_group(
         receipt["trial_range"] = (min(lo, old[0]), max(hi, old[1]))
         safe_delete_owned(out["check"][0], *out["window"])
         out["check"] = []
-    if between is None:
+    if tail._v_screen_store is not None:
         v_scr = _to_complex_sym(out["v_screen"], mesh, real=real, tail=tail, span=group.span, meta=meta, sym=sym)
-        lap("static response", v_scr, out["weak"], out["change"])
+        lap("static response" if between is None else "samples of W", v_scr, out["weak"], out["change"])
         tail._v_screen_store.put_device(rows.start, v_scr, delete=True)
     else:
         lap("samples of W", out["weak"], out["change"])
@@ -1711,9 +1715,10 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
             from .band_tail_samples import rule_for_run
             samples = rule_for_run(wfns, wfn, meta, config, five=five and line and prebuilt is None)
         avail_entry = _remaining_hbm(mesh_xy, wfns, op.values, prebuilt)
-        # With samples of W no pole model is built, so nothing reads a weakened Coulomb matrix.
+        # With samples of W a pole model is built only for the single poles below the window's ceiling;
+        # without it nothing reads a weakened Coulomb matrix.
         v_store = (matrix_store(n_q, n, mesh_xy, waits=False, available_device_bytes=avail_entry)
-                   if samples is None else None)
+                   if (samples is None or samples.ceiling is not None) else None)
         g_s = (
             spin_degeneracy_factor(wfn)
             if (wfn is not None and hasattr(wfn, "occupation_state_capacity"))
@@ -1997,7 +2002,9 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
             + " ".join(f"{u * ev:.2f}" for u in samples.nodes) + " eV; energies "
             + " ".join(f"{g * ev:.2f}" for g in samples.energies) + f" eV; window {samples.window * ev:.2f} eV, "
             f"{samples.n_energy} energies on each side; stored bands from {receipt['sample_times']} times "
-            f"(error {receipt['sample_time_error']:.1e})")
+            f"(error {receipt['sample_time_error']:.1e}); "
+            + ("no single poles" if samples.ceiling is None else
+               f"single poles of the W model below {samples.ceiling * ev:.2f} eV"))
     return tail
 
 
@@ -2040,7 +2047,8 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
     lap = Laps(tail.receipt["seconds"])
     n_q, n = int(tail.wedge.n_wedge), int(meta.mu_basis.n_packed)
     line = tail.crystal is not None
-    joint = tail.samples is not None                # no W model: the samples of W are all there is to read
+    joint = tail.samples is not None                # Sigma_c reads samples of W on the imaginary axis
+    model = not joint or tail.samples.ceiling is not None          # a W model, if only for its lowest poles
     acc, weights = None, tail.wedge.star_sizes()
     # W ~ 2 B_k g_k / (z^2 - g_k^2), and the matrices that wait for the stored bands' part.
     tail.residues, low = [], []
@@ -2087,13 +2095,14 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
             from .band_tail_samples import linear_stage
             tail.poles = tuple(float(g) / tail.edge_ry for g in tail.samples.energies)
             mixing = tuple(tuple(float(x) for x in row) for row in tail.samples.weights)
+            over_edge = tuple(float(u) / tail.edge_ry for u in tail.samples.nodes)
         if line and tail.exact_product:
             from .band_tail_exact import ExactProduct
             exact = ExactProduct(tail, tail.crystal.blocks.wfn, meta, mesh_xy, n_q)
 
         if tail._sym_policy is None and not tail.wedge.is_whole_zone():
             tail._sym_policy = _symmetry_policy(tail.wedge, meta, sym)
-        header = None if joint else validate_tangential_model(
+        header = None if not model else validate_tangential_model(
             handle["path"], expected_identity=handle["identity"], mesh_xy=mesh_xy,
             capacity=meta.tangential_capacity)
         rep = NamedSharding(mesh_xy, P())
@@ -2103,13 +2112,13 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
             prev_pot_read = getattr(tail.potentials, "_read", None)
             tail.potentials._read = read_zeta
         with timing.section("band_tail.common_poles", announce=True, label="band tail: common poles"):
-            with (contextlib.nullcontext() if joint else open_tangential_model(handle["path"], mesh_xy=mesh_xy)) as io:
+            with (open_tangential_model(handle["path"], mesh_xy=mesh_xy) if model else contextlib.nullcontext()) as io:
                 while tail.groups:
                     group = tail.groups.pop(0)
                     q0 = group.rows.start
                     held = _restore_held(tail, group, coulomb, n_q, mesh_xy)
                     b = poles2 = None
-                    if not joint:
+                    if model:
                         b, poles2, _ = read_tangential_matrix(io, group.span, meta=meta, header=header)
                         if group.real:
                             b_r, poles2 = algebra.real_columns(b, poles2, mesh_xy)
@@ -2118,7 +2127,8 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                     lap("read the W model", held, b)
                     h_inv_for_fields = held["h_inv"] if need_zeta_stream else None
                     # As in the first stage: the list alone holds them, each goes after its last use.
-                    operands = ([held["h_sub"], held["weak"], *held["change"], *held.get("window", ())] if joint else
+                    operands = ([held["h_sub"], *((held["h_inv"], b) if model else ()), held["weak"], *held["change"],
+                                 *held.get("window", ())] if joint else
                                 [held["h_sub"], held["h_inv"], held["weak"], *held["change"], b,
                                  *held.get("window", ())])
                     del held, b
@@ -2126,10 +2136,14 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                     try:
                         if joint:
                             out = algebra.run_stage(
-                                linear_stage, mesh_xy, operands,
+                                linear_stage, mesh_xy, operands, *((poles2,) if model else ()),
                                 whole=_group_whole(tail, group, n, mesh_xy), edge=tail.edge_ry,
                                 first=float(tail.first), poles=tail.poles, weights=mixing,
+                                **(dict(nodes=over_edge, ceiling=float(tail.samples.ceiling)) if model else {}),
                                 **({} if exact is None else dict(reach=exact.reach)))
+                            if model:                               # how many single poles the stored states read
+                                tail.receipt["low_poles"] = tail.receipt.get("low_poles", 0) + int(round(float(
+                                    np.asarray(out.pop("n_low")).sum())))
                         else:
                             out = algebra.run_stage(
                                 algebra.pole_stage, mesh_xy, operands, poles2,

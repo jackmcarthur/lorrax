@@ -1482,8 +1482,9 @@ def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, m
             handoff.release()
     try:
         _close_hl_zeta_source(isdf)                                     # if the tail had no use for it
-        # With samples of W on the imaginary axis (gw.band_tail_samples) no W model is built.
-        W_by_role = {} if tail.samples is not None else screen(V_q_scr=tail.v_screen)
+        # With samples of W on the imaginary axis (gw.band_tail_samples) a W model is built only for the
+        # single poles below the ceiling of the window, if there are any.
+        W_by_role = {} if tail.v_screen is None else screen(V_q_scr=tail.v_screen)
         W_by_role.update(_band_tail=tail, _band_tail_finish=partial(
             finish_band_tail, tail, W_by_role.get("tangential"), wfns, meta, config, sym=sym,
             mesh_xy=mesh_xy, V_q=V_q))
@@ -1648,7 +1649,8 @@ def _screening_result(W_by_role, V_q, config, mode):
 		return "no screened W (bare exchange)"
 	if getattr(W_by_role.get("_band_tail"), "samples", None) is not None:
 		return (f"W(q, i u) sampled at {len(W_by_role['_band_tail'].samples.nodes)} imaginary frequencies "
-		        "with the band tail (no W model)")
+		        "with the band tail" + (" (no W model)" if "tangential" not in W_by_role else
+		                                "; tangential model for the single poles below the window's ceiling"))
 	if mode is ComputeMode.TANGENTIAL or "tangential" in W_by_role:
 		head = " + q->0 head" if config.head.correction is HeadCorrection.FULL else ""
 		return f"W(q, omega) tangential model{head} ready"
