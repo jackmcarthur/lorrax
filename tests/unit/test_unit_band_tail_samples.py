@@ -279,33 +279,121 @@ def test_trials_of_the_single_poles_do_not_feel_high_energies(monkeypatch):
 
 def test_keys_refuse_without_the_band_tail():
     from gw.gw_config import refuse_unsupported_band_tail
-    config = SimpleNamespace(screening=SimpleNamespace(w_band_tail=False, w_imaginary_samples=True))
+    off = dict(w_band_tail=False, w_samples_without_poles=False)
+    config = SimpleNamespace(screening=SimpleNamespace(w_imaginary_samples=True, **off))
     with pytest.raises(ValueError, match="GATE w_imaginary_samples_tail"):
         refuse_unsupported_band_tail(config)
-    refuse_unsupported_band_tail(SimpleNamespace(screening=SimpleNamespace(w_band_tail=False, w_imaginary_samples=False)))
+    refuse_unsupported_band_tail(SimpleNamespace(screening=SimpleNamespace(w_imaginary_samples=False, **off)))
     with pytest.raises(ValueError, match="GATE w_imaginary_samples_tail"):
         bts.rule_for_run(None, None, None, None, closures=False)
 
 
+_DECK = ("[cohsex]", "sys_dim = 3", "bispinor = false", "compute_mode = tangential", "qp_solver = one_shot_dft",
+         "number_bands = 60", "nval = 4", "ncond = 4", "w_band_tail = true", "sigma_band_tail = true")
+_SAMPLES = ("w_imaginary_samples = true", "head_correction = off", "write_restart_tensors = false")
+
+
+def _read(tmp_path, *lines):
+    from gw.gw_config import LorraxConfig
+    deck = tmp_path / "deck.in"
+    deck.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return LorraxConfig.from_input_file(str(deck), resolve_hardware=False, print_fn=lambda *a: None)
+
+
+def test_the_deck_is_read_with_the_keys(tmp_path):
+    config = _read(tmp_path, *_DECK, *_SAMPLES)
+    assert config.screening.w_imaginary_samples and not config.screening.w_samples_without_poles
+    assert _read(tmp_path, *_DECK, *_SAMPLES, "w_samples_without_poles = true").screening.w_samples_without_poles
+    assert not _read(tmp_path, *_DECK).screening.w_imaginary_samples
+
+
+@pytest.mark.parametrize("lines,gate", [
+    (_SAMPLES[:1] + _SAMPLES[2:], "w_imaginary_samples_head: got: head_correction = "),      # the default of the head
+    (_SAMPLES[:2], "w_imaginary_samples_static_w: got: write_restart_tensors = true"),         # and of the restart file
+    (_SAMPLES + ("write_wfn_h5 = true",), "w_imaginary_samples_diagonal: got: write_wfn_h5 = true"),
+    (_SAMPLES + ("write_qsgw_datasets = true",), "w_imaginary_samples_diagonal: got: write_qsgw_datasets = true"),
+    (("w_samples_without_poles = true",), "w_samples_without_poles: got: w_samples_without_poles = true without"),
+    (_SAMPLES + ("rpa_forces = true", "forces_only = true"),
+     "band_tail_outside_forces: got: w_imaginary_samples = true with rpa_forces"),
+    (_SAMPLES + ("rpa_forces = true",), "band_tail_outside_forces: got: w_imaginary_samples = true with rpa_forces"),
+    (_SAMPLES + ("gw_density_file = w.h5",), "band_tail_outside_forces: got: w_imaginary_samples = true with gw_density_file"),
+    (_SAMPLES + ("exciton_weights = 1.0",), "band_tail_outside_forces: got: w_imaginary_samples = true with exciton_weights"),
+])
+def test_the_deck_alone_refuses(tmp_path, lines, gate):
+    """What the samples do not give is refused when the deck is read, before anything is computed: head and wings,
+    a static W for a restart, rotated states and matrices of Sigma, forces (with and without forces_only)."""
+    with pytest.raises(ValueError, match=f"GATE {gate}.*want: .*why: .*fix: "):
+        _read(tmp_path, *_DECK, *lines)
+
+
 def test_metals_and_windows(monkeypatch):
-    """A window wider than the lowest transition asks for single poles below its half width plus 2.5 eV; metals refuse."""
+    """Single poles below the window half width plus 2.5 eV are asked for when the lowest transition lies less than
+    the reach above the half width, also when it lies above it; metals refuse."""
     import gw._bank_quadrature as quadrature
-    energy = np.array([[-0.2, 0.0, 0.1, 0.9], [-0.3, -0.05, 0.12, 1.1]])
-    def table(f):
+    reach = bts._POLE_REACH_EV
+
+    def table(f, gap):
+        energy = np.array([[-0.2, 0.0, gap, gap + 0.8], [-0.3, -0.05, gap + 0.02, gap + 1.0]])
         return lambda wfns, meta: (energy, f, np.where(np.arange(4) < 4, 1.0 - f, 0.0), 0.0, {})
+    filled = np.array([[1.0, 1.0, 0.0, 0.0]] * 2)
     config = SimpleNamespace(sigma=SimpleNamespace(w_qp_window_ev=(-2.5, 2.5), w_qp_window_given=False),
                              screening=SimpleNamespace(w_samples_without_poles=False))
     wfn = SimpleNamespace(ecutwfc=80.0)
-    monkeypatch.setattr(quadrature, "response_weights", table(np.array([[1.0, 1.0, 0.0, 0.0]] * 2)))
+    monkeypatch.setattr(quadrature, "response_weights", table(filled, 0.1))
     e, f, u, lowest, highest = bts.transitions(None, None)
     assert np.isclose(lowest, 0.1) and np.isclose(highest, 1.4) and e[0, 1] < 0.0 < e[0, 2]
     rule = bts.rule_for_run(None, wfn, None, config, closures=True)                   # gap 1.36 eV, window 2.5 eV
-    assert np.isclose(rule.ceiling * RYD_TO_EV, 5.0)
+    assert np.isclose(rule.ceiling * RYD_TO_EV, 5.0) and np.isclose(rule.lowest * RYD_TO_EV, 0.1 * RYD_TO_EV)
     config.screening.w_samples_without_poles = True
     assert bts.rule_for_run(None, wfn, None, config, closures=True).ceiling is None
     config.screening.w_samples_without_poles = False
+    # A window of 1.2 eV inside the gap of 1.36 eV: a state at its end is 0.16 eV from the lowest excitation.
     config.sigma = SimpleNamespace(w_qp_window_ev=(-1.0, 1.2), w_qp_window_given=True)
-    assert bts.rule_for_run(None, wfn, None, config, closures=True).ceiling is None  # inside the gap: no poles
-    monkeypatch.setattr(quadrature, "response_weights", table(np.array([[1.0, 0.6, 0.4, 0.0]] * 2)))
+    assert np.isclose(bts.rule_for_run(None, wfn, None, config, closures=True).ceiling * RYD_TO_EV, 3.7)
+    # The lowest transition just inside and just outside of the reach above the window.
+    for beyond, poles in ((-0.05, True), (0.05, False)):
+        monkeypatch.setattr(quadrature, "response_weights", table(filled, (1.2 + reach + beyond) / RYD_TO_EV))
+        assert (bts.rule_for_run(None, wfn, None, config, closures=True).ceiling is not None) == poles, beyond
+    monkeypatch.setattr(quadrature, "response_weights", table(np.array([[1.0, 0.6, 0.4, 0.0]] * 2), 0.1))
     with pytest.raises(ValueError, match="GATE w_imaginary_samples_gap"):
         bts.rule_for_run(None, wfn, None, config, closures=True)
+
+
+def test_the_matrices_of_sigma_leave_the_file(tmp_path):
+    """Band-diagonal Sigma_c: the two matrices go, the marker comes, everything else stays as it was."""
+    import h5py
+    from file_io.sigma_output import drop_sigma_matrices_h5
+    path, rng = tmp_path / "sigma_mnk.h5", np.random.default_rng(3)
+    kept = {"sigma_sx_kij_ev": rng.standard_normal((3, 4, 4)), "hartree_kij_ev": rng.standard_normal((3, 4, 4)),
+            "sigma_c_onshell_pair_kn_ev": rng.standard_normal((3, 4)), "lorrax_io_committed": np.array([1])}
+    with h5py.File(path, "w") as f:
+        for name, value in kept.items():
+            f.create_dataset(name, data=value)
+        for name in ("sigma_c_kij_ev", "sigma_total_kij_ev"):
+            f.create_dataset(name, data=rng.standard_normal((2, 3, 4, 4)))
+    assert drop_sigma_matrices_h5(str(path)) == ("sigma_total_kij_ev", "sigma_c_kij_ev")
+    with h5py.File(path, "r") as f:
+        assert set(f) == set(kept) | {"sigma_c_band_diagonal"} and int(f["sigma_c_band_diagonal"][()]) == 1
+        for name, value in kept.items():
+            assert np.array_equal(f[name][()], value), name
+    assert drop_sigma_matrices_h5(str(path)) == ()                                  # a second call finds nothing
+
+
+def test_the_band_diagonal_is_the_quasiparticle_energy():
+    """With the samples the Hamiltonian is not diagonalized: off-diagonal Sigma_x + V_H without those of Sigma_c
+    would move the energies (here by 0.1 Ry), and no rotation is returned."""
+    from gw import gw_jax
+    from jax.sharding import Mesh
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    kin = np.zeros((2, 3, 3), complex)
+    kin[:, np.arange(3), np.arange(3)] = np.array([[-0.5, 0.0, 0.4], [-0.6, 0.1, 0.5]])
+    sigma = np.zeros((2, 3, 3), complex)
+    sigma[:, 0, 1] = sigma[:, 1, 0] = 0.25                                           # what Sigma_c would cancel
+    sigma[:, np.arange(3), np.arange(3)] = 0.01
+    config = SimpleNamespace(screening=SimpleNamespace(w_imaginary_samples=True), sc=None)
+    stages = SimpleNamespace(result=lambda *a, **k: None)
+    energy, rotation, _ = gw_jax._diagonalize_qp_hamiltonian(
+        None, config, ".", kin, mesh, lambda *a, **k: None, None, sigma, None, stages=stages)
+    assert rotation is None
+    assert np.allclose(energy, np.array([[-0.49, 0.01, 0.41], [-0.59, 0.11, 0.51]]), atol=1.0e-12)
+    assert np.abs(np.linalg.eigvalsh(kin + sigma) - energy).max() > 0.09            # what the full matrix would give
