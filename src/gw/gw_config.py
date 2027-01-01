@@ -1649,6 +1649,9 @@ _DEFAULTS = {
     "level_shift": "",
     # End the run once the force files are written, without W and Sigma.
     "forces_only": False,
+    # With rpa_forces: E_c and its force with the products of two omitted states outside of the interpolation
+    # space, in second order (gw.forces.exterior).
+    "rpa_forces_outside": False,
     # BerkeleyGW-compatible first-order Methfessel-Paxton width, in eV.
     "occ_broadening": 0.0,
     "minimax_target_error": 1.0e-6,
@@ -3183,6 +3186,7 @@ def _assemble_input_config(
             frequencies=int(params["force_frequencies"]),
             energy_pseudos=str(params["energy_pseudo_dir"] or "").strip(),
             only=bool(params["forces_only"]),
+            outside=bool(params["rpa_forces_outside"]),
             density_files=_density_files,
             density_states=_density_states),
         level_shift=str(params["level_shift"] or "").strip(),
@@ -5133,6 +5137,7 @@ class ForcesConfig:
     frequencies: int = 0                # force_frequencies
     energy_pseudos: str = ""            # energy_pseudo_dir
     only: bool = False                  # forces_only: end the run after the force files
+    outside: bool = False               # rpa_forces_outside: E_c with the products outside of the interpolation space
     density_files: tuple[str, ...] = ()
     density_states: tuple[int, ...] = ()
 

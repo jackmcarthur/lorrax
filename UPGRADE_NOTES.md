@@ -49,7 +49,11 @@ v1.0 (Dec 2026), newest first. Binding rulings:
   deck is read (`GATE band_tail_outside_forces`); with `forces_only` they were ignored before.
 - **New keys:** `band_tail = true` sets the recommended closure
   ([settings](docs/theory/band-tail.md#settings)); `zeta_rank` keeps the same number of
-  functions in every ISDF fit ([input reference](docs/input_reference.md)).
+  functions in every ISDF fit ([input reference](docs/input_reference.md));
+  `rpa_forces_outside = true` adds to the RPA correlation energy of the force pass, and to
+  its force, the pairs of omitted transitions outside of the space of the interpolation
+  vectors ([equations and numbers](docs/theory/rpa-forces.md#outside)). It is off by
+  default, and nothing changes without it.
 
 ### 2026-12-30 — `nlcc = true`: the core charge's exchange–correlation is in the energies
 

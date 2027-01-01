@@ -77,6 +77,11 @@ _ONE4, _KINETIC4, _FIRST_OF4 = 4, (8, 11, 13), (4, 5, 6, 7)
 _LOCAL_FIRST = (0, 2, 3, 4)
 #: What :mod:`gw.band_tail_outside` adds: products and faces of the moments, rows only the slope of the pull reads.
 _LOCAL_PRODUCTS, LOCAL_FACES, _LOCAL_ROWS = 6, 3, 5
+
+
+def local_faces(n_sets: int) -> int:
+    """Faces that ``with_local`` puts behind the moments of ``n_sets`` sets: two of the first set, one of a second."""
+    return LOCAL_FACES - (1 if int(n_sets) == 1 else 0)
 #: Symmetric 5x5 upper-triangle index table into the first 15 channels of 65-ch ``theta``.
 _SYM5_IDX = (
     (0, 1, 2, 3, 4),
@@ -1416,11 +1421,12 @@ def _table_products(theta, e2_14):
 def _local_products(theta, e2_14):
     """What a purely local Hamiltonian gives for ``M_1`` and ``M_2`` of the first set and ``M_1`` of the second.
 
-    :func:`_table_products` without the orbital function that stands with the constant field: 1 + 4 + 1 products.
+    :func:`_table_products` without the orbital function that stands with the constant field: 1 + 4 + 1 products,
+    and 1 + 4 where ``theta`` holds one set only.
     """
     t, e = lambda i: theta[:, None, i], lambda j: e2_14[:, :, j]
     e1_0, out = -0.25 * (e(8) + e(11) + e(13)), []
-    for o, rows in ((0, (0, *_LOCAL_FIRST)), (66, (0,))):
+    for o, rows in ((0, (0, *_LOCAL_FIRST)), (66, (0,)))[: int(theta.shape[1]) // 66]:
         out += [t(o + k[0]) * e1_0 + sum(t(o + k[2 + j]) * e(5 + j) for j in range(3)) for k in (_SYM5_IDX[i] for i in rows)]
     return out
 
@@ -1627,9 +1633,9 @@ def _moment_program_pg(
     """Arch P-G ``moment_program`` on sharded ``OrbitalSetG``."""
     import runtime.tiles as _tiles
     from .stage_inventory import BAND_TAIL_KEPT_FRAC
-    p, count = int(mesh.shape["x"]), (5 if five else 4) * n_sets + (LOCAL_FACES if with_local else 0)
+    p, count = int(mesh.shape["x"]), (5 if five else 4) * n_sets + (local_faces(n_sets) if with_local else 0)
     # Products: 12 of every set, those of the local Hamiltonian, 14 of every set for M_4.  Pairs of tables: 33 and 54.
-    at_four = 12 * n_sets + (_LOCAL_PRODUCTS if with_local else 0)
+    at_four = 12 * n_sets + ((_LOCAL_PRODUCTS - (1 if n_sets == 1 else 0)) if with_local else 0)
     n_prod, n_pair = at_four + (N_SECOND * n_sets if five else 0), n_sets * (33 + (FOURTH_ROWS // 2 if five else 0))
     r_cap = _r_super_cap_bytes(r_super_cap)
     slab_cap_eff = _plane_slab_cap_bytes(slab_cap)
@@ -1669,7 +1675,7 @@ def _moment_program_pg(
                     out.append(sum(w4[k] * g[at_four + N_SECOND * i + k] for k in range(N_SECOND)))
             if with_local:
                 m = g[12 * n_sets: at_four]
-                out += [m[0], sum(w[j] * m[1 + i] for i, j in enumerate(_LOCAL_FIRST)), m[5]]
+                out += [m[0], sum(w[j] * m[1 + i] for i, j in enumerate(_LOCAL_FIRST)), *(m[k] for k in range(5, at_four - 12 * n_sets))]
             return jnp.stack(out)
 
         if n_blk == 1:
@@ -1758,15 +1764,15 @@ def _moment_program_pg(
                     g = g.reshape(-1, *g.shape[2:])                                        # set by set
                     if with_local:
                         h = y_all[:, :, 12 * n_sets: at_four]
-                        one_l, two_l, three_l = (
+                        of_local = [
                             jnp.einsum("pnbc,pa->nabc", h[:, :, 0], ef_p[0]),
                             jnp.einsum(
                                 "mpnbc,mpa->nabc",
                                 jnp.einsum("pnjbc,mjbc->mpnbc", h[:, :, 1:5], p_left[:, np.array(_LOCAL_FIRST)]),
                                 ef_p[:3]),
-                            jnp.einsum("pnbc,pa->nabc", h[:, :, 5], ef_p[0]),
-                        )
-                        g = jnp.concatenate([g, jnp.stack([one_l, two_l, three_l])], axis=0)
+                            *(jnp.einsum("pnbc,pa->nabc", h[:, :, k], ef_p[0]) for k in range(5, at_four - 12 * n_sets)),
+                        ]
+                        g = jnp.concatenate([g, jnp.stack(of_local)], axis=0)
                     return r_ib + finished(to_waves(g).reshape(count, b_slab, n_g))
 
                 return lax.map(one, (r_acc, x)), None
@@ -1787,11 +1793,11 @@ def moment_program(mesh, plan, block: int, paired: bool, n_sets: int, with_local
     """``M_kappa^dagger`` of every Arch P-G :class:`OrbitalSetG` as faces ``(set kappa, nu, mu)``, from the tables alone.
 
     Four of every set, or five if the sets have the tables of ``M_4``.  The atoms come on top
-    (:func:`atom_moments_program`).  ``with_local`` (two sets): :data:`LOCAL_FACES` more behind them, ``M_1`` and
-    ``M_2`` of the first set and ``M_1`` of the second for a purely local Hamiltonian.
+    (:func:`atom_moments_program`).  ``with_local`` (one or two sets): :func:`local_faces` more behind them, ``M_1`` and
+    ``M_2`` of the first set and ``M_1`` of a second for a purely local Hamiltonian.
     """
-    if with_local and n_sets != 2:
-        raise ValueError("moment_program: with_local needs the occupied and the external set")
+    if with_local and n_sets not in (1, 2):
+        raise ValueError("moment_program: with_local needs the occupied set, or the occupied and the external one")
     r_super_cap, slab_cap = int(_R_SUPER_TILE_BYTES), int(_PLANE_SLAB_BYTES)
 
     def _dispatch(field, waves, sets):

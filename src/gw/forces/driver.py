@@ -734,6 +734,8 @@ class ForceSession:
         }
         if e_xc is not None:                                        # what E_x and E_c replace in the energy of the DFT run
             en_ry["e_xc"] = float(e_xc)
+        if getattr(self.prep, "exterior", None) is not None:        # the part of e_c outside of the interpolation space
+            en_ry["e_c_outside"] = float(self.prep.exterior.energy)
         if "cell_energy_ev" in receipt:
             en_ry["cell"] = float(receipt["cell_energy_ev"]) / RYD_TO_EV
         if "start_ev" in receipt and getattr(self.work.field, "other", None) is not None:
@@ -959,6 +961,9 @@ def _write_rpa_dat(base: Path, wfn, prep, work, rpa_res: dict[str, Any], note: s
             f"E_xc = {e_xc * RYD_TO_EV:.8f} eV is that of the valence density" + (
                 " alone; E_DFT keeps what the core charge adds to it" if getattr(work.field, "nlcc", False)
                 else " and the core charge")]),
+        *([f"E_c holds the pairs of omitted transitions outside of the interpolation space, in second order: "
+           f"{prep.exterior.energy * RYD_TO_EV:.8f} eV (rpa_forces_outside)"]
+          if getattr(prep, "exterior", None) is not None else []),
         "The cell around q = 0, for E_x and E_c together, "
         + (f"is in E_c: {prep.receipt['cell_energy_ev']:.7f} eV" if "cell_energy_ev" in prep.receipt
            else "is left out: head_correction = off"),
@@ -1076,6 +1081,8 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
 
             seconds = prep.receipt["seconds"]
             log.info("  forces, seconds: " + ", ".join(f"{k} {v:.1f}" for k, v in seconds.items() if v >= 0.5))
+            if "exterior" in prep.receipt:
+                log.info("  " + _exterior_line(prep.receipt))
             out["receipt"] = prep.receipt
             if return_handoff:
                 handoff = session.extract_handoff()
@@ -1086,6 +1093,21 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         if handoff is not None:
             handoff.release()
         raise
+
+
+def _exterior_line(receipt: dict) -> str:
+    """What ``rpa_forces_outside`` found: the space, the pair energies outside of it, the energy."""
+    r = receipt["exterior"]
+    head = (f"outside of the interpolation space: {r['rank']:.0f} functions of {r['charges']:.0f} plane waves of "
+            "the interaction per q")
+    if "skipped_reason" in r:
+        return head + "; nothing is outside, no term"
+    t, c = r["moments"], r["coefficients"]
+    errors = receipt.get("closure_error", ())
+    return (head + f"; pair energies from {r['low_ha']:.2f} to {r['high_ha']:.2f} Ha, width {r['width_ha']:.2f} Ha; "
+            f"moments {t[0]:.6e}, {t[1]:.6e}, {t[2]:.6e} (powers of Ry); 1/s from {c[0]:.4e}, {c[1]:.4e}, {c[2]:.4e}; "
+            f"next order {r['next_order']:.4f}; E = {r['energy_ry'] * RYD_TO_EV:.8f} eV"
+            + (f"; closure values agree to {max(errors):.1e}" if len(errors) else ""))
 
 
 def check_edge(edge: float) -> None:

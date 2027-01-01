@@ -948,6 +948,8 @@ class Preparation:
         self._fixed_q = np.zeros(self.n_q, bool)
         self._frame_real = np.zeros(self.n_q, bool)
         self.crystal = self.potentials = self.fields = self.frame = self.closure = self.stored = None
+        #: The term of E_c outside of the interpolation space (:mod:`gw.forces.exterior`), with ``rpa_forces_outside``.
+        self.exterior = None
         want_bt_sigma = bool(self._keep_handoff and bt.internal_electrons_enabled(config))
         if carriers is not None:
             n_ext = int(carriers.shape[1])
@@ -1274,6 +1276,9 @@ class Preparation:
         for stack in list(self.stacks):
             stack.release()
         self.stacks.clear()
+        exterior, self.exterior = getattr(self, "exterior", None), None
+        if exterior is not None:
+            exterior.release()
         for attr in ("frame", "_frame_h_inv", "closure", "stored"):
             stack = getattr(self, attr, None)
             if stack is not None:
@@ -1783,6 +1788,13 @@ class Preparation:
             stores = [self.frame.store, self.closure.store]
             if getattr(self, "_frame_h_inv", None) is not None:
                 stores.append(self._frame_h_inv.store)
+            forces, exterior = getattr(getattr(self, "config", None), "forces", None), None
+            if bool(getattr(forces, "rpa", False)) and bool(getattr(forces, "outside", False)):
+                from .exterior import Exterior
+                exterior = self.exterior = Exterior(
+                    self, potentials, self.crystal, Stack(self, 2, readonly_ok=True, waits=True))
+                stores.append(exterior.local.store)
+            local = {} if exterior is None else dict(with_local=True)
             with AsyncQStoreWriter(stores) as writer:
                 for g_idx, rows in enumerate(groups):
                     v = cached_v.pop(g_idx, None)
@@ -1813,7 +1825,9 @@ class Preparation:
                         if iq + 1 < self.n_q and hasattr(potentials, "prefetch"):
                             potentials.prefetch(iq + 1)
                         self._odd_part = max(float(getattr(self, "_odd_part", 0.0)), float(odd))
-                        moments = potentials.closure(f, waves, paired)
+                        moments = potentials.closure(f, waves, paired, **local)
+                        if exterior is not None:
+                            moments = exterior.add(iq, f, waves, moments, 4 * self.n_sets, writer=writer)
                         for row in range(4 * self.n_sets):
                             self.closure.put(row, range(iq, iq + 1), moments[row:row + 1], writer=writer)
                         self.real[iq] = paired
@@ -1868,6 +1882,8 @@ class Preparation:
                     self.frame.put(0, rows, frame["h_sub"], writer=writer)
                     if getattr(self, "_frame_h_inv", None) is not None:
                         self._frame_h_inv.put(0, rows, frame["h_inv"], writer=writer)
+            if exterior is not None:
+                exterior.finish()
         finally:
             for cv in cached_v.values():
                 safe_delete_owned(cv, coulomb.raw)

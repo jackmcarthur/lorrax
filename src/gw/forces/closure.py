@@ -223,11 +223,12 @@ class Closure:
             if getattr(prep, "_atoms_set1", None) is atoms:
                 prep._atoms_set1 = new_atoms
 
-    def __call__(self, pulls, row: int, orbitals: Orbitals, weight) -> tuple:
+    def __call__(self, pulls, row: int, orbitals: Orbitals, weight, exterior=None) -> tuple:
         """``(open, slope, dE/dV (n_r,), dE/dR (atoms with projectors, 3))``.
 
         ``pulls``: the stack of ``s_kappa``, weights of q included, in rows ``row .. row + 3``; ``weight``
-        ``(n_k, n)`` that of every orbital, everything included.
+        ``(n_k, n)`` that of every orbital, everything included.  ``exterior``: the term outside of the interpolation
+        space (:class:`gw.forces.exterior.Exterior`), whose slope joins the table on the grid.
         """
         prep, mesh, crystal, atoms = self.prep, self.prep.mesh, self.crystal, self.crystal.atoms
         own = orbitals.energy - (orbitals.pad(prep.shift) if np.any(prep.shift) else 0.0)
@@ -247,7 +248,7 @@ class Closure:
         spheres, put = (atoms.index, self.hamiltonian.projectors.position, self.local), lambda x: everywhere(np.int32(x), mesh)
         e_ref, done = everywhere(np.float64(crystal.levels.top_ry), mesh), 0
         for start in self._starts(n_own, many):
-            half, *grid = self._pulled(s_of, put(start), many, with_table=done == 0)
+            half, *grid = self._pulled(s_of, put(start), many, with_table=done == 0, exterior=exterior)
             with prep.fields_aside(least=0.1):                      # done with for this pass
                 if done == 0:
                     table, mode, constant = grid
@@ -278,7 +279,8 @@ class Closure:
             safe_delete(half)
         safe_delete(constant)
         # A value is quadratic in its orbital, so <n|open_n> is that of one orbital with its weight.
-        self._agrees(value, float(np.abs(row_products(orbitals.rows, rows[0], mesh)).sum()), pulls, row)
+        self._agrees(value - (0.0 if exterior is None else exterior.value),
+                     float(np.abs(row_products(orbitals.rows, rows[0], mesh)).sum()), pulls, row)
         b_bar[:, :, :beta_bar.shape[2]] += beta_bar                 # V_NL psi in the orbital functions
         b_bar, c_bar = (a.reshape(-1, *a.shape[2:]) for a in (b_bar, c_bar))
         moved, potential = [], jnp.zeros(crystal.grid)
@@ -303,17 +305,20 @@ class Closure:
         """Parts of one size, for one compiled program: the last one starts early."""
         return [min(i, n - size) for i in range(0, n, size)]
 
-    def _pulled(self, s_of, first, count: int, *, with_table: bool) -> tuple:
+    def _pulled(self, s_of, first, count: int, *, with_table: bool, exterior=None) -> tuple:
         """The matrices ``s_of(iq)`` between the fields, summed over q, for the atoms and (``with_table``) the grid.
 
         ``half``: the pull of ``count`` atoms of every rank between all points of their spheres and their bases
-        ``(atom, s, 3, r)``; then the table on the grid, its form, and the pull of a constant field.
+        ``(atom, s, 3, r)``; then the table on the grid, its form, and the pull of a constant field.  ``exterior``
+        adds its own matrices to the table, in a second pull that the atoms have no part in.
         """
         from common.q_store import is_q_store
         prep, mesh, crystal, atoms = self.prep, self.prep.mesh, self.crystal, self.crystal.atoms
         fields, n_s = prep.potentials, int(atoms.index.shape[1])
         half = jnp.zeros((mesh.size * count, n_s, 3, int(atoms.basis.shape[2])), device=NamedSharding(mesh, btf._AT_SHARD_4D))
         acc = btf.empty_pull_for_crystal(mesh, replace(crystal, atoms=None)) if with_table else None
+        outside = exterior if (with_table and exterior is not None and exterior.active) else None
+        acc_out = btf.empty_pull_for_crystal(mesh, replace(crystal, atoms=None)) if outside is not None else None
         fields_is_qs = is_q_store(prep.fields)
         fields_own_slice = fields_is_qs or isinstance(prep.fields, jax.Array)
         fields_raw = getattr(prep.fields, "raw", None) if fields_is_qs else prep.fields
@@ -322,6 +327,7 @@ class Closure:
             f = prep.fields.get_device(iq, iq + 1) if fields_is_qs else prep.fields[iq:iq + 1]
             try:
                 waves, s, block = fields.waves(iq)[0], s_of(iq, 0 if with_table else 1), fields._block_units(paired, 8.0)
+                s_out = outside.pulls(iq) if outside is not None else None
                 on_spheres = 8.0 * 4 * 2 * 2 * block * count * mesh.size * n_s      # there, and at the owners
                 for start, n_rows in fields.row_parts(f, paired):
                     many = max(1, min(-(-n_rows // ((2 if paired else 1) * block)),
@@ -329,9 +335,16 @@ class Closure:
                     turned = btf.turned_rows_program(mesh, paired, n_rows)(f, s, start)
                     if with_table:
                         acc = btf.turned_pull_program(mesh, fields.plan, fields.pull_block_size(paired), paired)(acc, turned, waves)
+                    if outside is not None:
+                        turned_out = btf.turned_rows_program(mesh, paired, n_rows)(f, s_out, start)
+                        acc_out = btf.turned_pull_program(
+                            mesh, fields.plan, fields.pull_block_size(paired), paired)(acc_out, turned_out, waves)
+                        safe_delete(turned_out)
                     half = btf.half_pull_program(mesh, fields.plan, block, many, paired, count)(
                         half, turned, waves, atoms.index, atoms.basis, first)
                     safe_delete(turned)
+                if s_out is not None:
+                    safe_delete(s_out)
             finally:
                 if fields_own_slice:
                     safe_delete_owned(f, fields_raw)
@@ -339,6 +352,8 @@ class Closure:
             return (half,)
         table_g, constant = btf.finish_and_fold_pull_g_program(mesh, crystal.g_grid, False, with_constant=True)(
             acc, None, np.float64(crystal.long_waves))
+        if outside is not None:
+            table_g = outside.into_table(table_g, acc_out, crystal)
         channels = btf.THETA_COMPRESSED_42 if self.compressed == "ch42" else btf.THETA_COMPRESSED_65
         on_grid = 8 * channels * int(np.prod(crystal.grid)) <= _TABLE_SHARE * prep.device_budget
         make = btf.expand_table_g_value_to_rbox_program if on_grid else btf.compress_pull_table_g_program

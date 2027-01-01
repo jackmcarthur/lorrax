@@ -97,6 +97,7 @@ rest of `runtime` (including `runtime.tiles`) is L3.
 | `forces/driver.py` | Forces from one backward pass (`rpa_forces`, `gw_density_file`): reads the weights of the carriers, runs both energies and writes the two files ([theory](theory/rpa-forces.md)). |
 | `forces/bands.py` | Stored bands in the forces: the separable terms of χ₀ and Σ, the first-order mixing of states, and the two operators that act on internal and outer states. |
 | `forces/closure.py` | Omitted bands in the forces: the band tail's closure run backwards, by JAX through its functions of one orbital. |
+| `forces/exterior.py` | Pairs of omitted transitions outside of the interpolation space in the RPA correlation energy (`rpa_forces_outside`): second order in the interaction in closed form from the density and the kinetic-energy density, and its slope as an addition to the closure's table ([equations](theory/rpa-forces.md#outside)). |
 | `forces/energies.py` | The RPA correlation energy, $E_x-E_{xc}$ and the GW energy of electrons and holes, each with its slope. |
 | `forces/head.py` | The cell of the q grid around Γ in the forces (`head_correction = full`): dielectric tensor with wings, its average over the cell, and what velocity, wings and energies leave on the orbitals ([equations](theory/rpa-forces.md#head)). |
 | `forces/kernel.py` | Exchange and attraction of electron and hole in the forces: reads `exciton_gradient.h5` of `bse.bse_gradient` and makes what the backward pass takes, the slopes in the orbitals on the FFT grid ([equations](theory/exciton-forces.md#kernel)). |

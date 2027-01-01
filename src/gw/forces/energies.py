@@ -585,12 +585,13 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
 
 
 def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer: Outer, weight,
-                 back: Backward, *, capture_y: dict | None = None, release_z: bool = True) -> Slope:
+                 back: Backward, *, capture_y: dict | None = None, release_z: bool = True, exterior=None) -> Slope:
     """The slope from one set of outer states: stored bands inside (``terms``, ``z``) and omitted ones.
 
     ``weight`` ``(n_k, rows)``: that of every outer state in the closure.  ``outer`` collects what the outer
     states themselves have to follow, ``back`` the internal bands.  Releases ``z`` immediately after
-    :meth:`Backward.add` (before :class:`Closure`) when ``release_z=True``.
+    :meth:`Backward.add` (before :class:`Closure`) when ``release_z=True``.  ``exterior``: the term outside of the
+    interpolation space, whose slope the closure of the occupied states reads with its table.
     """
     from common.host_spill import safe_delete
     from distrib_la import adjoint_face
@@ -636,7 +637,8 @@ def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer
                 env = btm._envelope_weights(b_real)[:, None, :]
                 tmp_local = clos._by_atom(loc_s1 * env)
                 clos.local = tmp_local
-            opened, slope, local, projector = clos(pulls, row, orbitals, weight)
+            opened, slope, local, projector = clos(
+                pulls, row, orbitals, weight, **({} if exterior is None else dict(exterior=exterior)))
         finally:
             if swap_atoms:
                 clos.crystal = old_crystal
@@ -653,8 +655,11 @@ def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer
     return Slope(local=local, projector=projector)
 
 
-def _response_slope(work: Workspace, z: Stack, pulls: Stack, back: Backward, times=()) -> Slope:
-    """``dE = sum_l Tr[z_l dchi_l]`` through chi0: the outer states are the occupied ones.  Releases ``z``."""
+def _response_slope(work: Workspace, z: Stack, pulls: Stack, back: Backward, times=(), *, exterior=None) -> Slope:
+    """``dE = sum_l Tr[z_l dchi_l]`` through chi0: the outer states are the occupied ones.  Releases ``z``.
+
+    ``exterior``: the term of ``E_c`` outside of the interpolation space, a functional of the occupied orbitals too.
+    """
     prep, stored, n = work.prep, work.stored, len(work.rule.tau)
     try:
         _subtract(z, n, pulls, 0)
@@ -663,7 +668,8 @@ def _response_slope(work: Workspace, z: Stack, pulls: Stack, back: Backward, tim
                  *power_terms(prep.energy - prep.shift, filled, n),
                  *response_terms(prep.energy, prep.n_occ, times, n + N_POWERS)]
         outer = Outer(stored.occupied, prep.mesh)
-        out = _outer_slope(work, terms, z, pulls, 0, outer, stored.occupied.pad(filled) / len(filled), back)
+        out = _outer_slope(work, terms, z, pulls, 0, outer, stored.occupied.pad(filled) / len(filled), back,
+                           exterior=exterior)
     finally:
         z.release()
     out.pairs.append((stored.occupied, back.rotation(stored.occupied, outer.mixing)))
@@ -744,8 +750,8 @@ def _finish_rpa(work: Workspace, energy, z: Stack, pulls: Stack, cell: Cell | No
     e_c, _, around = energy
     try:
         work.prep.lap("determinants")
-        back = Backward(work.stored)
-        slope = _response_slope(work, z, pulls, back)
+        back, exterior = Backward(work.stored), getattr(work.prep, "exterior", None)
+        slope = _response_slope(work, z, pulls, back, exterior=exterior)
         z = None
         if cell is not None:
             cell.follow(back, slope)
@@ -756,7 +762,7 @@ def _finish_rpa(work: Workspace, energy, z: Stack, pulls: Stack, cell: Cell | No
         work.prep.lap("border mixing", slope.rhs, slope.pairs[-1][1])
     finally:
         _release(z, pulls)
-    return e_c + around, slope
+    return e_c + around + (0.0 if exterior is None else exterior.energy), slope
 
 
 def rpa_correlation(work: Workspace, *, release_forward: bool = False) -> tuple:
