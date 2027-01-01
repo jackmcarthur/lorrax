@@ -196,13 +196,14 @@ def _real_parts(amplitude) -> list:
 
 def _potential_at_zero(potentials, density) -> np.ndarray:
     """``v`` at ``q = 0`` of a function on the grid, with the plane waves and the cutoff of the interpolation vectors."""
-    from common.fft_helpers import local_fftn3, local_ifftn3
+    from common.fft_helpers import SphereBoxPlan
+    box = SphereBoxPlan.full(density.shape)
     iq = int(np.flatnonzero(~np.any(np.round(potentials.q, 9), axis=1))[0])
-    live, waves = potentials.live[iq], np.asarray(local_fftn3(density))
+    live, waves = potentials.live[iq], np.asarray(box.rbox_to_compact(jnp.asarray(density, complex)))
     at = tuple(potentials.g[iq][:, live] % np.array(density.shape)[:, None])
     out = np.zeros(density.shape, complex)
     out[at] = potentials.v[iq][live] * waves[at]
-    return np.asarray(local_ifftn3(out)) * density.size
+    return np.asarray(box.compact_to_rbox(jnp.asarray(out))) * density.size
 
 
 @lru_cache(maxsize=4)
