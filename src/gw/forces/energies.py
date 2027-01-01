@@ -375,6 +375,8 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         base_fs_kw = {}
         if fs_has_sym:
             base_fs_kw["symmetrize_pull"] = False
+        if _accepts_kwarg(matrices.frequency_stage, "follow_trial"):
+            base_fs_kw["follow_trial"] = matrices.FOLLOW_TRIAL
         if fs_has_herm:
             base_fs_kw["hermitian_moments"] = True
         if not whole and fs_has_pack:
@@ -454,7 +456,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
             if is_last and release_on_last:
                 _release(*release_on_last)
 
-            need_r0 = bool(np.any(iso_c > 0.0))
+            need_r0 = matrices.FOLLOW_TRIAL and bool(np.any(iso_c > 0.0))
             r0 = None
             if need_r0:
                 s0 = prep.stored.get(0, rows)
@@ -484,6 +486,18 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
                     return merged
                 return acc if acc is not None else pulls.get(r_idx, rows)
 
+            if not matrices.FOLLOW_TRIAL:                           # the trial vectors, and with them the regular part, stay fixed
+                for i, use in enumerate((kept, 1.0)[:sets]):
+                    weight = np.zeros(prep.n_q)
+                    weight[rows.start:rows.stop] = q_weight * use
+                    part = [_take_pull(r_idx) for r_idx in (*range(4 * i, 4 * i + 4), 4 * sets + i)]
+                    closed = prep.run(matrices.closing_stage, [*part, *t0])
+                    safe_delete(*part)
+                    for kappa, m in enumerate(closed):
+                        pulls.put(4 * i + kappa, rows, m, weight * edge**-kappa)
+                    del closed
+                safe_delete(*trial, *occupied, *t0, *(mine if carriers else ()))
+                return
             p_occ_in = [_take_pull(r_idx) for r_idx in (0, 1, 2, 3, 4 * sets)]
             p_m1_trial = trial_acc["static"]
             trial_acc["static"] = None

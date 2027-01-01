@@ -453,7 +453,8 @@ def test_stack_non_hermitian_passthrough_and_kernel_line(cpu_mesh_2x2, monkeypat
     prep.qids = qids
     prep.meta = NS(mu_basis=NS(pack_operator=lambda x, spec=None: x))
     monkeypatch.setattr(bse_grad, "read_pair_distribution", lambda *a, **kw: _face(d_r, mesh))
-    kern = Kernel("dummy.h5", 0, 0.0, 0.0, 0.0, 0.0, kgrid, np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1)))
+    kern = Kernel("dummy.h5", 0, 0.0, 0.0, 0.0, 0.0, kgrid, np.zeros((1, 1, 1)), np.zeros((1, 1)),
+                  np.zeros((1, 1, 1, 1)), np.ones(1), 0.0)
     out_st = kern.line(prep)
     assert out_st._packed is False and out_st.hermitian is False
     cells = np.stack(np.unravel_index(np.arange(n_r), kgrid), axis=1)
@@ -842,7 +843,7 @@ def test_lpt_share_gather_and_closure_and_atom_state_values_exact_parity(cpu_mes
         cl.v0, cl.momentum, cl.backward = jnp.zeros(pb.grid), jnp.zeros((1, 3)), backward
         cl.b, cl.c = by_atom(mesh, b_s), by_atom(mesh, c_s)
         cl.local = by_atom(mesh, tilde_s * np.asarray(btm._envelope_weights(jnp.asarray(b_s)))[:, None])
-        cl._agrees = lambda value, pulls, row: values.append(value)
+        cl._agrees = lambda value, size, pulls, row: values.append(value)
         pulls = NS(get=lambda row, q: s_of_q[q.start][row - 3])
         orbitals = Orbitals(operands[0], None, pb.energy - pb.e_ref, 0, pb.n_b, real_gamma=False)
         opened, slope, dv, df = cl(pulls, 3, orbitals, pb.weight)

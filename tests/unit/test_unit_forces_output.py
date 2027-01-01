@@ -1779,7 +1779,7 @@ def test_8abd_p1_7_and_p2_5_single_window_load_and_states_bounds(cpu_mesh_2x2, m
     pulls = NS(release=lambda: None, get=lambda *_a: jnp.zeros((1, 4, 4)))
     follow_win_seen = []
 
-    def _spy_follow(_w, _k, _st, window, _phase, _outer, _terms, _z, _p, _r, _fp, _b, _tol, captured):
+    def _spy_follow(_w, _k, _st, window, _phase, _outer, _terms, _z, _p, _r, _fp, _b, captured):
         follow_win_seen.append(window)
         captured[1] = np.zeros((1, 4), dtype=np.float64)
         return NS(local=0.0, projector=0.0), jnp.zeros_like(rows_arr), (window, jnp.zeros_like(rows_arr))

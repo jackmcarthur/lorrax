@@ -457,7 +457,7 @@ def test_real_gamma_gauge_compatible_and_kernel_exciton_weights():
     ew = np.array([0.7, 0.3], dtype=np.float64)
     kern = Kernel(
         "eg.h5", 0, 0.5, 0.4, 0.05, 0.05, (1, 1, 1),
-        np.eye(2, dtype=np.complex128)[None], None, np.zeros((1, 2)),
+        np.eye(2, dtype=np.complex128)[None], np.zeros((1, 2)), np.zeros((1, 1, 1, 1)), np.ones(1), 0.0,
         exciton_weights=ew,
     )
     gauge_stub = NS(is_closed=lambda lo, hi: True, submatrix=lambda lo, hi: np.eye(hi - lo, dtype=np.complex128))

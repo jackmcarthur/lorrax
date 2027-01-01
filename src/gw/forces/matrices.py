@@ -50,6 +50,11 @@ _REGULAR_SPREAD = tuple(sum(c * x**k for x, c in _REGULAR) for k in range(4))
 
 _ROW_X = P(None, "x", None)
 
+#: Whether the slope also follows the trial vectors of the omitted bands and the regular part they are made with (RF 11a),
+#: one more solve per frequency.  ``consistent_third`` and ``confine_zeroth`` are held fixed either way.  Against exact forces
+#: the two are equally good (docs/theory/rpa-forces.md, accuracy), so the trial vectors are held fixed as well.
+FOLLOW_TRIAL = False
+
 
 @lru_cache(maxsize=4)
 def _trace_face_program(mesh):
@@ -409,7 +414,7 @@ def closing_stage(ops: DenseOps, operands, *tables, carriers: bool = False, shar
 def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
                     logarithm: bool = True, with_h_dag: bool = False, symmetrize_pull: bool = True,
                     hermitian_moments: bool = False, pack_mm: bool | None = None,
-                    pull_sink=None, value_sink=None) -> dict:
+                    pull_sink=None, value_sink=None, follow_trial: bool | None = None) -> dict:
     """One imaginary frequency (Ry).
 
     ``operands``: the stored bands' ``X`` between points, ``K = 2 g_s X + tail``; ``h`` (and ``h^H`` if
@@ -418,11 +423,12 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
 
     ``value``: its diagonal sums to the integrand of ``E_c``, all its elements to ``Tr[S L]``, or to the attraction
     ``-Tr[(1 + K)^-1 L]``, then with ``inverse``, ``(1 + K)^-1``; ``k_bar``: ``dE = Tr[k_bar dK]``; ``pull``: :func:`pull` for the occupied set; ``s`` and
-    ``carrier_pull``.
+    ``carrier_pull``; with ``follow_trial`` (default :data:`FOLLOW_TRIAL`) also ``trial_pull``, for the moments behind the trial vectors.
 
     ``cell``: the tables of :class:`gw.forces.head.Cell`, whose wings are then the last operand and whose energy has
     the weight ``share``.  ``fold`` is ``w^+ (1 + K)^-1 w``, ``potential`` ``h (1 + K)^-1 w``.
     """
+    follow_trial = FOLLOW_TRIAL if follow_trial is None else follow_trial
     if with_h_dag:
         x, h, h_dag, *rest = operands
         own_h_dag = False
@@ -434,22 +440,17 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
     wings = rest.pop() if cell else None
     trial, occupied, rest = rest[:5], rest[5:10], rest[10:]
     n = nu / edge
-    if _HAS_MT_PACK:
-        _, t, factors = dynamic_value_and_vectors(
-            ops, trial[:4], trial[4], n, need_value=False, assume_hermitian=hermitian_moments,
-            return_factors=True)
-    else:
-        _, t, factors = dynamic_value_and_vectors(
-            ops, trial[:4], trial[4], n, need_value=False, return_factors=True)
+    herm_kw = {"assume_hermitian": hermitian_moments} if _HAS_MT_PACK else {}
+    pack_kw = {"pack_mm": pack_mm} if _HAS_MT_PACK else {}
+    _, t, *factors = dynamic_value_and_vectors(
+        ops, trial[:4], trial[4], n, need_value=False, return_factors=follow_trial, **herm_kw)
     del trial
     t_dag = (ops.adj(t[0]), ops.adj(t[1])) if ops.adj is not None else None
     x_f = _framed(ops, h, x, h_dag=h_dag)
     del x
-    occ_f, (r0_occ, r1_occ) = (
-        functional(ops, occupied, t, n * n, occupied[4], t_dag=t_dag, pack_mm=pack_mm, return_residual=True)
-        if _HAS_MT_PACK
-        else functional(ops, occupied, t, n * n, occupied[4], t_dag=t_dag, return_residual=True)
-    )
+    occ_f = functional(ops, occupied, t, n * n, occupied[4], t_dag=t_dag, return_residual=follow_trial, **pack_kw)
+    if follow_trial:
+        occ_f, (r0_occ, r1_occ) = occ_f
     del occupied
     k = ops.lin((2.0 * g_s, x_f), (factor, occ_f))
     _free_device(x_f, occ_f)
@@ -544,11 +545,9 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
             own_h_dag = False
         inverse = ops.lin((-1.0, s), one=1.0)
         if mine:
-            mine_f, (r0_car, r1_car) = (
-                functional(ops, mine, t, n * n, mine[4], t_dag=t_dag, pack_mm=pack_mm, return_residual=True)
-                if _HAS_MT_PACK
-                else functional(ops, mine, t, n * n, mine[4], t_dag=t_dag, return_residual=True)
-            )
+            mine_f = functional(ops, mine, t, n * n, mine[4], t_dag=t_dag, return_residual=follow_trial, **pack_kw)
+            if follow_trial:
+                mine_f, (r0_car, r1_car) = mine_f
             del mine
             line_sum = ops.lin((1.0, line_f), (-2.0 * weight / edge, mine_f))
             _free_device(line_f, mine_f)
@@ -586,30 +585,30 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
     out["k_bar"] = k_bar
     if not has_mine:
         _free_device(s)
-    # Compute exact trial-vector derivative dt = K_hat^-1 (dg_tilde - dK_tilde t) FIRST so
-    # factors and residuals are freed before pull / pull_dual (minimizing peak HBM).
     w_kb = ops.lin((factor, k_bar))
     w_s = ops.lin((-2.0 * weight / edge, s)) if has_mine else None
-    t0_bar = ops.mm(r0_occ, w_kb)
-    t1_bar = ops.mm(r1_occ, w_kb)
-    _free_device(r0_occ, r1_occ)
-    if has_mine:
-        t0_old, t1_old = t0_bar, t1_bar
-        t0_bar = ops.mm(r0_car, w_s, c=t0_old)
-        t1_bar = ops.mm(r1_car, w_s, c=t1_old)
-        _free_if_distinct(t0_bar, t0_old)
-        _free_if_distinct(t1_bar, t1_old)
-        _free_device(r0_car, r1_car)
-    g0_bar, g1_bar = schur_cholesky_solve(ops, factors, t0_bar, t1_bar)
-    _free_device(*factors, t0_bar, t1_bar)
-    del factors
-    tp = pull_trial(ops, (g0_bar, g1_bar), t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=pack_mm)
-    _free_device(g0_bar, g1_bar)
-    if pull_sink is not None:
-        pull_sink("trial_pull", tp)
-        del tp
-    else:
-        out["trial_pull"] = tp
+    if follow_trial:
+        # dt = K_hat^-1 (dg_tilde - dK_tilde t) first, so that factors and residuals are free before pull / pull_dual.
+        t0_bar = ops.mm(r0_occ, w_kb)
+        t1_bar = ops.mm(r1_occ, w_kb)
+        _free_device(r0_occ, r1_occ)
+        if has_mine:
+            t0_old, t1_old = t0_bar, t1_bar
+            t0_bar = ops.mm(r0_car, w_s, c=t0_old)
+            t1_bar = ops.mm(r1_car, w_s, c=t1_old)
+            _free_if_distinct(t0_bar, t0_old)
+            _free_if_distinct(t1_bar, t1_old)
+            _free_device(r0_car, r1_car)
+        g0_bar, g1_bar = schur_cholesky_solve(ops, factors[0], t0_bar, t1_bar)
+        _free_device(*factors[0], t0_bar, t1_bar)
+        del factors
+        tp = pull_trial(ops, (g0_bar, g1_bar), t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull, pack_mm=pack_mm)
+        _free_device(g0_bar, g1_bar)
+        if pull_sink is not None:
+            pull_sink("trial_pull", tp)
+            del tp
+        else:
+            out["trial_pull"] = tp
 
     if has_mine and not pull_handled and _HAS_MT_PACK and _can_pack_mm(
         ops, k_bar, pack_mm=pack_mm, need_vcat=True, need_hcat=True,

@@ -1345,6 +1345,7 @@ def test_real_gamma_gauge_3fold_multiplet_bse_and_closure_invariance(cpu_mesh_2x
     field = object.__new__(meanfield.MeanField)
     field.mesh, field.plan, field.index, field.occupied, field.grid = mesh, plan, idx_dev, None, grid
     field.to_grid, field.times, field._density, field.put = to_grid, times, dens_fn, lambda x: pw.everywhere(x, mesh)
+    field.prep = NS(device_budget=None)
     for sb, orb, kern, out_k in ((sb_cx, orb_cx, kern_cx, out_k_cx), (sb_rg, orb_rg, kern_rg, out_k_rg)):
         sb.prep.potentials.v, sb.prep.lap = 1.0 / (1.0 + np.sum(g**2, axis=2)), lambda *_a: None
         opened = kern.opened(orb, sb, field, NS(all_q=lambda row: _face(z_mat[:, 0], mesh)), 0)
