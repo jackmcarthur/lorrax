@@ -1151,7 +1151,7 @@ def project_hamiltonian_on_little_groups_2d(
     from runtime.padding import padded_axis
     from wfn_loader import IBZRows
 
-    zeros_sharded = getattr(q_store, "zeros_sharded", q_store._zeros_sharded)
+    zeros_sharded = q_store.zeros_sharded
     nk_loop = int(H_pad_stack.shape[0])
     nb_new = int(band_stop) - int(band_start)
     nb_p = int(nb_pad)

@@ -4416,10 +4416,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     )
                 take = lambda row: _MemberRows(raw_group, 2 * row)
             else:
-                if hasattr(stream_bank, "reset_group"):
-                    stream_bank.reset_group()
-                elif hasattr(stream_bank, "written"):
-                    stream_bank.written[:] = False
+                stream_bank.reset_group()
                 with timing.section("spole.chi0"):
                     integrate_response_group(wfns, meta, mesh_xy, rules, group, q_ids=response_rows,
                         execute=execute, receipt=receipt, ordered=ordered, vertex=vertex, bank=stream_bank,

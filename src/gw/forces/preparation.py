@@ -1664,76 +1664,20 @@ class Preparation:
 
     def _build_carrier_reuse_atoms(self) -> dict:
         """Lazily build and cache per-rank nonlocal projector powers for ``update_carriers``."""
-        from common.collectives import gather_to_host
-        from common.host_spill import safe_delete, safe_delete_owned
-        from psp.pseudos import load_pseudopotentials_agreed
-        from psp.species import extract_species
-        from psp.vnl_ops import build_vnl_setup
-        from .. import band_tail_crystal as btc, band_tail_fields as btf
+        from .. import band_tail_crystal as btc
 
-        crystal = self.crystal
-        ham = crystal.hamiltonian
-        proj = ham.projectors
-        grid = tuple(int(v) for v in crystal.grid)
-        ns = int(self.wfn.nspinor)
-        cart = (
-            np.asarray(crystal._cart_host, dtype=np.float64)
-            if getattr(crystal, "_cart_host", None) is not None
-            else np.asarray(btc.here(ham.cart), dtype=np.float64)
+        rebuilt = btc.rebuild_own_atoms_from_crystal(
+            self.crystal, self.wfn, self.config,
+            mesh_xy=self.mesh, e_ref=self.levels.top_ry,
+            need_spatial_sym=False, k_star=None,
         )
-        g_cart_dev = (
-            ham.g_cart if ham.g_cart is not None else btm.box_momenta_device(grid, cart)
-        )
-        t_dev = None
-        try:
-            base_dir = getattr(self.config, "input_dir", None) or "."
-            pseudos, _ = load_pseudopotentials_agreed(
-                getattr(self.config, "_pseudo_dir", None) or base_dir, base_dir, mesh=self.mesh,
-            )
-            species_list = extract_species(pseudos)
-            setup = build_vnl_setup(
-                self.wfn, pseudos=pseudos, nspinor=ns, derivatives=False, build_compact=False,
-                species_list=species_list, q_max=1.02 * np.sqrt(4.0 * float(self.wfn.ecutwfc)),
-            )
-            share = btc._Share.of(
-                int(setup.atom_tau.shape[0]), self.mesh,
-                order=getattr(crystal, "atom_order", None),
-            )
-            n_at = int(proj.n_atoms)
-            index_host = np.asarray(gather_to_host(proj.index), dtype=np.int32)[:n_at]
-            pos_cand = crystal.atom_positions_for_waves()
-            pos_host = (
-                np.asarray(gather_to_host(proj.position), dtype=np.float64)[:n_at]
-                if pos_cand is None else np.asarray(pos_cand, dtype=np.float64)[:n_at]
-            )
-            counts_all = np.asarray(gather_to_host(proj.counts), dtype=np.int32)[:n_at]
-            slot_arr = np.array([s if s < share.n_atoms else -1 for s in share.places], dtype=np.int32)
-            valid, safe = slot_arr >= 0, np.maximum(slot_arr, 0)
-            indices_own_arr = np.where(valid[:, None], index_host[safe], np.int32(0))
-            pos_own_arr = np.where(valid[:, None, None], pos_host[safe], 0.0)
-            counts_own_arr = np.where(valid, counts_all[safe], 0).astype(np.int32)
-            rows_p = btc._ProjectorRows.of(setup, grid, cart, 4.0 * float(self.wfn.ecutwfc))
-            cells = np.ravel_multi_index(tuple((rows_p.g % np.asarray(grid)).T), grid)
-            t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
-            b_own_dev, c_own_dev = btc.own_projector_powers(
-                rows_p, share.own, ham.v_scf - self.levels.top_ry, cart=cart, cells=cells, t=t_dev,
-                indices=indices_own_arr, counts=counts_own_arr, mesh=self.mesh,
-            )
-        finally:
-            safe_delete(t_dev)
-            safe_delete_owned(g_cart_dev, ham.g_cart)
-        own = btm.OwnAtoms(
-            tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev,
-            btc._kinds(share, getattr(setup, "atom_z", None)),
-        )
-        alias_free = bool(btf.is_alias_free_wfn_grid(crystal.blocks.index, grid))
         reuse = {
-            "own": own,
-            "share": share,
-            "index_host": index_host,
-            "pos_host": pos_host,
-            "counts_all": counts_all,
-            "alias_free": alias_free,
+            "own": rebuilt.own,
+            "share": rebuilt.share,
+            "index_host": rebuilt.index_host,
+            "pos_host": rebuilt.pos_host,
+            "counts_all": rebuilt.counts_all,
+            "alias_free": rebuilt.alias_free,
         }
         self._carrier_reuse = reuse
         return reuse
@@ -1748,12 +1692,12 @@ class Preparation:
         from common.collectives import is_host_spill
         from common.host_spill import release_spill_tree, safe_delete, safe_delete_owned
         from common.q_store import AsyncQStoreWriter, is_q_store
-        from .. import band_tail_crystal as btc, band_tail_fields as btf
+        from .. import band_tail_fields as btf
         from ..band_tail_crystal import (
             _FUNCTIONS_PER_ORBITAL,
+            build_orbital_set_from_crystal,
             load_orbital_blocks,
             process_world,
-            shard_atoms_and_sphere_kernels,
         )
 
         n_ext = int(carriers.shape[1])
@@ -1863,54 +1807,25 @@ class Preparation:
                 self.potentials.crystal = self.crystal
             crystal = self.crystal
 
-        k_chunk = blocks.k_chunk_size(blocks.n_bands)
-        n_padded = None if share is None else len(share.places) * ranks
-        table = k_sh = u = atoms_s1 = ast_1 = local_s1 = None
+        atoms_s1 = ast_1 = local_s1 = None
         set1_list = None
         try:
-            table, _, u = blocks.tables(
-                [p], crystal.hamiltonian, n_at_padded=n_padded, return_diag=False,
-                nk_norm=n_k, g_grid=crystal.g_grid, g_tables=crystal.g_tables,
-                alias_free=alias_free, k_chunk=k_chunk,
+            set1_list, atoms_s1, ast_1, _ = build_orbital_set_from_crystal(
+                blocks=blocks, weights_set=p, energy_use=self.levels.energy,
+                ham=crystal.hamiltonian, g_grid=crystal.g_grid, g_tables=crystal.g_tables,
+                grid=grid, long_waves=crystal.long_waves,
+                e_ref=self.levels.top_ry, edge_ry=self.levels.edge_ry,
+                kernel_tol=float(_KERNEL_TOL), mesh_xy=self.mesh,
+                nk_norm=n_k, alias_free=alias_free,
+                own=own, share=share, index_host=index_host,
+                pos_host=pos_host, counts_all=counts_all,
+                k_star=None, gather_wyckoff_reps=False,
             )
-            if share is None:
-                blocks.release_device_cache()
-            if share is not None and own is not None:
-                weights_use = blocks.per_slot(np.stack([p])) / float(n_k)
-                u = btc.orbitals_by_few(
-                    u, own, blocks, weights_use, unit=self.levels.edge_ry, tol=float(_KERNEL_TOL), mesh=self.mesh,
-                )
-                orbitals = (blocks.k_crys, blocks.k_of, blocks.per_slot(self.levels.energy), u)
-                atoms_s1, k_sh, ast_1, left_out, _ = shard_atoms_and_sphere_kernels(
-                    orbitals=orbitals, own=own, share=share, n_r=n_r, e_ref=self.levels.top_ry,
-                    weights=weights_use,
-                    unit=self.levels.edge_ry, tol=float(_KERNEL_TOL), orbital_tol=float(_KERNEL_TOL),
-                    band_of=blocks.band_of, index_host=index_host, pos_host=pos_host,
-                    counts_all=counts_all, grid=grid,
-                    mesh_xy=self.mesh, k_star=None, gather_wyckoff_reps=False,
-                )
-                del orbitals
-                u = None
-                blocks.release_device_cache()
-                if ast_1 is not None:
-                    local_s1 = getattr(ast_1, "local", None)
-                    safe_delete(ast_1.g, ast_1.fold)
-                    safe_delete_owned(ast_1.c, getattr(own, "c", None))
-                    ast_1 = None
-                btc.check_orbitals(left_out, float(_KERNEL_TOL))
-            else:
-                if hasattr(u, "close"):
-                    u.close()
-                release_spill_tree(u, is_leaf=is_host_spill)
-                u = None
-                atoms_s1 = None
-            set1_list = btf.build_orbital_sets_g(
-                table, k_sh, atoms_s1, crystal.g_grid, crystal.g_tables,
-                mesh=self.mesh, long_waves=crystal.long_waves, alias_free=alias_free,
-                theta_is_g=True, kernels_sharded=(atoms_s1 is not None),
-            )
-            safe_delete(table, k_sh)
-            table = k_sh = None
+            if ast_1 is not None:
+                local_s1 = getattr(ast_1, "local", None)
+                safe_delete(ast_1.g, ast_1.fold)
+                safe_delete_owned(ast_1.c, getattr(own, "c", None))
+                ast_1 = None
 
             # Update _atoms_set1 and _local_functions_set1 (releasing any prior distinct set-1 state;
             # never touching _atoms_set0 / _local_functions_set0 / self.local_functions).
@@ -1994,10 +1909,6 @@ class Preparation:
         finally:
             if hasattr(blocks, "release_device_cache"):
                 blocks.release_device_cache()
-            safe_delete(table, k_sh)
-            if hasattr(u, "close"):
-                u.close()
-            release_spill_tree(u, is_leaf=is_host_spill)
             if set1_list:
                 safe_delete(*(a for s in set1_list for a in (s.theta, s.constant, s.kernel)))
 

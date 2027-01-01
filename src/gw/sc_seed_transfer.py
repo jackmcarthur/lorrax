@@ -681,7 +681,7 @@ def _transfer_qp_hamiltonian_with_role(inputs, artifact_path: str, old_wfn_path:
         project_hamiltonian_on_little_groups_2d,
     )
 
-    zeros_sharded = getattr(q_store, "zeros_sharded", q_store._zeros_sharded)
+    zeros_sharded = q_store.zeros_sharded
     mesh = inputs.mesh_xy
     new_wfn, new_sym = inputs.wfn, inputs.sym
     resolved_old_wfn = _resolve_seed_wfn_path(inputs.input_dir, old_wfn_path, mesh=mesh)
