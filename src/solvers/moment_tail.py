@@ -905,49 +905,56 @@ def dynamic_sum(ops: DenseOps, moments, static, nu: float):
                              ops.lin((1.0, m3), (x, m1))], m0, m1)
 
 
-#: :func:`consistent_third`: ``(c, a)``, tried in turn: how negative ``t`` may be and the size of
-#: what is added there.  ``t + a c (c / (c + t))^8`` is positive for all ``t > -c`` if ``a > 0.0433``.
-#: The first takes out what is within an error of zero.  The others are for single directions
-#: far below, and touch the rest of the matrix as little as possible.
-_REPAIRS = ((0.05, 0.5), (0.15, 0.0866), (0.4, 0.0866), (1.0, 0.0866), (3.0, 0.0866))
+#: :func:`consistent_third`: what lies within ``c`` of ``t = 0`` is raised, by ``a c`` at ``t = 0``.
+_REPAIR = (0.05, 0.5)
 
 
 def consistent_third(ops: DenseOps, moments):
     """``M_3`` raised where ``M_1, M_2, M_3`` belong to no positive measure.
 
-    They do if ``t = 1 - M_3^-1 M_2 M_1^-1 M_2 >= 0``, the relative spread of the energies.  An
-    orbital that is far from an eigenstate (an unconverged d shell) violates it by several
-    per cent in single directions, and there :func:`shifted_sum` would even have the wrong
-    sign.  ``M_3 t`` gets ``a c M_3 (c / (c + t))^8`` added, for ``c = 0.05`` 0.01 % of ``M_3`` at
-    ``t = c``, 2.5 % at ``t = 0`` and six times ``M_3`` at ``t = -c / 2``.  That takes the second
-    trial function out, and the sum falls back to ``M_0 M_1^-1 M_0``, a lower bound for any
-    measure.
+    They do if ``t = 1 - M_3^-1 S >= 0``, ``S = M_2 M_1^-1 M_2``, the relative spread of the
+    energies.  An orbital that is far from an eigenstate (an unconverged d shell) violates it by
+    several per cent in single directions.  Where a subtraction leaves little, its error violates
+    it by any amount.  There :func:`shifted_sum` would even have the wrong sign.  ``M_3 t`` gets
+    ``a c M_3 (c / (c + t))^8`` added, for ``c = 0.05`` 0.01 % of ``M_3`` at ``t = c``, 2.5 % at
+    ``t = 0`` and six times ``M_3`` at ``t = -c / 2``.  That takes the second trial function out,
+    and the sum falls back to ``M_0 M_1^-1 M_0``, a lower bound for any measure.
+
+    A direction below ``-c / 2`` counts as if it were there, each for itself: however far off it
+    is, the others stay as they are, and the result is a continuous function of the moments.
     """
     _, m1, m2, m3 = moments
+    c, a = _REPAIR
     if ops.cho_solve_fwd is not None or (ops.cho_factor is not None and ops.tri_solve is not None):
         x1 = cho_solve_fwd(ops, ops.lift(m1, FLOOR), m2, return_factor=False)
-        rest = ops.herm(ops.mm(x1, x1, ta="C", c=ops.lin((1.0, m3)), alpha=-1.0))
+        single = ops.herm(ops.mm(x1, x1, ta="C"))
         del x1
     else:
-        rest = ops.herm(ops.mm(m2, ops.mm(_definite(ops, (1.0, m1)), m2), c=ops.lin((1.0, m3)),
-                               alpha=-1.0))
+        single = ops.herm(ops.mm(m2, ops.mm(_definite(ops, (1.0, m1)), m2)))
+    rest = ops.lin((1.0, m3), (-1.0, single))                       # M_3 t
+    if ops.all_finite is not None and not isinstance(rest, jax.core.Tracer):
+        if not bool(np.any(np.asarray(ops.all_finite(rest)))):
+            return rest
+    rest = _not_below(ops, rest, single, -c / (2.0 + c))            # t = -c / 2 in units of S
+    m3 = ops.lin((1.0, single), (1.0, rest))
+    del single
+    z = _ops_cho_solve(ops, ops.lift(ops.lin((1.0, rest), (c, m3)), FLOOR), ops.lin((c, m3)))
+    del rest
+    z = ops.mm(z, z)
+    z = ops.mm(z, z)
+    m3z = ops.mm(m3, z)
+    return ops.herm(ops.mm(m3z, z, alpha=a * c, c=m3))
 
-    def raised(repair):
-        c, a = repair[0], repair[1]
-        lhs = ops.lift(ops.lin((1.0, rest), (c, m3)), FLOOR)
-        rhs = ops.lin((c, m3))
-        z = _ops_cho_solve(ops, lhs, rhs)
-        del lhs, rhs
-        if ops.all_finite is not None and not isinstance(z, jax.core.Tracer):
-            if not bool(np.any(np.asarray(ops.all_finite(z)))):
-                return z
-        z = ops.mm(z, z)
-        z = ops.mm(z, z)
-        m3z = ops.mm(m3, z)
-        out = ops.herm(ops.mm(m3z, z, alpha=a * c, c=ops.lin((1.0, m3))))
-        del m3z, z
-        return out
-    return ops.first_sound(raised, _REPAIRS, m3, 30.0)
+
+def _not_below(ops: DenseOps, a, metric, least: float):
+    """``a`` with its eigenvalues in the positive ``metric`` raised to ``least`` where they are lower."""
+    def raised():
+        low, low_inv = ops.cholesky(ops.lift(metric, FLOOR))
+        t = ops.herm(ops.mm(low_inv, ops.mm(a, low_inv, tb="C")))
+        del low_inv
+        t = positive_part(ops, ops.lin((1.0, t), one=-least))
+        return ops.herm(ops.mm(low, ops.mm(ops.lin((1.0, t), one=least), low, tb="C")))
+    return _bypass_if_hpd(ops, a, (lambda: ops.lift(ops.lin((1.0, a), (-least, metric)), FLOOR),), raised)
 
 
 #: ``(room above U in units of M_1, lower support edge e_0)`` tried in turn by

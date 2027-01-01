@@ -180,7 +180,7 @@ def test_consistent_third_repairs_single_directions():
     floor = m2 @ np.linalg.inv(m1) @ m2                             # the least M_3 allowed
     v = np.linalg.eigh(exact)[1][:, -1:]
     size = (v.conj().T @ exact @ v).real.item()
-    for violation in (0.03, 0.08, 0.13, 0.25):
+    for violation in (0.03, 0.08, 0.13, 0.25, 0.6, 2.0):
         gap = (v.conj().T @ (exact - floor) @ v).real.item()
         bad = exact - (gap + violation * size) * v @ v.conj().T
         assert np.linalg.eigvalsh(bad - floor)[0] < 0.0
@@ -190,6 +190,31 @@ def test_consistent_third_repairs_single_directions():
         least = m0 @ np.linalg.inv(m1) @ m0
         assert np.linalg.eigvalsh(got - least)[0] > -1e-5 * np.linalg.norm(a, 2)
         assert np.linalg.eigvalsh(got - a)[-1] < 0.06 * np.linalg.norm(a, 2), violation
+
+
+def test_consistent_third_is_continuous_and_keeps_directions_apart():
+    """However far one direction is off, the others stay as they are, and nothing jumps on the way there."""
+    import dataclasses
+    ops, n = local_ops(), 6
+    rng = np.random.default_rng(31)
+    others = np.linspace(0.02, 0.6, n)[1:]
+    turn = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))[0]
+    one = np.eye(n, dtype=complex)
+
+    def third(m3, ops=ops):                                         # M_1 = M_2 = 1, so t = 1 - 1 / M_3
+        mats = (one, one, one, turn @ np.diag(np.r_[m3, 1.0 / (1.0 - others)]) @ turn.conj().T)
+        return turn.conj().T @ np.asarray(consistent_third(ops, [jnp.asarray(a)[None] for a in mats]))[0] @ turn
+    clean = third(1.0 / (1.0 - 0.3))
+    for t in (0.05, 0.0, -0.01, -0.025, -0.05, -0.15, -0.4, -1.0, -3.0, -30.0):
+        m3 = 1.0 / (1.0 - t)
+        below, above = third(m3 - 1e-8), third(m3 + 1e-8)
+        assert np.abs(above - below).max() < 1e-4, t
+        np.testing.assert_allclose(below[1:, 1:], clean[1:, 1:], atol=1e-9)
+        assert np.abs(below[0, 1:]).max() < 1e-9 and 0.9 < below[0, 0].real < 7.5
+    lowest = third(1.0 / 1.025)[0, 0].real                          # t = -c / 2 and everything beyond, M_3 < 0 too
+    for m3 in (0.9, 0.3, 0.0, -2.0):
+        for how in (ops, dataclasses.replace(ops, eigh=None)):
+            assert third(m3, how)[0, 0].real == pytest.approx(lowest, rel=1e-3)
 
 
 def test_qdwh_positive_part_and_cap_psd():
@@ -493,8 +518,8 @@ def test_polar_sign_4cho_2ns_schedule_early_exit_and_adversarial_spectra():
 
 def test_unitary_frame_gauge_and_zero_pad_invariance():
     """All moment_tail primitives are strictly covariant under dense unitary frame rotations
-    ``A -> Q^H A Q`` (``||Q - I|| ~ 2``) and zero-padding ``A -> A (+) 0_k``, including an
-    adversarial ``consistent_third`` spectrum with ``>= 1e5`` penalty eigenvalues."""
+    ``A -> Q^H A Q`` (``||Q - I|| ~ 2``) and zero-padding ``A -> A (+) 0_k``, including a
+    ``consistent_third`` spectrum that no measure has."""
     import dataclasses
     from solvers import moment_tail as mt
 
@@ -559,7 +584,8 @@ def test_unitary_frame_gauge_and_zero_pad_invariance():
     v_viol = evecs3[:, -2:-1]
 
     m3_fixed = np.asarray(consistent_third(base_ops, [jnp.asarray(a)[None] for a in m_adv]))[0]
-    assert np.linalg.eigvalsh(m3_fixed).max() >= 1.0e5, np.linalg.eigvalsh(m3_fixed).max()
+    raised = np.linalg.eigvalsh(li3 @ m3_fixed @ li3.conj().T).max()
+    assert 2.0 < raised < 8.0, raised                               # taken out, but by a bounded amount
     m_post = [m_np[0], m_np[1], m_np[2], m3_fixed]
 
     def _assert_covariant(fn, mats, *, tol=1.0e-10, check_pad_zero=True, is_list=False):
