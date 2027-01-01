@@ -40,8 +40,9 @@ _FUNC = (0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
 _WITH_KINETIC = btf._KINETIC4
 #: Real tables per transform chunk on the way to/from plane waves in Regime A.
 _FEW = 8
-#: Real-space ``(175, n_r)`` byte ceiling above which :func:`state_values` streams sharded G-space
-#: tables in bounded local-IFFT channel tiles (matches :data:`gw.band_tail_electrons._TABLE_RBOX_STREAM_BYTES`).
+#: Real-space tile width for BLAS-3 symmetric Gram / state contractions (L2-resident, zero 105-step HBM thrash).
+_R_GRAM_BLK = 2048
+#: Real-space ``(175, n_r)`` floor for :func:`state_values` streaming (scaled up to 8% HBM, ceil 4 GiB).
 _TABLE_RBOX_STREAM_BYTES = 256 << 20
 
 
@@ -49,6 +50,20 @@ def second_functions(g):
     """The 14 functions ``h_k`` from the orbital functions ``(16, nb, ns, n_r)``."""
     rows = [g[i] - 0.5 * g[15] if k in _WITH_KINETIC else g[i] for k, i in enumerate(_FUNC)]
     return jnp.stack(rows)
+
+
+def _to_real_mat(arr_t, is_c: bool):
+    """``(K, bw, ns, blk) -> (blk, K, bw, n_comp)`` float64 where ``n_comp = (2 if is_c else 1) * ns``."""
+    if is_c:
+        arr_t = jnp.concatenate([arr_t.real, arr_t.imag], axis=2)
+    return jnp.transpose(arr_t, (3, 0, 1, 2))
+
+
+def _r_tile_schedule(n_r: int, r_blk: int = _R_GRAM_BLK):
+    blk = min(int(n_r), int(r_blk))
+    starts = np.arange(0, int(n_r), blk, dtype=np.int32)
+    r0s = np.minimum(starts, int(n_r) - blk)
+    return blk, np.ascontiguousarray(r0s), np.ascontiguousarray(starts)
 
 
 def _pair_real_dot(ha, hb, *, is_c: bool, ns: int):
@@ -96,18 +111,20 @@ def _empty_fifth_g_carry_program(mesh, n_ch_blk: int, n_2z_loc: int, n_sets: int
 @lru_cache(maxsize=8)
 def _table_program(mesh, plan, n_sets: int, n_bchunks: int, bw: int, nb_loc: int,
                    proj_mode: str, a_chunk: int, pair_real: bool):
-    """Regime A carry scan accumulating ``(1, n_sets, 105, n_r)`` without materializing ``wh``."""
+    """Regime A carry scan accumulating ``(1, n_sets, 105, n_r)`` via tiled BLAS-3 symmetric Gram."""
     from common.wfn_layout import band_sphere_spec
 
-    row_sched_np = np.ascontiguousarray(_ROW, dtype=np.int32)
-    col_sched_np = np.ascontiguousarray(_COL, dtype=np.int32)
+    row_idx_np = np.ascontiguousarray(_ROW, dtype=np.int32)
+    col_idx_np = np.ascontiguousarray(_COL, dtype=np.int32)
 
     def local(acc, psi, index, k_crys, eps, weight, ham_t):
-        ns = int(psi.shape[2])
+        n_r = int(acc.shape[-1])
+        r_blk, r0_np, st_np = _r_tile_schedule(n_r)
         hoisted, psi_t, eps_t, w_t, k_of = bto._hoist_proj_and_tile_bands(
             ham_t, psi, eps, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc, proj_mode=proj_mode,
             pair_real=pair_real, w_chunk=weight)
-        pair_sched = lax.optimization_barrier((jnp.asarray(row_sched_np), jnp.asarray(col_sched_np)))
+        row_idx, col_idx = jnp.asarray(row_idx_np), jnp.asarray(col_idx_np)
+        r_sched = lax.optimization_barrier((jnp.asarray(r0_np), jnp.asarray(st_np)))
 
         def step(carry, args):
             c, e, w, k = args
@@ -116,12 +133,20 @@ def _table_program(mesh, plan, n_sets: int, n_bchunks: int, bw: int, nb_loc: int
                 pair_real=pair_real, hoisted_proj=hoisted))
             is_c = jnp.iscomplexobj(h)
 
-            def one(_, pair):
-                a, b = pair
-                return None, jnp.matmul(w, _pair_real_dot(h[a], h[b], is_c=is_c, ns=ns))
+            def _r_step(acc_r, pair):
+                r0, want = pair
+                u = _to_real_mat(lax.dynamic_slice_in_dim(h, r0, r_blk, axis=3), is_c)
+                n_c = int(u.shape[3])
+                u_flat = u.reshape(r_blk, N_FUNC, bw * n_c)
+                uw = (w[None, :, None, :, None] * u[:, None]).reshape(r_blk, n_sets * N_FUNC, bw * n_c)
+                gram = jnp.matmul(uw, jnp.swapaxes(u_flat, 1, 2)).reshape(r_blk, n_sets, N_FUNC, N_FUNC)
+                tile = jnp.transpose(gram[:, :, row_idx, col_idx], (1, 2, 0))
+                if n_r % r_blk:
+                    tile = jnp.where(r0 + jnp.arange(r_blk, dtype=jnp.int32) >= want, tile, 0.0)
+                old = lax.dynamic_slice_in_dim(acc_r, r0, r_blk, axis=2)
+                return lax.dynamic_update_slice_in_dim(acc_r, old + tile, r0, axis=2), None
 
-            _, rows = lax.scan(one, None, pair_sched)               # (105, n_sets, n_r)
-            return carry + jnp.swapaxes(rows, 0, 1), None
+            return lax.scan(_r_step, carry, r_sched)[0], None
 
         out, _ = lax.scan(step, acc[0], (psi_t, eps_t, w_t, k_of))
         return out[None]
@@ -184,13 +209,15 @@ def _table_g_program(
     row_chunks_np, col_chunks_np, mask_chunks_np, _ = _fifth_channel_chunks(blk)
 
     def local(acc_g, g_tables, psi, index, k_crys, eps, weight, ham_t):
-        ns = int(psi.shape[2])
+        n_r = int(g_grid.n_r)
+        r_blk, r0_np, _ = _r_tile_schedule(n_r)
         hoisted, psi_t, eps_t, w_t, k_of = bto._hoist_proj_and_tile_bands(
             ham_t, psi, eps, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc, proj_mode=proj_mode,
             pair_real=pair_real, w_chunk=weight)
         cell_all = lax.all_gather(g_tables.compact_cell, ("x", "y"), axis=0, tiled=True)
         ch_sched = lax.optimization_barrier((
             jnp.asarray(row_chunks_np), jnp.asarray(col_chunks_np), jnp.asarray(mask_chunks_np)))
+        r_sched = lax.optimization_barrier(jnp.asarray(r0_np))
 
         def step(carry_g, args):
             c, e, w, k = args
@@ -202,12 +229,12 @@ def _table_g_program(
             def ch_step(_, ch_args):
                 acc_c, r_b, c_b, m_b = ch_args
 
-                def one_ch(_, pair_m):
-                    a_i, b_i, m_i = pair_m
-                    return None, m_i * jnp.matmul(w, _pair_real_dot(h[a_i], h[b_i], is_c=is_c, ns=ns))
+                def _r_ch(buf, r0):
+                    u = _to_real_mat(lax.dynamic_slice_in_dim(h, r0, r_blk, axis=3), is_c)
+                    tile = jnp.einsum("sb,rkb->skr", w, jnp.sum(u[:, r_b] * u[:, c_b], axis=3)) * m_b[None, :, None]
+                    return lax.dynamic_update_slice_in_dim(buf, tile, r0, axis=2), None
 
-                _, rows_ch = lax.scan(one_ch, None, (r_b, c_b, m_b))        # (blk, n_sets, n_r)
-                delta_blk = jnp.swapaxes(rows_ch, 0, 1)                     # (n_sets, blk, n_r)
+                delta_blk, _ = lax.scan(_r_ch, jnp.zeros((n_sets, blk, n_r), dtype=jnp.float64), r_sched)
                 cplx = lax.complex(delta_blk[:, 0::2], delta_blk[:, 1::2]).reshape(
                     n_sets * half_blk, *grid_t)
                 g_box = plan_2z.rbox_to_compact(cplx, norm="forward")
@@ -366,18 +393,14 @@ def _values_program(mesh, plan, n_bchunks: int, bw: int, nb_loc: int, n_req: int
 
     row_np = np.ascontiguousarray(_ROW, dtype=np.int32)
     col_np = np.ascontiguousarray(_COL, dtype=np.int32)
-    ia_np, ib_np = np.divmod(np.arange(btf.N_LEFT * N_FUNC, dtype=np.int32), N_FUNC)
-    ia_np, ib_np = np.ascontiguousarray(ia_np), np.ascontiguousarray(ib_np)
 
     def local(value, slope, psi, index, k_crys, eps, ham_t):
-        ns = int(psi.shape[2])
+        n_r = int(value.shape[-1])
+        r_blk, r0_np, st_np = _r_tile_schedule(n_r)
         hoisted, psi_t, eps_t, k_of = bto._hoist_proj_and_tile_bands(
             ham_t, psi, eps, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc, proj_mode=proj_mode, pair_real=pair_real)
-        val_sched = lax.optimization_barrier((jnp.arange(N_TABLE, dtype=jnp.int32), jnp.asarray(row_np), jnp.asarray(col_np)))
-        slp_sched = lax.optimization_barrier((jnp.asarray(ia_np), jnp.asarray(ib_np)))
-
-        def inner(a, b, table, is_c: bool):
-            return jnp.matmul(_pair_real_dot(a, b, is_c=is_c, ns=ns), table)
+        row_idx, col_idx = jnp.asarray(row_np), jnp.asarray(col_np)
+        r_sched = lax.optimization_barrier((jnp.asarray(r0_np), jnp.asarray(st_np)))
 
         def step(_, args):
             c, e, k = args
@@ -387,17 +410,24 @@ def _values_program(mesh, plan, n_bchunks: int, bw: int, nb_loc: int, n_req: int
             h = second_functions(g)
             is_c = jnp.iscomplexobj(g)
 
-            def pair(total, x):
-                i, a, b = x
-                return total + inner(h[a], h[b], value[i], is_c), None
+            def _val_step(tot, pair):
+                r0, want = pair
+                v_t = lax.dynamic_slice_in_dim(value, r0, r_blk, axis=1)
+                s_t = lax.dynamic_slice_in_dim(slope, r0, r_blk, axis=2)
+                if n_r % r_blk:
+                    mask = (r0 + jnp.arange(r_blk, dtype=jnp.int32) >= want).astype(jnp.float64)
+                    v_t, s_t = v_t * mask[None, :], s_t * mask[None, None, :]
+                m_mat = jnp.transpose(
+                    jnp.zeros((N_FUNC, N_FUNC, r_blk), dtype=jnp.float64).at[row_idx, col_idx].set(v_t), (2, 0, 1))
+                h_t = _to_real_mat(lax.dynamic_slice_in_dim(h, r0, r_blk, axis=3), is_c)
+                g_t = _to_real_mat(lax.dynamic_slice_in_dim(g[:btf.N_LEFT], r0, r_blk, axis=3), is_c)
+                n_c = int(h_t.shape[3])
+                h_flat = h_t.reshape(r_blk, N_FUNC, bw * n_c)
+                mh = jnp.matmul(m_mat, h_flat).reshape(r_blk, N_FUNC, bw, n_c)
+                sh = jnp.matmul(jnp.transpose(s_t, (2, 0, 1)), h_flat).reshape(r_blk, btf.N_LEFT, bw, n_c)
+                return tot + jnp.stack([jnp.sum(h_t * mh, axis=(0, 1, 3)), jnp.sum(g_t * sh, axis=(0, 1, 3))]), None
 
-            def first(total, x):
-                a, b = x
-                return total + inner(g[a], h[b], slope[a, b], is_c), None
-            zero = jnp.zeros(int(h.shape[1]), dtype=jnp.float64)
-            v0, _ = lax.scan(pair, zero, val_sched)
-            v1, _ = lax.scan(first, zero, slp_sched)
-            return None, jnp.stack([v0, v1])
+            return None, lax.scan(_val_step, jnp.zeros((2, bw), dtype=jnp.float64), r_sched)[0]
         _, out = lax.scan(step, None, (psi_t, eps_t, k_of))
         return bto._gather_band_values(out, int(psi.shape[0]), n_bchunks, bw, nb_loc, n_req)
 
@@ -498,12 +528,16 @@ def state_values(crystal, tables, g_grid, g_tables, n_external: int, mesh, *,
     """``(value, slope in X)`` of the local part of ``sum_q Tr[S_4 M_4^n]`` for the lowest bands: ``(2, n_k, n)``.
 
     The slope of ``M_4`` is ``4 M_3``.  The atoms' part comes with the other kernels (:func:`btm.atom_state_values`).
-    Switches to Regime B channel-tiled local-IFFT streaming when ``175 * 8 * n_r > stream_cap_bytes`` (default 256 MiB).
+    Switches to Regime B channel-tiled local-IFFT streaming when ``175 * 8 * n_r > cap``
+    (default ``static_cap_bytes(0.08, floor=256 MiB, ceil=4 GiB)``).
     """
+    from runtime.tiles import static_cap_bytes
+
     blocks, n_req = crystal.blocks, min(int(n_external), crystal.blocks.n_bands)
     n_r = int(g_grid.n_r)
     n_tot = N_TABLE + btf.N_LEFT * N_FUNC
-    cap = int(_TABLE_RBOX_STREAM_BYTES) if stream_cap_bytes is None else max(1, int(stream_cap_bytes))
+    cap = (static_cap_bytes(0.08, floor=int(_TABLE_RBOX_STREAM_BYTES), ceil=4 << 30)
+           if stream_cap_bytes is None else max(1, int(stream_cap_bytes)))
     stream_g = bool((n_tot * 8 * n_r > cap) and (blocks.mesh == mesh))
     if stream_g:
         c_blk = 2 * max(1, min(4, int(cap) // max(16 * n_r, 1)))
@@ -524,8 +558,20 @@ def state_values(crystal, tables, g_grid, g_tables, n_external: int, mesh, *,
         safe_delete(whole, value, slope)
 
 
-def stored_moment(wfns, meta, config, levels, qids, mesh, *, store) -> object:
+@lru_cache(maxsize=8)
+def _sum_fourth_program(mesh, slot: int):
+    """Sum ``x03 (4, width, mu, mu)`` over axis 0 and add ``x4[slot] (width, mu, mu)`` on ``_FACE``."""
+    s4 = P(None, None, "x", "y")
+    return jax.jit(
+        shard_map(lambda x03, x4: jnp.sum(x03, axis=0) + x4[int(slot)],
+                  mesh=mesh, in_specs=(s4, s4), out_specs=P(None, "x", "y"), check_vma=False),
+        out_shardings=NamedSharding(mesh, P(None, "x", "y")))
+
+
+def stored_moment(wfns, meta, config, levels, qids, mesh, *, store,
+                  available_device_bytes: float | None = None) -> object:
     """``(1/N_k) sum_i f_i (E_a - E_i)^4`` over the stored bands, row ``set n_q + iq``: occupied states, average state."""
+    from common.gpu_utils import device_budget_bytes
     from ._bank_moments import stored_band_products
     from ._bank_quadrature import response_weights
     from .response_bank import _bank_execution
@@ -534,29 +580,39 @@ def stored_moment(wfns, meta, config, levels, qids, mesh, *, store) -> object:
         energy, f, u, reference, _ = response_weights(wfns, meta)
         dft = levels.band_energy
         e = np.concatenate([dft, energy[:, dft.shape[1]:]], axis=1) - reference
-        window = np.zeros_like(f)
-        window[:, : levels.window.shape[1]] = levels.window
-        sets = ((f, np.where(f + u > 0.0, 1.0, 0.0)),
-                (window, np.broadcast_to((np.arange(e.shape[1]) < levels.n_internal) * 1.0, e.shape)))
-        execute, n_q = _bank_execution(meta, mesh, receipt, config), len(qids)
+        sets = [(f, np.where(f + u > 0.0, 1.0, 0.0))]
+        if getattr(levels, "window", None) is not None:
+            window = np.zeros_like(f)
+            window[:, : levels.window.shape[1]] = levels.window
+            sets.append((window, np.broadcast_to((np.arange(e.shape[1]) < levels.n_internal) * 1.0, e.shape)))
+        execute, n_q, n = _bank_execution(meta, mesh, receipt, config), len(qids), int(meta.mu_basis.n_packed)
+        avail = float(device_budget_bytes()) if available_device_bytes is None else max(0.0, float(available_device_bytes))
+        ranks = max(1, int(mesh.size))
+        avail_batch = max(0.0, avail - (16.0 * float(len(sets) * n_q * n * n) / ranks if store.is_resident else 0.0))
+        width = min(n_q, max(1, int(0.25 * avail_batch // max(1.0, 16.0 * 5.0 * float(n * n) / ranks))))
+        # Pack both sets' m=4 terms into one stored_band_products call per q-batch.
+        l4, r4 = np.zeros((4, *e.shape)), np.zeros((4, *e.shape))
         for i, (first, final) in enumerate(sets):
-            for iq in range(n_q):
-                total = None
-                for terms in ((0, 1, 2, 3), (4,)):
-                    left, right = np.zeros((4, *e.shape)), np.zeros((4, *e.shape))
-                    for j, m in enumerate(terms):
-                        left[j], right[j] = comb(4, m) * (-e) ** (4 - m) * first, final * e**m
-                    x = stored_band_products(wfns, meta, left, right, waves=False, mesh_xy=mesh,
-                                             q_ids=(int(qids[iq]),), execute=execute)
-                    part = jnp.sum(x, axis=0)
-                    safe_delete(x)
-                    if total is None:
-                        total = part
-                    else:
-                        prev = total
-                        total = prev + part
-                        safe_delete(prev, part)
-                store.put_device(i * n_q + iq, total, delete=True)
+            l4[i], r4[i] = first, final * e**4
+        terms03 = [
+            (np.stack([comb(4, m) * (-e) ** (4 - m) * first for m in range(4)]),
+             np.stack([final * e**m for m in range(4)]))
+            for first, final in sets
+        ]
+        for q0 in (min(q, n_q - width) for q in range(0, n_q, width)):
+            q_batch = tuple(int(q) for q in qids[q0:q0 + width])
+            x4 = stored_band_products(wfns, meta, l4, r4, waves=False, mesh_xy=mesh, q_ids=q_batch, execute=execute)
+            try:
+                for i, (left, right) in enumerate(terms03):
+                    x03 = stored_band_products(wfns, meta, left, right, waves=False, mesh_xy=mesh,
+                                               q_ids=q_batch, execute=execute)
+                    try:
+                        total = _sum_fourth_program(mesh, i)(x03, x4)
+                    finally:
+                        safe_delete(x03)
+                    store.put_device(i * n_q + q0, total, delete=True)
+            finally:
+                safe_delete(x4)
         if not store.is_resident:
             store.flush(agree=True)
         return store

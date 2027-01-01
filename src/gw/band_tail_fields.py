@@ -77,6 +77,20 @@ _ONE4, _KINETIC4, _FIRST_OF4 = 4, (8, 11, 13), (4, 5, 6, 7)
 _LOCAL_FIRST = (0, 2, 3, 4)
 #: What :mod:`gw.band_tail_outside` adds: products and faces of the moments, rows only the slope of the pull reads.
 _LOCAL_PRODUCTS, LOCAL_FACES, _LOCAL_ROWS = 6, 3, 5
+#: Compact outside-only pull rows (1 t0 + 4 t1_loc + 16 t2_loc + 5 local slope rows) and their slots in 106 rows.
+_OUTSIDE_LOCAL_ROWS = 26
+_OUTSIDE_DEST = np.asarray(
+    [0, 1, 3, 4, 5, *(6 + 5 * i + j for i in _LOCAL_FIRST for j in _LOCAL_FIRST), 101, 102, 103, 104, 105],
+    dtype=np.int32,
+)
+#: Per-accumulator layout ``kind -> (n_s, n_y, n_rows, five, local)`` for :func:`multi_pull_program`.
+_PULL_KINDS = {
+    "full4": (4, 12, ACC_G_ROWS, False, False),
+    "full4_loc": (6, 18, ACC_G_ROWS + _LOCAL_ROWS, False, True),
+    "full5": (5, 26, ACC_G_ROWS + FOURTH_TABLES, True, False),
+    "full5_loc": (7, 32, ACC_G_ROWS + _LOCAL_ROWS + FOURTH_TABLES, True, True),
+    "outside": (3, 7, _OUTSIDE_LOCAL_ROWS, False, False),
+}
 
 
 def local_faces(n_sets: int) -> int:
@@ -1470,24 +1484,45 @@ def _pull_channels(five: bool, local: bool) -> tuple:
             np.array([rows[k][1] for k in plain]), place)
 
 
-def _pull_products(both, five: bool = False, local: bool = False):
-    """The channels ``(p, pull_rows, *pts)`` of the pull of ``both (p, b, 26 or more, *pts)``: 14 derivatives of ``b`` fields ``x``, the rest of ``y``.
-
-    In the order of :func:`_pull_channels`: some with a sum of derivatives, the others with two factors looked up in
-    ``both``.  One loop over all of them, as slices and products of blocks, would be written out as copies.
-    """
+def _pull_products_xy(x14, y_ch, five: bool = False, local: bool = False):
+    """The channels ``(p, pull_rows, *pts)`` of one pull from ``x14 (p, b, 14, *pts)`` and ``y_ch (p, b, n_y, *pts)``."""
     def summed(u, v):
         return jnp.sum(u.real * v.real + u.imag * v.imag, axis=1)
     y_sum, x_at, y_at, _ = _pull_channels(five, local)
-    e1_0 = -0.25 * (both[:, :, 8] + both[:, :, 11] + both[:, :, 13])
-    out = [summed(jnp.take(both, y_sum, axis=2), e1_0[:, :, None]),
-           summed(jnp.take(both, y_at, axis=2), jnp.take(both, x_at, axis=2))]
-    if five:                                                        # d_k x with d_l y and d_l x with d_k y
-        pair = [jnp.take(both, i, axis=2) for i in (_ROW4, 26 + _COL4, _COL4, 26 + _ROW4)]
-        twice = jnp.asarray(_ROW4 != _COL4).reshape(1, 1, -1, *([1] * (both.ndim - 3))) * 1.0
-        u, v, w, z = pair
-        out.append(jnp.sum(u.real * v.real + u.imag * v.imag + twice * (w.real * z.real + w.imag * z.imag), axis=1))
+    e1_0 = -0.25 * (x14[:, :, 8] + x14[:, :, 11] + x14[:, :, 13])
+    out = [summed(jnp.take(y_ch, jnp.asarray(y_sum - N_SECOND, dtype=jnp.int32), axis=2), e1_0[:, :, None]),
+           summed(jnp.take(y_ch, jnp.asarray(y_at - N_SECOND, dtype=jnp.int32), axis=2),
+                  jnp.take(x14, jnp.asarray(x_at, dtype=jnp.int32), axis=2))]
+    if five:                                                        # d_k x with d_l y + (k != l) d_l x with d_k y
+        y14 = y_ch[:, :, 12:12 + N_SECOND]
+        g = (jnp.einsum("pbk...,pbl...->pkl...", x14.real, y14.real)
+             + jnp.einsum("pbk...,pbl...->pkl...", x14.imag, y14.imag))
+        r4, c4 = jnp.asarray(_ROW4, dtype=jnp.int32), jnp.asarray(_COL4, dtype=jnp.int32)
+        twice = jnp.asarray(_ROW4 != _COL4, dtype=jnp.float64).reshape(1, -1, *([1] * (x14.ndim - 3)))
+        out.append(g[:, r4, c4] + twice * g[:, c4, r4])
     return jnp.concatenate(out, axis=1)
+
+
+def _pull_products(both, five: bool = False, local: bool = False):
+    """The channels ``(p, pull_rows, *pts)`` of the pull of ``both (p, b, 26 or more, *pts)``: 14 derivatives of ``b`` fields ``x``, the rest of ``y``."""
+    return _pull_products_xy(both[:, :, :N_SECOND], both[:, :, N_SECOND:], five, local)
+
+
+def _pull_outside_products(x14, y7):
+    """26 nonzero rows ``(p, 26, *pts)`` of an outside-only pull from ``x14 (p, b, 14, *pts)`` and ``y7 (p, b, 7, *pts)``."""
+    def dot(u, v):
+        return jnp.sum(u.real * v.real + u.imag * v.imag, axis=1)
+    e1_0 = -0.25 * (x14[:, :, 8] + x14[:, :, 11] + x14[:, :, 13])
+    x_loc = jnp.concatenate([e1_0[:, :, None], x14[:, :, 5:8]], axis=2)
+    t0 = dot(y7[:, :, 0:1], x14[:, :, 4:5])
+    t1_loc = dot(y7[:, :, 1:2], x_loc)
+    y2_loc = jnp.take(y7, jnp.asarray((2, 4, 5, 6), dtype=jnp.int32), axis=2)
+    t2_loc = (jnp.einsum("pbi...,pbj...->pij...", y2_loc.real, x_loc.real)
+              + jnp.einsum("pbi...,pbj...->pij...", y2_loc.imag, x_loc.imag)
+              ).reshape(x14.shape[0], 16, *x14.shape[3:])
+    own0 = dot(y7[:, :, 1:2], x14[:, :, 4:5])
+    own14 = dot(y7[:, :, 3:4], x_loc)
+    return jnp.concatenate([t0, t1_loc, t2_loc, own0, own14], axis=1)
 
 
 def _make_2d_plans_for_axes(plan, g_grid: S2ZetaGrid, mesh):
@@ -1686,9 +1721,8 @@ def _moment_program_pg(
             def right(v):
                 x_box = plan.scatter_to_compact(v, waves.index, compact_index=True)
                 e2_14 = plan.compact_to_rbox(x_box[:, None] * sec14_box[None], norm="forward")
-                # A transform wants the points last: made with the channels there, for the cache, and turned.
-                y = lax.optimization_barrier(jnp.stack(products(theta_r, e2_14.reshape(1, -1, 14, n_r)), axis=-1))
-                g = _to_waves(jnp.moveaxis(y[0], -1, 0).reshape(n_prod, -1, n_r), waves, plan)
+                y = jnp.stack(products(theta_r, e2_14.reshape(1, -1, 14, n_r)), axis=0)[:, 0]
+                g = _to_waves(y, waves, plan)
                 return finished(moments(g, left_w))
 
             return _moment_tiles(f, waves, p, block, count, r_cap, paired, lambda x: lax.map(right, x))
@@ -1961,56 +1995,120 @@ def empty_pull_for_crystal(mesh, crystal, *, plan=None, local: bool = False) -> 
     return PulledG(tab, ker, g_tables, g_grid, n_atoms=n_atoms, rank=rank, five=five, local=bool(local))
 
 
-@lru_cache(maxsize=16)
+def _pull_kind(acc) -> str:
+    if not isinstance(acc, PulledG):
+        return "outside"
+    return f"full{5 if acc.five else 4}{'_loc' if acc.local else ''}"
+
+
+def empty_outside_pull_g(mesh, g_grid: S2ZetaGrid) -> jax.Array:
+    """Allocate compact 26-row sharded outside pull table ``(n_2z_pad, 26)`` on ``_G_SHARD``."""
+    return _empty_pull_g_program(mesh, g_grid.n_2z_loc, 0, 0, False, _OUTSIDE_LOCAL_ROWS, 3)()[0]
+
+
+def wrap_outside_pull_g(mesh, crystal, out_tab: jax.Array) -> PulledG:
+    """Wrap expanded 106-row outside pull table ``(n_2z_pad, 106)`` as a ``five=False, local=True, kernel=None`` :class:`PulledG`."""
+    del mesh
+    return PulledG(out_tab, None, crystal.g_tables, crystal.g_grid, n_atoms=0, rank=0, five=False, local=True)
+
+
+@lru_cache(maxsize=8)
+def _merge_closure_and_outside_g_program(mesh, five: bool):
+    """Merge pure-closure ``cl_tab (n_2z, 101|206)`` and compact ``out26 (n_2z, 26)`` into
+    ``(total_tab (n_2z, 106|211), outside_tab (n_2z, 106))`` in G-space (0 FFTs, 0 comms)."""
+    dest_np = _OUTSIDE_DEST
+    cl_loc_np = np.asarray((2, 11, 13, 14, 15), dtype=np.int32)
+
+    def local(cl_tab, out26):
+        n_loc = int(cl_tab.shape[0])
+        dest = jnp.asarray(dest_np, dtype=jnp.int32)
+        out_tab = jnp.zeros((n_loc, ACC_G_ROWS + _LOCAL_ROWS), dtype=jnp.float64).at[:, dest].set(out26)
+        low_tot = jnp.concatenate([cl_tab[:, :ACC_G_ROWS], jnp.take(cl_tab, jnp.asarray(cl_loc_np), axis=1)], axis=1) + out_tab
+        tot_tab = jnp.concatenate([low_tot, cl_tab[:, ACC_G_ROWS:]], axis=1) if five else low_tot
+        return tot_tab, out_tab
+
+    return jax.jit(shard_map(
+        local, mesh=mesh, in_specs=(_G_SHARD, _G_SHARD), out_specs=(_G_SHARD, _G_SHARD), check_vma=False))
+
+
+@lru_cache(maxsize=24)
 def _pull_program_pg_jit(
     mesh, plan, g_grid: S2ZetaGrid, block: int, paired: bool, n_rows: int, n_pg: int, n_blk: int, slab_cap: int,
-    turned: bool = False, five: bool = False, with_local: bool = False,
+    turned: bool = False, kinds: tuple[str, ...] = ("full4",),
 ):
-    """Compiled Arch P-G ``pull_program`` donating ONLY the accumulated table (never ``g_tables``).
+    """Compiled Arch P-G single- or multi-set pull donating ONLY the accumulated table tuple (never ``g_tables``).
 
-    ``turned``: the rows ``[F, y_0, .., y_3]`` of :func:`turned_rows_program` in place of the fields, ``s`` and ``start``.
+    Shares ``_turned_rows`` (``f`` all-gather) and the 14 ``x`` field IFFTs across every entry of ``kinds``.
     """
     from lxkit import ordered_psum_scatter
     p, many = int(mesh.shape["x"]), (2 if paired else 1)
-    # Derivatives: 14 of x, 12 of y_0 .. y_3, 14 of y_4, 6 of the second y_1 and y_2.
-    n_both, n_acc = 26 + (N_SECOND if five else 0) + (6 if with_local else 0), pull_rows(five, with_local)
-    place = _pull_channels(five, with_local)[3]
-    n_pair = -(-n_acc // 108) * 54 if five or with_local else (n_acc + 1) // 2      # any part of 54 is a group
+    specs = tuple(_PULL_KINDS[k] for k in kinds)
+    n_both = N_SECOND + sum(sp[1] for sp in specs)
+    n_acc = sum(sp[2] for sp in specs)
+    place_parts, acc_off = [], 0
+    for k, (_, _, nr, fv, lc) in zip(kinds, specs):
+        p_k = np.arange(_OUTSIDE_LOCAL_ROWS, dtype=np.int32) if k == "outside" else _pull_channels(fv, lc)[3]
+        place_parts.append(acc_off + p_k)
+        acc_off += nr
+    place = np.concatenate(place_parts)
+    n_pair = (-(-n_acc // 108) * 54 if n_acc > ACC_G_ROWS
+              else (-(-n_acc // 12) * 6 if n_acc < ACC_G_ROWS else (n_acc + 1) // 2))
+    place_pad_np = np.asarray([*place, *([n_acc] * (2 * n_pair - n_acc))], dtype=np.int32)
     slab_cap_eff = _plane_slab_cap_bytes(slab_cap)
     ax, n_b, n_c, n_r = g_grid.axis, g_grid.n_b, g_grid.n_c, g_grid.n_r
     ps, plan_2z = n_b * n_c, g_grid.sphere_plan_2z
     cart_np = np.asarray(g_grid.cart, dtype=np.float64)
     ctx = _pg_plane_setup(mesh, plan, g_grid, n_pg, n_blk, for_moment=False)
 
-    def local(acc_tab, field, s, waves, g_tables, start):
-        return add(acc_tab, field[0], _turned_rows(field[0], s, start, n_rows, p, paired), start, waves, g_tables)
+    def local(acc_tabs, field, s_list, waves, g_tables, start):
+        s_cat = s_list[0] if len(s_list) == 1 else jnp.concatenate(s_list, axis=0)
+        return add(acc_tabs, field[0], _turned_rows(field[0], s_cat, start, n_rows, p, paired), start, waves, g_tables)
 
-    def local_turned(acc_tab, rows, waves, g_tables):
-        return add(acc_tab, rows[0], rows[1:], 0, waves, g_tables)
+    def local_turned(acc_tabs, rows, waves, g_tables):
+        return add(acc_tabs, rows[0], rows[1:], 0, waves, g_tables)
 
-    def add(acc_tab, f, y, start, waves, g_tables):
+    def add(acc_tabs, f, y, start, waves, g_tables):
         def blocks_of(b: int):
-            """``(i of every block of b fields, i -> its fields x (b, n_G) and y (.., b, n_G))``."""
             rows = many * b
             return lax.optimization_barrier(jnp.arange(-(-n_rows // rows), dtype=jnp.int32)), lambda i: (
                 _fields_of_rows(f, start + i * rows, 1, b, waves, paired)[0],
                 _fields_of_rows(y, i * rows, 1, b, waves, paired)[:, 0])
 
         def weighted(box, second, first, plain):
-            """The derivatives of the boxes of x and of every y, joined along the channels."""
-            parts = [second(box[0]), plain(box[1:3]), first(box[3]), first(box[4])]
-            if five:
-                parts.append(second(box[5]))
-            if with_local:
-                parts += [plain(box[-2:-1]), first(box[-1])]
+            parts, s_off = [second(box[0])], 1
+            for k, (n_s, _, _, fv, lc) in zip(kinds, specs):
+                yb = box[s_off:s_off + n_s]
+                s_off += n_s
+                if k == "outside":
+                    parts += [plain(yb[:2]), first(yb[2])]
+                else:
+                    parts += [plain(yb[:2]), first(yb[2]), first(yb[3])]
+                    if fv:
+                        parts.append(second(yb[4]))
+                    if lc:
+                        parts += [plain(yb[-2:-1]), first(yb[-1])]
             return parts
+
+        def all_products(both):
+            x14, parts, y_off = both[:, :, :N_SECOND], [], N_SECOND
+            for k, (_, n_y, _, fv, lc) in zip(kinds, specs):
+                yk = both[:, :, y_off:y_off + n_y]
+                y_off += n_y
+                parts.append(_pull_outside_products(x14, yk) if k == "outside" else _pull_products_xy(x14, yk, fv, lc))
+            return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1)
+
+        def finish_tabs(tab_delta):
+            out_tabs, off = [], 0
+            for a_tab, (_, _, nr, _, _) in zip(acc_tabs, specs):
+                out_tabs.append(a_tab + jnp.where(g_tables.valid[:, None], tab_delta[:, off:off + nr], 0.0))
+                off += nr
+            return tuple(out_tabs)
 
         if n_blk == 1:
             every, block_of = blocks_of(block)
             sec14_box = _scatter_second_14(waves, plan)
             first_box = _first_box_from_sec14(sec14_box)
-
-            line = int(g_grid.grid[-1])                             # all channels of a line of points together
+            line = int(g_grid.grid[-1])
 
             def one(tab_r, i):
                 x_i, y_i = block_of(i)
@@ -2018,13 +2116,13 @@ def _pull_program_pg_jit(
                 both = plan.compact_to_rbox(jnp.concatenate(weighted(
                     box, lambda a: sec14_box[:, None] * a[None], lambda a: first_box[:, None] * a[None], lambda a: a),
                     axis=0), norm="forward").reshape(n_both, block, -1, line)
-                return tab_r + _pull_products(jnp.transpose(both, (2, 1, 0, 3)), five, with_local), None
+                return tab_r + all_products(jnp.transpose(both, (2, 1, 0, 3))), None
 
             tab_r, _ = lax.scan(one, jnp.zeros((n_r // line, n_acc, line), dtype=jnp.float64), every)
-            tab_r = jnp.swapaxes(jnp.take(tab_r, place, axis=1), 0, 1).reshape(n_acc, n_r)
+            tab_r = jnp.swapaxes(jnp.take(tab_r, jnp.asarray(place, dtype=jnp.int32), axis=1), 0, 1).reshape(n_acc, n_r)
             cell_all = lax.all_gather(g_tables.compact_cell, ("x", "y"), axis=0, tiled=True)
             tab_delta = _rbox_real_to_g_psum_scatter(tab_r, cell_all, g_tables.partner_loc, plan_2z, g_grid.grid)
-            return acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
+            return finish_tabs(tab_delta)
 
         # ---- n_blk > 1: ISDF route_g plane-block streaming ----
         n_pts_slab = n_pg * ps
@@ -2039,16 +2137,16 @@ def _pull_program_pg_jit(
             perm4 = (0, 1 + ctx.fwd_perm[0], 1 + ctx.fwd_perm[1], 1 + ctx.fwd_perm[2])
             sec14_box_full = jnp.transpose(s14, perm4)
             first_box_full = jnp.transpose(_first_box_from_sec14(s14), perm4)
-        order = _box_order(waves.index, plan, ctx.fwd_perm)         # planes first: no box is turned
+        order = _box_order(waves.index, plan, ctx.fwd_perm)
         k_abc = tuple(plan.bbox_shape[a] for a in ctx.fwd_perm)
         few = _channel_tile(n_pair, n_pts_slab)
+        place_pad = jnp.asarray(place_pad_np, dtype=jnp.int32)
 
         def plane(cyl, p_i):
             ei_p = lax.dynamic_slice_in_dim(e_inv_z, p_i * n_pg, n_pg, axis=2)
             ef2z_p = lax.dynamic_slice_in_dim(e_fwd_2z, p_i * n_pg, n_pg, axis=0)
 
             def add_block(acc_p, i):
-                # The boxes are made anew for every block of planes: kept for all of them, they were the peak.
                 x_i, y_i = block_of(i)
                 box = plan.scatter_to_compact(jnp.concatenate([x_i[None], y_i], axis=0), order, compact_index=True)
                 box = box.reshape(-1, b_slab, *k_abc)
@@ -2056,12 +2154,12 @@ def _pull_program_pg_jit(
                 second = partial(_derivatives, ei_p=ei_p, coeffs=p_sec, full_box=sec14_box_full, has_nyq_a=ctx.has_nyq_a)
                 both = ctx.ifft_z(jnp.concatenate(weighted(
                     box, second, first, lambda a: jnp.einsum("mnabc,ap->pnmbc", a, ei_p[0])), axis=2))
-                return acc_p + _pull_products(both, five, with_local), None
+                return acc_p + all_products(both), None
 
             acc_p, _ = lax.scan(add_block, jnp.zeros((n_pg, n_acc, n_b, n_c), dtype=jnp.float64), every)
 
-            def channels(cyl, first):                               # two real ones share a transform, the last has none
-                at = lax.dynamic_slice_in_dim(jnp.asarray([*place, *([n_acc] * (2 * n_pair - n_acc))]), 2 * first, 2 * few)
+            def channels(cyl, first):
+                at = lax.dynamic_slice_in_dim(place_pad, 2 * first, 2 * few)
                 two = jnp.take(acc_p, at, axis=1, mode="fill", fill_value=0)
                 f_bc = ctx.fft_2z(lax.complex(two[:, 0::2], two[:, 1::2])).reshape(n_pg, few, g_grid.kb * g_grid.kc)
                 f_cols = jnp.transpose(jnp.take(f_bc, col_to_bc, axis=-1, mode="fill", fill_value=0.0), (2, 1, 0))
@@ -2077,11 +2175,13 @@ def _pull_program_pg_jit(
         cyl_flat = jnp.transpose(cyl_fin, (0, 2, 1)).reshape(g_grid.n_col_loc * g_grid.n_za, n_pair)
         z_loc = jnp.take(cyl_flat, g_tables.cyl_slot_loc, axis=0, mode="fill", fill_value=0.0)
         tab_delta = _paired_complex_to_real_rows(z_loc, g_tables.partner_loc, n_acc)
-        return acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
+        return finish_tabs(tab_delta)
 
+    tabs_spec = (_G_SHARD,) * len(kinds)
     if turned:
-        return _compiled(mesh, local_turned, (_G_SHARD, _BY_ROW, P(), _G_TABLES_SPEC), _G_SHARD, donate_argnums=(0,))
-    return _compiled(mesh, local, (_G_SHARD, _BY_ROW, _FACE, P(), _G_TABLES_SPEC, P()), _G_SHARD, donate_argnums=(0,))
+        return _compiled(mesh, local_turned, (tabs_spec, _BY_ROW, P(), _G_TABLES_SPEC), tabs_spec, donate_argnums=(0,))
+    return _compiled(mesh, local, (tabs_spec, _BY_ROW, (_FACE,) * len(kinds), P(), _G_TABLES_SPEC, P()),
+                     tabs_spec, donate_argnums=(0,))
 
 
 def _turned_rows(f, s, start, n_rows: int, p: int, paired: bool):
@@ -2108,15 +2208,23 @@ def turned_rows_program(mesh, paired: bool, n_rows: int):
     return _compiled(mesh, local, (_BY_ROW, _FACE, P()), _BY_ROW)
 
 
-def _pull_of(mesh, plan, block: int, paired: bool, acc, n_rows: int, turned: bool):
-    if not isinstance(acc, PulledG):
-        raise TypeError(f"pull_program requires Arch P-G PulledG accumulator, got {type(acc).__name__}")
-    slab_cap, g_grid = int(_PLANE_SLAB_BYTES), acc.g_grid
-    _, n_pg, n_blk = choose_plane_blocks(
-        g_grid.grid, 2, axis=g_grid.axis, cap_bytes=slab_cap, n_channels=pull_rows(acc.five, acc.local))
+def _pull_of(mesh, plan, block: int, paired: bool, g_grid: S2ZetaGrid, kinds: tuple[str, ...], n_rows: int,
+             turned: bool):
+    slab_cap = int(_PLANE_SLAB_BYTES)
+    n_ch = sum(_PULL_KINDS[k][2] for k in kinds)
+    _, n_pg, n_blk = choose_plane_blocks(g_grid.grid, 2, axis=g_grid.axis, cap_bytes=slab_cap, n_channels=n_ch)
     return _pull_program_pg_jit(
         mesh, plan, g_grid, int(block), bool(paired), int(n_rows), int(n_pg), int(n_blk), slab_cap,
-        turned, acc.five, acc.local)
+        turned, kinds)
+
+
+@lru_cache(maxsize=32)
+def multi_pull_program(mesh, plan, block: int, paired: bool, n_rows: int, kinds: tuple[str, ...]):
+    """Add ``n_rows`` fields of every rank to multiple Arch P-G pull tables in ONE shared pass."""
+    def _dispatch(tables, field, s_list, waves, g_grid, g_tables, start):
+        fn = _pull_of(mesh, plan, block, paired, g_grid, kinds, n_rows, False)
+        return fn(tables, field, s_list, waves, g_tables, start)
+    return _dispatch
 
 
 @lru_cache(maxsize=32)
@@ -2128,8 +2236,10 @@ def pull_program(mesh, plan, block: int, paired: bool, n_rows: int):
     first ones in everything that a purely local Hamiltonian has.
     """
     def _dispatch(acc, field, s, waves, start):
-        fn = _pull_of(mesh, plan, block, paired, acc, n_rows, False)
-        return replace(acc, table=fn(acc.table, field, s, waves, acc.g_tables, start))
+        if not isinstance(acc, PulledG):
+            raise TypeError(f"pull_program requires Arch P-G PulledG accumulator, got {type(acc).__name__}")
+        fn = _pull_of(mesh, plan, block, paired, acc.g_grid, (_pull_kind(acc),), n_rows, False)
+        return replace(acc, table=fn((acc.table,), field, (s,), waves, acc.g_tables, start)[0])
     return _dispatch
 
 
@@ -2140,8 +2250,11 @@ def turned_pull_program(mesh, plan, block: int, paired: bool):
     ``turned``: ``[F, y_0, .., y_3]`` of :func:`turned_rows_program`, which :func:`half_pull_program` takes as well.
     """
     def _dispatch(acc, turned, waves):
-        fn = _pull_of(mesh, plan, block, paired, acc, -(-int(turned.shape[1]) // int(mesh.size)), True)
-        return replace(acc, table=fn(acc.table, turned, waves, acc.g_tables))
+        if not isinstance(acc, PulledG):
+            raise TypeError(f"pull_program requires Arch P-G PulledG accumulator, got {type(acc).__name__}")
+        fn = _pull_of(mesh, plan, block, paired, acc.g_grid, (_pull_kind(acc),),
+                      -(-int(turned.shape[1]) // int(mesh.size)), True)
+        return replace(acc, table=fn((acc.table,), turned, waves, acc.g_tables)[0])
     return _dispatch
 
 
@@ -2305,12 +2418,13 @@ def finish_and_fold_pull_g_program(mesh, g_grid: S2ZetaGrid, has_atoms: bool, *,
         raise ValueError("finish_and_fold_pull_g_program: the constant part goes into the kernel of the atoms")
 
     def _run(acc: PulledG, atoms: ShardedAtoms | None, long_waves):
-        fn = _finish_and_fold_pull_g_jit(mesh, g_grid, bool(has_atoms), bool(with_constant), acc.five, acc.local)
+        has_ker = bool(has_atoms and acc.kernel is not None)
+        fn = _finish_and_fold_pull_g_jit(mesh, g_grid, has_ker, bool(with_constant), acc.five, acc.local)
         from common.collectives import device_put_process_local_cached
         from common.host_spill import safe_delete
         lw = (long_waves if isinstance(long_waves, jax.Array)
               else device_put_process_local_cached(np.float64(long_waves), NamedSharding(mesh, P())))
-        out = fn(acc.table, acc.kernel, None if not has_atoms else (atoms.index, atoms.basis), acc.g_tables, lw)
+        out = fn(acc.table, acc.kernel, None if not has_ker else (atoms.index, atoms.basis), acc.g_tables, lw)
         safe_delete(acc.table, acc.kernel)
         return out if acc.five else out[:2]
 

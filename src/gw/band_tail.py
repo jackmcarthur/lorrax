@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache, partial
 import contextlib
 import dataclasses
+import inspect
 import os
 import time
 
@@ -737,11 +738,11 @@ class Potentials:
         atoms, block = self.crystal.atoms, self._block_units(paired, 4.0)
         return btf.atom_projection_program(self.mesh, self.plan, block, paired)(f, waves, atoms.index, atoms.basis)
 
-    def row_parts(self, f, paired: bool) -> list:
-        """``[(start, rows)]``: the fields of every rank in parts whose products with four matrices fill a tile."""
+    def row_parts(self, f, paired: bool, *, n_mats: int = 4) -> list:
+        """``[(start, rows)]``: the fields of every rank in parts whose products with ``n_mats`` matrices fill a tile."""
         from runtime.tiles import static_cap_bytes, tile_units
         n = int(f.shape[1]) // int(self.mesh.size)
-        n_rows = tile_units((8.0 if paired else 16.0) * 4 * int(f.shape[2]), n, balanced=True,
+        n_rows = tile_units((8.0 if paired else 16.0) * max(4, int(n_mats)) * int(f.shape[2]), n, balanced=True,
                             cap_bytes=static_cap_bytes(BAND_TAIL_TURNED_FRAC, ceil=BAND_TAIL_TURNED_CEIL))
         return [(collectives.replicate_to_mesh(np.int32(i), self.mesh), n_rows) for i in range(0, n, n_rows)]
 
@@ -749,20 +750,46 @@ class Potentials:
         return btf.empty_pull_for_crystal(
             self.mesh, self.crystal, plan=self.plan, **(dict(local=True) if with_local else {}))
 
+    def pull_sets(self, accs: tuple, iq: int, f, s_list: tuple, paired: bool, *, waves=None) -> tuple:
+        """Share ``waves``, ``on_atoms``, ``_turned_rows``, and the 14 ``x`` IFFTs across ``accs`` in ONE pass.
+
+        Entries of ``accs`` may be :class:`btf.PulledG` accumulators or compact 26-row outside tables
+        (which carry zero atom contribution and skip ``atom_pulls_program``).
+        """
+        own_w = waves is None
+        w = self.waves(iq)[0] if own_w else waves
+        try:
+            kinds = tuple(btf._pull_kind(a) for a in accs)
+            n_both = btf.N_SECOND + sum(btf._PULL_KINDS[k][1] for k in kinds)
+            n_s_tot = sum(int(s.shape[0]) for s in s_list)
+            block = self._block_units(paired, 48.0 * n_both / 26.0)
+            tables = tuple(a.table if isinstance(a, btf.PulledG) else a for a in accs)
+            first_pg = next(a for a in accs if isinstance(a, btf.PulledG))
+            for start, n_rows in self.row_parts(f, paired, n_mats=n_s_tot):
+                tables = btf.multi_pull_program(self.mesh, self.plan, block, paired, n_rows, kinds)(
+                    tables, f, s_list, w, first_pg.g_grid, first_pg.g_tables, start)
+            accs = tuple(dataclasses.replace(a, table=t) if isinstance(a, btf.PulledG) else t
+                         for a, t in zip(accs, tables))
+            if self.crystal.atoms is None or not any(isinstance(a, btf.PulledG) and a.kernel is not None for a in accs):
+                return accs
+            on_atoms = self.on_atoms(f, w, paired)
+            try:
+                out = []
+                for a, s in zip(accs, s_list):
+                    if isinstance(a, btf.PulledG) and a.kernel is not None:
+                        of_atoms = s[1: (5 if a.five else 4)]
+                        a = dataclasses.replace(a, kernel=btf.atom_pulls_program(self.mesh)(a.kernel, on_atoms, of_atoms))
+                    out.append(a)
+                return tuple(out)
+            finally:
+                safe_delete(on_atoms)
+        finally:
+            if own_w:
+                safe_delete(*jax.tree.leaves(w))
+
     def pull(self, acc, iq: int, f, s, paired: bool, *, waves=None):
         """Add ``sum_kappa Tr[S_kappa M_kappa]`` of one q; ``s`` ``(4 or 5, nu, mu)``, two more where ``acc.local``."""
-        w = self.waves(iq)[0] if waves is None else waves
-        block = self.pull_block_size(paired, acc.local)
-        for start, n_rows in self.row_parts(f, paired):
-            acc = btf.pull_program(self.mesh, self.plan, block, paired, n_rows)(acc, f, s, w, start)
-        if self.crystal.atoms is None:
-            return acc
-        on_atoms = self.on_atoms(f, w, paired)
-        try:
-            of_atoms = s[1: (5 if acc.five else 4)]
-            return dataclasses.replace(acc, kernel=btf.atom_pulls_program(self.mesh)(acc.kernel, on_atoms, of_atoms))
-        finally:
-            safe_delete(on_atoms)
+        return self.pull_sets((acc,), iq, f, (s,), paired, waves=waves)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -923,7 +950,40 @@ def _drop_local_functions(crystal) -> None:
     """
     states = getattr(crystal, "atom_states", None)
     if states is not None:
-        crystal.atom_states = dataclasses.replace(states, local=None)
+        drop = dict(local=None, **({"envelope": None} if hasattr(states, "envelope") else {}))
+        crystal.atom_states = dataclasses.replace(states, **drop)
+
+
+def _accepts_kw(fn, name: str) -> bool:
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _merge_sequence_picks(receipt: dict, picks: dict, rows) -> None:
+    """Merge optional per-q ``first_sound`` choice indices into ``receipt['sequence_picks']`` and warn on fallbacks."""
+    if not picks:
+        return
+    stored = receipt.setdefault("sequence_picks", {})
+    flagged, row_list = [], list(rows)
+    for key, vals in picks.items():
+        arr = np.asarray(vals, dtype=np.int64).reshape(-1)
+        counts = stored.setdefault(str(key), {})
+        for idx_i, p in enumerate(arr):
+            pi = int(p)
+            counts[str(pi)] = counts.get(str(pi), 0) + 1
+            if pi > 0 or pi == -1:
+                q_lbl = row_list[idx_i] if idx_i < len(row_list) else idx_i
+                flagged.append(f"{key}[q={q_lbl}]={pi}")
+    if flagged:
+        log.warning(
+            "band tail fallback sequence choice used",
+            extra=message(
+                "w_band_tail_sequence_pick",
+                found=("picks", ", ".join(flagged[:16]) + (" ..." if len(flagged) > 16 else "")),
+                needs="primary choice (pick = 0) at every q",
+                fix="inspect receipt['sequence_picks']; raise number_bands or centroid count if widespread"))
 
 
 def _get_or_alloc_disk_store(tail: BandTail, attr: str, shape, dtype, sharding, tag: str):
@@ -1119,14 +1179,18 @@ def _finish_first_stage_group(
     out = algebra.run_stage(
         stage, mesh, operands,
         whole=(False if defer_set1 else whole), n_sets=(1 if defer_set1 else n_sets),
-        g_s=g_s, edge=tail.edge_ry, first=first, return_trials=False, **more)
+        g_s=g_s, edge=tail.edge_ry, first=first, return_trials=False,
+        **({"return_picks": True} if _accepts_kw(stage, "return_picks") else {}), **more)
     operands.clear()
     if fourth_stage:
         safe_delete(*fourth_stage)
+    raw_picks = dict(out.pop("picks", {}) or {})
     if defer_set1:
         closure1_ops, stored1_ops = load_set1_fn()
         fourth1 = fourth[1::2] or None
         tr_kw = dict(fourth=fourth1) if fourth1 is not None else {}
+        if _accepts_kw(algebra.trial_stage, "return_picks"):
+            tr_kw["return_picks"] = True
         try:
             tr = algebra.trial_stage(
                 algebra.face_ops(mesh), closure1_ops, stored1_ops, h_sub,
@@ -1136,12 +1200,16 @@ def _finish_first_stage_group(
                 safe_delete(*fourth1)
         del closure1_ops, stored1_ops
         out["window"], out["check"] = tr["window"], tr["check"]
-    # Batch finiteness, unitarily-invariant weakest screening scale, per-q odd scalars, and trial stats.
-    sound_dev = algebra.all_finite_dev(jax.tree.leaves((out["weak"], out["change"])), mesh)
+        raw_picks.update(tr.get("picks", {}) or {})
+    # Batch finiteness, unitarily-invariant weakest screening scale, per-q odd scalars, picks, and trial stats.
+    sound_dev = algebra.all_finite_dev(
+        jax.tree.leaves((out["weak"], out["change"], out.get("window", ()))), mesh)
     weakest_dev = algebra.weakest_scale_program(mesh)(out["weak"]) if between is None else out.pop("tail")
     check_devs = algebra.trial_stats_program(mesh)(*out["check"]) if line else ()
+    pick_keys = list(raw_picks)
+    pick_devs = tuple(raw_picks[k] for k in pick_keys)
     sound_items = (sound_dev,) if isinstance(sound_dev, jax.Array) else ()
-    fetched = list(jax.device_get((weakest_dev, *sound_items, *odd_dev_list, *check_devs)))
+    fetched = list(jax.device_get((weakest_dev, *sound_items, *odd_dev_list, *check_devs, *pick_devs)))
     weakest, idx_f = np.asarray(fetched[0]), 1
     if between is not None:                                         # of 1 / (1 + K_t(0)), as the static stage has it
         weakest = 1.0 / (1.0 + np.maximum(weakest, 0.0))
@@ -1152,6 +1220,9 @@ def _finish_first_stage_group(
     idx_f += len(odd_dev_list)
     receipt = tail.receipt
     receipt["odd_part"] = odd_host
+    if pick_keys:
+        picks_host = dict(zip(pick_keys, fetched[idx_f + len(check_devs):]))
+        _merge_sequence_picks(receipt, picks_host, rows)
     if not sound_ok:
         raise ValueError(
             "GATE w_band_tail_moments: got: moments of the omitted bands that no positive measure "
@@ -1818,7 +1889,8 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                                 len(levels.sets) * n_q, n, mesh_xy, waits=False,
                                 available_device_bytes=0.5 * avail_stored)
                             stored4 = stored_moment(
-                                wfns, meta, config, levels, qids, mesh_xy, store=stored4)
+                                wfns, meta, config, levels, qids, mesh_xy, store=stored4,
+                                available_device_bytes=0.5 * avail_stored)
                         lap("stored bands")
                         if samples is not None:
                             from .band_tail_samples import stored_response
@@ -2100,7 +2172,8 @@ def _report_indicators(tail: BandTail, found: dict, closed, sym, path: str | Non
 
 def _result_stores(residues: list, low: list, n_q: int, n: int, mesh_xy, *, line: bool, host_bytes: float,
                    device_bytes: float, n_poles: int = len(COMMON_POLES), n_low: int = 4,
-                   exact_stores: list | None = None, n_exact: int = 0) -> None:
+                   exact_stores: list | None = None, n_exact: int = 0,
+                   spread_stores: list | None = None, n_spread: int = 0) -> None:
     """Fill the lists with stores of the second stage's matrices, each placed beside those before it.
 
     ``host_bytes``: what waits in host memory already.  The residues and exact-product stores wait on
@@ -2112,6 +2185,8 @@ def _result_stores(residues: list, low: list, n_q: int, n: int, mesh_xy, *, line
         (n_poles, True, residues),
         (n_low if line else 0, False, low),
     ]
+    if spread_stores is not None and int(n_spread) > 0:
+        specs.append((int(n_spread), False, spread_stores))
     if exact_stores is not None and int(n_exact) > 0:
         specs.append((int(n_exact), True, exact_stores))
     for count, waits, target in specs:
@@ -2122,6 +2197,17 @@ def _result_stores(residues: list, low: list, n_q: int, n: int, mesh_xy, *, line
             elif st.tier == "host":
                 host_bytes += qm_bytes
             target.append(st)
+
+
+@lru_cache(maxsize=8)
+def _outside_matrices_program(mesh, real: bool):
+    """Compact 3-matrix outside pull ``(o_0, o_1, o_2)`` ``(3, nu, mu)`` from ``c (3, nu, mu)`` and ``k (3,)``."""
+    def local(c, k):
+        x = jnp.stack([k[0] * c[0] + k[1] * c[1] + k[2] * c[2],
+                       k[1] * c[0] + 2.0 * k[2] * c[1],
+                       k[2] * c[0]])
+        return jnp.real(x) if real else x + 0j
+    return jax.jit(shard_map(local, mesh=mesh, in_specs=(_FACE, P()), out_specs=_FACE, check_vma=False))
 
 
 def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy,
@@ -2146,12 +2232,14 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
     acc, weights = None, tail.wedge.star_sizes()
     # Output only (gw.band_tail_electrons.closure_indicators): the same traces with half the difference of the
     # two bounds in place of their mean, and with the part of the outside term alone.
-    acc_spread = acc_outside = None
+    acc_spread = acc_outside = acc_out26 = None
     spread_low: list = []
     # W ~ 2 B_k g_k / (z^2 - g_k^2), and the matrices that wait for the stored bands' part.
     tail.residues, low = [], []
     exact = None
     close_zeta, prev_pot_read = None, None
+    five = bool(line and _five(tail.crystal))
+    fused_out = bool(line and indicators and tail.outside is not None)
 
     def _finish_zeta(exc=None) -> None:
         nonlocal close_zeta
@@ -2172,25 +2260,29 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
         crystal_on_device = False
 
         def _ensure_pull_crystal() -> None:
-            nonlocal acc, acc_spread, acc_outside, crystal_on_device
+            nonlocal acc, acc_spread, acc_out26, crystal_on_device
             if not line or crystal_on_device:
                 return
             tail.crystal.to_device(mesh_xy)
-            acc = tail.potentials.empty_pull(**({} if tail.outside is None else dict(with_local=True)))
-            if indicators and _five(tail.crystal):
-                acc_spread = tail.potentials.empty_pull(**({} if tail.outside is None else dict(with_local=True)))
-            if indicators and tail.outside is not None:
-                acc_outside = tail.potentials.empty_pull(with_local=True)
+            acc = tail.potentials.empty_pull(**({} if (tail.outside is None or fused_out) else dict(with_local=True)))
+            if indicators and five:
+                acc_spread = tail.potentials.empty_pull()
+            if fused_out:
+                acc_out26 = btf.empty_outside_pull_g(mesh_xy, tail.crystal.g_grid)
             crystal_on_device = True
 
+        acc_rows = (
+            btf.pull_rows(five, tail.outside is not None and not fused_out)
+            + (btf.pull_rows(True, False) if (indicators and five) else 0)
+            + (btf._OUTSIDE_LOCAL_ROWS if fused_out else 0)
+        ) if line else 0
         acc_bytes = (
             float(BAND_TAIL_ACC_FIELDS * 8 * int(np.prod(tail.crystal.grid))) / max(1, int(mesh_xy.size))
-            * btf.pull_rows(_five(tail.crystal), tail.outside is not None) / btf.ACC_G_ROWS
+            * float(acc_rows) / float(btf.ACC_G_ROWS)
             if line else 0.0
         )
         avail_finish = _remaining_hbm(mesh_xy, wfns, tail.crystal if line else None, extra_bytes=acc_bytes)
         cum_host = _live_tail_parked_host_bytes(tail, mesh_xy)
-        five = bool(line and _five(tail.crystal))
         wide_poles = getattr(_moment_tail, "WIDE_POLES", (1.116, 2.117, 4.442, 10.049))
         tail.poles = wide_poles if five else COMMON_POLES
         if joint:
@@ -2253,8 +2345,12 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                                 whole=_group_whole(tail, group, n, mesh_xy), edge=tail.edge_ry,
                                 **(dict(first=float(tail.first)) if five else {}),
                                 **(dict(spread=True) if five and indicators else {}),
+                                **({"return_picks": True} if _accepts_kw(algebra.pole_stage, "return_picks") else {}),
                                 **({} if exact is None else dict(reach=exact.reach)))
                         operands.clear()
+                        pole_picks = out.pop("picks", None)
+                        if pole_picks:
+                            _merge_sequence_picks(tail.receipt, jax.device_get(pole_picks), group.rows)
                         _refuse_unsound(mesh_xy, out)
                         lap("common poles", out)
                         _res_out, _low_out = list(out.pop("residues")), list(out.pop("low"))
@@ -2269,28 +2365,20 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                                 n_poles=len(tail.poles), n_low=len(_low_out),
                                 exact_stores=(None if exact is None else exact.stores),
                                 n_exact=len(_more_out),
+                                spread_stores=(spread_low if _spread_out else None),
+                                n_spread=len(_spread_out),
                             )
-                        for store, x in zip((*tail.residues, *low, *(() if exact is None else exact.stores)),
-                                            (*_res_out, *_low_out, *_more_out)):
+                        for store, x in zip(
+                            (*tail.residues, *low, *spread_low, *(() if exact is None else exact.stores)),
+                            (*_res_out, *_low_out, *_spread_out, *_more_out),
+                        ):
                             c_x = _to_complex_sym(x, mesh_xy, real=group.real, tail=tail,
                                                   span=group.span, meta=meta, sym=sym)
                             if c_x is not x:
                                 safe_delete(x)
                             store.put_device(q0, c_x, delete=True)
-                        del _res_out, _low_out, _more_out
+                        del _res_out, _low_out, _more_out, _spread_out
                         lap("to the host")
-                        if _spread_out:
-                            if not spread_low:
-                                _result_stores([], spread_low, n_q, n, mesh_xy, line=True, host_bytes=cum_host,
-                                               device_bytes=avail_finish, n_poles=0, n_low=len(_spread_out))
-                            for store, x in zip(spread_low, _spread_out):
-                                c_x = _to_complex_sym(x, mesh_xy, real=group.real, tail=tail,
-                                                      span=group.span, meta=meta, sym=sym)
-                                if c_x is not x:
-                                    safe_delete(x)
-                                store.put_device(q0, c_x, delete=True)
-                        del _spread_out
-                        lap("indicators")
                         pull_parts = tuple(out.pop("pull"))
                         del out
                         if group.fields:
@@ -2301,60 +2389,64 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                                 collectives.device_put_process_local_cached(np.int32(i), rep),
                                 collectives.device_put_process_local_cached(np.float64(weights[iq]), rep),
                             )
-                            s_spread = s_outside = None
+                            s_spread = s_out3 = None
                             if spread_parts and acc_spread is not None:
                                 s_spread = _weighted_program(mesh_xy, paired, len(spread_parts))(
                                     spread_parts,
                                     collectives.device_put_process_local_cached(np.int32(i), rep),
                                     collectives.device_put_process_local_cached(np.float64(weights[iq]), rep),
                                 )
-                            if acc_outside is not None:             # zeros in the form of s: the closure has no part
-                                s_outside = _weighted_program(mesh_xy, paired, len(pull_parts))(
-                                    pull_parts,
-                                    collectives.device_put_process_local_cached(np.int32(i), rep),
-                                    collectives.device_put_process_local_cached(np.float64(0.0), rep),
-                                )
                             if i + 1 == len(group.rows):
                                 release_spill_tree(pull_parts)
                                 release_spill_tree(spread_parts)
                             f_dev, waves_iq = _restore_field(tail, iq, i, f_ref, paired, h_inv_for_fields, mesh_xy)
                             if exact is not None:
+                                if waves_iq is None:
+                                    waves_iq = tail.potentials.waves(iq)[0]
                                 dr_iq = _weighted_program(mesh_xy, paired, len(dressed))(
                                     dressed, collectives.device_put_process_local_cached(np.int32(i), rep),
                                     collectives.device_put_process_local_cached(np.float64(1.0), rep))
                                 try:
-                                    exact.add(f_dev, dr_iq, paired)
+                                    exact.add(f_dev, dr_iq, paired, partner=(waves_iq.partner if paired else None))
                                 finally:
                                     safe_delete(dr_iq)
                                 lap("exact product", None)
                             if tail.outside is not None:
                                 c_out = _restore_outside(tail, group.outside.pop(0), mesh_xy)
                                 try:
-                                    s_joined = tail.outside.join(s, c_out, weights[iq])
-                                    if s_spread is not None:        # the local tables read the same matrices
-                                        joined = tail.outside.join(s_spread, c_out, 0.0)
-                                        safe_delete(s_spread)
-                                        s_spread = joined
-                                    if s_outside is not None:
-                                        joined = tail.outside.join(s_outside, c_out, weights[iq])
-                                        safe_delete(s_outside)
-                                        s_outside = joined
+                                    if fused_out:
+                                        k_dev = collectives.replicate_to_mesh(
+                                            -float(weights[iq]) * tail.outside.coefficients, mesh_xy)
+                                        try:
+                                            s_out3 = _outside_matrices_program(mesh_xy, paired)(c_out, k_dev)
+                                        finally:
+                                            safe_delete(k_dev)
+                                    else:
+                                        s_joined = tail.outside.join(s, c_out, weights[iq])
+                                        if s_joined is not s:
+                                            safe_delete(s)
+                                        s = s_joined
                                 finally:
                                     safe_delete(c_out)
-                                if s_joined is not s:
-                                    safe_delete(s)
-                                s = s_joined
-                            acc = tail.potentials.pull(acc, iq, f_dev, s, paired, waves=waves_iq)
-                            if s_spread is not None or s_outside is not None:
-                                lap("electron closure", acc)
+                            if s_spread is None and s_out3 is None:
+                                acc = tail.potentials.pull(acc, iq, f_dev, s, paired, waves=waves_iq)
+                            else:
+                                accs_in, s_in = [acc], [s]
                                 if s_spread is not None:
-                                    acc_spread = tail.potentials.pull(acc_spread, iq, f_dev, s_spread, paired, waves=waves_iq)
-                                    safe_delete(s_spread)
-                                if s_outside is not None:
-                                    acc_outside = tail.potentials.pull(acc_outside, iq, f_dev, s_outside, paired, waves=waves_iq)
-                                    safe_delete(s_outside)
-                                lap("indicators", acc_spread, acc_outside)
-                            safe_delete(f_dev, s, *(jax.tree.leaves(waves_iq) if waves_iq is not None else ()))
+                                    accs_in.append(acc_spread)
+                                    s_in.append(s_spread)
+                                if s_out3 is not None:
+                                    accs_in.append(acc_out26)
+                                    s_in.append(s_out3)
+                                res = tail.potentials.pull_sets(
+                                    tuple(accs_in), iq, f_dev, tuple(s_in), paired, waves=waves_iq)
+                                acc, k_r = res[0], 1
+                                if s_spread is not None:
+                                    acc_spread, k_r = res[k_r], k_r + 1
+                                if s_out3 is not None:
+                                    acc_out26 = res[k_r]
+                            safe_delete(f_dev, s, s_spread, s_out3,
+                                        *(jax.tree.leaves(waves_iq) if waves_iq is not None else ()))
                         group.fields = []
                         release_spill_tree((pull_parts, dressed, spread_parts))
                         dressed = ()
@@ -2364,6 +2456,12 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                             release_spill_tree(dressed)
                         safe_delete(h_inv_for_fields)
         _ensure_pull_crystal()
+        if fused_out and acc is not None and acc_out26 is not None:
+            tot_tab, out_tab = btf._merge_closure_and_outside_g_program(mesh_xy, five)(acc.table, acc_out26)
+            safe_delete(acc.table, acc_out26)
+            acc_out26 = None
+            acc = dataclasses.replace(acc, table=tot_tab, local=True)
+            acc_outside = btf.wrap_outside_pull_g(mesh_xy, tail.crystal, out_tab)
         _finish_zeta()
         for st in (*tail.residues, *low, *(() if exact is None else exact.stores), *spread_low):
             if not st.is_resident:
@@ -2454,7 +2552,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
             exact.release()
         for st in (*low, *spread_low):
             st.release()
-        for extra in (acc_spread, acc_outside):
+        for extra in (acc_spread, acc_outside, acc_out26):
             if extra is not None:
                 release_spill_tree(extra)
         tail.release_all()
