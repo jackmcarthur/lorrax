@@ -2255,7 +2255,8 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                 tail, acc, low, wfns, meta, mesh_xy, sym=sym, lap=lap, room_bytes=el_room,
             )
             acc, low = None, []
-            closed = tail.electrons.value                           # closure and outside term, before the exact product
+            # Closure and outside term, before the exact product; read only where the indicators follow.
+            closed = tail.electrons.value if (acc_spread is not None or acc_outside is not None) else None
             if exact is not None:
                 exact_room = (
                     int(_remaining_hbm(mesh_xy, wfns, tail.crystal, tail.residues, outside_grids,
