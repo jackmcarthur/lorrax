@@ -1788,12 +1788,13 @@ class Preparation:
             stores = [self.frame.store, self.closure.store]
             if getattr(self, "_frame_h_inv", None) is not None:
                 stores.append(self._frame_h_inv.store)
-            forces = getattr(self.config, "forces", None)
+            forces, exterior = getattr(getattr(self, "config", None), "forces", None), None
             if bool(getattr(forces, "rpa", False)) and bool(getattr(forces, "outside", False)):
                 from .exterior import Exterior
-                self.exterior = Exterior(self, potentials, self.crystal, Stack(self, 2, readonly_ok=True, waits=True))
-                stores.append(self.exterior.local.store)
-            local = {} if self.exterior is None else dict(with_local=True)
+                exterior = self.exterior = Exterior(
+                    self, potentials, self.crystal, Stack(self, 2, readonly_ok=True, waits=True))
+                stores.append(exterior.local.store)
+            local = {} if exterior is None else dict(with_local=True)
             with AsyncQStoreWriter(stores) as writer:
                 for g_idx, rows in enumerate(groups):
                     v = cached_v.pop(g_idx, None)
@@ -1825,8 +1826,8 @@ class Preparation:
                             potentials.prefetch(iq + 1)
                         self._odd_part = max(float(getattr(self, "_odd_part", 0.0)), float(odd))
                         moments = potentials.closure(f, waves, paired, **local)
-                        if self.exterior is not None:
-                            moments = self.exterior.add(iq, f, waves, moments, 4 * self.n_sets, writer=writer)
+                        if exterior is not None:
+                            moments = exterior.add(iq, f, waves, moments, 4 * self.n_sets, writer=writer)
                         for row in range(4 * self.n_sets):
                             self.closure.put(row, range(iq, iq + 1), moments[row:row + 1], writer=writer)
                         self.real[iq] = paired
@@ -1881,8 +1882,8 @@ class Preparation:
                     self.frame.put(0, rows, frame["h_sub"], writer=writer)
                     if getattr(self, "_frame_h_inv", None) is not None:
                         self._frame_h_inv.put(0, rows, frame["h_inv"], writer=writer)
-            if self.exterior is not None:
-                self.exterior.finish()
+            if exterior is not None:
+                exterior.finish()
         finally:
             for cv in cached_v.values():
                 safe_delete_owned(cv, coulomb.raw)
