@@ -944,3 +944,68 @@ def test_five_moment_static_and_pole_stage_parity(cpu_mesh_2x2, monkeypatch, rea
 
 
 
+def test_pole_stage_spread_is_half_the_distance_of_the_two_bounds(monkeypatch):
+    """``pole_stage(spread=True)``: ``pull -+ spread_pull`` are the matrices of the lower and of the upper bound,
+    each taken from a call of its own, and the output leaves ``residues``, ``pull`` and ``low`` as they are.
+
+    Fails if the sign or the power of the edge of ``spread_pull`` is wrong, if its fifth matrix is missing, or if
+    asking for it changes the mean that the run uses.
+    """
+    rng, b, n, m = np.random.default_rng(211), 2, 24, 12
+    draw = lambda *sh: rng.standard_normal(sh) + 1j * rng.standard_normal(sh)
+    dag = lambda a: np.conj(np.swapaxes(a, 1, 2))
+    raw_v = draw(b, n, 2 * n)
+    v = (raw_v @ dag(raw_v)) / n
+    h = np.linalg.cholesky(v)
+    closure, stored, closure4, stored4 = [], [], [], []
+    for _ in range(2):
+        x = 1.0 + rng.gamma(2.0, 0.5, 220)
+        low = draw(b, n, 30)
+        f = draw(b, n, 220) * np.exp(-0.3 * x) / 8.0
+        closure += [((f * (EDGE * x) ** k) @ dag(f) + dag(h) @ (low @ dag(low)) * 0.02**k @ h) for k in range(4)]
+        stored += [(low @ dag(low)) * 0.02**k for k in range(4)]
+        closure4.append((f * (EDGE * x) ** 4) @ dag(f) + dag(h) @ (low @ dag(low)) * 0.02**4 @ h)
+        stored4.append((low @ dag(low)) * 0.02**4)
+    vectors = np.einsum("bij,bjk->bik", h, draw(b, n, m)) * 0.4
+    poles2 = rng.uniform(0.5, 6.0, (b, m)) ** 2
+    lops = local_ops()
+    st = algebra.static_stage(
+        lops, [jnp.asarray(a) for a in (*closure, *stored, h, v, *closure4, *stored4)],
+        n_sets=2, g_s=G_S, edge=EDGE, first=0.8, return_trials=False)
+    kept = [np.array(a) for a in (st["weak"], *st["change"], *st["window"])]
+    h_inv = np.linalg.inv(h)
+
+    def run(**kw):
+        operands = [jnp.asarray(h), jnp.asarray(h_inv), jnp.asarray(kept[0]), *(jnp.asarray(a) for a in kept[1:4]),
+                    jnp.asarray(vectors), *(jnp.asarray(a) for a in kept[4:])]
+        out = algebra.pole_stage(lops, operands, jnp.asarray(poles2), edge=EDGE, first=0.8, **kw)
+        return {key: [np.array(a) for a in val] for key, val in out.items()}
+
+    plain = run()
+    assert "spread_pull" not in plain and "spread_low" not in plain
+
+    upper_moments, seen = algebra.upper_moments, []
+
+    def recorded(*args, **kw):
+        out = upper_moments(*args, **kw)
+        seen.append([np.array(a) for a in out])
+        return out
+    monkeypatch.setattr(algebra, "upper_moments", recorded)
+    both = run(spread=True)
+    assert len(seen) == 1 and len(both["spread_pull"]) == 5 and len(both["spread_low"]) == 5
+    for key in ("residues", "pull", "low"):                         # an output only
+        for a, c in zip(plain[key], both[key]):
+            np.testing.assert_array_equal(c, a)
+
+    monkeypatch.setattr(algebra, "upper_moments",
+                        lambda *args, **kw: [jnp.zeros((b, n, n), dtype=jnp.complex128) for _ in range(5)])
+    lower = run()                                                   # the mean with a zero upper bound: half the lower one
+    pull, spread = both["pull"], both["spread_pull"]
+    size = max(float(np.abs(a).max()) for a in pull)
+    assert max(float(np.abs(a).max()) for a in spread) > 1.0e-4 * size      # the two bounds differ here
+    for l in range(5):
+        want_lower = 2.0 * lower["pull"][l] if l < 4 else np.zeros_like(pull[4])
+        np.testing.assert_allclose(pull[l] - spread[l], want_lower, atol=1.0e-11 * size)
+        np.testing.assert_allclose(pull[l] + spread[l], EDGE**-l * seen[0][l], atol=1.0e-11 * size)
+        np.testing.assert_allclose(both["spread_low"][l], h @ spread[l] @ dag(h),
+                                   atol=1.0e-10 * float(np.abs(both["spread_low"][l]).max()))
