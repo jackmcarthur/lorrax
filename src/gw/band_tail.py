@@ -2033,7 +2033,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
         open_tangential_model, read_tangential_matrix, validate_tangential_model)
     from .v_source import VSource
     indicator_file = _indicator_path(config)
-    indicators = bool(getattr(getattr(config, "sigma", None), "band_tail_indicators", True))
+    indicators = bool(getattr(getattr(config, "sigma", None), "band_tail_indicators", False))
     del config
     lap = Laps(tail.receipt["seconds"])
     n_q, n = int(tail.wedge.n_wedge), int(meta.mu_basis.n_packed)

@@ -245,7 +245,7 @@ G(τ) is never materialized; it exists only as $\psi\psi^*$ phases inside the
 |---|---|
 | `eqp0.dat`, `eqp1.dat` | BerkeleyGW-format QP energies on the WFN wedge; in SC runs, the converged SC spectrum |
 | `sigma_diag.dat` | the Σ diagonal decomposition per k and band |
-| `band_tail_indicators.dat` | with `band_tail_moments = 5` or `band_tail_outside`: per state, the closure of the omitted internal states, half the distance of its two estimates and the outside term ([band tail](theory/band-tail.md#indicators)) |
+| `band_tail_indicators.dat` | with `band_tail_indicators = true` and `band_tail_moments = 5` or `band_tail_outside`: per state, the closure of the omitted internal states, half the distance of its two estimates and the outside term ([band tail](theory/band-tail.md#indicators)) |
 | `eqp_g0w0.dat` | dynamic one-shot runs: $H_0 + \Sigma_{xc}(E_\mathrm{DFT})$ |
 | `sigma_mnk.h5` | dynamic modes: the on-shell Σ band matrices Σ_mn(E_m), Σ_mn(E_n) and diagonals |
 | `qp_wfn_rotations.h5` | the QP eigensystem $U$, $E_\mathrm{QP}$ with the source-WFN fingerprint, read by htransform, BSE and SC seeding |

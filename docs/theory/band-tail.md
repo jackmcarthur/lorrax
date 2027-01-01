@@ -514,7 +514,7 @@ all states they agree within 4 meV, in 8 min. With 450 bands (3.3 per occupied b
 
 ### 5e Two numbers that a run prints about its own settings {#indicators}
 
-`band_tail_indicators = true` (the default). With the keys of [5d](#settings) two settings are left, the number of stored bands and the tolerance of the
+`band_tail_indicators = true` (off by default, because of its cost). With the keys of [5d](#settings) two settings are left, the number of stored bands and the tolerance of the
 interpolation points. The closure has one number for each, and the second stage evaluates both for every state of the Σ table, after all results, into
 `band_tail_indicators.dat` beside `sigma_diag.dat` (eV); the log names them for the highest filled and the lowest empty state:
 
@@ -525,21 +525,24 @@ interpolation points. The closure has one number for each, and the second stage 
 Both belong to the state's own energy and use fitted products of the stored bands. For a state that the frequency grid of Σ covers they equal the differences of complete runs
 (upper against lower estimate; with against without the outside term) to 0.001 meV in MgO, GaAs and hBN; the exact product of [5c](#exact) adds up to 0.1 meV to the first of these differences.
 
-**What they are worth**, measured on 83 runs of Si, SiC, MgO, NaCl, GaAs, TiO$_2$ and a hBN sheet against sums over all bands (Coulomb cutoff 25 Ry, states within 2.5 eV of
-the band edges, 2 to 13.5 stored bands per occupied band, up to seven point sets at fixed bands):
+**What they are worth**, measured on 81 runs of Si, SiC, MgO, NaCl, GaAs, TiO$_2$ and a hBN sheet against sums over all bands (Coulomb cutoff 25 Ry, 822 states within 2.5 eV of
+the band edges, 2 to 13.5 stored bands per occupied band, up to six point sets at fixed bands):
 
-- `half_distance` follows the bands and nothing else: it falls by a factor of 5 to 21 along a band series and changes by 0 to 6 % between point sets. It is not an estimate of the
-  error but a ceiling for it: the error of $\Sigma_x+{\rm Re}\,\Sigma_c$ was below 1.4 times its size for every state of every run, below 0.7 times from 3.4 bands per occupied
-  band on, and for most states 3 to 40 times smaller, because the two estimates are placed so that their errors cancel in the mean. Every run whose largest `half_distance` was below 8 meV
-  (29 runs) had a mean error of at most 1.1 meV; above 8 meV 30 of 52 runs were off by more than 1 meV. This test is conservative where the closure term is large (MgO: 12.7 meV at six
-  bands per occupied band, mean error 0.45 meV). Along a band series it ranks the runs exactly as the number of bands does.
+- `half_distance` follows the bands and nothing else: it falls by a factor of 3 to 21 along a band series and changes by 0 to 6 % between point sets. It is not an estimate of the
+  error but a ceiling for it: the error of $\Sigma_x+{\rm Re}\,\Sigma_c$ was below 1.4 times its size for every state of every run and below 0.7 times from 3.4 bands per occupied
+  band on; the median state is at a tenth of it and nine states in ten below a third, because the two estimates are placed so that their errors cancel in the mean. Every run whose
+  largest `half_distance` was below 6 meV (14 runs) had a mean error below 1 meV, and 28 of the 29 below 8 meV; above 8 meV 30 of 52 runs were off by more than 1 meV. This test is
+  conservative where the closure term is large (MgO: 12.7 meV at six bands per occupied band, mean error 0.45 meV). Along a band series it ranks the runs exactly as the number of bands does.
 - `outside` follows the point set (it changes by factors of 1.2 to 140 between sets at fixed bands, and it is zero where the interpolation space fills the Coulomb sphere), but the
   error does not follow it: no factor relates the two, and the rank correlation between point sets has either sign. It says how much of $\Sigma_c$ rests on the model of 5a, whose own
   error is about a tenth of its size.
 - Neither number contains the closure of the response in $W$ (section 3), nor the error of the fitted pairs of two filled bands in it, which is what separates point sets from six bands
-  per occupied band on and dominates in sheets.
+  per occupied band on and dominates in sheets. Half the difference of two complete runs with the upper and the lower estimate of that response was 0.8 to 24 meV, a third to two thirds of
+  `half_distance`; the sum of the two sizes times 0.6 covered the error of every state from two bands per occupied band on (24 runs).
 
-The two further pulls and evaluations take 0.5 s of 39 s in MgO with 24 bands; their share grows with the cell, see [scaling](#scaling). `band_tail_indicators = false` leaves them out.
+**Cost.** One further pull per number (all transforms of the second stage once more), and the evaluation per state. One A100, programs in the compile cache: MgO with 24 bands and
+268 interpolation points 0.55 s of 39 s; rutile TiO$_2$ with 146 bands and 1,168 points 7.7 s of 62 s, 13 % of the run (its self-energy stage grows from 17 to 25 s, the device memory
+of that stage from 2.5 to 3.5 GB). The memory plan does not price the two further accumulators.
 
 ## 6 Scaling and execution {#scaling}
 
