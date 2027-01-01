@@ -66,6 +66,65 @@ def test_projectors_atom_by_atom_give_the_whole_nonlocal_potential(tmp_path, nsp
         np.testing.assert_allclose(np.asarray(few), np.asarray(together), atol=1e-12 * np.abs(together).max())
 
 
+class _PaddedRows:
+    """Projectors of two atoms in plane waves, the second with rows of padding: what ``own_projector_powers`` asks of
+    a ``_ProjectorRows``."""
+
+    def __init__(self, grid, live_rows=(5, 3), seed=3):
+        rng = np.random.default_rng(seed)
+        self.n_beta, n_r = max(live_rows), int(np.prod(grid))
+        axes = [np.fft.fftfreq(n, 1.0 / n).astype(np.int32) for n in grid]
+        self.g = np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(n_r, 3)
+        z = np.fft.fftn(rng.standard_normal((len(live_rows), self.n_beta, *grid)), axes=(-3, -2, -1), norm="forward")
+        self.z, self.couplings = z.reshape(len(live_rows), self.n_beta, n_r), []
+        for a, n in enumerate(live_rows):
+            self.z[a, n:] = 0.0
+            m, e = rng.standard_normal((n, n)), np.zeros((1, 1, self.n_beta, self.n_beta), np.complex128)
+            e[0, 0, :n, :n] = 0.5 * (m + m.T)
+            self.couplings.append(e)
+
+    def atoms_batch(self, atom_list, *, partner=None):
+        z = jnp.asarray(np.stack([np.zeros_like(self.z[0]) if a is None else self.z[a] for a in atom_list]))
+        couplings = [np.zeros_like(self.couplings[0]) if a is None else self.couplings[a] for a in atom_list]
+        if partner is None:
+            return z, couplings
+        return z, couplings, btm._z_inversion_error_on_device(z, jnp.asarray(partner))
+
+
+def test_projector_powers_of_an_atom_do_not_depend_on_its_share(cpu_mesh_1x1):
+    """An atom has the same powers and envelope whichever atoms its process holds besides it.
+
+    Two real rows share a transform, and the pairs follow the atoms before a row in the share.  The padding rows of
+    the second atom (3 of 5 rows live) stand next to each other behind the 5 rows of the first atom, but next to its
+    own last live row when it is alone, as on a process of its own.  There the padding came back as rounding, the
+    envelope took it for a projector, and the force pass divided by another envelope than the local functions were
+    made with: the E_c force on O in MgO differed between one and four GPUs by 0.006 eV/A of 0.028.
+    """
+    from gw.band_tail_crystal import own_projector_powers
+    grid, a = (9, 9, 9), 5.0                                        # transforms of length 8 return exactly real functions
+    rows, rng = _PaddedRows(grid), np.random.default_rng(6)
+    cart, cells = 2 * np.pi / a * np.eye(3), np.ravel_multi_index(tuple((rows.g % np.asarray(grid)).T), grid)
+    v0 = jnp.asarray(rng.standard_normal(grid))
+    index, counts = np.stack([rng.permutation(int(np.prod(grid)))[:200] for _ in range(2)]).astype(np.int32), np.array([200, 180])
+
+    def powers(own):
+        at = [0 if x is None else x for x in own]
+        b, c = own_projector_powers(
+            rows, own, v0, cart=cart, cells=cells, t=None, mesh=cpu_mesh_1x1, indices=index[at],
+            counts=np.array([0 if x is None else counts[x] for x in own]))
+        return np.asarray(b), np.asarray(c)
+    (b_whole, c_whole), (b_alone, c_alone), (b_last, c_last) = powers([0, 1]), powers([1]), powers([1, None])
+    padding = [m * rows.n_beta + x for m in range(3) for x in range(3, rows.n_beta)]
+    envelope = lambda b: np.asarray(btm._envelope_weights(jnp.asarray(b)))
+    assert envelope(b_whole[1]).max() > 0.1
+    for b, c in ((b_whole[1], c_whole[1]), (b_alone[0], c_alone[0]), (b_last[0], c_last[0])):
+        assert not np.any(b[padding]), np.abs(b[padding]).max()
+        np.testing.assert_allclose(b, b_whole[1], rtol=1e-12, atol=1e-12 * np.abs(b_whole).max())
+        np.testing.assert_allclose(c, c_whole[1], rtol=1e-11, atol=1e-11 * np.abs(c_whole).max())
+        np.testing.assert_allclose(envelope(b), envelope(b_whole[1]), rtol=0, atol=1e-12)
+    assert not np.any(b_last[1])                                    # the place behind the last atom
+
+
 def test_shares_cover_every_atom_once(monkeypatch):
     import common.collectives as collectives
     for n_atoms, ranks in ((5, 4), (8, 4), (3, 4)):
