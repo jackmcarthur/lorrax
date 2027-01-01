@@ -924,8 +924,10 @@ def test_lever_l3f_local_functions_parked_and_stored_moments_zero_dev_budget(cpu
     seen: dict = {}
 
     class _FakePot:
-        def __init__(self, crystal, op, wfn, meta, config, *, zeta_source, mesh_xy, reader=None):
+        def __init__(self, crystal, op, wfn, meta, config, *, zeta_source, mesh_xy, reader=None,
+                     dyson_target_bytes=None):
             self.crystal = crystal
+            seen["dyson_target_bytes"] = dyson_target_bytes
 
         def prefetch(self, _iq):
             pass
@@ -993,6 +995,7 @@ def test_lever_l3f_local_functions_parked_and_stored_moments_zero_dev_budget(cpu
         )
     try:
         assert seen["available_device_bytes"] == 0.0
+        assert seen["dyson_target_bytes"] == pytest.approx(prep.dyson_target_bytes)
         assert seen["local_during_fields"] is None
         assert prep.local_functions is not None and not prep.local_functions.is_deleted()
         np.testing.assert_array_equal(np.asarray(prep.local_functions), loc_np)
@@ -1030,6 +1033,71 @@ def test_lever_l7f_dyson_anchored_table_share_and_mirrored_fields(cpu_mesh_2x2):
         assert sb_qs.acquire_mirrored_fields() is False
     finally:
         st_ch.release()
+
+    # 3. 184-atom ratio: mirrored fields fit under 24.77 GB Dyson ceiling when real room is 52 GB!
+    from lxkit import memory as _mem
+    from unittest.mock import patch as _patch
+    prep_184 = _make_prep(
+        mesh, n_q=1, n_mu=n_mu, real_mask=[True],
+        device_budget=52.0e9, dyson_target_bytes=24.77e9,
+    )
+    prep_184.fields = _rows(f_np, mesh)
+    sb_184 = object.__new__(StoredBands)
+    sb_184.prep = prep_184
+    sb_184.mesh = mesh
+    sb_184._mirrored_fields = sb_184._mirrored_fields_src = None
+    with _patch.object(_mem, "room_or_none", return_value=int(46.0e9)):
+        assert sb_184.acquire_mirrored_fields() is True
+    sb_184.release_mirrored_fields()
+
+
+def test_dyson_ceiling_prior_peak_and_blocks_short_caps(cpu_mesh_2x2):
+    """dyson_ceiling_bytes uses ISDF prior_peak floor (capped at 0.48*budget); blocks/short honor dyson_target."""
+    from lxkit import memory as _mem
+    from unittest.mock import patch as _patch
+
+    # 184-at P=4 (n_mu=12800, budget=52 GB, ISDF prior=17.08 GB): lifts 15.07 GB -> 24.77 GB (<= 0.48*52).
+    c_184 = prep_mod.dyson_ceiling_bytes(12800, 1, 4, 52.0e9, prior_peak_bytes=17.08e9)
+    assert c_184 == pytest.approx(1.45 * 17.08e9, rel=1e-4)
+    assert c_184 <= 0.48 * 52.0e9
+
+    # Extreme prior_peak is capped at 0.48 * budget so Dyson ceiling never creeps up to full budget.
+    c_cap = prep_mod.dyson_ceiling_bytes(12800, 1, 4, 52.0e9, prior_peak_bytes=40.0e9)
+    assert c_cap == pytest.approx(0.48 * 52.0e9)
+
+    # 368-at P=4 (n_mu=20000, budget=63.4 GB, prior=29.6 GB): 23*M_c128 = 36.8 GB dominates 0.48*budget.
+    c_368 = prep_mod.dyson_ceiling_bytes(20000, 1, 4, 63.4e9, prior_peak_bytes=29.6e9)
+    assert c_368 == pytest.approx(23.0 * 16.0 * (20000**2) / 4.0)
+
+    # Tiny cell keeps 2 GiB floor.
+    c_tiny = prep_mod.dyson_ceiling_bytes(64, 1, 4, 52.0e9, prior_peak_bytes=0.0)
+    assert c_tiny == pytest.approx(float(2 << 30))
+
+    # _FIELDS_CHUNK_TRIGGER_FRAC == 0.40: unchunked at 5.5/24.8, chunked at 17.2/36.8.
+    assert prep_mod._FIELDS_CHUNK_TRIGGER_FRAC == pytest.approx(0.40)
+    assert 5.5e9 <= prep_mod._FIELDS_CHUNK_TRIGGER_FRAC * c_184
+    assert 17.2e9 > prep_mod._FIELDS_CHUNK_TRIGGER_FRAC * c_368
+
+    # Preparation.blocks() and Preparation.short() cap against dyson_target_bytes, not full 52 GB budget.
+    prep = _make_prep(
+        cpu_mesh_2x2, n_q=1, n_mu=12800, real_mask=[True],
+        device_budget=52.0e9, dyson_target_bytes=24.0e9,
+    )
+    # matrix = 0.32768 GB; at live_used=16 GB (free=36 GB), full budget has plenty of room
+    # (36 GB >= 30*0.328=9.8 GB), while dyson_target only has 8 GB left (< 9.8 GB)!
+    with _patch.object(_mem, "room", return_value=int(36.0e9)), \
+         _patch.object(_mem, "room_or_none", return_value=int(36.0e9)):
+        assert prep.short(range(0, 1), held=0) is True
+        # blocks() caps to _BLOCK * eff = 4.8 GB -> size=4 (NOT _BLOCK * 52 GB = 10.4 GB -> size=10).
+        blks = prep.blocks(12, range(0, 1), held=3)
+        assert [len(b) for b in blks] == [4, 4, 4]
+    # With live_used=4 GB (free=48 GB), eff headroom is 20 GB >= 9.8 GB -> short() is False.
+    with _patch.object(_mem, "room", return_value=int(48.0e9)), \
+         _patch.object(_mem, "room_or_none", return_value=int(48.0e9)):
+        assert prep.short(range(0, 1), held=0) is False
+        blks_ok = prep.blocks(12, range(0, 1), held=3)
+        assert [len(b) for b in blks_ok] == [4, 4, 4]
+    prep.release()
 
 
 # ---------------------------------------------------------------------------

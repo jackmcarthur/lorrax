@@ -757,17 +757,13 @@ class StoredBands:
                 return True
             self.release_mirrored_fields()
         eff_budget = _eff_target(self.prep)
-        room = memory.room_or_none(bucketed=True)
-        if room is None:
-            room = eff_budget
-        elif eff_budget > 0.0:
-            room = min(float(room), eff_budget)
-        if room is None or float(room) <= 0.0:
+        raw_room = memory.room_or_none(bucketed=True)
+        room_f = float(raw_room) if raw_room is not None else float(eff_budget)
+        if room_f <= 0.0:
             return False
-        room_f = float(room)
         shard_bytes = float(fields.nbytes) / max(1, int(self.mesh.size))
         need = float(p) * shard_bytes
-        budget = eff_budget
+        budget = float(getattr(self.prep, "device_budget", 0.0) or 0.0) or eff_budget
         floor_min = float(_MIRRORED_FIELDS_SAFETY_FLOOR_BYTES)
         if 0.0 < budget < floor_min:
             room_frac = _MIRRORED_ROWS_ROOM_FRAC
@@ -1212,7 +1208,7 @@ class StoredBands:
         s_mat = matrices.all_q(term.sin)
         share = 1.0 if self.prep.even else 0.5
         if not (jnp.iscomplexobj(self.frame) or jnp.iscomplexobj(c) or jnp.iscomplexobj(s_mat)):
-            budget = float(getattr(self.prep, "device_budget", 0.0))
+            budget = _eff_target(self.prep)
             fc, fs = _matmul_frame_batch(self.frame, [c, s_mat], self.mesh, device_budget=budget)
             if self.prep.even:
                 return [(lax.complex(fc, fs), False, share)]
@@ -1225,7 +1221,7 @@ class StoredBands:
         """Batch ``self.frame @ Z_c`` across ``terms_list`` sharing one ``q``-block (e.g. ``power_terms`` k=0..3)."""
         if len(terms_list) > 1 and all(t.sin is None for t in terms_list):
             cs = [matrices.all_q(t.cos) for t in terms_list]
-            budget = float(getattr(self.prep, "device_budget", 0.0))
+            budget = _eff_target(self.prep)
             prods = _matmul_frame_batch(self.frame, cs, self.mesh, device_budget=budget)
             return [tuple((p, False, 1.0) for p in prods)]
         return list(zip(*(self.halves(t, matrices) for t in terms_list)))

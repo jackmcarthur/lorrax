@@ -53,7 +53,7 @@ _BLOCK, _WORK = 0.2, 30
 #: Maximum share of effective HBM target ``prep.fields`` may occupy before QStore backing.
 _FIELDS_QSTORE_SHARE = 0.12
 #: Per-q fields threshold (fraction of Dyson target) that triggers row-chunked QStore backing (for all n_q >= 1).
-_FIELDS_CHUNK_TRIGGER_FRAC = 0.25
+_FIELDS_CHUNK_TRIGGER_FRAC = 0.40
 #: Upper bound on one row-chunk slot of ``ChunkedFieldsQStore`` (bytes per rank).
 _FIELDS_CHUNK_MAX_BYTES = float(2 * 1024**3)
 #: Floor on per-device GW Dyson ceiling (bytes) so small unit tests and tiny cells keep fast residency.
@@ -84,14 +84,45 @@ def _prep_scratch_dir(prep) -> str | None:
     return None
 
 
-def dyson_ceiling_bytes(n_mu: int, n_q: int, mesh_size: int, device_budget: float) -> float:
-    """Per-device GW Dyson HBM ceiling ``min(budget, max(23 M_c128, 12 n_q M_c128, 2 GiB))``."""
+def dyson_ceiling_bytes(
+    n_mu: int, n_q: int, mesh_size: int, device_budget: float,
+    *, prior_peak_bytes: float = 0.0,
+) -> float:
+    """Per-device GW Dyson / ISDF HBM ceiling ``min(budget, max(23 M_c128, 12 n_q M_c128, isdf_floor, 2 GiB))``.
+
+    ``prior_peak_bytes`` (measured after ISDF basis construction, 0 when unavailable) prevents
+    forcing a ceiling below the GW/ISDF footprint already required by the run (capped at
+    ``0.48 * budget`` so large 368-atom cells stay anchored to GW Dyson).
+    """
     budget = max(0.0, float(device_budget))
     if budget <= 0.0:
         return 0.0
     m_c128 = 16.0 * float(int(n_mu) ** 2) / float(max(1, int(mesh_size)))
-    target = max(23.0 * m_c128, 12.0 * float(max(1, int(n_q))) * m_c128, _DYSON_FLOOR_BYTES)
+    isdf_floor = min(0.48 * budget, 1.45 * max(0.0, float(prior_peak_bytes)))
+    target = max(23.0 * m_c128, 12.0 * float(max(1, int(n_q))) * m_c128, isdf_floor, _DYSON_FLOOR_BYTES)
     return min(budget, target)
+
+
+def _measure_prior_device_peak_bytes(mesh) -> float:
+    """Return agreed max ``peak_bytes_in_use`` across ranks (0.0 on CPU or unavailable stats)."""
+    from common import collectives
+    local_peak = 0.0
+    devs = list(getattr(mesh, "local_devices", ()) or jax.local_devices())
+    for d in devs:
+        if getattr(d, "platform", "cpu") == "cpu":
+            continue
+        ms_fn = getattr(d, "memory_stats", None)
+        if not callable(ms_fn):
+            continue
+        try:
+            st = ms_fn() or {}
+            local_peak = max(local_peak, float(st.get("peak_bytes_in_use", 0) or 0))
+        except Exception:  # noqa: BLE001
+            pass
+    if int(collectives.process_count()) > 1:
+        vals = collectives.all_gather_processes(np.array([local_peak], dtype=np.float64))
+        return float(np.max(vals))
+    return float(local_peak)
 
 
 def spill_aside_arrays(arrays, *, prep, live_host_bytes: float, tag: str):
@@ -389,7 +420,18 @@ class _Laps(bt.Laps):
         before = self.last
         super().__call__(name, *arrays, sync=sync)
         if self.last - before > _LONG:
-            log.info(f"    {name}: {self.last - before:.0f} s")
+            mem_note = ""
+            try:
+                d0 = jax.local_devices()[0]
+                if getattr(d0, "platform", "cpu") != "cpu" and callable(getattr(d0, "memory_stats", None)):
+                    st = d0.memory_stats() or {}
+                    live_gb = float(st.get("bytes_in_use", 0) or 0) / 1e9
+                    peak_gb = float(st.get("peak_bytes_in_use", 0) or 0) / 1e9
+                    if peak_gb > 0.0:
+                        mem_note = f" (GPU live {live_gb:.2f} GB, peak {peak_gb:.2f} GB)"
+            except Exception:  # noqa: BLE001
+                pass
+            log.info(f"    {name}: {self.last - before:.0f} s{mem_note}")
 
 
 def uneven_in_time(wfn, weights, energy=None) -> float:
@@ -1027,6 +1069,7 @@ class Preparation:
         self._local_functions_set0 = None
         self._local_functions_set1 = None
         self._dyson_target_bytes = None
+        self._prior_peak_bytes = _measure_prior_device_peak_bytes(mesh_xy)
         self._fields_aside_host_bytes = 0.0
         self._closure_aside_host_bytes = 0.0
         self._other_aside_host_bytes = 0.0
@@ -1151,6 +1194,7 @@ class Preparation:
                     self.potentials = bt.Potentials(
                         self.crystal, op, wfn, meta, config,
                         zeta_source=zeta_source, mesh_xy=mesh_xy, reader=reader,
+                        dyson_target_bytes=self.dyson_target_bytes,
                     )
                     reader = None
                     if self.n_q > 0 and hasattr(self.potentials, "prefetch"):
@@ -1301,6 +1345,7 @@ class Preparation:
             int(getattr(self, "n_q", 1) or 1),
             p_sz,
             budget,
+            prior_peak_bytes=float(getattr(self, "_prior_peak_bytes", 0.0) or 0.0),
         )
 
     @dyson_target_bytes.setter
@@ -1595,13 +1640,21 @@ class Preparation:
         """Whether there is no room for the work of a stage, of which ``held`` matrices of these q are there already."""
         from lxkit import memory
         room = memory.room_or_none(bucketed=True)
-        return room is not None and room < (_WORK - held) * self.matrix(rows)
+        if room is None:
+            return False
+        budget = float(self.device_budget)
+        eff = min(budget, float(self.dyson_target_bytes)) if float(self.dyson_target_bytes) > 0.0 else budget
+        live_used = max(0.0, budget - float(room))
+        eff_room = min(float(room), max(0.0, eff - live_used)) if eff > 0.0 else float(room)
+        return eff_room < (_WORK - held) * self.matrix(rows)
 
     def blocks(self, n: int, rows, held: int) -> list:
         """``n`` samples in blocks; ``held`` matrices of these q per sample may be on the devices at once."""
         from lxkit import memory
         matrix = self.matrix(rows)
-        room = min(_BLOCK * self.device_budget, memory.room(bucketed=False) - _WORK * matrix)
+        budget = float(self.device_budget)
+        eff = min(budget, float(self.dyson_target_bytes)) if float(self.dyson_target_bytes) > 0.0 else budget
+        room = min(_BLOCK * eff, float(memory.room(bucketed=False)) - _WORK * matrix)
         size = max(1, int(room / (held * matrix)))
         return [np.arange(i, min(i + size, n)) for i in range(0, n, size)]
 
@@ -2145,7 +2198,8 @@ class Preparation:
             out, batch = Stack(self, n, readonly_ok=True), []
             last = {c: i for i, t in enumerate(terms) for c in (t.cos, t.sin) if c is not None}
             # As many q at a time as LorraX takes for the stored moments; the last batch is shifted back.
-            width = min(self.n_q, max(1, int(0.25 * self.device_budget * self.mesh.size // (80.0 * self.n_mu**2))))
+            eff_b = min(float(self.device_budget), float(self.dyson_target_bytes)) if float(self.dyson_target_bytes) > 0.0 else float(self.device_budget)
+            width = min(self.n_q, max(1, int(0.25 * eff_b * self.mesh.size // (80.0 * self.n_mu**2))))
             starts = [min(q, self.n_q - width) for q in range(0, self.n_q, width)]
 
             def add(batch, i_last):

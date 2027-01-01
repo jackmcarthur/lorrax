@@ -309,7 +309,12 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
             occupied = [ops_face.lin((1.0, x), (-share * kept, y)) for x, y in zip(occupied, mine)]
         if not whole:
             room_grp = memory.room_or_none(bucketed=True)
-            pack_mm_grp = float(room_grp) if room_grp is not None else False
+            if room_grp is not None:
+                eff_grp = _eff_target(prep)
+                live_used_grp = max(0.0, float(prep.device_budget) - float(room_grp))
+                pack_mm_grp = min(float(room_grp), max(0.0, eff_grp - live_used_grp)) if eff_grp > 0.0 else float(room_grp)
+            else:
+                pack_mm_grp = False
         else:
             pack_mm_grp = None
 
