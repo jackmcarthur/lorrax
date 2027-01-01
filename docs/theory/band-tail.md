@@ -640,7 +640,10 @@ with 26, 2.12 (5.21) in GaAs, 1.23 (2.65) in MgO and 1.73 (6.05) in NaCl, agains
 23 bands by 6.45, 2.22, 1.71 and 1.43 meV (pole model: 1.27, 0.58, not run, 0.63 and 5.94, 1.65, 1.26, 1.17). With
 the stored bands alone ($K_t=0$, no closure of the internal states) $\Sigma_c$ differs from the exact sum over the same
 14 bands of MgO by 0.26 meV on average (pole model: 0.32). The pole sum of the pole model at the eight frequencies and
-the sampled response of the stored bands agree to $10^{-5}$ to $10^{-4}$ of their norm in silicon.
+the sampled response of the stored bands agree to $10^{-5}$ to $10^{-4}$ of their norm in silicon. On a denser mesh,
+silicon at 60 Ry with 64 k points and 20 bands, the 14 levels within 2.5 eV are off by 0.86 (1.23) meV against
+0.85 (1.28) meV for the pole model, and $E_1$ by 0.77 (1.35) against 0.84 (1.42) meV; at 100 Ry silicon with 26
+bands is off by 0.54 (1.00) meV and MgO with 14 bands by 0.86 (2.46) meV (pole model: 0.73 and 1.10).
 
 With four moments (`band_tail_moments = 4`) the response of the omitted bands is its lower bound at every frequency,
 and both forms lose accuracy alike: MgO with 14 bands 16.1 (35.7) meV in this form and 14.6 (37.1) meV with the pole
@@ -657,8 +660,10 @@ the setting to use.
   dataset `sigma_c_band_diagonal` says so). `write_wfn_h5` and `write_qsgw_datasets` are refused when the deck is read.
 - *States outside of the window.* Their $\Sigma_c$ is the value at the end of the fitted range and $Z$ is 1. The error
   is tens of meV near the window (silicon 2.9 eV below the valence edge with $X=2.5$ eV: 32 meV against the exact
-  reference), and far from the gap the value differs from the pole model's by 0.7 to 2.6 eV (MgO: 0.66 eV for the
-  state 17 eV below the valence edge, 1.3 eV for one 15 eV above the conduction edge; silicon: up to 2.6 eV). A warning
+  reference) and 0.1 eV on average for the levels between 2.5 and 5 eV from the band edges (silicon with 64 k
+  points, largest 0.36 eV; pole model: 1.3 meV); far from the gap the value differs from the pole model's by 0.7 to
+  2.6 eV (MgO: 0.66 eV for the state 17 eV below the valence edge, 1.3 eV for one 15 eV above the conduction edge;
+  silicon: up to 2.6 eV). A warning
   of the run names these states (`w_imaginary_samples_outside`); the eqp files hold them without a mark, because a
   band window (`nval`, `ncond`) cannot follow an energy window.
 - *The window.* `sigma_w_qp_window_ev` is read relative to the Fermi energy by the pole model; the samples take the

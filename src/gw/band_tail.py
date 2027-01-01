@@ -2293,8 +2293,9 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                             found=("states", f"{r['sample_outside']['states']} of {r['sample_outside']['of']}, in bands "
                                    + ", ".join(str(b) for b in r["sample_outside"]["bands"])),
                             needs=f"DFT energies between {lo:.2f} and {top:.2f} eV or between {bottom:.2f} and {hi:.2f} eV; "
-                                  "outside, Sigma_c is the value at the end of the range (off by tens of meV and more) "
-                                  "and Z is 1",
+                                  "outside, Sigma_c is the value at the end of the range and Z is 1: eqp0.dat, eqp1.dat "
+                                  "and sigma_diag.dat hold these states without a mark, off by about 0.1 eV within a "
+                                  "few eV of the window and by more than 1 eV far from it",
                             fix="widen sigma_w_qp_window_ev, do not use these states, or set w_imaginary_samples = false"))
     except BaseException as exc:
         _finish_zeta(exc)
