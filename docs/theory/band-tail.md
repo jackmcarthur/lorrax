@@ -148,8 +148,8 @@ $$
 the distance from the centre $s=(2M_0-L-U)\,w^{-1}$, the clipped moment is
 $\tfrac12(L+U+f(s)\,w)$: $f(s)=s$ inside, bounded by 1 outside. $f$ is one inverse,
 $s_1=s/(1+0.24\,s^2)$, and an odd polynomial of degree 9 in $s_1$ (within 0.003 of $s$ for
-$\vert s\vert\le0.9$). $U$ gets 2 % of $M_1$ as room, because errors of the higher moments can put
-it below $L$; if it still is, 10 % and then 50 %. Silicon does not need the clip; localized
+$\vert s\vert\le0.9$). Errors of the higher moments can put $U$ below $L$. Only then $U$ gets room: 2 % of
+$M_1$, if that is not enough 10 %, and then 50 %. Silicon does not need the clip; localized
 shells do (MgO with 1 % error in the stored pairs: 115 meV without, 1 meV with).
 
 ## 3 The tail's response {#response}
@@ -429,8 +429,8 @@ electrons it needs more stored bands: in rutile TiO$_2$ with bands up to 23 eV a
 3 % too large and the gap 13 meV too small; with bands up to 60 eV the levels near the gap are within 1 to 3 meV.
 
 Both bounds need accurate moments. For long waves $M_3$ and $M_4$ are small differences of large terms, so
-the atomic matrices of section 2 are built more carefully than for four moments: the tolerance of their basis is
-$10^{-5}$ instead of $10^{-3}$, the basis always contains the polynomials up to degree 6, which represent long waves
+the atomic matrices of section 2 are built more carefully than for four moments: with the same tolerance of their basis,
+$10^{-5}$, the basis always contains the polynomials up to degree 6, which represent long waves
 inside a sphere, and the projector spheres reach 5 instead of 8/3 wavelengths beyond the core. A sphere that is
 wider than the cell is built in a multiple of it and then holds grid points more than once.
 

@@ -70,7 +70,10 @@ there. Check the forces on two grids. Excitons do not contain it, single electro
 
 Three runs, each on the files of the one before.
 
-**1. GW**, one-shot, as above, with `write_zeta = true`.
+**1. GW**, one-shot, as above, with `write_zeta = true`. If the deck has [`band_tail = true`](../theory/band-tail.md#settings), name `band_tail_moments = 4`,
+`band_tail_outside = false` and `band_tail_exact = false` as well (or a force key, such as `exciton_weights`): the force pass knows four moments only, and $W(0)$ of the BSE and of the force
+pass must come from one closure. Otherwise the BSE gets a $W(0)$ with five moments, and the force pass refuses it only if the attraction differs by more than 5 % and by more
+than 0.02 eV (`GATE exciton_gradient_screening`).
 
 **2. BSE** on its restart file, Tamm–Dancoff, on the GW k grid (no `kgrid_fine`) and with its energies:
 
@@ -81,7 +84,8 @@ exciton_weights   = [1.0]        # of the lowest states; [0.0, 1.0] is the secon
 ```
 
 `exciton_weights` writes `exciton_gradient.h5`: the amplitudes of these excitons, their density matrix and where electron and hole are relative to each other.
-The weights are divided by their sum; degenerate excitons must be given equal weights (`GATE exciton_weights_degeneracy`). One force pass serves any mixture.
+The weights are divided by their sum; degenerate excitons must be given equal weights (`GATE exciton_weights_degeneracy`). One force pass serves any mixture; each
+exciton with a weight adds one product with all fields to it, two at Γ if its amplitude is complex ([cost](../theory/exciton-forces.md#kernel)).
 
 **3. The force pass**, `lorrax gw` again:
 

@@ -307,7 +307,7 @@ def _maybe_mirror_rows(rows, mesh, room: float | None):
 def _real_gamma_gauge_compatible(energy, count: int, n_occ: int, *, carriers=None, kernel=None) -> bool:
     """Whether rotating degenerate Gamma multiplets via :class:`RealGammaGauge` preserves ``carriers`` and ``kernel``.
 
-    Forward carrier sums read unrotated WFN orbitals weighted by ``carriers[0]``, while ``Kernel.rest``
+    Forward carrier sums read unrotated WFN orbitals weighted by ``carriers[0]``, while ``Kernel.mixing``
     subtracts the diagonal ``carriers`` from rotated ``kernel.density_matrix[0]``.  Rotating a degenerate
     Gamma multiplet leaves both invariant iff ``carriers[0]`` is constant across every degenerate multiplet
     and ``kernel.density_matrix[0]`` is a scalar multiple of identity on every degenerate multiplet.

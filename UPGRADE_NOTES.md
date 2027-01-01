@@ -9,6 +9,25 @@ v1.0 (Dec 2026), newest first. Binding rulings:
 
 ## v1.0+ Breaking Changes & Defaults (Dec 2026)
 
+### 2027-01-01 — band tail scheme 5; new contents of `exciton_gradient.h5`
+
+- **Runs with `w_band_tail`:** the closure above the stored bands no longer chooses
+  between discrete repairs, and with `band_tail_moments = 5` the omitted bands count
+  from the mean energy of the first one. Levels near the gap move by up to 0.3 meV, with
+  five moments and few bands by several meV. `BAND_TAIL_SCHEME` is 5.
+- **Old files:** W models (`tmp/screening/*/model.h5`) and Sigma checkpoints of scheme 4
+  are refused on a restart (`GATE tangential_store`): repeat the GW run in a new
+  directory. `zeta.h5` and the V(q) and orbitals in `interactions.h5` stay valid. The BSE still
+  reads a static W0 of scheme 4 and names its scheme in the log.
+- **`exciton_gradient.h5`** holds the amplitudes and band energies of the excitons instead of
+  slopes at the interpolation points. Files of older BSE runs are refused
+  (`GATE exciton_gradient_amplitudes`): repeat the BSE run.
+- **Forces** refuse `band_tail_moments = 5`, `band_tail_outside` and `band_tail_exact` when the
+  deck is read (`GATE band_tail_outside_forces`); with `forces_only` they were ignored before.
+- **New keys:** `band_tail = true` sets the recommended closure
+  ([settings](docs/theory/band-tail.md#settings)); `zeta_rank` keeps the same number of
+  functions in every ISDF fit ([input reference](docs/input_reference.md)).
+
 ### 2026-12-30 — `nlcc = true`: the core charge's exchange–correlation is in the energies
 
 - **Results move for pseudopotentials with a core charge** (nonlinear core

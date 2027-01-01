@@ -199,7 +199,9 @@ $$
 
 $A$, its density matrix, the energies of the bands and $D$ are the file `exciton_gradient.h5` (written and read by `bse.bse_gradient`). The BSE hands
 them to the GW run and not the other way round: $D$ is one matrix per $R$, while the change of $W$ would be one per atom and direction.
-The force pass then needs no pass of its own for the kernel.
+So the kernel needs no screening and no backward pass of its own. What it costs in addition is one product with all fields per exciton with a weight, for the
+orbitals (`StoredBands.act`, as large as exact exchange for the bands of the window), and two at $\Gamma$ with real orbitals if $A$ is complex. In CO (1500 points,
+60 bands, four excitons, one GPU) these take 0.9 of 26 s, compilation included; with many excitons or k points they can count.
 
 * **$W(0)$.** With $W=h\,(1+K)^{-1}h^\dagger$ the last term is ${\rm Tr}[(1+K)^{-1}L\,(1+K)^{-1}dK]/N_k$ with
   $L=N_k\,h^\dagger D_q^{T}h$ (`gw.forces.kernel.Kernel.line` transforms $D_R\to D_q$ via distributed local k-FFT) and $K$

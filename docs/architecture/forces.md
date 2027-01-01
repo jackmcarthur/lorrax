@@ -54,7 +54,9 @@ Duplicated helpers were removed in favour of LorraX's own routines: `load_orbita
   `pull_program`; the closure per orbital equals `OrbitalBlocks.values` plus `atom_state_values`; the tail functional is
   linear in the moments; $\sum{\rm Tr}\,ZX=\sum f\langle n\vert Y\vert n\rangle$ if every grid point is an interpolation point; projector and ionic slopes against
   moved atoms.
-* **Runs.** `GATE forces_closure` compares the value that is differentiated with the one in the energy (1e-7 today). `check_forces.sh` and
+* **Runs.** `GATE forces_closure` compares the value that is differentiated with the one in the energy. Their difference counts
+  relative to the values of all orbitals added without their signs, because those of electrons and holes nearly cancel: $5\cdot10^{-8}$ to $1.4\cdot10^{-6}$ in the crystals of the checks,
+  $6\cdot10^{-4}$ for the excitons of CO; the limit is $10^{-2}$. `check_forces.sh` and
   `check_soc.sh` compare with exact derivatives in one and four minutes.
 
 ## Integration and shared runtime

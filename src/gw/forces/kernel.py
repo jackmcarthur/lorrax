@@ -9,7 +9,9 @@ amplitudes ``A_cv`` and the pair distribution ``D``.  Three things are left to d
 * ``W(0)``: the pair distribution stands where the Green's function stands in Sigma_c, at one more frequency,
   ``nu = 0``: ``attraction = - sum_q Tr[W_q D_q^T]``, :meth:`Kernel.line`.
 
-So the kernel costs no pass of its own.  Theory: docs/theory/exciton-forces.md.
+The screening and the backward pass are shared with the carriers, whatever the number of excitons.  The orbitals cost one
+product with all fields per exciton that has a weight (:meth:`gw.forces.bands.StoredBands.act`, as for exact exchange), two
+at Gamma with real orbitals if the amplitude is complex.  Theory: docs/theory/exciton-forces.md.
 """
 from __future__ import annotations
 
@@ -29,7 +31,9 @@ from .preparation import Preparation, Stack
 #: Largest difference between exchange and attraction with the orbitals on the grid and those of the BSE run, relative to
 #: the sizes of the two.  It is the error of the interpolation, unless the amplitudes belong to other orbitals.
 _SAME_ENERGIES = 0.05
-#: DFT energies (Ry) closer than this count as equal.
+#: DFT energies (Ry) closer than this count as equal.  The rest of the force code has ``TOL_DEGENERACY_RY`` = 1e-6 Ry (the
+#: difference quotients of :mod:`gw.forces.planewaves`); which limit is right here is open.  Between the two the ratio of (EF 8)
+#: counts as one, and a pair of an exciton's band with another kind of state is left out.
 _ONE_LEVEL = 1.0e-4
 
 
