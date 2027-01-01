@@ -583,9 +583,10 @@ bounds), the products outside of the interpolation space ((BT 12), (BT 13)) and 
 $B(X)=\sum_pD_p\,g_p/[2(X+g_p)]$: the $D_p$ at the $g_p$ take the place of the common poles, and no pole of a W model enters.
 
 **Single poles.** A state farther from its band edge than the lowest excitation of $W$ can emit it, and that needs the
-excitation itself. If $X$ exceeds the lowest transition energy of the stored bands, the pole model of section 4 is
-therefore built as without the key, on $\tilde V=V-H\,K_t(0)[1+K_t(0)]^{-1}H$, and its poles $\omega_j<X+2.5$ eV with
-vectors $s_j$ are taken out of the samples,
+excitation itself; a state that comes close to it needs it too, because the $g_p$ begin at $X+2.5$ eV and do not resolve
+what lies below them. If the lowest transition energy of the stored bands, below which $W$ has no excitation, is less
+than $X+2.5$ eV, the pole model of section 4 is therefore built as without the key, on
+$\tilde V=V-H\,K_t(0)[1+K_t(0)]^{-1}H$, and its poles $\omega_j<X+2.5$ eV with vectors $s_j$ are taken out of the samples,
 
 $$
 S_a\;\to\;S_a-\sum_{\omega_j<X+2.5\ {\rm eV}}\frac{s_js_j^\dagger}{\omega_j^2+u_a^2}.
@@ -601,37 +602,71 @@ $\omega/(\omega+\Delta)$ through all eight energies, which crowd at 1 in this va
 300 for a pole at 1.5 eV and an edge $\Delta$ of 11 eV (to $10^5$ with twelve energies), and errors of the trial
 functions at high energies would then decide; between the lowest three they add up to 6.
 
-**What was measured.** Silicon, MgO, NaCl and GaAs at 80 Ry on 2×2×2 k points, points at a tolerance of 5 meV,
-options of sections 5a to 5c, $\eta=0.25$ eV, no $q+G=0$ term; $\Sigma_x+{\rm Re}\,\Sigma_c$ at the DFT energy against
-contour-deformation references with every band of the plane-wave sphere and the same fields (Coulomb cutoff 25 Ry,
-where the states above the sphere, which the closures count and the reference lacks, matter least); mean (largest)
-absolute difference over the levels within 2.5 eV of the band edges, meV:
+How much may stay unresolved was measured in silicon (26 bands) and GaAs (19 bands) with $X=2.5$ eV, $g_1=5.21$ eV, by
+taking single poles below a lower ceiling $c$ only. Against $c=5.0$ eV the levels within 2.5 eV of the band edges move by
+at most 0.10 and 0.00 meV for $c=4.6$ eV, 0.13 and 0.04 for 4.2, 0.33 and 0.27 for 3.8, 0.73 and 0.32 for 3.4, and
+1.9 and 2.0 meV for 2.6 eV: excitations up to 0.6 eV below the first energy are harmless at 0.1 meV, and the code
+leaves none (0.2 eV). With no single poles at all, silicon's highest filled level is off by 7 to 10 meV whatever the
+window, also for $X=0.1$ and 0.5 eV, which lie below the lowest transition energy of 0.6 eV. In MgO, NaCl and hBN
+(lowest transitions 4.50, 5.03 and 4.65 eV) the single poles change no level by more than 0.03 meV, with $X$ up to
+0.1 eV below the lowest transition and levels 0.2 to 0.3 eV from it; their excitations below 7 eV carry too
+little weight. The rule does not use that: the weight is not known before the model is built.
 
-| | stored bands | single poles | this form | pole model (sections 4, 5) |
-|---|---:|---|---:|---:|
-| Si | 14 | below 5 eV | 1.54 (2.71) | 2.00 (3.28) |
-| Si | 26 | below 5 eV | 0.36 (0.57) | 0.44 (0.68) |
-| GaAs | 19 | below 5 eV | 2.01 (4.04) | 2.00 (3.44) |
-| MgO | 14 | none | 0.93 (2.64) | 1.12 (2.86) |
-| NaCl | 27 | none | 1.16 (3.17) | 1.35 (3.35) |
+**What was measured.** Silicon, SiC, MgO, NaCl and GaAs at 80 Ry on 2×2×2 k points, points at a tolerance of 5 meV,
+options of sections 5a to 5c, $\eta=0.25$ eV, no $q+G=0$ term; $\Sigma_x+{\rm Re}\,\Sigma_c$ at the DFT energy and the
+linearized energy $E_1=\varepsilon+Z(\Sigma-V_{xc})$ against contour-deformation references with every band of the
+plane-wave sphere and the same fields (Coulomb cutoff 25 Ry, where the states above the sphere, which the closures
+count and the reference lacks, matter least); mean (largest) absolute difference over the levels within 2.5 eV of the
+band edges, meV:
 
-Without the single poles silicon is off by 10.4 (24.3) meV with 26 bands and GaAs by 5.5 (14.7) meV with 19. With
-$X=5$ eV (poles below 7.5 eV where they are needed, seven energies) the levels within 5 eV of the band edges are off by
-2.06 (3.48) in Si with 14 bands, 0.63 (1.08) with 26, 2.12 (5.21) in GaAs, 1.23 (2.65) in MgO and 1.73 (6.05) in NaCl,
-against 2.36 (4.19), 0.65 (1.21), 2.13 (4.62), 1.29 (2.86) and 1.81 (5.50) with the pole model. With the stored bands
-alone ($K_t=0$, no closure of the internal states) $\Sigma_c$ differs from the exact sum over the same 14 bands of MgO by
-0.26 meV on average (pole model: 0.32). The pole sum of the pole model at the eight frequencies and the sampled response
-of the stored bands agree to $10^{-5}$ to $10^{-4}$ of their norm in silicon.
+| | stored bands | single poles | $\Sigma$, this form | $\Sigma$, pole model (sections 4, 5) | $E_1$, this form | $E_1$, pole model |
+|---|---:|---|---:|---:|---:|---:|
+| Si | 14 | below 5 eV | 1.54 (2.71) | 2.00 (3.28) | 1.26 (2.42) | 1.72 (2.75) |
+| Si | 26 | below 5 eV | 0.36 (0.57) | 0.44 (0.68) | 0.28 (0.45) | 0.40 (1.06) |
+| SiC | 14 | below 5 eV | 1.67 (3.11) | 1.39 (2.87) | 1.61 (3.51) | 1.22 (3.91) |
+| GaAs | 19 | below 5 eV | 2.01 (4.04) | 2.00 (3.44) | 1.50 (2.32) | 1.69 (4.41) |
+| MgO | 14 | below 5 eV | 0.93 (2.64) | 1.12 (2.86) | 0.76 (2.57) | 1.49 (3.93) |
+| NaCl | 27 | none | 1.16 (3.17) | 1.35 (3.35) | 0.95 (2.46) | 1.37 (3.90) |
 
-**Limits.** One-shot energies of the states in the window only: a level outside of it is wrong by tens of meV and more
-(silicon 2.9 eV below the valence edge with $X=2.5$ eV: 32 meV), its $Z$ is 1, and a warning of the run names these
-states (`w_imaginary_samples_outside`). The imaginary part of $\Sigma_c$ is not formed. A metal refuses, and so do
-`head_correction = full`, forces and `write_restart_tensors = true` (no static $W$ is written, so a BSE cannot follow).
-Where single poles are needed the complete pole model is still fitted, and the time of that run does not go down. Where the lowest
-transition energy lies between $X$ and $X+2.5$ eV no pole is taken, and excitations below the lowest $g_p$ are
-interpolated from above it: an excitation at 3.5 eV read with $g_1=5.2$ eV is off by 1 % of its contribution far from
-resonance and by 25 % for a state 2.5 eV inside its band. Levels, self-consistency, magnets and the $q\to0$ head
-outside of this scope keep the pole model.
+Over twenty cases with 2.0 to 6.5 bands per occupied band the mean error of $\Sigma$ is 3.15, 1.07 and 0.68 meV for
+2 to 3, 3.4 to 4.5 and 5.8 to 6.5 bands per occupied band (pole model: 3.11, 1.13, 0.49), that of $E_1$ 2.70, 0.92
+and 0.68 meV (2.67, 1.12, 0.41), and $Z$ differs from the reference by 0.0001 to 0.0006 on average (largest
+0.0012). With $X=5$ eV (poles below
+7.5 eV, seven energies) the levels within 5 eV of the band edges are off by 2.06 (3.47) in Si with 14 bands, 0.63 (1.08)
+with 26, 2.12 (5.21) in GaAs, 1.23 (2.65) in MgO and 1.73 (6.05) in NaCl, against 2.36 (4.19), 0.65 (1.21), 2.13 (4.62),
+1.29 (2.86) and 1.81 (5.50) with the pole model; there $Z$ of the states that can emit an excitation is off by up to
+0.009 in silicon in both forms. With the Coulomb cutoff of the orbitals (80 Ry) and references on a larger sphere
+(320 Ry, 200 Ry) MgO with 9, 11, 14 and 24 bands is off by 1.53, 0.25, 0.69 and 0.83 meV and SiC with 8, 14, 18 and
+23 bands by 6.45, 2.22, 1.71 and 1.43 meV (pole model: 1.27, 0.58, not run, 0.63 and 5.94, 1.65, 1.26, 1.17). With
+the stored bands alone ($K_t=0$, no closure of the internal states) $\Sigma_c$ differs from the exact sum over the same
+14 bands of MgO by 0.26 meV on average (pole model: 0.32). The pole sum of the pole model at the eight frequencies and
+the sampled response of the stored bands agree to $10^{-5}$ to $10^{-4}$ of their norm in silicon.
+
+**Limits.**
+
+- *Band diagonal only.* (BT 19) is formed for $\langle\tilde c_{nj}\vert\cdot\vert\tilde c_{nj}\rangle$, not between two
+  bands $n\ne n'$. $\Sigma_x$ and $V_H$ are matrices, so their sum with this $\Sigma_c$ is no Hamiltonian to
+  diagonalize: the run takes the band diagonal as the quasiparticle energies, writes `eqp0.dat`, `eqp1.dat`,
+  `sigma_diag.dat` and the on-shell diagonals of `sigma_mnk.h5`, and writes no `/qp_rotations` and no matrices of
+  $\Sigma_c$ and of the total $\Sigma$ (they leave the file after the receipt of the eqp files has been written; the
+  dataset `sigma_c_band_diagonal` says so). `write_wfn_h5` and `write_qsgw_datasets` are refused when the deck is read.
+- *States outside of the window.* Their $\Sigma_c$ is the value at the end of the fitted range and $Z$ is 1. The error
+  is tens of meV near the window (silicon 2.9 eV below the valence edge with $X=2.5$ eV: 32 meV against the exact
+  reference), and far from the gap the value differs from the pole model's by 0.7 to 2.6 eV (MgO: 0.66 eV for the
+  state 17 eV below the valence edge, 1.3 eV for one 15 eV above the conduction edge; silicon: up to 2.6 eV). A warning
+  of the run names these states (`w_imaginary_samples_outside`); the eqp files hold them without a mark, because a
+  band window (`nval`, `ncond`) cannot follow an energy window.
+- *The window.* `sigma_w_qp_window_ev` is read relative to the Fermi energy by the pole model; the samples take the
+  larger of its two ends as the distance from each band edge, so that an asymmetric window raises the fixed energies
+  on both sides. The key is accepted with `sigma_w_accuracy = fine` or `optical` only.
+- *Imaginary part.* ${\rm Im}\,\Sigma_c$ holds the single poles only; the tail that $\eta$ gives to excitations which
+  a state cannot reach (0.02 eV in MgO at $\eta=0.25$ eV) is absent.
+- *Refused.* A metal, `head_correction` other than `off`, `write_restart_tensors = true` (no static $W$ is written, so a
+  BSE cannot follow), forces and the files they are made for, each when the deck or the WFN is read.
+- *Time.* Where single poles are needed the complete pole model is still fitted, and the time of that run does not go
+  down (MgO at the default window: 4.50 eV lies below 5.0 eV). $\Sigma_c$ of the stored internal states costs 80
+  exchange sums (10 energies, 8 matrices; 112 for $X$ up to 5 eV).
+- Levels far from the gap, self-consistency, magnets and the $q\to0$ head keep the pole model.
 
 ## 6 Scaling and execution {#scaling}
 
@@ -645,6 +680,9 @@ outside of this scope keep the pole model.
 | common poles in Σ_c | a few time nodes of the existing sweep | $N_k\log N_k$ |
 | internal electrons: trial, four $S_l$ | $N_\mu^3$ | per q |
 | internal electrons: stored bands | ten bare-exchange calls | $N_k\log N_k$ |
+| samples of $W$ ([5e](#samples)): stored bands at the frequencies | one sum of the stored bands per four times (17 to 32 times), all q at a call | $N_k\log N_k$ |
+| samples of $W$: eight factorizations, eight $D_p$ | $N_\mu^3$ | per q |
+| samples of $W$: $\Sigma_c$ of the stored internal states | 80 bare-exchange calls (112 for a window up to 5 eV) | $N_k\log N_k$ |
 
 No matrix in $G,G'$ or $r,r'$ is formed, and nothing is stored for pairs $(k,q)$.
 
