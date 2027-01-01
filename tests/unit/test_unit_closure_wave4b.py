@@ -251,7 +251,7 @@ def test_closure_class_equals_the_definition(request, monkeypatch, mesh_name, n_
     cl.v0, cl.momentum, cl.backward = jnp.zeros(pb.grid), jnp.zeros((1, 3)), backward
     cl.b, cl.c = by_atom(mesh, pb.b), by_atom(mesh, pb.c)
     cl.local = by_atom(mesh, pb.tilde * np.asarray(btm._envelope_weights(jnp.asarray(pb.b)))[:, None])
-    cl._agrees = lambda value, pulls, row: values.append(value)
+    cl._agrees = lambda value, size, pulls, row: values.append(value)
     pulls = SimpleNamespace(get=lambda row, q: s_of_q[q.start][row - 3])                       # s_kappa in row 3 + kappa
     orbitals = Orbitals(operands[0], None, pb.energy - pb.e_ref, 0, pb.n_b, real_gamma=real_gamma)
     counts, program = [], bte.atom_matrices_program
