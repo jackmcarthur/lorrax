@@ -903,8 +903,9 @@ class Stack:
                         if rem_uses[hid] == 0 and hid not in released:
                             held.release()
                             released.add(hid)
-            if self.store is not None and self.store.tier == "disk":
-                self.store.flush(agree=True)
+            store = getattr(self, "store", None)
+            if store is not None and store.tier == "disk":
+                store.flush(agree=True)
         finally:
             for *_, held in waiting:
                 if id(held) not in released:
