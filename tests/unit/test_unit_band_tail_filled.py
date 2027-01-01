@@ -184,3 +184,18 @@ def test_pair_terms_are_the_binomial_expansion():
     for o, kappa in enumerate(MOMENTS):
         total = sum(c * e_i**wl * e_a**wr for out, wl, wr, c in btf.pair_terms(MOMENTS) if out == o)
         assert total == pytest.approx((e_a - e_i) ** kappa, rel=1e-13)
+
+
+def test_the_w_model_is_not_shared_between_runs_with_and_without_the_product():
+    """``band_tail_exact`` changes W, so the identity of the W model names it; without the tail it names nothing."""
+    from types import SimpleNamespace as NS
+
+    from gw.gw_config import band_tail_identity
+
+    def config(exact, w=True):
+        return NS(screening=NS(w_band_tail=w), sigma=NS(band_tail=True, band_tail_moments=5, band_tail_exact=exact),
+                  bands=NS(sigma=12))
+    with_product, without = (band_tail_identity(config(x), sigma_sum=False) for x in (True, False))
+    assert with_product == {**without, "band_tail_exact": True} and "band_tail_exact" not in without
+    assert band_tail_identity(config(True))["band_tail_exact"] is True
+    assert band_tail_identity(config(True, w=False), sigma_sum=False) == {}

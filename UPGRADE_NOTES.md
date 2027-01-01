@@ -15,6 +15,10 @@ v1.0 (Dec 2026), newest first. Binding rulings:
   between discrete repairs, and with `band_tail_moments = 5` the omitted bands count
   from the mean energy of the first one. Levels near the gap move by up to 0.3 meV, with
   five moments and few bands by several meV. `BAND_TAIL_SCHEME` is 5.
+- **Runs with `band_tail_exact`** (and with `band_tail = true`): the stored pairs of two filled bands leave the closure of W with
+  one exact product ([theory](docs/theory/band-tail.md#filled)). The levels no longer depend on the set of interpolation points
+  through these pairs; they move by up to 0.7 meV in MgO and by up to 5 meV in a sheet with vacuum (hBN, single point sets). The
+  identity of the W model names the key: a W model made without it, or before this change with it, is not reused.
 - **Old files:** W models (`tmp/screening/*/model.h5`) and Sigma checkpoints of scheme 4
   are refused on a restart (`GATE tangential_store`): repeat the GW run in a new
   directory. `zeta.h5` and the V(q) and orbitals in `interactions.h5` stay valid. The BSE still
