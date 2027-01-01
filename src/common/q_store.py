@@ -42,6 +42,8 @@ def _rep_dev(mesh, val): return collectives.device_put_process_local_cached(val,
 def _spec_from_sharding(sharding, default: P | None = P()) -> P | None:
     if sharding is None:
         return default
+    if isinstance(sharding, P):
+        return sharding
     if getattr(sharding, "is_fully_replicated", False):
         return P()
     return P(*raw) if (raw := getattr(sharding, "spec", None)) is not None else default
@@ -257,15 +259,70 @@ def _axis0_reshape_program(mesh, in_spec: P, out_spec: P, expand: bool):
 
     return _sharded_jit(_squeeze_axis0, mesh, in_spec, out_spec, donate=(0,))
 
-def _reshape_lead_axis0(arr, sharding_out, *, expand: bool):
+def reshape_lead_axis0(arr, sharding_out, *, expand: bool):
+    """Donated zero-copy expand ``(1, *shape)`` or squeeze ``shape`` along leading unsharded axis 0."""
     mesh = _resolve_mesh(sharding_out, _resolve_mesh(getattr(arr, "sharding", None)))
     return (arr[None, ...] if expand else arr[0]) if mesh is None else _axis0_reshape_program(mesh, _spec_for_array(arr, mesh), _spec_from_sharding(sharding_out), bool(expand))(arr)
 
-def _zeros_sharded(shape: tuple[int, ...], dtype, sharding):
+_reshape_lead_axis0 = reshape_lead_axis0
+
+def zeros_sharded(shape: tuple[int, ...], dtype, sharding):
+    """Allocate a zero-initialized array with the requested global shape, dtype, and sharding."""
     shape_t, j_dt, mesh = tuple(int(s) for s in shape), jnp.dtype(dtype), _resolve_mesh(sharding)
     if mesh is None:
         return jnp.zeros(shape_t, dtype=j_dt)
     return _hs._get_stream_restore_zeros_fn(mesh, shape_t, j_dt, sharding if isinstance(sharding, NamedSharding) else NamedSharding(mesh, _spec_from_sharding(sharding)))()
+
+_zeros_sharded = zeros_sharded
+
+
+@lru_cache(maxsize=64)
+def _slice_q_axis1_program(mesh, spec: P, q_width: int, row_width: int):
+    qw_i, rw_i = int(q_width), int(row_width)
+
+    def _slice_q_axis1(a, q0, r0):
+        return jax.lax.dynamic_slice_in_dim(jax.lax.dynamic_slice_in_dim(a, q0, qw_i, axis=0), r0, rw_i, axis=1)
+
+    return _sharded_jit(_slice_q_axis1, mesh, (spec, P(), P()), spec)
+
+
+def _slice_q_axis1(arr, q0: int, q_width: int, r0: int, row_width: int, mesh_xy=None):
+    q0_i, qw_i, r0_i, rw_i = int(q0), int(q_width), int(r0), int(row_width)
+    mesh = _resolve_mesh(getattr(arr, "sharding", None), mesh_xy)
+    if mesh is None:
+        return jax.lax.dynamic_slice_in_dim(jax.lax.dynamic_slice_in_dim(arr, q0_i, qw_i, axis=0), r0_i, rw_i, axis=1)
+    return _slice_q_axis1_program(mesh, _spec_for_array(arr, mesh), qw_i, rw_i)(
+        arr, _rep_dev(mesh, np.int32(q0_i)), _rep_dev(mesh, np.int32(r0_i)),
+    )
+
+
+def _validate_row_strip(shape: tuple[int, ...], sharding, q0: int, q1: int | None, r0: int, r1: int, label: str):
+    if len(shape) < 2:
+        raise ValueError(f"{label} requires ndim >= 2, got shape={shape}")
+    q0_i, q1_i = _normalize_q_span(int(shape[0]), q0, q1)
+    loc = _local_shard_shape(shape, sharding)
+    r0_i, r1_i = int(r0), int(r1)
+    _check_intervals(((r0_i, r1_i, int(loc[1]), "axis-1 rows"),), label)
+    mesh = _resolve_mesh(sharding)
+    raw_spec = getattr(sharding, "spec", None)
+    spec_eff = P(*raw_spec) if raw_spec is not None else _spec_from_sharding(sharding)
+    ax1_fac = _spec_axis_factor(mesh, spec_eff, 1)
+    out_shape = (q1_i - q0_i, ax1_fac * (r1_i - r0_i), *shape[2:])
+    return q0_i, q1_i, r0_i, r1_i, loc, out_shape
+
+
+def _resolve_hermitian_pack_shape(shape_t: tuple[int, ...], sharding) -> tuple[int, int] | None:
+    """Return packed 2D face shape if ``(shape_t, sharding)`` is a packable 3D square 2D face, else None."""
+    if len(shape_t) != 3 or int(shape_t[1]) != int(shape_t[2]):
+        return None
+    mesh = _resolve_mesh(sharding)
+    if mesh is None or "x" not in mesh.shape or "y" not in mesh.shape:
+        return None
+    raw_spec = getattr(sharding, "spec", None)
+    if raw_spec is None or tuple(raw_spec) != (None, "x", "y"):
+        return None
+    from common.hermitian_pack import hermitian_pack_shape
+    return hermitian_pack_shape(int(shape_t[1]), mesh)
 
 def _stream_rows_into_buffer(rows, fetch_row, out_shape: tuple[int, ...], dtype, sharding, mesh_xy=None, *, owned_check=None) -> jax.Array:
     """Stream 1-q rows lazily into a preallocated sharded buffer (1x HBM peak; zero concat list)."""
@@ -332,7 +389,7 @@ class QStore(Protocol):
     """Uniform 3-tier protocol over ``device``, ``host``, and ``disk`` q-tensors."""
 
     tier: Tier; shape: tuple[int, ...]; dtype: np.dtype; sharding: Any
-    is_resident: bool; writable: bool; raw: Any; scratch_dir: str | None
+    is_resident: bool; is_packed: bool; writable: bool; raw: Any; scratch_dir: str | None
 
     def open_session(self, q_order: Sequence[int] | None = None) -> contextlib.AbstractContextManager: ...
     def prefetch(self, q: int | Sequence[int]) -> None: ...
@@ -340,7 +397,8 @@ class QStore(Protocol):
     def check_errors(self, *, agree: bool = True, stage: str | None = None) -> None: ...
     def release_slot(self, q0: int, q1: int | None = None) -> None: ...
     def release(self) -> None: ...
-    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool = False) -> jax.Array: ...
+    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool | None = None) -> jax.Array: ...
+    def get_row_strip_device(self, q0: int, r0: int, r1: int, *, q1: int | None = None, mesh_xy=None, agree: bool | None = None) -> jax.Array: ...
     def put_device(self, q0: int, arr: jax.Array, *, delete: bool = True, writer=None, overlap: bool = True) -> None: ...
     def get_subtile(self, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out, *, q_rows: Sequence[int] | None = None, consume: bool = False) -> jax.Array: ...
     def put_subtile(self, q0: int, r0: int, c0: int, arr: jax.Array, *, delete: bool = True, rlo: int = 0, rhi: int | None = None, clo: int = 0, chi: int | None = None) -> None: ...
@@ -353,10 +411,11 @@ class QStore(Protocol):
 
 
 class QStoreBase(abc.ABC):
-    """Abstract base implementing shared metadata, lifecycle, read-only guards, and row views."""
+    """Abstract base implementing shared metadata, lifecycle, indexing, read-only guards, and row views."""
 
     tier: Tier
     writable: bool = True
+    is_packed: bool = False
 
     def _init_meta(self, shape: Sequence[int], dtype, sharding, mesh_xy=None) -> None:
         self._shape, self._dtype, self._sharding, self._mesh_xy = tuple(int(s) for s in shape), np.dtype(dtype), sharding, _resolve_mesh(sharding, mesh_xy)
@@ -379,10 +438,81 @@ class QStoreBase(abc.ABC):
     def select_rows(self, rows: Sequence[int]) -> "QStoreRowView": return QStoreRowView(self, rows)
     def nbytes_total(self) -> int: return self.size * int(np.dtype(self.dtype).itemsize)
 
+    def __getitem__(self, key):
+        """Index along leading q axis (``int``, ``slice``, or ``(int|slice|..., ...)``), delegating to ``get_device``."""
+        if isinstance(key, slice):
+            start, stop, step = key.indices(self.n_q)
+            if step != 1:
+                raise IndexError(f"{type(self).__name__} slicing requires step=1, got {step}")
+            if stop <= start:
+                return _zeros_sharded((0, *self.shape[1:]), self.dtype, self.sharding)
+            return self.get_device(start, stop, copy_if_resident=False)
+        if isinstance(key, (int, np.integer)):
+            idx = int(key)
+            if idx < 0:
+                idx += self.n_q
+            if not (0 <= idx < self.n_q):
+                raise IndexError(f"{type(self).__name__} index {key} out of bounds for n_q={self.n_q}")
+            sl = self.get_device(idx, idx + 1, copy_if_resident=False)
+            sh_in = getattr(sl, "sharding", None)
+            mesh = self._mesh_xy if self._mesh_xy is not None else getattr(sh_in, "mesh", None)
+            if sl is not self.raw and mesh is not None and isinstance(sh_in, NamedSharding):
+                raw_spec = getattr(sh_in, "spec", None)
+                out_spec = P() if (getattr(sh_in, "is_fully_replicated", False) or raw_spec is None) else P(*tuple(raw_spec)[1:])
+                return reshape_lead_axis0(sl, NamedSharding(mesh, out_spec), expand=False)
+            return sl[0]
+        if isinstance(key, tuple):
+            if not key:
+                return self[:]
+            first, rest = key[0], key[1:]
+            if first is Ellipsis:
+                if not rest:
+                    return self[:]
+                full = self[:]
+                out = full[key]
+                if full is not self.raw and out is not full:
+                    collectives.release_host_spill(full)
+                return out
+            if isinstance(first, (int, np.integer, slice)):
+                base = self[first]
+                if not rest or all((isinstance(r, slice) and r == slice(None)) or r is Ellipsis for r in rest):
+                    return base
+                sub_key = tuple(rest) if isinstance(first, (int, np.integer)) else (slice(None), *rest)
+                out = base[sub_key]
+                if base is not self.raw and out is not base:
+                    collectives.release_host_spill(base)
+                return out
+            raise TypeError(f"Unsupported {type(self).__name__} index type: {type(first).__name__}")
+        raise TypeError(f"Unsupported {type(self).__name__} index type: {type(key).__name__}")
+
+    def get_row_strip_device(
+        self,
+        q0: int,
+        r0: int,
+        r1: int,
+        *,
+        q1: int | None = None,
+        mesh_xy=None,
+        agree: bool | None = None,
+    ) -> jax.Array:
+        """Read local axis-1 rows ``[r0:r1)`` for slots ``[q0:q1)`` onto device."""
+        q0_i, q1_i, r0_i, r1_i, _, out_shape = _validate_row_strip(
+            self.shape, self.sharding, q0, q1, r0, r1, f"{type(self).__name__}.get_row_strip_device",
+        )
+        if r1_i == r0_i:
+            return _zeros_sharded(out_shape, self.dtype, self.sharding)
+        mesh = self._mesh_xy if mesh_xy is None else mesh_xy
+        full = self.get_device(q0_i, q1_i, mesh_xy=mesh, copy_if_resident=False, agree=agree)
+        try:
+            out = _slice_q_axis1(full, 0, q1_i - q0_i, r0_i, r1_i - r0_i, mesh)
+            return out
+        finally:
+            if full is not self.raw:
+                collectives.release_host_spill(full)
+
     def get_host(self, q: int, *, agree: bool = True) -> dict[Any, np.ndarray]:
-        del agree
         q_i, q1_i = _normalize_q_span(self.n_q, q, int(q) + 1)
-        sl = self.get_device(q_i, q1_i)
+        sl = self.get_device(q_i, q1_i, agree=agree)
         tmp = collectives.spill_to_q_host(sl, delete=(sl is not self.raw))
         try:
             return {dev: np.array(buf, copy=True, order="C") for dev, buf in tmp.get_slot_host(0, agree=False).items()}
@@ -398,7 +528,7 @@ class QStoreBase(abc.ABC):
     @abc.abstractmethod
     def is_deleted(self) -> bool: ...
     @abc.abstractmethod
-    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool = False) -> jax.Array: ...
+    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool | None = None) -> jax.Array: ...
     @abc.abstractmethod
     def get_subtile(self, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out, *, q_rows: Sequence[int] | None = None, consume: bool = False) -> jax.Array: ...
 
@@ -444,10 +574,23 @@ class DeviceQStore(QStoreBase):
             raise RuntimeError("DeviceQStore has already been released")
         return self._arr
 
-    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool = False) -> jax.Array:
+    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool | None = None) -> jax.Array:
         del consume, agree
         arr, (q0_i, q1_i), mesh = self._require_live(), _normalize_q_span(self.n_q, q0, q1), (mesh_xy if mesh_xy is not None else self._mesh_xy)
         return (copy_q_array(arr, mesh) if copy_if_resident else arr) if (q0_i == 0 and q1_i == self.n_q) else slice_q_span(arr, q0_i, q1_i - q0_i, mesh)
+
+    def get_row_strip_device(
+        self, q0: int, r0: int, r1: int, *, q1: int | None = None, mesh_xy=None, agree: bool | None = None,
+    ) -> jax.Array:
+        del agree
+        arr = self._require_live()
+        q0_i, q1_i, r0_i, r1_i, _, out_shape = _validate_row_strip(
+            self._shape, self._sharding, q0, q1, r0, r1, "DeviceQStore.get_row_strip_device",
+        )
+        if r1_i == r0_i:
+            return _zeros_sharded(out_shape, self._dtype, self._sharding)
+        mesh = self._mesh_xy if mesh_xy is None else mesh_xy
+        return _slice_q_axis1(arr, q0_i, q1_i - q0_i, r0_i, r1_i - r0_i, mesh)
 
     def put_device(self, q0: int, arr: jax.Array, *, delete: bool = True, writer=None, overlap: bool = True) -> None:
         del writer, overlap
@@ -530,10 +673,11 @@ class _SpillQStoreBase(QStoreBase):
             for q_idx in dict.fromkeys(rows):
                 self.release_slot(q_idx, q_idx + 1)
 
-    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool = False) -> jax.Array:
+    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool | None = None) -> jax.Array:
         del mesh_xy, copy_if_resident
         q0_i, q1_i = _normalize_q_span(self.n_q, q0, q1)
-        out = collectives.slice_host_spill(self._read_target(), q0_i, q1_i, agree=True) if agree else collectives.slice_host_spill(self._read_target(), q0_i, q1_i)
+        eff_agree = (self.tier == "disk") if agree is None else bool(agree)
+        out = collectives.slice_host_spill(self._read_target(), q0_i, q1_i, agree=True) if eff_agree else collectives.slice_host_spill(self._read_target(), q0_i, q1_i)
         if consume:
             try:
                 jax.block_until_ready(out)
@@ -694,6 +838,54 @@ class HostQStore(_SpillQStoreBase):
             return sum(int(getattr(buf, "nbytes", 0)) for _, buf in self._legacy_host_spill.shards if buf is not None)
         return int(collectives.q_host_spill_nbytes(self._spill))
 
+    def get_row_strip_device(
+        self, q0: int, r0: int, r1: int, *, q1: int | None = None, mesh_xy=None, agree: bool | None = None,
+    ) -> jax.Array:
+        del agree
+        q0_i, q1_i, r0_i, r1_i, loc, out_shape = _validate_row_strip(
+            self._shape, self._sharding, q0, q1, r0, r1, "HostQStore.get_row_strip_device",
+        )
+        if r1_i == r0_i:
+            return _zeros_sharded(out_shape, self._dtype, self._sharding)
+        nq_out, h = q1_i - q0_i, r1_i - r0_i
+        mesh = self._mesh_xy if mesh_xy is None else mesh_xy
+        loc_devs = _local_devices_for(self._sharding, mesh)
+        itemsize = int(self._dtype.itemsize)
+        row_stride_b = int(math.prod(int(s) for s in loc[2:])) * itemsize
+        total_per_dev = nq_out * h * row_stride_b
+        cap = _hs._live_pinned_burst_cap()
+        if mesh is None or _hs._coll_attr("_is_cpu_devices", _hs._is_cpu_devices)(loc_devs) or total_per_dev <= cap:
+            if nq_out == 1:
+                slot = self._spill.get_slot_host(q0_i, agree=False)
+                pairs = [(d, np.ascontiguousarray(slot[d][:, r0_i:r1_i])) for d in loc_devs]
+            else:
+                cats = {d: np.empty((nq_out, h, *loc[2:]), dtype=self._dtype, order="C") for d in loc_devs}
+                for out_i, q_i in enumerate(range(q0_i, q1_i)):
+                    slot = self._spill.get_slot_host(q_i, agree=False)
+                    for d in loc_devs:
+                        collectives._parallel_copy_2d(cats[d][out_i : out_i + 1], slot[d][:, r0_i:r1_i])
+                pairs = [(d, cats[d]) for d in loc_devs]
+            return collectives.put_local_device_shards(out_shape, self._sharding, pairs)
+        out0 = _zeros_sharded(out_shape, self._dtype, self._sharding)
+        upd_fn = _hs._get_stream_restore_strip_fn(mesh, self._sharding, ndim=self.ndim, q_axis=0, row_axis=1)
+        strip_cap = _hs._double_buf_strip_cap(cap)
+        sr = max(1, min(h, strip_cap // max(1, row_stride_b)))
+        raw_spec = getattr(self._sharding, "spec", None)
+        ax1_fac = _spec_axis_factor(mesh, P(*raw_spec) if raw_spec is not None else _spec_from_sharding(self._sharding), 1)
+        with _hs._DoubleBufferedH2DPipeline(out0, pipeline=True) as pipe:
+            for out_i, q_i in enumerate(range(q0_i, q1_i)):
+                slot = self._spill.get_slot_host(q_i, agree=False)
+                q_dev = _rep_dev(mesh, np.int32(out_i))
+                for rr in range(0, h, sr):
+                    bh = min(sr, h - rr)
+                    r_dev = _rep_dev(mesh, np.int32(rr))
+                    pipe.stage_and_submit(
+                        loc_devs, lambda d, _s=slot, _a=r0_i + rr, _b=r0_i + rr + bh: _s[d][:, _a:_b],
+                        self._dtype, (1, ax1_fac * bh, *self._shape[2:]), self._sharding,
+                        lambda dst, st, _q=q_dev, _r=r_dev: upd_fn(dst, st, _q, _r),
+                    )
+            return pipe.out
+
 
 class DiskQStore(_SpillQStoreBase):
     """POSIX scratch-backed store wrapping :class:`file_io.slab_io.QDiskSpill` (``host_resident_bytes() -> 0``)."""
@@ -708,6 +900,142 @@ class DiskQStore(_SpillQStoreBase):
         super().__init__(spill, mesh_xy=mesh_xy)
 
     scratch_dir = property(lambda self: getattr(self._spill, "scratch_dir", None))
+
+    def get_row_strip_device(
+        self, q0: int, r0: int, r1: int, *, q1: int | None = None, mesh_xy=None, agree: bool | None = None,
+    ) -> jax.Array:
+        """Read ONLY axis-1 rows ``[r0:r1)`` of slots ``[q0:q1)`` via rank-local POSIX row-strip I/O."""
+        q0_i, q1_i, r0_i, r1_i, loc, out_shape = _validate_row_strip(
+            self._shape, self._sharding, q0, q1, r0, r1, "DiskQStore.get_row_strip_device",
+        )
+        eff_agree = True if agree is None else bool(agree)
+        if r1_i == r0_i:
+            if eff_agree:
+                self.check_errors(agree=True, stage="q_disk_spill.read_row_strip")
+            return _zeros_sharded(out_shape, self._dtype, self._sharding)
+        nq_out, h = q1_i - q0_i, r1_i - r0_i
+        mesh = self._mesh_xy if mesh_xy is None else mesh_xy
+        loc_devs = list(self._spill.local_devices)
+        n_loc = max(1, len(loc_devs))
+        itemsize = int(self._dtype.itemsize)
+        row_stride_b = int(math.prod(int(s) for s in loc[2:])) * itemsize
+        eff_cap = min(_hs._live_pinned_burst_cap(), int(self._spill.max_stage_bytes))
+        total_bytes = nq_out * h * row_stride_b * n_loc
+
+        def _body():
+            if mesh is None or total_bytes <= eff_cap:
+                if nq_out == 1:
+                    smap = self._spill.get_row_strip_sync(q0_i, r0_i, r1_i, dontneed=True, agree=False)
+                    pairs = [(d, smap[d]) for d in loc_devs]
+                else:
+                    cats = {d: np.empty((nq_out, h, *loc[2:]), dtype=self._dtype, order="C") for d in loc_devs}
+                    for out_i, q_i in enumerate(range(q0_i, q1_i)):
+                        smap = self._spill.get_row_strip_sync(q_i, r0_i, r1_i, dontneed=True, agree=False)
+                        for d in loc_devs:
+                            collectives._parallel_copy_2d(cats[d][out_i : out_i + 1], smap[d])
+                    pairs = [(d, cats[d]) for d in loc_devs]
+                return collectives.put_local_device_shards(out_shape, self._sharding, pairs)
+            out0 = _zeros_sharded(out_shape, self._dtype, self._sharding)
+            upd_fn = _hs._get_stream_restore_strip_fn(mesh, self._sharding, ndim=self.ndim, q_axis=0, row_axis=1)
+            dev_strip_cap = max(row_stride_b, _hs._double_buf_strip_cap(eff_cap) // n_loc)
+            sr = max(1, min(h, dev_strip_cap // max(1, row_stride_b)))
+            raw_spec = getattr(self._sharding, "spec", None)
+            ax1_fac = _spec_axis_factor(mesh, P(*raw_spec) if raw_spec is not None else _spec_from_sharding(self._sharding), 1)
+            with _hs._DoubleBufferedH2DPipeline(out0, pipeline=True) as pipe:
+                for out_i, q_i in enumerate(range(q0_i, q1_i)):
+                    q_dev = _rep_dev(mesh, np.int32(out_i))
+                    for rr in range(0, h, sr):
+                        bh = min(sr, h - rr)
+                        smap = self._spill.get_row_strip_sync(q_i, r0_i + rr, r0_i + rr + bh, dontneed=True, agree=False)
+                        r_dev = _rep_dev(mesh, np.int32(rr))
+                        s_dev = collectives.put_local_device_shards(
+                            (1, ax1_fac * bh, *self._shape[2:]), self._sharding, [(d, smap[d]) for d in loc_devs],
+                        )
+                        pipe.submit(s_dev, lambda dst, _s=s_dev, _q=q_dev, _r=r_dev: upd_fn(dst, _s, _q, _r))
+                return pipe.out
+
+        return _hs._run_agreed_disk_read(self._spill, "read_row_strip", "q_disk_spill.read_row_strip", _body) if eff_agree else _body()
+
+    def _get_subtile_4d(self, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out, *, q_rows: Sequence[int] | None = None, consume: bool = False) -> jax.Array:
+        """Bounded row-strip 4D subtile read from ``QDiskSpill`` (never loads full 4D slots into host RAM)."""
+        r0_i, sm_i, c0_i, sn_i, loc = _validate_subtile_window(self._shape, self._sharding, r0, s_mu, c0, s_nu, "get_subtile")
+        rows = list(range(self.n_q)) if q_rows is None else list(_normalize_row_indices(self.n_q, q_rows))
+        sh_out = sharding_out if sharding_out is not None else self._sharding
+        mesh, (_, tail) = _resolve_mesh(sh_out, self._mesh_xy), _subtile_tail_shape(self._shape, sh_out, self._mesh_xy, sm_i, sn_i)
+        n_p, mu_loc, nu_loc = int(loc[1]), int(loc[2]), int(loc[3])
+        out_shape = (len(rows), n_p, *tail)
+        if not rows or sm_i == 0 or sn_i == 0:
+            out = _zeros_sharded(out_shape, self._dtype, sh_out)
+            if consume and rows:
+                self._consume_rows(out, rows)
+            return out
+        self._spill.flush(agree=True)
+        loc_devices = _local_devices_for(sh_out, mesh)
+        n_loc = max(1, len(loc_devices))
+        itemsize = int(self._dtype.itemsize)
+        row_bytes = nu_loc * itemsize
+        p_stride = mu_loc * row_bytes
+        eff_cap = min(_hs._live_pinned_burst_cap(), int(self._spill.max_stage_bytes))
+        dev_strip_cap = max(row_bytes, _hs._double_buf_strip_cap(eff_cap) // n_loc)
+        read_rows = max(1, min(sm_i, dev_strip_cap // max(1, row_bytes)))
+        strip_dontneed = bool(c0_i == 0 and c0_i + sn_i == nu_loc)
+        disk_tasks = [
+            ((out_i, p_i, rr, min(read_rows, sm_i - rr)), src_q, p_i * p_stride + (r0_i + rr) * row_bytes, (1, 1, min(read_rows, sm_i - rr), nu_loc))
+            for out_i, src_q in enumerate(rows)
+            for p_i in range(n_p)
+            for rr in range(0, sm_i, read_rows)
+        ]
+        use_cpu_fast = (
+            (mesh is None or _hs._coll_attr("_is_cpu_devices", _hs._is_cpu_devices)(loc_devices))
+            and (len(rows) * n_p * sm_i * sn_i * itemsize * n_loc <= eff_cap)
+        )
+
+        def _body():
+            if use_cpu_fast:
+                cats = {d: np.empty((len(rows), n_p, sm_i, sn_i), dtype=self._dtype, order="C") for d in loc_devices}
+                with _hs._open_disk_strip_reader(self._spill, disk_tasks, stage="q_disk_spill.subtile_4d", dontneed=strip_dontneed, agree=False) as strips:
+                    for (out_i, p_i, rr, h), buf_map in strips:
+                        for d in loc_devices:
+                            collectives._parallel_copy_2d(
+                                cats[d][out_i, p_i, rr : rr + h, :],
+                                buf_map[d][0, 0, :, c0_i : c0_i + sn_i],
+                            )
+                return collectives.put_local_device_shards(out_shape, sh_out, [(d, cats[d]) for d in loc_devices])
+
+            out0 = _zeros_sharded(out_shape, self._dtype, sh_out)
+            raw_spec = getattr(sh_out, "spec", None)
+            spec_eff = P(*raw_spec) if raw_spec is not None else _spec_from_sharding(sh_out)
+            px_out = _spec_axis_factor(mesh, spec_eff, 2)
+            py_out = _spec_axis_factor(mesh, spec_eff, 3)
+            if mesh is not None:
+                upd_4d_fn = _hs._get_stream_restore_axes_fn(mesh, sh_out, ndim=4, axes=(0, 1, 2, 3))
+                _put_idx = lambda v: _rep_dev(mesh, np.int32(v))
+            else:
+                def _upd_plain(dst, st, qi, pi, ri, ci):
+                    return jax.lax.dynamic_update_slice(dst, st, (qi, pi, ri, ci))
+                upd_4d_fn = _upd_plain
+                _put_idx = lambda v: np.int32(v)
+            col_chunk = max(1, min(sn_i, dev_strip_cap // max(1, itemsize)))
+            with _hs._DoubleBufferedH2DPipeline(out0, pipeline=True) as pipe:
+                with _hs._open_disk_strip_reader(self._spill, disk_tasks, stage="q_disk_spill.subtile_4d", dontneed=strip_dontneed, agree=False) as strips:
+                    for (out_i, p_i, rr, h), buf_map in strips:
+                        q_dev, p_dev, r_dev = _put_idx(out_i), _put_idx(p_i), _put_idx(rr)
+                        sc = sn_i if (h * sn_i * itemsize <= dev_strip_cap) else col_chunk
+                        for cr in range(0, sn_i, sc):
+                            w = min(sc, sn_i - cr)
+                            c_dev = _put_idx(cr)
+                            pipe.stage_and_submit(
+                                loc_devices,
+                                lambda d, _bm=buf_map, _a=c0_i + cr, _b=c0_i + cr + w: _bm[d][:, :, :, _a:_b],
+                                self._dtype, (1, 1, px_out * h, py_out * w), sh_out,
+                                lambda dst, st, _q=q_dev, _p=p_dev, _r=r_dev, _c=c_dev: upd_4d_fn(dst, st, _q, _p, _r, _c),
+                            )
+                return pipe.out
+
+        out = _hs._run_agreed_disk_read(self._spill, "subtile_4d", "q_disk_spill.subtile_4d", _body)
+        if consume:
+            self._consume_rows(out, rows)
+        return out
 
     def prefetch(self, q: int | Sequence[int]) -> None:
         if self.is_deleted():
@@ -762,7 +1090,7 @@ class Hdf5ReadOnlyQStore(QStoreBase):
                 return _reshape_lead_axis0(arr, self._sharding, expand=True) if int(arr.ndim) == self.ndim - 1 else arr
         raise TypeError(f"Hdf5ReadOnlyQStore source {type(src).__name__} lacks a q-read method")
 
-    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool = False) -> jax.Array:
+    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool | None = None) -> jax.Array:
         del consume, copy_if_resident, agree
         (q0_i, q1_i), mesh = _normalize_q_span(self.n_q, q0, q1), (mesh_xy if mesh_xy is not None else self._mesh_xy)
         if hasattr(self._source, "read_q_span"):
@@ -852,24 +1180,53 @@ class QStoreRowView(QStoreBase):
         elif (mapped := [self._rows[int(i)] for i in q if 0 <= int(i) < len(self._rows)]):
             self._base.prefetch(mapped)
 
-    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool = False) -> jax.Array:
+    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool | None = None) -> jax.Array:
         del consume
         q0_i, q1_i = _normalize_q_span(self.n_q, q0, q1)
         sub_rows, mesh = self._rows[q0_i:q1_i], (mesh_xy if mesh_xy is not None else self._base.mesh_xy)
+        eff_agree = (self.tier == "disk") if agree is None else bool(agree)
         if isinstance(self._base, DeviceQStore):
             arr = self._base._require_live()
             return arr if ((not copy_if_resident) and sub_rows == tuple(range(self._base.n_q))) else take_q_rows(arr, sub_rows, mesh)
         if len(sub_rows) == 1 or sub_rows == tuple(range(sub_rows[0], sub_rows[0] + len(sub_rows))):
-            return self._base.get_device(sub_rows[0], sub_rows[-1] + 1, mesh_xy=mesh, copy_if_resident=copy_if_resident, agree=agree)
-        out_shape, disk_agree = (len(sub_rows), *self._shape[1:]), bool(agree and collectives.is_disk_spill(self._base.raw))
+            return self._base.get_device(sub_rows[0], sub_rows[-1] + 1, mesh_xy=mesh, copy_if_resident=copy_if_resident, agree=eff_agree)
+        out_shape, disk_agree = (len(sub_rows), *self._shape[1:]), bool(eff_agree and collectives.is_disk_spill(self._base.raw))
 
         def _stream():
             return _stream_rows_into_buffer(
-                sub_rows, lambda r: self._base.get_device(r, r + 1, mesh_xy=mesh, agree=(False if disk_agree else agree)),
+                sub_rows, lambda r: self._base.get_device(r, r + 1, mesh_xy=mesh, agree=(False if disk_agree else eff_agree)),
                 out_shape, self.dtype, self.sharding, mesh, owned_check=self._base.raw,
             )
 
         return _hs._run_agreed_disk_read(self._base.raw, "slice", "q_disk_spill.slice", _stream) if disk_agree else _stream()
+
+    def get_row_strip_device(
+        self, q0: int, r0: int, r1: int, *, q1: int | None = None, mesh_xy=None, agree: bool | None = None,
+    ) -> jax.Array:
+        q0_i, q1_i, r0_i, r1_i, _, out_shape = _validate_row_strip(
+            self._shape, self.sharding, q0, q1, r0, r1, "QStoreRowView.get_row_strip_device",
+        )
+        sub_rows = self._rows[q0_i:q1_i]
+        mesh = self._base.mesh_xy if mesh_xy is None else mesh_xy
+        eff_agree = (self.tier == "disk") if agree is None else bool(agree)
+        if r1_i == r0_i:
+            if eff_agree and collectives.is_disk_spill(self._base.raw):
+                self._base.check_errors(agree=True, stage="q_disk_spill.read_row_strip")
+            return _zeros_sharded(out_shape, self.dtype, self.sharding)
+        if len(sub_rows) == 1 or sub_rows == tuple(range(sub_rows[0], sub_rows[0] + len(sub_rows))):
+            return self._base.get_row_strip_device(
+                sub_rows[0], r0_i, r1_i, q1=sub_rows[-1] + 1, mesh_xy=mesh, agree=eff_agree,
+            )
+        disk_agree = bool(eff_agree and collectives.is_disk_spill(self._base.raw))
+
+        def _stream():
+            return _stream_rows_into_buffer(
+                sub_rows,
+                lambda r: self._base.get_row_strip_device(r, r0_i, r1_i, mesh_xy=mesh, agree=(False if disk_agree else eff_agree)),
+                out_shape, self.dtype, self.sharding, mesh, owned_check=self._base.raw,
+            )
+
+        return _hs._run_agreed_disk_read(self._base.raw, "read_row_strip", "q_disk_spill.read_row_strip", _stream) if disk_agree else _stream()
 
     def get_subtile(self, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out, *, q_rows: Sequence[int] | None = None, consume: bool = False) -> jax.Array:
         del consume
@@ -885,6 +1242,194 @@ class QStoreRowView(QStoreBase):
             q_shards = self._base._spill.q_shards
             return sum(int(getattr(b, "nbytes", 0)) for b_q in dict.fromkeys(self._rows) if q_shards[b_q] is not None for b in q_shards[b_q].values())
         return self._base.host_resident_bytes()
+
+
+# ---------------------------------------------------------------------------
+# PackedHermitianQStore: writable L3 Hermitian mirror-half wrapper over any QStoreBase
+# ---------------------------------------------------------------------------
+
+def _infer_hermitian_n_mu(pack_shape: tuple[int, int], mesh) -> int:
+    from common.hermitian_pack import hermitian_pack_shape
+
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if px != py or px <= 0:
+        raise ValueError(f"PackedHermitianQStore requires square mesh, got {mesh.shape}")
+    ph, pw = int(pack_shape[0]), int(pack_shape[1])
+    if (ph % px) != 0 or (pw % px) != 0:
+        raise ValueError(f"PackedHermitianQStore packed shape {pack_shape} not divisible by px={px}")
+    h_loc, w_loc = ph // px, pw // px
+    b = (w_loc - 1) if (w_loc == 2 * h_loc + 1) else w_loc
+    n_mu = px * b
+    if hermitian_pack_shape(n_mu, mesh) != (ph, pw):
+        raise ValueError(
+            f"PackedHermitianQStore packed shape {pack_shape} is not a valid hermitian_pack_shape on mesh {mesh.shape}"
+        )
+    return n_mu
+
+
+class PackedHermitianQStore(QStoreBase):
+    """Writable ``QStore`` wrapping any :class:`QStoreBase` (device/host/disk) with Hermitian packing.
+
+    Automatically packs square-mesh Hermitian faces ``(nq, N, N) -> (nq, ph, pw)`` on
+    :meth:`put_device` and unpacks on :meth:`get_device`, while exposing direct
+    :meth:`get_packed_device` / :meth:`put_packed_device` for zero-unpack linear combinations.
+    """
+
+    is_packed: bool = True
+
+    def __init__(self, base: QStoreBase, *, n_mu: int | None = None, mesh_xy=None) -> None:
+        from common.hermitian_pack import hermitian_pack_shape
+
+        if not isinstance(base, QStoreBase):
+            raise TypeError(f"PackedHermitianQStore requires a QStoreBase, got {type(base).__name__}")
+        if base.ndim != 3:
+            raise ValueError(f"PackedHermitianQStore requires 3D base store, got shape={base.shape}")
+        mesh = _resolve_mesh(base.sharding, mesh_xy if mesh_xy is not None else base.mesh_xy)
+        if mesh is None or "x" not in mesh.shape or "y" not in mesh.shape:
+            raise ValueError("PackedHermitianQStore requires a 2D square ('x', 'y') mesh")
+        base_pack = (int(base.shape[1]), int(base.shape[2]))
+        resolved_n = _infer_hermitian_n_mu(base_pack, mesh) if n_mu is None else int(n_mu)
+        expected_pack = hermitian_pack_shape(resolved_n, mesh)
+        if expected_pack != base_pack:
+            raise ValueError(
+                f"PackedHermitianQStore base pack shape {base_pack} != expected {expected_pack} for n_mu={resolved_n}"
+            )
+        self._base = base
+        self.tier = base.tier
+        self.writable = bool(base.writable)
+        self._init_meta((int(base.n_q), resolved_n, resolved_n), base.dtype, NamedSharding(mesh, _FACE_SPEC_3D), mesh)
+
+    base = property(lambda self: self._base)
+    pack_shape = property(lambda self: (int(self._base.shape[1]), int(self._base.shape[2])))
+    raw = property(lambda self: self._base.raw)
+    scratch_dir = property(lambda self: self._base.scratch_dir)
+
+    @property
+    def readonly_ok(self) -> bool:
+        return bool(getattr(self._base, "readonly_ok", False))
+
+    @readonly_ok.setter
+    def readonly_ok(self, value: bool) -> None:
+        if hasattr(self._base, "readonly_ok"):
+            self._base.readonly_ok = bool(value)
+
+    def is_deleted(self) -> bool: return bool(self._base.is_deleted())
+    def open_session(self, q_order: Sequence[int] | None = None): return self._base.open_session(q_order=q_order)
+    def prefetch(self, q: int | Sequence[int]) -> None: self._base.prefetch(q)
+    def flush(self, *, agree: bool = False) -> None: self._base.flush(agree=agree)
+    def check_errors(self, *, agree: bool = True, stage: str | None = None) -> None: self._base.check_errors(agree=agree, stage=stage)
+    def release_slot(self, q0: int, q1: int | None = None) -> None: self._base.release_slot(q0, q1)
+    def release(self) -> None: self._base.release()
+    def host_resident_bytes(self) -> int: return int(self._base.host_resident_bytes())
+
+    def get_packed_device(
+        self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False,
+        copy_if_resident: bool = False, agree: bool | None = None,
+    ) -> jax.Array:
+        """Read packed mirror-half faces ``(q1 - q0, ph, pw)`` directly without unpacking."""
+        mesh = self._mesh_xy if mesh_xy is None else mesh_xy
+        return self._base.get_device(
+            q0, q1, mesh_xy=mesh, consume=consume, copy_if_resident=copy_if_resident, agree=agree,
+        )
+
+    def put_packed_device(
+        self, q0: int, q1_or_arr, arr: jax.Array | None = None, *,
+        delete: bool = True, writer=None, overlap: bool = True,
+    ) -> None:
+        """Write already-packed faces ``(w, ph, pw)`` directly (accepts ``(q0, arr)`` or ``(q0, q1, arr)``)."""
+        if not self.writable:
+            self._refuse_ro()
+        if arr is None:
+            q0_i, val = int(q0), q1_or_arr
+        else:
+            q0_i, q1_i = _normalize_q_span(self.n_q, q0, int(q1_or_arr))
+            val = arr
+            if int(val.shape[0]) != (q1_i - q0_i):
+                raise ValueError(
+                    f"PackedHermitianQStore.put_packed_device span [{q0_i}:{q1_i}) != arr.shape[0]={val.shape[0]}"
+                )
+        self._base.put_device(q0_i, val, delete=delete, writer=writer, overlap=overlap)
+
+    def get_packed_host(self, q: int, *, agree: bool = True) -> dict[Any, np.ndarray]:
+        return self._base.get_host(int(q), agree=agree)
+
+    def put_packed_host(self, q: int, slot_map) -> None:
+        if not self.writable:
+            self._refuse_ro()
+        self._base.put_host(int(q), slot_map)
+
+    def get_device(
+        self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False,
+        copy_if_resident: bool = False, agree: bool | None = None,
+    ) -> jax.Array:
+        del copy_if_resident
+        from common.hermitian_pack import unpack_hermitian_face_program
+
+        mesh = self._mesh_xy if mesh_xy is None else mesh_xy
+        packed = self._base.get_device(q0, q1, mesh_xy=mesh, consume=consume, copy_if_resident=False, agree=agree)
+        try:
+            out = unpack_hermitian_face_program(mesh)(packed)
+        finally:
+            if packed is not self._base.raw:
+                collectives.release_host_spill(packed)
+        return out
+
+    def put_device(self, q0: int, arr: jax.Array, *, delete: bool = True, writer=None, overlap: bool = True) -> None:
+        from common.hermitian_pack import pack_hermitian_face_program
+
+        if not self.writable:
+            self._refuse_ro()
+        if int(arr.ndim) != 3 or tuple(int(s) for s in arr.shape[1:]) != self._shape[1:]:
+            raise ValueError(f"PackedHermitianQStore.put_device shape {tuple(arr.shape)} != (*, {self._shape[1]}, {self._shape[2]})")
+        if np.dtype(arr.dtype) != self._dtype:
+            raise ValueError(f"PackedHermitianQStore.put_device dtype {np.dtype(arr.dtype)} != {self._dtype}")
+        packed = pack_hermitian_face_program(self._mesh_xy)(arr)
+        if delete and arr is not packed:
+            collectives.release_host_spill(arr)
+        try:
+            self._base.put_device(int(q0), packed, delete=True, writer=writer, overlap=overlap)
+        except BaseException:
+            collectives.release_host_spill(packed)
+            raise
+
+    def put_host(self, q: int, slot_map) -> None:
+        if not self.writable:
+            self._refuse_ro()
+        q_i, _ = _normalize_q_span(self.n_q, q, int(q) + 1)
+        by_dev = {dev: np.ascontiguousarray(buf, dtype=self._dtype) for dev, buf in (slot_map.items() if isinstance(slot_map, dict) else list(slot_map))}
+        ordered = [(dev, by_dev[dev]) for dev in _local_devices_for(self._sharding, self._mesh_xy) if dev in by_dev] or list(by_dev.items())
+        arr = collectives.restore_from_host(collectives.HostSpill((1, *self._shape[1:]), self._sharding, ordered), consume=True)
+        self.put_device(q_i, arr, delete=True)
+
+    def get_subtile(self, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out, *, q_rows: Sequence[int] | None = None, consume: bool = False) -> jax.Array:
+        if q_rows is None:
+            full = self.materialize_device(consume=consume)
+            try:
+                return slice_subtile(full, r0, s_mu, c0, s_nu, sharding_out)
+            finally:
+                collectives.release_host_spill(full)
+        if not (rows := _normalize_row_indices(self.n_q, q_rows)):
+            return _empty_subtile(self._shape, self._dtype, sharding_out, self._sharding, self._mesh_xy, s_mu, s_nu)
+        full = self.select_rows(rows).materialize_device()
+        try:
+            out = slice_subtile(full, r0, s_mu, c0, s_nu, sharding_out)
+            if consume:
+                jax.block_until_ready(out)
+                for q_i in dict.fromkeys(rows):
+                    self.release_slot(q_i, q_i + 1)
+            return out
+        finally:
+            collectives.release_host_spill(full)
+
+    def materialize_device(self, *, consume: bool = False) -> jax.Array:
+        if self.n_q == 0:
+            if consume and self.tier == "device":
+                self._base.release()
+            return _zeros_sharded(self._shape, self._dtype, self._sharding)
+        out = self.get_device(0, self.n_q, consume=consume)
+        if consume and self.tier == "device":
+            self._base.release()
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -950,6 +1495,9 @@ class AsyncQStoreWriter:
         return bool(self._inner.__exit__(exc_type, exc, tb)) if self._inner is not None else False
 
     def submit(self, store, q0: int, arr: jax.Array, *, delete: bool = True, overlap: bool = True, flush_prior: bool = True) -> None:
+        if isinstance(store, PackedHermitianQStore):
+            store.put_device(q0, arr, delete=delete, writer=self, overlap=overlap)
+            return
         if isinstance(store, QStoreBase):
             if not store.writable:
                 raise TypeError(f"{type(store).__name__} is read-only")
@@ -980,20 +1528,25 @@ def allocate_q_store(
     shape: Sequence[int], dtype, sharding, *, tier: Tier,
     scratch_dir: str | None = None, tag: str = "qstore", preallocate: bool = False,
     expected_bytes: int | None = None, readonly_ok: bool = False,
+    hermitian_pack: bool = False,
 ) -> QStoreBase:
     """Allocate a writable :class:`QStore` on ``'device'``, ``'host'``, or ``'disk'``."""
     del expected_bytes
     if (tier_s := str(tier).strip().lower()) not in _VALID_TIERS:
         raise ValueError(f"allocate_q_store: invalid tier {tier!r}; expected one of {sorted(_VALID_TIERS)}")
     shape_t, dt = tuple(int(s) for s in shape), np.dtype(dtype)
+    pack_shape = _resolve_hermitian_pack_shape(shape_t, sharding) if hermitian_pack else None
+    alloc_shape = (shape_t[0], pack_shape[0], pack_shape[1]) if pack_shape is not None else shape_t
     if tier_s == "device":
-        return DeviceQStore(_zeros_sharded(shape_t, dt, sharding))
-    if tier_s == "host":
-        return HostQStore(
-            collectives.allocate_q_host_spill(shape_t, dt, sharding, preallocate=bool(preallocate), readonly_ok=bool(readonly_ok)),
+        base: QStoreBase = DeviceQStore(_zeros_sharded(alloc_shape, dt, sharding))
+    elif tier_s == "host":
+        base = HostQStore(
+            collectives.allocate_q_host_spill(alloc_shape, dt, sharding, preallocate=bool(preallocate), readonly_ok=bool(readonly_ok)),
             readonly_ok=bool(readonly_ok),
         )
-    return DiskQStore(collectives.allocate_q_disk_spill(shape_t, dt, sharding, scratch_dir=collectives.resolve_scratch_dir(scratch_dir), tag=str(tag)))
+    else:
+        base = DiskQStore(collectives.allocate_q_disk_spill(alloc_shape, dt, sharding, scratch_dir=collectives.resolve_scratch_dir(scratch_dir), tag=str(tag)))
+    return PackedHermitianQStore(base, n_mu=shape_t[1]) if pack_shape is not None else base
 
 def wrap_q_store(obj: Any, *, mesh_xy=None) -> QStoreBase:
     """Idempotently wrap any array, spill, or duck-typed HDF5 source into a :class:`QStore`."""
@@ -1042,8 +1595,9 @@ def iter_q_store_slots(
 
 __all__ = [
     "AsyncQStoreWriter", "DeviceQStore", "DiskQStore", "Hdf5ReadOnlyQStore", "HostQStore",
-    "QStore", "QStoreBase", "QStoreRowView", "Tier", "allocate_q_store", "concat_q_arrays",
-    "copy_q_array", "is_q_store", "iter_q_store_slots", "pad_q_array", "release_non_resident",
-    "slice_q_span", "slice_subtile", "take_q_rows", "try_wrap_q_store", "update_q_span",
-    "update_subtile", "wrap_q_store",
+    "PackedHermitianQStore", "QStore", "QStoreBase", "QStoreRowView", "Tier",
+    "allocate_q_store", "concat_q_arrays", "copy_q_array", "is_q_store", "iter_q_store_slots",
+    "pad_q_array", "release_non_resident", "reshape_lead_axis0", "slice_q_span",
+    "slice_subtile", "take_q_rows", "try_wrap_q_store", "update_q_span", "update_subtile",
+    "wrap_q_store", "zeros_sharded",
 ]

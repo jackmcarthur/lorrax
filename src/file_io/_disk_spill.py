@@ -338,6 +338,7 @@ class QDiskSpill(RankLocalScratchMixin):
         sharding,
         *,
         scratch_dir: str | None = None,
+        tmp_dir: str | None = None,
         tag: str = "qspill",
         max_stage_bytes: int = _DEFAULT_QSPILL_STAGE_BYTES,
         stripe_workers: int = 4,
@@ -347,7 +348,7 @@ class QDiskSpill(RankLocalScratchMixin):
         self._configure_layout(shape_t, dt, sharding)
         safe_tag = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in str(tag or "qspill"))[:24]
         resolved_dir = choose_rank_local_scratch_dir(
-            scratch_dir, self._total_file_bytes, mesh=getattr(sharding, "mesh", None),
+            scratch_dir, self._total_file_bytes, mesh=getattr(sharding, "mesh", None), tmp_dir=tmp_dir,
         )
         self._scratch = RankLocalScratchFile(
             scratch_dir=resolved_dir,
@@ -358,6 +359,7 @@ class QDiskSpill(RankLocalScratchMixin):
             max_stage_bytes=max_stage_bytes,
             stripe_workers=stripe_workers,
             unlink_on_open=unlink_on_open,
+            tmp_dir=(tmp_dir if tmp_dir is not None else scratch_dir),
         )
         self.path = self._scratch.path
         self._agree_path = self._scratch.agree_key
@@ -367,6 +369,9 @@ class QDiskSpill(RankLocalScratchMixin):
         self._prefetch_state: tuple | None = None
         self._prefetch_from_full_used: bool = False
         self._deferred_evict_slots: set[int] = set()
+        # Bounded 1-row-slab cache for 4D subtile streaming (eliminates n_col_slabs x read amp).
+        self._row_slab_cache: tuple | None = None
+        self._row_slab_cache_bytes: int = 0
 
     def _configure_layout(self, shape_t: tuple[int, ...], dt: np.dtype, sharding) -> None:
         self.shape, self.dtype, self.sharding = shape_t, dt, sharding
@@ -379,6 +384,7 @@ class QDiskSpill(RankLocalScratchMixin):
         self.dev_stride_bytes = _qspill_align(self.dev_slot_bytes)
         self.slot_stride_bytes = max(_QSPILL_ALIGN_BYTES, self.dev_stride_bytes * len(self.local_devices))
         self._slot_valid: list[bool] = [False] * int(shape_t[0])
+        self._slot_dirty_on_disk: list[bool] = [False] * int(shape_t[0])
         self._total_file_bytes = int(shape_t[0]) * self.slot_stride_bytes
 
     ndim = property(lambda self: len(self.shape))
@@ -462,6 +468,49 @@ class QDiskSpill(RankLocalScratchMixin):
         """Explicitly release any retained prefetched host buffer (all slots or ``only_q``)."""
         self._drop_prefetch(only_q=only_q)
 
+    def clear_row_slab_cache(self) -> None:
+        """Release any retained 4D subtile row-slab host cache."""
+        self._row_slab_cache = None
+        self._row_slab_cache_bytes = 0
+
+    def _zero_released_slot_if_dirty(self, q_i: int) -> None:
+        """Zero backing disk bytes of a released slot before any partial or RMW write.
+
+        Uses chunked zero ``pwrite`` (safe across Lustre/XFS/ext4 without punch-hole quirks)
+        and only runs when ``not _slot_valid[q_i] and _slot_dirty_on_disk[q_i]``.
+        """
+        if self._slot_valid[q_i] or not self._slot_dirty_on_disk[q_i]:
+            return
+        self._drop_prefetch(only_q=q_i)
+        lo_slot, hi_slot = self._slot_byte_range(q_i)
+        self._scratch.wait_reads_overlapping(lo_slot, hi_slot)
+        self._wait_slot_writes(q_i)
+        fd = self._ensure_open(record_err=True)
+        if fd is None or self._scratch.worker_err is not None:
+            return
+        dev_nb = int(self.dev_slot_bytes)
+        if dev_nb <= 0:
+            self._slot_dirty_on_disk[q_i] = False
+            return
+        chunk_b = min(dev_nb, 16 * 1024 * 1024)
+        zeros = np.zeros((chunk_b,), dtype=np.uint8)
+        total_written = 0
+        try:
+            for dev_idx in range(len(self.local_devices)):
+                base_off = self._slot_dev_offset(q_i, dev_idx)
+                for rel in range(0, dev_nb, chunk_b):
+                    nb = min(chunk_b, dev_nb - rel)
+                    self._scratch._pwrite_direct_aware(
+                        fd, zeros[:nb], base_off + rel, nb, stripe_pool=None, evict=False,
+                    )
+                    total_written += nb
+            if hi_slot > lo_slot and total_written > 0:
+                self._record_deferred_write_dirty(fd, lo_slot, hi_slot, total_written)
+        except BaseException as exc:  # noqa: BLE001
+            self._scratch.record_err(exc)
+            return
+        self._slot_dirty_on_disk[q_i] = False
+
     def agree_io(
         self,
         stage: str,
@@ -490,6 +539,7 @@ class QDiskSpill(RankLocalScratchMixin):
 
     def _flush_local_state(self, *, evict_trailing: bool = True) -> None:
         self._drop_prefetch()
+        self.clear_row_slab_cache()
         self._scratch.drain_all_writes()
         deferred = self._deferred_evict_slots
         slots = sorted(deferred)
@@ -544,6 +594,7 @@ class QDiskSpill(RankLocalScratchMixin):
         """Asynchronously write full host slot ``q_idx`` to disk (overlaps next GPU compute)."""
         q_i = self._validate_q_idx(q_idx, "put_async")
         self._drop_prefetch(only_q=q_i)
+        self.clear_row_slab_cache()
         self._wait_slot_writes(q_i)
         slot_map = self._normalize_slot_host_map(host_data)
         writes: list[tuple[int, np.ndarray, int]] = []
@@ -561,6 +612,7 @@ class QDiskSpill(RankLocalScratchMixin):
         fut = self._scratch.submit_write_segments(writes, evict=True, budget_cap=max(self.max_stage_bytes, total_bytes))
         if fut is not None or (total_bytes == 0 and self._ensure_open(record_err=True) is not None):
             self._slot_valid[q_i] = True
+            self._slot_dirty_on_disk[q_i] = True
 
     put_slot_host = put_async
 
@@ -569,15 +621,20 @@ class QDiskSpill(RankLocalScratchMixin):
         q_i = self._validate_q_idx(q_idx, "put_strip_async")
         dev_idx = self._resolve_dev_idx(dev, "put_strip_async")
         self._drop_prefetch(only_q=q_i)
+        self.clear_row_slab_cache()
         arr = np.asarray(host_strip, dtype=self.dtype)
         arr_c = np.array(arr, copy=True, order="C") if not arr.flags.c_contiguous else arr
         nb, off_b = int(arr_c.nbytes), int(byte_offset_in_dev)
         if off_b < 0 or off_b + nb > self.dev_slot_bytes:
             raise IndexError(f"QDiskSpill.put_strip_async [{off_b}:{off_b + nb}) out of bounds for dev_slot_bytes={self.dev_slot_bytes}")
+        self._zero_released_slot_if_dirty(q_i)
+        if self._scratch.worker_err is not None:
+            return
         off = self._slot_dev_offset(q_i, dev_idx) + off_b
         fut = self._scratch.submit_write_segments(((off, arr_c, nb),), evict=True, budget_cap=self.max_stage_bytes)
         if fut is not None or (nb == 0 and self._ensure_open(record_err=True) is not None):
             self._slot_valid[q_i] = True
+            self._slot_dirty_on_disk[q_i] = True
 
     def _validate_3d_submatrix(
         self, q_idx: int, dev, r0: int, host_2d: np.ndarray, op: str,
@@ -620,12 +677,17 @@ class QDiskSpill(RankLocalScratchMixin):
             hi_all, total_nb, max_item_nb = max(hi_all, hi), total_nb + nb, max(max_item_nb, nb)
             seen_qs.add(q_i)
             prepared.append((base_off, r0_i, c0_i, w, lo, hi, arr_c))
-        for q_i in seen_qs:
+        for q_i in sorted(seen_qs):
             self._drop_prefetch(only_q=q_i)
+            self._zero_released_slot_if_dirty(q_i)
+        self.clear_row_slab_cache()
+        if self._scratch.worker_err is not None:
+            return
         if total_nb == 0:
             if self._ensure_open(record_err=True) is not None:
                 for q_i in seen_qs:
                     self._slot_valid[q_i] = True
+                    self._slot_dirty_on_disk[q_i] = True
             return
         sp, scratch = self._scratch.stripe_pool(max_item_nb), self._scratch
 
@@ -647,6 +709,7 @@ class QDiskSpill(RankLocalScratchMixin):
         if fut is not None:
             for q_i in seen_qs:
                 self._slot_valid[q_i] = True
+                self._slot_dirty_on_disk[q_i] = True
 
     def put_cols_async(
         self, q_idx: int, dev, r0: int, host_2d: np.ndarray, src_cols: np.ndarray, dst_cols: np.ndarray,
@@ -670,6 +733,10 @@ class QDiskSpill(RankLocalScratchMixin):
         if not runs:
             return
         self._drop_prefetch(only_q=q_i)
+        self.clear_row_slab_cache()
+        self._zero_released_slot_if_dirty(q_i)
+        if self._scratch.worker_err is not None:
+            return
         arr_c = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
         nb, base_off, itemsize = int(arr_c.nbytes), self._slot_dev_offset(q_i, dev_idx), int(self.dtype.itemsize)
         lo, hi = base_off + r0_i * nc_tot * itemsize, base_off + (r0_i + max(0, h)) * nc_tot * itemsize
@@ -685,6 +752,7 @@ class QDiskSpill(RankLocalScratchMixin):
         if fut is not None:
             self._deferred_evict_slots.add(q_i)
             self._slot_valid[q_i] = True
+            self._slot_dirty_on_disk[q_i] = True
 
     def _prefetch_strip_shape(self, full_prefetch_cap: int) -> tuple[int, ...]:
         """Compute bounded strip-0 shape matching ``_stream_q_slice_to_device`` across any N-D layout."""
@@ -755,6 +823,70 @@ class QDiskSpill(RankLocalScratchMixin):
                 buf_map.clear()
                 self._scratch.record_err(exc)
         self.check_errors(agree=agree, stage="q_disk_spill.read")
+        return buf_map
+
+    def get_row_strip_sync(
+        self,
+        q_idx: int,
+        r0: int,
+        r1: int,
+        *,
+        dontneed: bool = True,
+        agree: bool = False,
+    ) -> dict:
+        """Synchronously read ONLY local axis-1 rows ``[r0:r1)`` of slot ``q_idx`` into ``{dev: ndarray}``.
+
+        Drains only pending writes overlapping the requested byte span and issues a single
+        contiguous POSIX read of ``(r1 - r0) * prod(local_shape[2:]) * itemsize`` bytes per
+        local device (never reading the full slot).
+        """
+        if len(self.local_shape) < 2:
+            raise ValueError(f"QDiskSpill.get_row_strip_sync requires ndim >= 2, got {self.local_shape}")
+        q_i = self._assert_readable_slot(q_idx, "get_row_strip_sync")
+        r0_i, r1_i, nr_tot = int(r0), int(r1), int(self.local_shape[1])
+        if not (0 <= r0_i <= r1_i <= nr_tot):
+            raise IndexError(
+                f"QDiskSpill.get_row_strip_sync rows [{r0_i}:{r1_i}) out of bounds for nr_tot={nr_tot}"
+            )
+        h = r1_i - r0_i
+        strip_shape = (1, h, *self.local_shape[2:])
+        if h == 0:
+            self.check_errors(agree=agree, stage="q_disk_spill.read_row_strip")
+            return {dev: np.empty(strip_shape, dtype=self.dtype, order="C") for dev in self.local_devices}
+        row_stride_b = int(math.prod(int(s) for s in self.local_shape[2:])) * int(self.dtype.itemsize)
+        off_in_dev = r0_i * row_stride_b
+        nbytes = h * row_stride_b
+        for lo, nb in self._slot_ranges(q_i, off_in_dev, nbytes):
+            self._scratch.wait_writes_overlapping(lo, lo + nb)
+        pf = self._prefetch_state
+        if pf is not None and pf[0] == "full" and int(pf[1]) == q_i:
+            self._prefetch_from_full_used = True
+            _, _, fut, full_map = pf
+            is_last = (off_in_dev + nbytes) >= self.dev_slot_bytes
+            dn = self._slot_ranges(q_i, 0, self.dev_slot_bytes) if (dontneed and is_last) else None
+            self._scratch.finish_read_future(
+                fut, dontneed_ranges=dn, agree=agree, raise_err=True, stage="q_disk_spill.read_row_strip",
+            )
+            if is_last and self._prefetch_state is pf:
+                self._prefetch_state = None
+                self._prefetch_from_full_used = False
+            return {dev: np.ascontiguousarray(full_map[dev][:, r0_i:r1_i]) for dev in self.local_devices}
+        if pf is not None:
+            self._drop_prefetch()
+        buf_map: dict = {}
+        fd = self._ensure_open(record_err=True)
+        if fd is not None and self._scratch.worker_err is None:
+            sp = self._scratch.stripe_pool(nbytes)
+            try:
+                buf_map, reads, _ = self._alloc_slot_reads(q_i, strip_shape, off_in_dev)
+                for off, buf, nb in reads:
+                    self._scratch._pread_direct_aware(fd, buf, off, nb, stripe_pool=sp)
+                if dontneed and reads:
+                    self._scratch.advise_dontneed([(off, nb) for off, _, nb in reads])
+            except BaseException as exc:  # noqa: BLE001
+                buf_map.clear()
+                self._scratch.record_err(exc)
+        self.check_errors(agree=agree, stage="q_disk_spill.read_row_strip")
         return buf_map
 
     def submit_read_strip(
@@ -912,9 +1044,11 @@ class QDiskSpill(RankLocalScratchMixin):
             )
         if rows.size > 0:
             self._drop_prefetch(only_q=q_i)
+            self.clear_row_slab_cache()
             lo_slot, hi_slot = self._slot_byte_range(q_i)
             self._scratch.wait_reads_overlapping(lo_slot, hi_slot)
             self._wait_slot_writes(q_i)
+            self._zero_released_slot_if_dirty(q_i)
             fd = self._ensure_open(record_err=True) if self._scratch.worker_err is None else None
             if self._scratch.worker_err is None and fd is not None:
                 def _rmw(buf, rel, cnt_or_d, abs_off, c_bytes, sp):
@@ -939,6 +1073,7 @@ class QDiskSpill(RankLocalScratchMixin):
                 self._run_diag_clusters(fd, q_i, dev_idx, rows, cols, _rmw, deltas=d_vec)
             if self._scratch.worker_err is None and fd is not None:
                 self._slot_valid[q_i] = True
+                self._slot_dirty_on_disk[q_i] = True
         self.check_errors(agree=agree, stage="q_disk_spill.add_diag")
 
     def release_slot(self, q_idx: int) -> None:
@@ -947,6 +1082,7 @@ class QDiskSpill(RankLocalScratchMixin):
         if q_i < 0 or q_i >= len(self._slot_valid):
             return
         self._drop_prefetch(only_q=q_i)
+        self.clear_row_slab_cache()
         lo, hi = self._slot_byte_range(q_i)
         self._scratch.wait_reads_overlapping(lo, hi)
         self._wait_slot_writes(q_i)
@@ -954,14 +1090,17 @@ class QDiskSpill(RankLocalScratchMixin):
 
     def _drain_io_workers(self) -> None:
         self._drop_prefetch()
+        self.clear_row_slab_cache()
         super()._drain_io_workers()
 
     def _release_io_resources(self) -> None:
+        self.clear_row_slab_cache()
         self._deferred_evict_slots.clear()
         with self._scratch._trailing_lock:
             self._scratch._dirty_extents = []
             self._scratch._unevicted_bytes = 0
         self._slot_valid[:] = [False] * len(self._slot_valid)
+        self._slot_dirty_on_disk[:] = [False] * len(self._slot_dirty_on_disk)
 
     def delete(self) -> None:
         self.close(suppress_error=True, agree=False)
@@ -1167,6 +1306,7 @@ class ZDiskSpill(RankLocalScratchMixin):
         g_tile: int,
         local_devices,
         scratch_dir: str | None = None,
+        tmp_dir: str | None = None,
         tag: str = "zstore",
         dtype=np.complex128,
         max_stage_bytes: int = _DEFAULT_QSPILL_STAGE_BYTES,
@@ -1199,7 +1339,7 @@ class ZDiskSpill(RankLocalScratchMixin):
 
         safe_tag = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in str(tag or "zstore"))[:32]
         resolved_dir = choose_rank_local_scratch_dir(
-            scratch_dir, self._total_file_bytes, mesh=mesh,
+            scratch_dir, self._total_file_bytes, mesh=mesh, tmp_dir=tmp_dir,
         )
         self._scratch = RankLocalScratchFile(
             scratch_dir=resolved_dir,
@@ -1210,6 +1350,7 @@ class ZDiskSpill(RankLocalScratchMixin):
             max_stage_bytes=max_stage_bytes,
             stripe_workers=stripe_workers,
             unlink_on_open=unlink_on_open,
+            tmp_dir=(tmp_dir if tmp_dir is not None else scratch_dir),
         )
         self.path = self._scratch.path
         self._agree_path = self._scratch.agree_key

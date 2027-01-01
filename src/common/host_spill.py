@@ -22,6 +22,7 @@ import math
 import os
 import sys
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, NamedTuple, Sequence
@@ -143,17 +144,36 @@ def _drop_disk_prefetch(spill) -> None:
 
 
 def _run_disk_read_boundary(spill, stage: str, full_stage: str, body_fn: Callable[[], Any], *, consume: bool = False):
-    """Run one ``QDiskSpill`` read under a single ``try/except/finally`` collective boundary."""
-    out, err = None, None
+    """Run one ``QDiskSpill`` read under a single symmetric collective error-agreement boundary."""
+    out, err, non_exc = None, None, False
     try:
         out = body_fn()
-    except BaseException as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         err = exc
         _safe_delete(out)
-        raise
-    finally:
-        if err is not None:
+        out = None
+        _drop_disk_prefetch(spill)
+        if callable(clr := getattr(spill, "clear_row_slab_cache", None)):
+            clr()
+    except BaseException as exc:  # noqa: BLE001
+        non_exc = True
+        _safe_delete(out)
+        out = None
+        _drop_disk_prefetch(spill)
+        if callable(clr := getattr(spill, "clear_row_slab_cache", None)):
+            clr()
+        try:
+            if consume and not isinstance(spill, QDiskSpillRowView):
+                _close_disk_spill(spill, context_error=exc, suppress_error=False, agree=True)
+            else:
+                _agree_disk_spill_io(spill, stage, context_error=exc, full_stage=full_stage)
+        except BaseException:
             _drop_disk_prefetch(spill)
+            raise
+        raise
+    # Outside any except block: sys.exc_info()[1] is None so ALL ranks enter
+    # agree_io_error() in lockstep (both MPI Allreduce fast path and KV store).
+    if not non_exc:
         try:
             if consume and not isinstance(spill, QDiskSpillRowView):
                 _close_disk_spill(spill, context_error=err, suppress_error=False, agree=True)
@@ -163,6 +183,8 @@ def _run_disk_read_boundary(spill, stage: str, full_stage: str, body_fn: Callabl
             _drop_disk_prefetch(spill)
             _safe_delete(out)
             raise
+        if err is not None:
+            raise err
     return out
 
 
@@ -246,6 +268,53 @@ _HUGEPAGE_MIN_BYTES = IO_STRIPE_BYTES
 _HOST_COPY_POOL_LOCK = threading.Lock()
 _HOST_COPY_POOL: ThreadPoolExecutor | None = None
 _HOST_COPY_POOL_WORKERS: int = 0
+
+# Process-local ledger of uncommitted host-RAM bytes reserved by lazy host spills /
+# unpopulated anonymous host mmaps (not yet reflected in /proc/meminfo MemAvailable).
+_HOST_PROMISE_LOCK = threading.Lock()
+_HOST_PROMISED: list[int] = [0]
+
+
+def adjust_host_promised(delta_bytes: int) -> int:
+    """Thread-safely adjust the process-local uncommitted host-RAM promise ledger (clamped >= 0)."""
+    delta = int(delta_bytes)
+    with _HOST_PROMISE_LOCK:
+        if delta:
+            _HOST_PROMISED[0] = max(0, _HOST_PROMISED[0] + delta)
+        return int(_HOST_PROMISED[0])
+
+
+def promised_host_bytes() -> int:
+    """Return uncommitted host-RAM bytes promised by live lazy host spills/banks in this process."""
+    with _HOST_PROMISE_LOCK:
+        return int(_HOST_PROMISED[0])
+
+
+def _release_host_promise_state(state: list[int]) -> None:
+    """Idempotent GC/close release for a ``[remaining_bytes]`` host-promise state cell."""
+    with _HOST_PROMISE_LOCK:
+        rem = int(state[0])
+        if rem > 0:
+            state[0] = 0
+            _HOST_PROMISED[0] = max(0, _HOST_PROMISED[0] - rem)
+
+
+def effective_host_bytes_per_process(fraction: float = 0.9) -> float:
+    """Live agreed per-process host RAM headroom minus agreed uncommitted ``_HOST_PROMISED`` bytes."""
+    from common.gpu_utils import host_bytes_per_process
+
+    raw_bytes = float(host_bytes_per_process(float(fraction)))
+    local_prom = float(promised_host_bytes())
+    if _process_count() > 1:
+        import numpy as np
+        gathered = np.asarray(
+            _coll_fn("all_gather_processes")(np.asarray(local_prom, dtype=np.float64)),
+            dtype=np.float64,
+        )
+        agreed_prom = float(np.max(gathered)) if gathered.size else local_prom
+    else:
+        agreed_prom = local_prom
+    return max(0.0, raw_bytes - agreed_prom)
 
 _DYNAMIC_SLICE_1Q_FN: Any = None
 _DYNAMIC_SLICE_SUBTILE_CACHE: _BoundedCache = _BoundedCache(128)
@@ -1434,7 +1503,36 @@ class QHostSpill(QSpillBase):
             raise RuntimeError(f"QHostSpill slot q={q_i} is unallocated or was already released")
         return slot
 
-    def put_slot_host(self, q_idx: int, slot_map) -> None: self.q_shards[int(q_idx)] = slot_map if isinstance(slot_map, dict) else dict(slot_map)
+    def _commit_host_promise_slot(self, q_idx: int) -> None:
+        flags = getattr(self, "_host_promise_uncommitted", None)
+        if flags is None:
+            return
+        q_i = int(q_idx)
+        if 0 <= q_i < len(flags) and flags[q_i]:
+            flags[q_i] = False
+            sb = int(getattr(self, "_host_promise_slot_bytes", 0))
+            state = getattr(self, "_host_promise_state", None)
+            if state is not None and sb > 0:
+                with _HOST_PROMISE_LOCK:
+                    dec = min(sb, int(state[0]))
+                    if dec > 0:
+                        state[0] -= dec
+                        _HOST_PROMISED[0] = max(0, _HOST_PROMISED[0] - dec)
+
+    def _release_host_promise(self) -> None:
+        flags = getattr(self, "_host_promise_uncommitted", None)
+        if flags is not None:
+            for i in range(len(flags)):
+                flags[i] = False
+        state = getattr(self, "_host_promise_state", None)
+        if state is not None:
+            _release_host_promise_state(state)
+
+    def put_slot_host(self, q_idx: int, slot_map) -> None:
+        q_i = int(q_idx)
+        self.q_shards[q_i] = slot_map if isinstance(slot_map, dict) else dict(slot_map)
+        self._commit_host_promise_slot(q_i)
+
     def release_slot(self, q_idx: int) -> None: _coll_attr("release_q_slice", release_q_slice)(self, int(q_idx), int(q_idx) + 1)
     def is_deleted(self) -> bool: return (not self.q_shards) or all(slot is None for slot in self.q_shards)
     def delete(self) -> None: _coll_attr("release_host_spill", release_host_spill)(self)
@@ -1690,6 +1788,10 @@ class QDiskSpillRowView(QSpillBase):
     )
 
     def get_slot_host(self, q_idx: int, *, agree: bool = True): return self._backing.get_slot_host(self._map_q(q_idx), agree=agree)
+    def get_row_strip_sync(self, q_idx: int, r0: int, r1: int, *, dontneed: bool = True, agree: bool = False): return self._backing.get_row_strip_sync(self._map_q(q_idx), r0, r1, dontneed=dontneed, agree=agree)
+    def clear_row_slab_cache(self) -> None:
+        if callable(clr := getattr(self._backing, "clear_row_slab_cache", None)):
+            clr()
     def prefetch(self, q_idx: int) -> None: self._backing.prefetch(self._map_q(q_idx))
     def submit_read_strip(self, q_idx: int, byte_off: int, shape: tuple[int, ...], *, dontneed: bool = True): return self._backing.submit_read_strip(self._map_q(q_idx), byte_off, shape, dontneed=dontneed)
     def finish_read_strip(self, tok, *, agree: bool = False, raise_err: bool = True, dontneed: bool = True): return self._backing.finish_read_strip(tok, agree=agree, raise_err=raise_err, dontneed=dontneed)
@@ -1780,6 +1882,7 @@ def _ensure_writable_ram_slot(spill: QHostSpill, q_idx: int, dev_shapes: Sequenc
         else:
             buf = _alloc_host_buf(want_shape, dt, zero=zero_init)
         slot[dev] = buf
+    spill._commit_host_promise_slot(q_idx)
     return slot
 
 
@@ -1796,6 +1899,7 @@ def _store_writable_q_shard(spill: QHostSpill, q_idx: int, dev, buf, *, is_cpu: 
         dst = _alloc_host_buf(src_np.shape, src_np.dtype)
         _parallel_copy_2d(dst, src_np)
         slot[dev] = dst
+    spill._commit_host_promise_slot(q_idx)
 
 
 def combine_q_host_slots_to_device(
@@ -1921,10 +2025,23 @@ def allocate_q_host_spill(
         raise ValueError(f"QHostSpill requires rank >= 1, got shape {shape_t!r}")
     dt = np.dtype(dtype)
     spill = QHostSpill(shape_t, dt, sharding, [None] * shape_t[0], readonly_ok=bool(readonly_ok))
-    if preallocate and (local_devices := list(getattr(sharding, "addressable_devices", ()))):
+    local_devices = list(getattr(sharding, "addressable_devices", ()))
+    if preallocate and local_devices:
         dev_shapes = [(dev, (1, *_local_shape_for_sharding(shape_t, sharding)[1:])) for dev in local_devices]
         for q in range(shape_t[0]):
             _ensure_writable_ram_slot(spill, q, dev_shapes, dt)
+    elif (not preallocate) and shape_t[0] > 0:
+        n_loc = max(1, len(local_devices))
+        slot_shape = (1, *_local_shape_for_sharding(shape_t, sharding)[1:])
+        slot_bytes = int(math.prod(int(s) for s in slot_shape)) * int(dt.itemsize) * n_loc
+        total_promised = shape_t[0] * slot_bytes
+        if total_promised > 0:
+            state = [total_promised]
+            adjust_host_promised(total_promised)
+            spill._host_promise_state = state
+            spill._host_promise_slot_bytes = slot_bytes
+            spill._host_promise_uncommitted = [True] * shape_t[0]
+            spill._host_promise_finalizer = weakref.finalize(spill, _release_host_promise_state, state)
     return spill
 
 
@@ -2440,6 +2557,7 @@ def release_q_slice(spill: QHostSpill, q0: int, q1: int) -> None:
         return
     freed = 0
     for q in range(max(0, int(q0)), min(len(spill.q_shards), int(q1))):
+        spill._commit_host_promise_slot(q)
         if (slot := spill.q_shards[q]) is not None:
             freed += sum(int(getattr(b, "nbytes", 0)) for b in slot.values())
             spill.q_shards[q] = None
@@ -3003,6 +3121,7 @@ def release_host_spill(obj) -> None:
     if _coll_attr("is_disk_spill", is_disk_spill)(obj):
         _close_disk_spill(obj, suppress_error=True, agree=False)
     elif isinstance(obj, QHostSpill):
+        obj._release_host_promise()
         _coll_attr("release_q_slice", release_q_slice)(obj, 0, int(obj.shape[0]))
     elif isinstance(obj, QSpillBase):
         obj.delete()
@@ -3076,10 +3195,76 @@ def stream_q_host_subtile_4d(spill: QHostSpill, rs: int, S_mu: int, cs: int, S_n
                 _coll_attr("release_q_slice", release_q_slice)(spill, 0, nq)
             return res
 
+        full_cols = bool(c0 == 0 and c1 == cols_tot)
+        backing = spill._backing if isinstance(spill, QDiskSpillRowView) else spill
+        has_row_cache = bool(meta.disk and hasattr(backing, "_row_slab_cache"))
         if meta.disk:
             full_row_b, dev_strip_cap = max(1, cols_tot * itemsize), max(itemsize, _double_buf_strip_cap(meta.eff_cap) // n_loc)
-            read_rows, strip_dontneed = max(1, min(sm, dev_strip_cap // full_row_b)), bool(c0 == 0 and c1 == cols_tot)
+            read_rows, strip_dontneed = max(1, min(sm, dev_strip_cap // full_row_b)), full_cols
             disk_tasks = [((q, rr, min(read_rows, sm - rr)), q, (r0 + rr) * full_row_b, (1, min(read_rows, sm - rr), cols_tot)) for q in range(nq) for rr in range(0, sm, read_rows)]
+
+            # Bounded 1-row-slab cache across inner column slabs [c0:c1) (matching DiskPoleStore)
+            # eliminates n_col_slabs x disk read amplification when the row slab fits <= eff_cap.
+            slab_bytes = n_loc * nq * sm * cols_tot * itemsize
+            slab_cache_cap = min(meta.eff_cap, int(getattr(spill, "max_stage_bytes", meta.eff_cap)))
+            if has_row_cache and (not full_cols) and 0 < slab_bytes <= slab_cache_cap:
+                cache_key = (tuple(spill._rows) if isinstance(spill, QDiskSpillRowView) else None, r0, sm)
+                cached = backing._row_slab_cache
+                if cached is not None and cached[0] == cache_key:
+                    dev_slabs = cached[1]
+                else:
+                    if callable(clr := getattr(backing, "clear_row_slab_cache", None)):
+                        clr()
+                    dev_slabs = {dev: np.empty((1, nq, sm, cols_tot), dtype=dt, order="C") for dev in meta.local_devices}
+                    with _open_disk_strip_reader(spill, disk_tasks, stage="q_disk_spill.subtile_4d", dontneed=True, agree=False) as strips:
+                        for (q, rr, h), buf_map in strips:
+                            for dev in meta.local_devices:
+                                _parallel_copy_2d(dev_slabs[dev][0, q, rr : rr + h, :], buf_map[dev][0])
+                    if (not consume) and c1 < cols_tot:
+                        backing._row_slab_cache = (cache_key, dev_slabs, slab_bytes)
+                        backing._row_slab_cache_bytes = slab_bytes
+                try:
+                    if use_cpu_fast:
+                        pairs = [(dev, np.ascontiguousarray(dev_slabs[dev][:, :, :, c0:c1])) for dev in meta.local_devices]
+                        res = _coll_attr("restore_from_host", restore_from_host)(HostSpill(global_shape, sharding_4d, pairs))
+                    else:
+                        j_dtype = jnp.dtype(dt)
+                        if mesh is not None:
+                            out0_c = _get_stream_restore_zeros_fn(mesh, global_shape, j_dtype, sharding_4d)()
+                            upd_4d_c = _get_stream_restore_2d_strip_fn(mesh, sharding_4d, ndim=4, q_axis=1, row_axis=2, col_axis=3)
+                            rep_c = NamedSharding(mesh, _P())
+                            _put_idx_c = lambda v: _device_put_cached(np.int32(v), rep_c)
+                        else:
+                            out0_c = _get_unmeshed_stream_zeros_fn(global_shape, j_dtype, sharding_4d)()
+                            upd_4d_c = _get_unmeshed_stream_upd_4d_fn(sharding_4d)
+                            _idx_dev_c = meta.local_devices[0]
+                            _put_idx_c = lambda v: jax.device_put(np.int32(v), _idx_dev_c)
+                        s_rows_c, s_cols_c = _plan_2d_subtile_strips(sm, sn, itemsize, _double_buf_strip_cap(meta.eff_cap))
+                        with _DoubleBufferedH2DPipeline(out0_c, pipeline=True) as pipe_c:
+                            for q in range(nq):
+                                q_dev = _put_idx_c(q)
+                                for rr in range(0, sm, s_rows_c):
+                                    h = min(s_rows_c, sm - rr)
+                                    r_dev = _put_idx_c(rr)
+                                    for cr in range(0, sn, s_cols_c):
+                                        w = min(s_cols_c, sn - cr)
+                                        c_dev = _put_idx_c(cr)
+                                        pipe_c.stage_and_submit(
+                                            meta.local_devices,
+                                            lambda d, _sl=dev_slabs, _q=q, _rr=rr, _h=h, _a=c0 + cr, _b=c0 + cr + w: _sl[d][:, _q, _rr : _rr + _h, _a:_b],
+                                            dt, (1, 1, px * h, py * w), sharding_4d,
+                                            lambda dst, st, _q=q_dev, _r=r_dev, _c=c_dev: upd_4d_c(dst, st, _q, _r, _c),
+                                            add_leading_axis=True,
+                                        )
+                            res = pipe_c.out
+                finally:
+                    if c1 >= cols_tot or consume:
+                        if callable(clr := getattr(backing, "clear_row_slab_cache", None)):
+                            clr()
+                return res
+            if has_row_cache and backing._row_slab_cache is not None:
+                if callable(clr := getattr(backing, "clear_row_slab_cache", None)):
+                    clr()
 
         if use_cpu_fast:
             cats = {dev: np.empty((1, nq, sm, sn), dtype=dt, order="C") for dev in meta.local_devices}
@@ -3141,7 +3326,9 @@ def stream_q_host_subtile_4d(spill: QHostSpill, rs: int, S_mu: int, cs: int, S_n
 _EXPORTED_NAMES = (
     "HostSpill", "QSpillBase", "QHostSpill", "_HostSpillQView", "QDiskSpillRowView", "AsyncQHostWriter",
     "_DoubleBufferedH2DPipeline", "_H2D_CHUNK_BYTES", "PINNED_BURST_FLUSH_BYTES", "_HUGEPAGE_MIN_BYTES",
-    "_REUSABLE_STAGE_BUF", "_REUSABLE_STAGE_CHECKED_OUT", "_is_cpu_array", "_is_cpu_devices", "_pinned_burst_cap",
+    "_REUSABLE_STAGE_BUF", "_REUSABLE_STAGE_CHECKED_OUT", "_HOST_PROMISED", "_HOST_PROMISE_LOCK",
+    "adjust_host_promised", "promised_host_bytes", "effective_host_bytes_per_process",
+    "_is_cpu_array", "_is_cpu_devices", "_pinned_burst_cap",
     "_double_buf_strip_cap", "prefetch_small_shards_to_host_async", "_advise_hugepage", "_shutdown_host_copy_pool",
     "clear_collectives_staging_cache", "_checkout_reusable_stage_buf", "_host_copy_workers", "_get_host_copy_pool",
     "_host_pool_map", "_contiguous_col_runs", "_parallel_copy_2d", "_parallel_add_2d", "_parallel_lincomb_2d", "_parallel_multi_lincomb_2d", "_choose_strip_axis",

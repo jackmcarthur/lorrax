@@ -2653,9 +2653,24 @@ class ResidentBankPayload(CollectiveIOGuard):
                 self.fits = False
             else:
                 # A field created after initialization (a line panel, a contact
-                # field) has no route left to change: it is held in host memory
-                # (agreed on every rank at creation), never refused mid-map.
+                # field) has no file route left to change: fall back to host RAM
+                # ONLY when agreed host headroom can hold it, else refuse cleanly
+                # with GATE streamed_bank_capacity instead of silently OOM-killing.
+                from common.host_spill import effective_host_bytes_per_process
+
                 store.release()
+                n_loc_devs = max(1, len(self.mesh.local_devices))
+                need_per_proc = int(_local_bytes(stored, np.complex128, self.mesh, self._spec(len(stored)))) * n_loc_devs
+                avail_per_proc = float(effective_host_bytes_per_process(0.9))
+                if need_per_proc > avail_per_proc:
+                    raise RuntimeError(
+                        f"GATE streamed_bank_capacity: late dataset {name!r} "
+                        f"({need_per_proc / (1 << 20):.1f} MiB/process) failed file-tier capacity "
+                        f"on {self.root!r} and does not fit in host RAM; "
+                        f"got: need={need_per_proc} B, avail={max(0, int(avail_per_proc))} B; "
+                        f"want: need <= avail; why: silent host fallback would OOM-kill the node; "
+                        f"fix: free scratch space, increase node count P, or reduce tangential line panels."
+                    )
                 store = self._tier_store(name, stored, "host")
                 if jax.process_index() == 0 and not self._late_host:
                     # A RuntimeWarning, so the production report's WARNINGS block keeps it.
@@ -2818,7 +2833,7 @@ class ResidentBankPayload(CollectiveIOGuard):
         self._pending.add(name)
 
     def read_slab_packed(self, name, *, shape, offset, dtype, partition_spec,
-                         valid_shape=None, basis=None, pack_kind=None):
+                         valid_shape=None, basis=None, pack_kind=None, _agree=True):
         """Read a span and optionally fuse face->batch exchange + local centroid pack."""
         if name not in self._fields:
             _refuse(f"resident bank {name} has no payload")
@@ -2839,7 +2854,7 @@ class ResidentBankPayload(CollectiveIOGuard):
                     else pack_kind)
         if self.memory_kind == "device":
             full_lead = (tuple(shape[:-2]) == stored[:-2]
-                         and all(o == 0 for o in offset[:-2]))
+                         and all(o == 0 for o in offset[-2:]))
             if layout == "face":
                 value = (store if full_lead
                          else _resident_slice(self.mesh, len(stored), shape[:-2])(
@@ -2873,8 +2888,13 @@ class ResidentBankPayload(CollectiveIOGuard):
             [(s * nq + q0, s * nq + q0 + span) for s in leads],
             then=None if nxt is None else ([(s * nq + nxt, s * nq + nxt + span) for s in leads], None)))
         self._read = True
-        if not self._depth:
-            self._agree_reads()
+        if _agree:
+            try:
+                self._agree_reads()
+            except BaseException:
+                from common.host_spill import safe_delete
+                safe_delete(value)
+                raise
         value = value if layout == "face" else _to_batch_layout(self.mesh, value)
         if eff_pack == "operator":
             return basis.pack_operator(value, spec=partition_spec)
@@ -2889,12 +2909,44 @@ class ResidentBankPayload(CollectiveIOGuard):
             basis=None, pack_kind=None)
 
     def read_multi(self, requests, *, partition_spec):
-        """N :meth:`read_slab` requests: a resident payload is device slices
-        (or one host-tier load per request), with no collective file read to merge."""
-        return [self.read_slab(r["name"], shape=r["shape"], offset=r["offset"],
-                               dtype=r["dtype"], partition_spec=partition_spec,
-                               valid_shape=r.get("valid_shape"))
-                for r in requests]
+        """N :meth:`read_slab` requests: agrees all non-device reads once before returning."""
+        if self.memory_kind == "device" or not requests:
+            return [self.read_slab(r["name"], shape=r["shape"], offset=r["offset"],
+                                   dtype=r["dtype"], partition_spec=partition_spec,
+                                   valid_shape=r.get("valid_shape"))
+                    for r in requests]
+        from common.host_spill import safe_delete
+
+        raw_vals = []
+        layouts = []
+        try:
+            for r in requests:
+                face = self._spec(len(r["shape"]))
+                layouts.append(_bank_layout(None if tuple(partition_spec) == tuple(face) else partition_spec))
+                raw_vals.append(self.read_slab_packed(
+                    r["name"], shape=r["shape"], offset=r["offset"],
+                    dtype=r["dtype"], partition_spec=face,
+                    valid_shape=r.get("valid_shape"), basis=None, pack_kind=None, _agree=False,
+                ))
+            self._agree_reads()
+            out = []
+            try:
+                for idx, (val, layout) in enumerate(zip(raw_vals, layouts)):
+                    raw_vals[idx] = None
+                    if layout == "face":
+                        out.append(val)
+                    else:
+                        conv = _to_batch_layout(self.mesh, val)
+                        if conv is not val:
+                            safe_delete(val)
+                        out.append(conv)
+                return out
+            except BaseException:
+                safe_delete(*out)
+                raise
+        except BaseException:
+            safe_delete(*raw_vals)
+            raise
 
 
 @lru_cache(maxsize=None)

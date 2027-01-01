@@ -26,6 +26,7 @@ import fcntl
 import hashlib
 import itertools
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -949,8 +950,23 @@ _LUSTRE_MAX_TOTAL_OST_THREADS = 256
 _NVME_MAX_NODE_THREADS = 12
 _LUSTRE_SHARD_MIN_RANKS = 64
 _LUSTRE_SHARD_BUCKET_SIZE = 64
+_SHARD_BUCKET_RE = re.compile(r"^b\d{2,}$")
 _DIRTY_EXTENT_GAP_BYTES = 4 << 20   # Coalesce only adjacent/nearby dirty extents (gap <= 4 MiB)
 _MAX_DIRTY_EXTENTS = 256            # Hard upper bound on tracked disjoint dirty extents
+
+
+def _try_prune_empty_shard_bucket(directory: str | None) -> bool:
+    """Best-effort atomic ``os.rmdir`` on an empty 2-level shard bucket (``b00/..``)."""
+    if not directory:
+        return False
+    norm = os.path.normpath(os.fspath(directory))
+    if not _SHARD_BUCKET_RE.match(os.path.basename(norm)):
+        return False
+    try:
+        os.rmdir(norm)
+        return True
+    except OSError:
+        return False
 
 
 def capped_stripe_workers(
@@ -1160,6 +1176,7 @@ def choose_rank_local_scratch_dir(
     mounts=None,
     free_bytes_fn: Callable[[str], int | None] | None = None,
     shard_shared: bool = True,
+    tmp_dir: str | None = None,
 ) -> str:
     """Capacity-checked symmetric NVMe->Lustre routing with 2-level Lustre sharding at ``P >= 64``.
 
@@ -1174,7 +1191,8 @@ def choose_rank_local_scratch_dir(
     from common.gpu_utils import node_local_nvme_dir
     from common.host_spill import _prefer_verified_local_nvme
 
-    req_abs = os.path.abspath(os.fspath(requested_dir)) if requested_dir else _default_scratch_dir()
+    eff_req = requested_dir if requested_dir else tmp_dir
+    req_abs = os.path.abspath(os.fspath(eff_req)) if eff_req else _default_scratch_dir()
     need = max(0, int(required_bytes))
     probe_free = statvfs_free_bytes if free_bytes_fn is None else free_bytes_fn
 
@@ -1473,6 +1491,7 @@ def _preflight_storage_dir_local(
     lfs_timeout_s: float,
     mounts=None,
     site=None,
+    tmp_dir: str | None = None,
 ) -> list:
     """Rank-0-only storage writability, free-space, quota, and scratch probe."""
     probe = os.path.abspath(raw_path)
@@ -1611,7 +1630,7 @@ def _preflight_storage_dir_local(
 
     if err_msg is None and check_scratch:
         try:
-            validate_scratch_dir(probe, need_per_rank, mounts=mounts, site=site)
+            validate_scratch_dir(probe, need_per_rank, mounts=mounts, site=site, tmp_dir=tmp_dir)
         except (RuntimeError, OSError) as exc:
             err_msg = str(exc)
 
@@ -1651,6 +1670,7 @@ def preflight_storage_dir(
     lfs_timeout_s: float = 3.0,
     mounts=None,
     site=None,
+    tmp_dir: str | None = None,
 ) -> dict:
     """Fast (<5 ms) rank-0-broadcast startup storage, quota, and scratch preflight.
 
@@ -1701,6 +1721,7 @@ def preflight_storage_dir(
             lfs_timeout_s=float(lfs_timeout_s),
             mounts=mounts,
             site=site,
+            tmp_dir=tmp_dir,
         )
 
     err_msg, warnings_list, info_dict = _rank0_fs_read(stripped, stage=str(stage), read=_probe)
@@ -1742,6 +1763,7 @@ def preflight_storage_dir(
                     lfs_timeout_s=0.0,
                     mounts=mounts,
                     site=site,
+                    tmp_dir=tmp_dir,
                 )
                 if loc_err_msg is not None:
                     local_err = RuntimeError(str(loc_err_msg))
@@ -1795,6 +1817,8 @@ def _close_fd_state(state: list) -> None:
             except OSError:
                 pass
             state[2] = True
+        if created_file:
+            _try_prune_empty_shard_bucket(os.path.dirname(path))
     if state[3]:
         state[3] = False
         global _ACTIVE_SCRATCH_COUNT
@@ -2756,7 +2780,7 @@ __all__ = [
     "_dispatch_pread_exact", "_dispatch_pread_parallel", "_dispatch_prestripe",
     "_dispatch_pwrite_exact", "_dispatch_pwrite_parallel", "_get_shared_hint_exec",
     "_get_shared_io_pool", "_get_shared_nvme_stripe_pool", "_get_shared_stripe_pool", "_is_native_byteorder",
-    "_nvme_nodes_fit", "_should_evict_page_cache", "_under_page_cache_pressure", "acquire_shared_io_pool_ref",
+    "_nvme_nodes_fit", "_should_evict_page_cache", "_try_prune_empty_shard_bucket", "_under_page_cache_pressure", "acquire_shared_io_pool_ref",
     "acquire_shared_nvme_stripe_pool", "acquire_shared_stripe_pool", "advise_dontneed_ranges", "advise_willneed_bounded",
     "align_bytes", "capped_stripe_workers", "check_scratch_free_space", "choose_rank_local_scratch_dir",
     "detach_host_array", "evict_written_range",
