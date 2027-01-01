@@ -24,7 +24,13 @@ v1.0 (Dec 2026), newest first. Binding rulings:
   derivative falls from 0.098 to 0.049 eV/Å. In MgO (27³ grid) the force on O differed
   between one and four GPUs by 0.006 eV/Å of 0.028 and is now the one-GPU value on any
   number of GPUs. Silicon, GaAs, NaCl and the hBN sheet at 60 Ry (fcc and hexagonal cells
-  with even grid sizes) keep every digit. Energies do not change.
+  with even grid sizes) keep every digit. $E_c$ does not change.
+- **Quasiparticle levels of such cells move a little** (default closure, `w_band_tail` with
+  `sigma_band_tail`), because the local functions are cut by their weight under the envelope:
+  in CO by 0.07 meV or less near the gap and up to 0.5 meV for states 18 eV above the highest
+  occupied level; in MgO at 60 Ry the levels differed between one and four GPUs by up to
+  0.36 meV (0.07 near the gap) and now agree in every digit. With `band_tail_moments = 5` the
+  projector rows were never transformed in pairs, and nothing changes.
 - **The warning `w_band_tail_atom_overlap`** counted the same row: it no longer appears in
   MgO on several GPUs (0.014 → 0.001) and reports 0.022 instead of 0.026 in CO.
 
