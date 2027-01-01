@@ -215,7 +215,7 @@ class FilledPairs:
         rep = NamedSharding(mesh, P())
 
         def put(x):
-            return device_put_process_local(np.ascontiguousarray(x), rep)
+            return device_put_process_local(np.ascontiguousarray(x) if np.ndim(x) else np.asarray(x), rep)
         self._put = put
         e, occ = np.asarray(levels.band_energy, float), np.asarray(levels.occupation, float)
         filled = np.flatnonzero((np.abs(occ) > 1.0e-10).any(axis=0))
