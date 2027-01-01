@@ -105,7 +105,8 @@ $M_\kappa=M^{\rm all}_\kappa-H X_\kappa H$ with
 $X_\kappa=\frac1{N_k}\sum_i f_i\sum_{a\le P}(\varepsilon_a-\varepsilon_i)^\kappa\,\rho_{ai}\rho_{ai}^\dagger$.
 The occupied bands are among the $a$: (BT 2) has no Pauli factor. This is the
 exact-moment kernel of the [response bank](tangential-w-model.md#3-high-frequency-moments)
-with weight 1 on every stored band.
+with weight 1 on every stored band. The fit error of the pairs of two occupied bands stays in
+$M_0$ in first order; `band_tail_exact` removes it ([5c](#filled)).
 
 **Weak directions** {#regular}. In a long wave the stored pairs weigh hundreds of times more
 than the omitted ones, and the difference is mostly error. Solving with it gives arbitrary
@@ -458,6 +459,71 @@ by a parabola in $\varepsilon_j-E_n$, separately for filled and empty $j$, which
 difference between the two products. The mixed products are formed in single precision: their rounding errors
 have random signs and add up to about $10^{-6}$ eV.
 
+**Pairs of two filled bands in the closure of W** {#filled}. The [subtraction](#moments) of section 2 takes the stored bands out of
+$M^{\rm all}_\kappa$ with fitted charges as well, $\tilde c_{ia}=h^\dagger\rho_{ia}$ in place of $c_{ia,\nu}=\langle F_\nu\vert\psi_i^*\psi_a\rangle$.
+A pair of a filled and an empty stored band comes back with the same fitted weight in the response of the stored bands, so
+its fit error $\delta=c-\tilde c$ only moves weight from one energy to others. A pair of two filled bands comes back nowhere,
+and its fit error stays in the moments of the omitted bands in first order,
+
+$$
+\delta M_\kappa=-\frac1{N_k}\sum_{i,a}f_if_a\,(\varepsilon_a-\varepsilon_i)^\kappa\,
+\big(\tilde c\,\delta^\dagger+\delta\,\tilde c^\dagger\big)_{ia} .
+\tag{BT 17}
+$$
+
+The fit is orthogonal to its error only in the sum over all pairs of its two windows. For odd $\kappa$ the pairs $(i,a)$ and
+$(a,i)$ cancel. For $\kappa=0$ and $q=0$ the pairs $i=a$ are the densities of the bands, whose weight between two fields is of
+order one per band, while the weight of the omitted bands vanishes for long waves: the error can exceed what is left. It
+changes with the set of interpolation points and does not fall with their number. With one exact charge it enters squared:
+
+$$
+M^{\rm all}_\kappa\;\to\;M^{\rm all}_\kappa-\big(Y_\kappa h+h^\dagger Y_\kappa^\dagger-2\,h^\dagger X^{ff}_\kappa h\big),\qquad
+Y_{\kappa,\nu\mu}=\sum_GF^*_\nu(G)\,\Pi_{\kappa,\mu}(G),
+\tag{BT 18}
+$$
+
+$$
+\Pi_{\kappa,\mu}(r)=\frac1{N_k}\sum_k\sum_{i,a}f_if_a\,(\varepsilon_a-\varepsilon_i)^\kappa\,\rho_{ia}(r)\,\rho^*_{ia}(r_\mu)
+=\frac1{N_k}\sum_k\sum_m\binom\kappa m(-1)^{\kappa-m}\,D^{k\,*}_{\kappa-m,\mu}(r)\,D^{k+q}_{m,\mu}(r),\qquad
+D^k_{m,\mu}(r)=\sum_if_i\varepsilon_i^m\,\psi_i^*(r_\mu)\,\psi_i(r),
+$$
+
+and $X^{ff}_{\kappa,\mu'\mu}=\Pi_{\kappa,\mu}(r_{\mu'})$ is the part of $X_\kappa$ from filled final states. $\Pi$ is a right-hand side of
+the ISDF fit whose two windows are the filled bands: one density matrix per point and k, one product and one transform per
+point and q, and one more overlap with the fields (`gw.band_tail_filled`). No sum runs over pairs of bands, and the density
+matrices of a tile of points serve all q. The stored moments $hX_\kappa h$ are left as they are, because one per cent of them is
+also the [regular part](#regular) of the omitted measure.
+
+**Measured.** Exact levels: contour deformation with every final state of a sphere of 160 Ry (hBN) or 200 Ry (MgO), the same
+broadening, fields to 25 Ry. Mean absolute error of $\Sigma_x+{\rm Re}\,\Sigma_c$ over the states within 2.5 eV of the band edges and
+distance between the levels of different point sets (largest minus smallest, averaged over the levels), in meV, without → with the
+product of the filled pairs:
+
+| | point sets | filled levels apart | empty levels apart | mean error of the sets | largest error |
+|---|---|---|---|---|---|
+| hBN sheet, 60 Ry, $3\times3$ k, 23 bands | 6 (226 to 1,100 points) | 4.7 → 0.43 | 1.4 → 0.25 | 0.6 to 2.5 → 1.28 to 1.39 | 5.2 → 2.3 |
+| MgO, 80 Ry, $2^3$ k, 14 bands | 5 | 1.3 → 0.46 | 2.0 → 1.3 | 0.6 to 1.5 → 0.7 to 0.8 | 3.3 → 3.4 |
+| MgO, 24 bands | 6 | 1.3 → 0.32 | 1.3 → 1.0 | 0.4 to 1.4 → 0.6 to 0.9 | 2.1 → 1.9 |
+| MgO, 32 bands | 5 | 1.2 → 0.30 | 2.7 → 1.5 | 0.2 to 0.7 → 0.04 to 0.3 | 2.5 → 1.5 |
+
+In Si, SiC, NaCl and GaAs at 3.5 and 6 bands per occupied band the filled levels of different point sets are 0.1 to 3.4 meV apart without
+the product and 0.03 to 0.35 meV with it (NaCl, 27 bands: 3.4 → 0.35), and their mean errors against the bands of the 80 Ry sphere change
+by $-0.26$ to $+0.09$ meV. What is left in the sheet is the error of the two closures themselves, the same for every point set: 3.7 to 4.0,
+2.2, 1.3 to 1.4 and 0.4 to 0.9 meV with 12, 16, 23 and 32 bands (3, 4, 5.75 and 8 per occupied band; nine point sets at 32 bands, which
+give 0.4 to 3.1 meV without the product), against 0.1 to 0.9 meV at 6 bands per occupied band in six bulk crystals. The MoS$_2$ sheet gives 1.2 to 1.3 meV at 6.1 and 0.7 to 0.9 meV at 8.1 bands per occupied band. In
+hBN the omitted bands begin 30 eV above the occupied ones with 23 bands, where the bulk crystals with 6 bands per occupied band reach 33
+to 55 eV: at equal energy the hBN sheet is as accurate as they are from 30 eV on. With 23 bands in $W$ alone or in $\Sigma$ alone, and 53 in the other sum, the filled levels lie $+2.5$
+and $-2.1$ meV from those with 53 in both: the two closures cancel in part. In an hBN cell with 31.5 instead of 21 bohr between the sheets
+(80 Ry, reference in the sphere of the run) 23 bands give 1.8 meV with the product and 6.3 without. The scatter of the one empty level of
+MgO within the window has another cause.
+
+The product in $M_0$ alone is the default: with $M_2$ and $M_4$ as well no level of hBN, MgO, NaCl (Na 2s 2p), GaAs (Ga 3d) or
+TiO$_2$ (Ti 3s 3p) moves by more than 0.014 meV, because the densities of the bands, the pairs $i=a$ at $q=0$, have no weight there.
+The exact product for all stored pairs in the moments alone does not help (hBN, 32 bands: 0.9 → 1.6 meV): the fitted weight of a filled
+and an empty stored band has to match the response of the stored bands. Rutile TiO$_2$ (24 filled of 146 bands, 1,168 points,
+$2\times2\times3$ k, one A100): 1.0 s more in a run of 62 s and 0.05 GB more on the device; four GPUs and one agree within 0.006 meV, as
+they do without the product.
+
 ### 5d Settings for errors of about 1 meV {#settings}
 
 One number of bands for $W$ and $\Sigma$, about six per occupied band\*, the three options of sections 5a to 5c, and
@@ -519,6 +585,7 @@ all states they agree within 4 meV, in 8 min. With 450 bands (3.3 per occupied b
 | tables and atom matrices of the occupied (and external) orbitals | $N_{\rm occ}N_G\log N_G$ per k; per atom | once |
 | 27 FFTs per interpolation vector, 66 with the internal electrons, 108 with five moments, 12 more for (BT 12) | $N_\mu N_G\log N_G$ | per q |
 | four overlaps (BT 2), 12 with the internal electrons | $N_\mu^2N_G$ | per q |
+| filled pairs (BT 18): one density matrix per interpolation vector and k, one transform per vector and q, one overlap | $N_kN_\mu(N_{\rm occ}N_G+N_r\log N_r)$, $N_\mu^2N_G$ | once; per q |
 | stored bands | $N_\mu^2P$ per k, then k-FFT | $N_k\log N_k$ |
 | frame, (BT 4)–(BT 7) | $N_\mu^3$ | per q |
 | common poles in Σ_c | a few time nodes of the existing sweep | $N_k\log N_k$ |

@@ -2205,7 +2205,8 @@ def _band_tail_extrapolation(params) -> tuple:
 #: deck gives other numbers: it is part of every identity below, so nothing crosses schemes.
 #: Scheme 4: unitarily- and pad-invariant Rayleigh spectral scale Tr(A^2)/Tr(A) (a575fedd9).
 #: Scheme 5: the closure without discrete choices (551056837), and with five moments the omitted bands counted from the mean
-#: energy of the first one (ab1f1c699).
+#: energy of the first one (ab1f1c699).  Since then, in the same unreleased scheme: ``band_tail_exact`` also changes W (one exact
+#: product for the pairs of two filled bands, :mod:`gw.band_tail_filled`), so the identity of the W model names that key.
 BAND_TAIL_SCHEME = 5
 
 
@@ -2222,13 +2223,16 @@ def band_tail_identity(config, *, sigma_sum: bool = True) -> dict:
     while keeping ``w_band_tail`` and ``sigma_band_tail``: when ``sigma_band_tail`` is
     enabled, the shared sphere SVD basis in :func:`gw.band_tail_moments.sphere_kernels`
     includes the external band window alongside occupied states, so ``V~`` (and therefore
-    ``coulomb_sha256`` of ``model.h5``) depends on ``sigma_band_tail``.
+    ``coulomb_sha256`` of ``model.h5``) depends on ``sigma_band_tail``.  ``band_tail_exact`` is named as well: with it the
+    stored pairs of two filled bands leave the closure of W with one exact product, which changes ``V~`` and the common poles.
     """
     w, sigma = _band_tail_keys(config)
     five = int(getattr(getattr(config, "sigma", None), "band_tail_moments", 4))
+    exact = bool(getattr(getattr(config, "sigma", None), "band_tail_exact", False))
     if not sigma_sum:
         return (dict(band_tail_scheme=BAND_TAIL_SCHEME, w_band_tail=True, sigma_band_tail=sigma,
-                     **({} if five == 4 else dict(band_tail_moments=five))) if w else {})
+                     **({} if five == 4 else dict(band_tail_moments=five)),
+                     **(dict(band_tail_exact=True) if exact else {})) if w else {})
     if not (w or sigma):
         return {}
     out = dict(
@@ -2239,7 +2243,7 @@ def band_tail_identity(config, *, sigma_sum: bool = True) -> dict:
     )
     if bool(getattr(getattr(config, "sigma", None), "band_tail_outside", False)):
         out["band_tail_outside"] = True
-    if bool(getattr(getattr(config, "sigma", None), "band_tail_exact", False)):
+    if exact:
         out["band_tail_exact"] = True
     if five != 4:
         out["band_tail_moments"] = five
