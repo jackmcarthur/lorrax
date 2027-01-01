@@ -524,8 +524,9 @@ point sets on the atom with the hardest shell, eV/Å:
 In CO the error falls from 0.076 to 0.027 eV/Å with 61 bands and from 0.058 to 0.012 with 150. These numbers of CO and those in the table
 were measured before the repair of the padding rows ([section 6](#closure)). With the repair, 61 bands and 100 points per occupied band
 (one point set) give 0.042 eV/Å (0.74 %) without the term and 0.043 eV/Å (0.76 %) with it: along the bond the term no longer lowers the
-error; on the atoms it moves it from O (0.049 → 0.042 eV/Å) to C (0.037 → 0.044 eV/Å), and the sum of the two $E_c$ forces, which should
-vanish, falls from 0.016 to 0.008 eV/Å. In the hBN sheet it does not change at 100
+error there; on the atoms it moves it from O (0.049 → 0.042 eV/Å) to C (0.037 → 0.044 eV/Å), and the sum of the two $E_c$ forces, which
+should vanish, falls from 0.016 to 0.008 eV/Å. With 150 bands the term lowers the error from 0.052 eV/Å (0.91 %) to 0.012 eV/Å (0.20 %),
+on C from 0.063 to 0.009 and on O from 0.042 to 0.019 eV/Å: with 61 bands the error that stays is that of the bands. In the hBN sheet it does not change at 100
 and 200 points per occupied band, where it is that of the bands (15, 7, 3.6, 1.5, 0.5 % with 16, 25, 32, 49, 80 bands), and falls at 50
 points (49 bands: 7.4 → 2.4 %).
 
