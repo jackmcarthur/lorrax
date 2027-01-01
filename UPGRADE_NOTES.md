@@ -9,6 +9,25 @@ v1.0 (Dec 2026), newest first. Binding rulings:
 
 ## v1.0+ Breaking Changes & Defaults (Dec 2026)
 
+### 2027-01-01 — forces on atoms with fewer projector functions than their neighbours
+
+- **Forces move in cells that meet two conditions:** the atoms have different numbers of
+  projector functions (one per projector and $m$; for example O with 13 next to C with 14 or
+  Mg with 17), and the projectors are transformed in pairs, which the band tail does if all
+  FFT grid sizes are odd or every axis with an even size is orthogonal to the others (the
+  cubic box of a molecule, cubic, tetragonal and orthorhombic cells). What moves is the $E_c$
+  part of `rpa_forces.dat` and the forces on carriers and excitons (`gw_density_forces.dat`).
+  A zero row that pads the smaller atom came back from a shared transform as rounding and was
+  counted as a projector in the envelope behind the local functions; the force pass divided
+  by another envelope ([theory](docs/theory/rpa-forces.md#closure)). In a CO molecule the
+  $E_c$ force on O changes by up to 0.054 eV/Å of 3.6 and its error against the exact
+  derivative falls from 0.098 to 0.049 eV/Å. In MgO (27³ grid) the force on O differed
+  between one and four GPUs by 0.006 eV/Å of 0.028 and is now the one-GPU value on any
+  number of GPUs. Silicon, GaAs, NaCl and the hBN sheet at 60 Ry (fcc and hexagonal cells
+  with even grid sizes) keep every digit. Energies do not change.
+- **The warning `w_band_tail_atom_overlap`** counted the same row: it no longer appears in
+  MgO on several GPUs (0.014 → 0.001) and reports 0.022 instead of 0.026 in CO.
+
 ### 2027-01-01 — band tail scheme 5; new contents of `exciton_gradient.h5`
 
 - **Runs with `w_band_tail`:** the closure above the stored bands no longer chooses

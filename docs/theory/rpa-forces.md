@@ -369,9 +369,26 @@ Rounding must not drop more. The random functions behind both bases are made ort
 products with each other would square the sizes and lose what is below $3\cdot10^{-7}$ of the largest. $M_3$ is large, and the trial vectors of section 4 divide
 by what is left of it after the stored bands. In a cell of 184 atoms (hackmanite) this moved the RPA forces on the oxygen atoms by up to 0.006 eV/Å, and by 0.009 in a run with an
 exciton. A sharper tolerance alone does not show it. With QR the tolerances $10^{-5}$ and $10^{-7}$ agree within 0.0007 eV/Å.
-The value that JAX differentiates and the one the energy is made of come from two programs. They agree to about
-$10^{-7}$ in crystals and to $5\cdot10^{-4}$ or better in a CO molecule. The run refuses above 1 % of the values of all orbitals, added without their signs (`GATE forces_closure`): those of the hole
+The value that JAX differentiates and the one the energy is made of come from two programs. They agree to
+$10^{-6}$ or better (at 60 Ry: MgO $10^{-10}$, NaCl $2\cdot10^{-7}$, silicon $10^{-6}$, a CO molecule $1.5\cdot10^{-6}$; file `forces.h5`, `closure_error`). The run refuses above 1 % of the values of all orbitals, added without their signs (`GATE forces_closure`): those of the hole
 and the electron of an exciton nearly cancel, and their sum is no measure.
+
+**One envelope in both programs.** The local functions are the orbitals times the envelope of the projector powers of their atom,
+$w(s)=\bigl[\sum_x (b_x(s)/\lVert b_x\rVert)^2\bigr]^{1/2}$ with $b_x$ the projector functions and their products with $h_0$ and $h_0^2$ on the
+sphere (`band_tail_moments._envelope_weights`). The force pass makes these powers again, with a program that JAX can differentiate
+(`forces.closure._powers_program`), and divides by their envelope. The two envelopes must be the same function. Every row is divided by
+its own norm, so a row of padding, which an atom with fewer projector functions than the largest atom of the cell carries, has to be
+exactly zero in both. The band tail transforms two real rows at once. Until January 2027 a padding row that shared its transform with
+a live row came back as the rounding of that row, $10^{-16}$ of it, and entered the envelope of the local functions with unit norm.
+The two values then agreed to $10^{-6}$ (MgO on four GPUs) or $10^{-3}$ (CO) only, and the $E_c$ force on the oxygen atom was off by
+0.006 eV/Å of 0.028 in MgO and by 0.05 eV/Å of 3.6 in CO; the energy did not change, because the band tail alone uses one envelope
+throughout. Rows are transformed in pairs only where the kinetic energy is even on the FFT grid (`_is_t_even`): all grid sizes odd,
+or every axis with an even size orthogonal to the others, as in the cubic box of a molecule; not in an fcc or hexagonal cell with
+even sizes (silicon, GaAs, NaCl and the hBN sheet at 60 Ry were not affected). Which rows then share a transform depends on the
+numbers of projector functions of the atoms of a process: with an even largest number an atom with an odd number was affected in
+every run (O with 13 functions next to C with 14), with an odd largest number (Mg with 17 next to O) the force depended on the number
+of GPUs. The overlap of the projectors of neighbouring atoms (`w_band_tail_atom_overlap`) counted the same row: 0.014 instead of
+0.001 in MgO.
 
 ### Spinors {#spinors}
 
