@@ -531,7 +531,7 @@ crystals; 282 states; 2 to 8 bands per occupied band; references with the final 
 
 - `half_distance` follows the bands and nothing else: it falls by a factor of 3 to 21 along a band series, changes by 0 to 6 % between point sets at 25 Ry (up to 14 % at the default
   cutoff) and hardly with the Coulomb cutoff. It is not an estimate of the error but a ceiling for the part that the band sum of $\Sigma$ causes; the two estimates are placed so that their
-  errors cancel in the mean, and the median state is off by a tenth of it. At 25 Ry, where the interpolation space nearly fills the Coulomb sphere, the whole error of
+  errors cancel in the mean, and the median state is off by a tenth of it at 25 Ry and by a fifth at the default cutoff. At 25 Ry, where the interpolation space nearly fills the Coulomb sphere, the whole error of
   $\Sigma_x+{\rm Re}\,\Sigma_c$ stayed below 1.4 times its size in every state (0.7 times from 3.4 bands per occupied band on), and every run whose largest `half_distance` was below 6 meV
   (15 runs) had a mean error below 1 meV. At the default cutoff this fails: GaAs with 56 and NaCl with 36 bands have errors of up to 1.6 and 1.0 times `half_distance` in single states, and
   seven of the eight runs below 6 meV are off by more than 1 meV in the mean.
