@@ -8,6 +8,7 @@ driver-wide ``LORRAX_DEBUG_PRINT`` switch and in the launcher's own log.
 
 from __future__ import annotations
 
+import textwrap
 import math
 import os
 import re
@@ -2440,7 +2441,7 @@ class GWProductionReport(ProductionReport):
             self.emit_lines(out_lines)
         self.parameters(parameter_rows(config, compact=not verbose))
         if getattr(config, "_band_tail_note", ""):
-            log.info(config._band_tail_note)
+            self.emit_lines(textwrap.wrap(config._band_tail_note, 90, initial_indent="  ", subsequent_indent="      "))
         log.info(linalg_memory_line(config, n_mu=n_mu, n_q_irr=n_q_irr, processes=processes),
                  extra=block("memory", label="dense linalg"))
         for line in resolved:
