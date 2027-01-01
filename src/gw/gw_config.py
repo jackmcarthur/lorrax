@@ -1664,10 +1664,12 @@ _DEFAULTS = {
     # One exact product for the stored bands in Sigma_x and Sigma_c (gw.band_tail_exact).
     "band_tail_exact": False,
     # W from a few complete samples on the imaginary axis, with the band tail in them, and Sigma_c linear
-    # in the samples (gw.band_tail_samples): no W model is fitted.  Needs both closures and five moments.
+    # in the samples (gw.band_tail_samples).  A W model is fitted only where the window of the wanted states
+    # is wider than the lowest transition energy, for its poles below the window.  Needs both closures and
+    # five moments.
     "w_imaginary_samples": False,
-    # With w_imaginary_samples: accept states farther from their band edge than the lowest transition
-    # energy, which lack the single poles of W (for comparisons; the term is missing).
+    # With w_imaginary_samples: never take single poles from a W model (for comparisons: states farther
+    # from their band edge than the lowest transition energy then lack that part of Sigma_c).
     "w_samples_without_poles": False,
     # Forces from one backward pass (gw.forces); both need w_band_tail.
     "rpa_forces": False,
@@ -4350,10 +4352,10 @@ class ScreeningConfig:
     # Complete W with the bands above ``number_bands`` (gw.band_tail): static part in
     # the Coulomb matrix, the rest as three common poles.  Deck key: w_band_tail.
     w_band_tail: bool = False
-    # W from complete samples on the imaginary axis instead of a pole model (gw.band_tail_samples).
-    # Deck key: w_imaginary_samples.
+    # W from complete samples on the imaginary axis; a pole model only for the excitations below the
+    # window of the wanted states (gw.band_tail_samples).  Deck key: w_imaginary_samples.
     w_imaginary_samples: bool = False
-    # Accept states that would need single poles of W without them.  Deck key: w_samples_without_poles.
+    # Never take single poles from a W model.  Deck key: w_samples_without_poles.
     w_samples_without_poles: bool = False
 
     def __post_init__(self):

@@ -19,9 +19,10 @@ upper signs for an empty ``m``: an exchange energy with weights for every sample
 states, the products outside of the interpolation space and the exact product read the ``D_p`` in the place of
 the common poles of :mod:`gw.band_tail`.  No W model is fitted and nothing is integrated over time.
 
-The ``g_p`` begin above the energy window of the wanted states, and excitations of W below them are not
-resolved one by one: the form holds for states closer to their band edge than the lowest excitation.
-Theory: docs/theory/w-imaginary-samples.md.
+The ``g_p`` begin 2.5 eV above the energy window of the wanted states, and excitations of W below them are
+not resolved one by one.  Where a wanted state can reach an excitation (a window wider than the lowest
+transition energy) the excitations below the lowest ``g_p`` are single poles of the W model of the run, which
+are taken out of the samples.  Theory: docs/theory/band-tail.md, section 5e.
 """
 from __future__ import annotations
 

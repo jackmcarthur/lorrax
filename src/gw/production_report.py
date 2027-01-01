@@ -203,7 +203,9 @@ def method_rows(config) -> list[tuple[str, str]]:
                     "gn_ppm": f"GN-PPM; z = 0, i {omega_p:.2f} eV",
                     "hl_ppm": "HL-PPM",
                     "cohsex": "static z = 0",
-                    "tangential": "tangential pole model" + (
+                    "tangential": ("samples of W on the imaginary axis"
+                                   if getattr(config.screening, "w_imaginary_samples", False)
+                                   else "tangential pole model") + (
                         " + band tail (W + sigma_band_tail)"
                         if (getattr(config.screening, "w_band_tail", False)
                             and getattr(getattr(config, "sigma", None), "band_tail", False))

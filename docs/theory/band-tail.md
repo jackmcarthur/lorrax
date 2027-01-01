@@ -512,6 +512,110 @@ all states they agree within 4 meV, in 8 min. With 450 bands (3.3 per occupied b
 40 eV in $W$ the errors do not grow in Si, SiC, GaAs, MgO and NaCl. They roughly double in MoS$_2$ and TiO$_2$, and in hackmanite 450 bands
 (31 eV) in $W$ shift the filled states by 6 meV.
 
+### 5e $W$ from samples on the imaginary axis {#samples}
+
+`w_imaginary_samples = true`, with both closures and five moments (`gw.band_tail_samples`). The response of all
+transitions is formed at $N_u=8$ imaginary frequencies $iu_a$ and factorized once at each. $\Sigma_c$ of states in a
+window around the gap is linear in these samples. The static part in the Coulomb matrix, the common poles with their
+three inversions and the pole model of section 4 are not needed, except for the excitations that a wanted state can reach.
+
+**Samples.** In the notation of section 1,
+
+$$
+K(iu_a)=2g_s\,H\,X(iu_a)\,H+K_t(iu_a),\qquad
+S_a=[1+K(iu_a)]^{-1}K(iu_a)=1-H^{-1}W(iu_a)H^{-1},\qquad
+X(iu)=\frac1{N_k}\sum_{i,\,a\le P}f_i(1-f_a)\,\rho_{ai}\rho_{ai}^\dagger\,\frac{x}{x^2+u^2},
+\tag{BT 17}
+$$
+
+with $\rho_{ai}$ the product of the two orbitals at the interpolation points, in the orientation and normalization of the
+stored moments of section 2. Since $e^{-x\tau}$ separates the two states of a pair, $x/(x^2+u_a^2)=\sum_lc_{al}e^{-x\tau_l}$
+makes every time $\tau_l$ one sum with the cost of a stored moment (`gw._bank_moments.stored_band_products`, four times per
+call). The times are LorraX's minimax times of $1/x$ for transition energies between the lowest one and 30 times the
+highest one, and $\tau=0$; the $c_{al}$ come from a least-squares fit of the relative error, which is below $10^{-6}$ for
+every stored transition with 17 to 32 times. $K_t(iu_a)$ is the mean of the two bounds of [section 5b](#bounds) at $u_a$,
+made positive and decreasing along the axis as in section 3. $1+K$ is positive definite, and $S_a$ follows from one
+Cholesky factorization per frequency and q.
+
+**Interpolation between the samples.** With fixed energies $g_p$, $p=1\ldots N_u$,
+
+$$
+S(iu)=\sum_pD_p\,\frac{g_p^2}{g_p^2+u^2},\qquad D_p=\sum_aC_{pa}S_a,\qquad C=R^{-1},\quad R_{ap}=\frac{g_p^2}{g_p^2+u_a^2}.
+\tag{BT 18}
+$$
+
+The frequencies are $u_1=0$ and a geometric series from 4 eV to $0.4\,E_{\rm cut}$. The energies are the zeros of the
+Chebyshev–Markov function on $[X+2.5\ {\rm eV},\,1.08\,E_{\rm cut}]$ with poles at $\omega^2=-u_a^2$: for these the error of
+(BT 18) is smallest, uniformly for an excitation anywhere in that interval. $E_{\rm cut}$ is the plane-wave cutoff of the
+orbitals, above which no omitted state lies much higher, and $X$ the half width of the window of the wanted states around
+the gap (`sigma_w_qp_window_ev`; 2.5 eV if it is not given). At 80 Ry and $X=2.5$ eV: $u_a$ = 0, 4.00, 8.74, 19.1, 41.7,
+91.2, 199, 435 eV and $g_p$ = 5.21, 7.05, 11.8, 22.5, 46.5, 102, 246, 743 eV. Nothing depends on the material. The
+$D_p$ are Hermitian, not positive, and their coefficients $C_{pa}$ add up to 6 to 180 in magnitude: they are never
+integrated over time.
+
+**$\Sigma_c$.** A stored internal state $j$ of energy $\varepsilon_j$ contributes, with its fitted charge $\tilde c_{nj}$,
+
+$$
+\Sigma^{\le P}_{c,n}(E)=\frac1{N_k}\sum_q\sum_{j\le P}\sum_a c^\pm_a(E-\varepsilon_j)\,\langle\tilde c_{nj}\vert HS_aH\vert\tilde c_{nj}\rangle,\qquad
+c^\pm_a(y)=\sum_pC_{pa}\,\frac{g_p}2\,{\rm Re}\,\frac1{y\mp g_p\pm i\eta},
+\tag{BT 19}
+$$
+
+upper signs for an empty $j$, lower ones for a filled $j$; $\eta$ is `sigma_regularization_ev`. For every sample this is a
+bare exchange with $HS_aH$ for the Coulomb matrix and $c_a^\pm$ for the occupations (`cohsex_sigma.compute_sigma_x_stored_tail`).
+It is evaluated at five Chebyshev energies $E$ between $\varepsilon_v-X-0.2$ eV and the highest filled level $\varepsilon_v$ and
+at five between the lowest empty level $\varepsilon_c$ and $\varepsilon_c+X+0.2$ eV (seven for $X$ up to 5 eV), and a polynomial
+through them gives value and slope at the energy of every level. These join the band-diagonal term of section 5. A level
+outside of the two ranges gets the value at the nearer end. The omitted internal states ((BT 9) to (BT 11), mean of two
+bounds), the products outside of the interpolation space ((BT 12), (BT 13)) and the exact product (section 5c) read
+$B(X)=\sum_pD_p\,g_p/[2(X+g_p)]$: the $D_p$ at the $g_p$ take the place of the common poles, and no pole of a W model enters.
+
+**Single poles.** A state farther from its band edge than the lowest excitation of $W$ can emit it, and that needs the
+excitation itself. If $X$ exceeds the lowest transition energy of the stored bands, the pole model of section 4 is
+therefore built as without the key, on $\tilde V=V-H\,K_t(0)[1+K_t(0)]^{-1}H$, and its poles $\omega_j<X+2.5$ eV with
+vectors $s_j$ are taken out of the samples,
+
+$$
+S_a\;\to\;S_a-\sum_{\omega_j<X+2.5\ {\rm eV}}\frac{s_js_j^\dagger}{\omega_j^2+u_a^2}.
+\tag{BT 20}
+$$
+
+The stored internal states read these poles from the model, by the time integration of the existing sweep restricted
+to them (the poles of a q are stored in rising order; `pole_ceiling_ry`); the omitted internal states and the exact
+product keep them as single poles in $B$. All other excitations stay in the samples. `w_samples_without_poles = true`
+leaves this step out, for comparisons.
+
+**What was measured.** Silicon, MgO, NaCl and GaAs at 80 Ry on 2×2×2 k points, points at a tolerance of 5 meV,
+options of sections 5a to 5c, $\eta=0.25$ eV, no $q+G=0$ term; $\Sigma_x+{\rm Re}\,\Sigma_c$ at the DFT energy against
+contour-deformation references with every band of the plane-wave sphere and the same fields (Coulomb cutoff 25 Ry,
+where the states above the sphere, which the closures count and the reference lacks, matter least); mean (largest)
+absolute difference over the levels within 2.5 eV of the band edges, meV:
+
+| | stored bands | single poles | this form | pole model (sections 4, 5) |
+|---|---:|---|---:|---:|
+| Si | 14 | below 5 eV | 1.54 (2.71) | 2.00 (3.28) |
+| Si | 26 | below 5 eV | 0.36 (0.57) | 0.44 (0.68) |
+| GaAs | 19 | below 5 eV | 2.01 (4.04) | 2.00 (3.44) |
+| MgO | 14 | none | 0.93 (2.64) | 1.12 (2.86) |
+| NaCl | 27 | none | 1.16 (3.17) | 1.35 (3.35) |
+
+Without the single poles silicon is off by 10.4 (24.3) meV with 26 bands and GaAs by 5.5 (14.7) meV with 19. With
+$X=5$ eV (poles below 7.5 eV where they are needed, seven energies) the levels within 5 eV of the band edges are off by
+2.06 (3.48) in Si with 14 bands, 0.63 (1.08) with 26, 2.12 (5.21) in GaAs, 1.23 (2.65) in MgO and 1.73 (6.05) in NaCl,
+against 2.36 (4.19), 0.65 (1.21), 2.13 (4.62), 1.29 (2.86) and 1.81 (5.50) with the pole model. With the stored bands
+alone ($K_t=0$, no closure of the internal states) $\Sigma_c$ differs from the exact sum over the same 14 bands of MgO by
+0.26 meV on average (pole model: 0.32). The pole sum of the pole model at the eight frequencies and the sampled response
+of the stored bands agree to $10^{-5}$ to $10^{-4}$ of their norm in silicon.
+
+**Limits.** One-shot energies of the states in the window only: a level outside of it is wrong by tens of meV and more
+(silicon 2.9 eV below the valence edge with $X=2.5$ eV: 32 meV). A metal refuses, and so do `head_correction = full`,
+forces, four moments and `write_restart_tensors = true` (no static $W$ is written, so a BSE cannot follow). Where single
+poles are needed the complete pole model is still fitted, and the time of that run does not go down. Where the lowest
+transition energy lies between $X$ and $X+2.5$ eV no pole is taken, and excitations below the lowest $g_p$ are
+interpolated from above it: an excitation at 3.5 eV read with $g_1=5.2$ eV is off by 1 % of its contribution far from
+resonance and by 25 % for a state 2.5 eV inside its band. Levels, self-consistency, magnets and the $q\to0$ head
+outside of this scope keep the pole model.
+
 ## 6 Scaling and execution {#scaling}
 
 | step | work | k grid |

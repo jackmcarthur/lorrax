@@ -14,7 +14,7 @@ from solvers.moment_tail import local_ops                        # noqa: E402
 
 EV = 1.0 / RYD_TO_EV
 #: Largest error of the closure of the omitted internal states in the dense model below (mean of two bounds).
-CLOSURE_ERROR = 1.0e-2
+CLOSURE_ERROR = 2.0e-3
 
 
 def test_frequencies_and_energies_are_the_fixed_ones():
@@ -65,7 +65,7 @@ def test_line_weights_are_those_of_broadened_poles():
             # An empty internal state: (w/2) Re 1/(E - e - w + i eta); a filled one: (w/2) Re 1/(E - e + w - i eta).
             exact = (0.5 * w / (x + w - 1.0j * eta)).real if filled else (0.5 * w / (x - w + 1.0j * eta)).real
             inside = x < 2.5 * EV if not filled else x > -2.5 * EV                # the off-resonant side and the window
-            assert np.abs(got / exact - 1.0)[inside].max() < 1.5e-2, (w_ev, filled)
+            assert np.abs(got - exact)[inside].max() < 3.0e-3 * np.abs(exact)[inside].max(), (w_ev, filled)
 
 
 def test_exponentials_give_the_response_of_every_transition():
@@ -146,7 +146,7 @@ def test_samples_stage_inverts_the_sum_of_both_responses(monkeypatch):
 
 @pytest.mark.parametrize("n_low", [0, 3])
 def test_linear_stage_against_the_sum_over_excitations(n_low):
-    """Residues are the samples between centroids; the closure of the omitted internal states is 1 % of the exact sum."""
+    """Residues are the samples between centroids; the closure of the omitted internal states is 0.2 % of the exact sum."""
     rng = np.random.default_rng(5)
     rule = bts.sample_rule(80.0, poles=n_low > 0)
     n, edge, first = 6, 2.5, 1.2
