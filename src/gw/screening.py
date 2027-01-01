@@ -777,6 +777,7 @@ def _compute_static_w_host_staged(
     disk_v_scr: _DiskVSpec | None = None,
     direct_w0_path: str | None = None,
     tensors_filename: str | None = None,
+    run_dir: str | None = None,
     host_plan: ScreeningHostStagingPlan | None = None,
     direct_w0_state: dict | None = None,
     iteration_head_response=None,
@@ -928,7 +929,36 @@ def _compute_static_w_host_staged(
                         f"{', posix_pwrite' if direct_w0.use_posix_pwrite else ''})"
                     )
                 else:
-                    W0_host = collectives.allocate_q_host_spill(chi0_host.shape, np.complex128, nat)
+                    from common.q_sweep import allocate_q_spill_output
+                    _w0_scratch_hints = (
+                        os.path.join(os.path.abspath(str(run_dir)), "tmp") if run_dir else None,
+                        os.path.dirname(os.path.abspath(str(tensors_filename))) if tensors_filename else None,
+                        chi0_disk_spill,
+                        getattr(V_op_host, "values", None),
+                    )
+                    _ranks_w0 = float(max(1, int(mesh_xy.size)))
+                    _w0_live_host = 0.0
+                    _v_st_w0 = q_store.try_wrap_q_store(getattr(V_op_host, "values", None), mesh_xy=mesh_xy)
+                    if _v_st_w0 is not None and _v_st_w0.tier == "host":
+                        _w0_live_host += float(_v_st_w0.host_resident_bytes()) / _ranks_w0
+                    _chi_st_w0 = q_store.try_wrap_q_store(chi0_host, mesh_xy=mesh_xy)
+                    if _chi_st_w0 is not None and _chi_st_w0.tier == "host":
+                        _w0_live_host += float(_chi_st_w0.host_resident_bytes()) / _ranks_w0
+                    _w0_force_disk = (
+                        True if (
+                            host_plan is not None
+                            and bool(host_plan.disk_backed_w0)
+                            and collectives.disk_q_spill_policy() != "off"
+                            and collectives.tier_pin_policy() not in ("gpu", "host")
+                        ) else None
+                    )
+                    W0_host = allocate_q_spill_output(
+                        chi0_host.shape, np.complex128, nat,
+                        live_host_bytes=_w0_live_host,
+                        force_disk=_w0_force_disk,
+                        source_hint=_w0_scratch_hints,
+                        tag="w0_static",
+                    )
 
                 eager_fold_static = bool(
                     folded_head_out is not None and can_eagerly_fold_screening_head(iteration_head_response, config)
@@ -972,7 +1002,7 @@ def _compute_static_w_host_staged(
                             )
                             if _folded_s is not None:
                                 folded_head_out["static"] = _folded_s
-                            elif direct_w0 is not None:
+                            elif direct_w0 is not None or collectives.is_disk_spill(W0_host):
                                 W0_gamma_box[0] = collectives.spill_to_q_host(W_c, delete=False)
                         checks.record_herm0(w0_2d)
                         _delete_if_live(w0_2d)
@@ -1055,7 +1085,7 @@ def _compute_static_w_host_staged(
                             wfns, mesh_xy,
                             estimated_peak_with_f=_static_est_f,
                             budget_bytes=(float(host_plan.budget_bytes) if (host_plan is not None and float(host_plan.budget_bytes) > 0.0) else None),
-                            pending_host_growth_bytes=(0.0 if direct_w0 is not None else _qm_s),
+                            pending_host_growth_bytes=(0.0 if (direct_w0 is not None or collectives.is_disk_spill(W0_host)) else _qm_s),
                             stage_label="static 1-q Dyson W(0)",
                             stage_plan=_static_stage_plan,
                         ):
@@ -1071,6 +1101,8 @@ def _compute_static_w_host_staged(
                                 progress_title=_progress_title,
                             )
                     _w0_close_extra = _sess.w0_close_extra_s
+                if collectives.is_disk_spill(W0_host):
+                    W0_host.flush(agree=True)
 
                 (_conj_s_host,) = checks.sync_and_report(
                     conj_dev_list, print_fn=print_fn, trs_allowed=True,
@@ -1099,9 +1131,14 @@ def _compute_static_w_host_staged(
                                     meta=meta, mesh_xy=mesh_xy, deferred_conj_qs=deferred_conj_qs,
                                 )
                             else:
+                                _w0_is_disk = collectives.is_disk_spill(W0_host)
                                 dev_rem, scale_rem = _q_conjugate_pair_stats_host_staged(
                                     W0_host, W0_op_host, tuple(meta.kgrid), mesh_xy,
                                     q_indices=deferred_conj_qs,
+                                    fetch_row_fn=(
+                                        (lambda idx: collectives.slice_host_spill(W0_host, int(idx), int(idx) + 1, agree=True))
+                                        if _w0_is_disk else None
+                                    ),
                                 )
                             dev = float(np.maximum(dev, dev_rem))
                             scale = float(np.maximum(scale, scale_rem))
@@ -1116,7 +1153,7 @@ def _compute_static_w_host_staged(
 
             if folded_head_out is not None and "static" in folded_head_out:
                 W0_gamma = None
-            elif direct_w0 is not None:
+            elif direct_w0 is not None or collectives.is_disk_spill(W0_host):
                 W0_gamma = W0_gamma_box[0]
             else:
                 W0_gamma = (
@@ -1332,7 +1369,7 @@ def compute_screening_host_staged(
                     V_op_scr_host=(V_op_scr_host if split_v_scr else None),
                     disk_v_scr=(disk_v_scr if split_v_scr else None),
                     direct_w0_path=(tensors_filename if _want_direct_w0 else None),
-                    tensors_filename=tensors_filename, host_plan=host_plan,
+                    tensors_filename=tensors_filename, run_dir=run_dir, host_plan=host_plan,
                     direct_w0_state=direct_w0_state, iteration_head_response=iteration_head_response,
                     static_omega_ry=static_req.omega_ry, folded_head_out=folded_head_terms,
                     fermi_surface_swap=static_fermi_surface_swap(
@@ -1465,6 +1502,24 @@ def compute_screening_host_staged(
 
                 on_wedge_fit = (not is_hl) and use_ibz_probe and (not W0_op_host.is_whole_zone())
                 probe_shape = tuple(int(s) for s in chi0_probe.shape)
+                if is_hl and not use_disk_poles:
+                    from .mpa.poles import disk_poles_policy
+                    _dp_hl = disk_poles_policy()
+                    _tp_hl = collectives.tier_pin_policy()
+                    if _dp_hl == "on":
+                        use_disk_poles = True
+                    elif _dp_hl != "off" and _tp_hl not in ("gpu", "host") and str(mesh_platform(mesh_xy)).upper() != "CPU":
+                        _hl_pole_need = (2.5625 if ordered else 1.5625) * float(probe_shape[0]) * _m_live
+                        _hl_hcap = float(_get_entry_stage_plan().host_budget_bytes)
+                        _hl_over = bool(_hl_hcap > 0.0 and _hl_pole_need > _hl_hcap)
+                        if collectives.process_count() > 1:
+                            _hl_over = bool(np.any(np.asarray(
+                                collectives.all_gather_processes(np.asarray(int(_hl_over), dtype=np.int8))
+                            )))
+                        if _hl_over:
+                            use_disk_poles = True
+                    if use_disk_poles:
+                        W_by_role["_poles_disk_backed"] = True
                 Omega_host = B_host = valid_host = a_odd_host = None
                 disk_pole_store = chi_probe_in = None
                 W_probe_gamma_box: list = [None]
@@ -1592,9 +1647,21 @@ def compute_screening_host_staged(
 
                             # Start async H2D for W0_q and V_c AFTER cov/projection/q==0 spill (<= 3M peak).
                             if prefetch_w0:
-                                W0_q = collectives.slice_host_spill(W0_op_host.values, q, q + 1)
+                                W0_q = (
+                                    collectives.slice_host_spill(W0_op_host.values, q, q + 1, agree=True)
+                                    if collectives.is_disk_spill(W0_op_host.values)
+                                    else collectives.slice_host_spill(W0_op_host.values, q, q + 1)
+                                )
+                                if q + 1 < nq_probe and hasattr(W0_op_host.values, "prefetch"):
+                                    W0_op_host.values.prefetch(q + 1)
                             if V_c is None and V_probe_spill is not None:
-                                V_c = collectives.slice_host_spill(V_probe_spill, q, q + 1)
+                                V_c = (
+                                    collectives.slice_host_spill(V_probe_spill, q, q + 1, agree=True)
+                                    if collectives.is_disk_spill(V_probe_spill)
+                                    else collectives.slice_host_spill(V_probe_spill, q, q + 1)
+                                )
+                                if q + 1 < nq_probe and hasattr(V_probe_spill, "prefetch"):
+                                    V_probe_spill.prefetch(q + 1)
                             probe_checks.record_finite(q, W_probe_q)
 
                             with timing.section("gn_ppm.fit"):

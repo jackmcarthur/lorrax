@@ -143,14 +143,16 @@ def _screening_host_bytes(
     disk_backed_poles: bool = False,
     disk_backed_chi0: bool = False,
     mode: str | None = None,
+    probe_qm_bytes: float | None = None,
 ) -> float:
     """Per-rank live host-RAM peak (bytes) for host-staged screening."""
     mode_s = "" if mode is None else str(getattr(mode, "value", mode)).strip().lower()
     eff_ppm = bool(is_ppm) and (mode_s != "tangential")
     v_live = 0.0 if disk_backed_v else 1.0
+    pqm = float(qm_bytes) if probe_qm_bytes is None else max(float(qm_bytes), float(probe_qm_bytes))
     chi0_live = (
-        min(float(qm_bytes), float(m_bytes) + 0.5e9)
-        if disk_backed_chi0 else float(qm_bytes)
+        min(pqm, float(m_bytes) + 0.5e9)
+        if disk_backed_chi0 else pqm
     )
     if eff_ppm:
         w0_live = 0.0 if disk_backed_w0 else 1.0
@@ -158,7 +160,7 @@ def _screening_host_bytes(
         w0_kept = 0.0 if (disk_backed_w0 or release_w0) else 1.0
         out_coef = 0.0 if disk_backed_poles else (1.5625 if trs_allowed else 2.5625)
         start_peak = (v_live + w0_live) * float(qm_bytes) + chi0_live
-        end_peak = (v_kept + w0_kept + out_coef) * float(qm_bytes)
+        end_peak = (v_kept + w0_kept) * float(qm_bytes) + out_coef * pqm
         gamma_bytes = 0.0 if eager_head_fold else 2.0 * float(m_bytes)
         return max(start_peak, end_peak) + gamma_bytes
     return v_live * float(qm_bytes) + chi0_live
@@ -426,6 +428,7 @@ def screening_host_staging_plan(
     bispinor: bool = False,
     frequency_integration: str = "pole_model",
     nk_full: int | None = None,
+    hl_full_bz_probe: bool = False,
     eager_head_fold: bool = False,
     allow_disk_backed_w0: bool = True,
     linalg: str | None = None,
@@ -437,12 +440,13 @@ def screening_host_staging_plan(
 ) -> ScreeningHostStagingPlan:
     """Single source of truth deciding resident vs host-staged screening (Tier 2 1-q Dyson)."""
     from .w_dyson import dyson_q_chunk
-    del nk_full
 
     ranks_i, n_q_i, _, QM_est = _face_m_qm(n_mu, n_q, ranks)
     n_mu_i = max(0, int(n_mu))
     mode_s = str(getattr(mode, "value", mode)).strip().lower()
-    is_ppm = (mode_s == "gn_ppm")
+    is_ppm = mode_s in ("gn_ppm", "hl_ppm")
+    is_hl_full_bz = bool(mode_s == "hl_ppm" and hl_full_bz_probe and nk_full is not None)
+    nk_full_i = max(n_q_i, int(nk_full)) if is_hl_full_bz else n_q_i
     F = max(0.0, float(F_bytes))
     budget = max(0.0, float(budget_bytes))
     ctx = max(0.0, float(contexts_bytes))
@@ -540,16 +544,18 @@ def screening_host_staging_plan(
     eager_hf = bool(eager_head_fold)
     gamma_bytes = 0.0 if eager_hf else ((2.0 * M) if is_ppm else 0.0)
     allow_auto_disk = (_tier_pin not in ("gpu", "host"))
+    QM_probe = float(nk_full_i) * M if is_hl_full_bz else QM
     ppm_host_need = _screening_host_bytes(
         QM, is_ppm=is_ppm, trs_allowed=trs_allowed, disk_backed_v=False, disk_backed_w0=False,
         m_bytes=M, release_v=release_v_eff, release_w0=release_w0_eff,
         eager_head_fold=eager_hf, disk_backed_chi0=_force_dq_on,
+        probe_qm_bytes=QM_probe,
     )
     disk_backed_w0 = bool(
         allow_disk_backed_w0 and allow_auto_disk and persist_w0 and is_ppm
         and host_budget_bytes is not None and ppm_host_need > float(host_budget_bytes)
     )
-    chi0_pre_v = min(QM, M + 0.5e9) if _force_dq_on else QM
+    chi0_pre_v = min(QM_probe, M + 0.5e9) if _force_dq_on else QM_probe
     pre_v_start_peak = (
         (1.0 + (1.0 if (is_ppm and not disk_backed_w0) else 0.0)) * QM + chi0_pre_v + gamma_bytes
     )
@@ -561,7 +567,9 @@ def screening_host_staging_plan(
     _w0_kept = 0.0 if (disk_backed_w0 or release_w0_eff) else 1.0
     _out_coef = 1.5625 if trs_allowed else 2.5625
     _f_vacate_reserve = F if (budget > 0.0 and dyson_t2 > 0.85 * budget) else 0.0
-    pre_poles_end_peak = (_v_kept + _w0_kept + _out_coef) * QM + gamma_bytes + _f_vacate_reserve
+    pre_poles_end_peak = (
+        (_v_kept + _w0_kept) * QM + _out_coef * QM_probe + gamma_bytes + _f_vacate_reserve
+    )
     if _force_dp_on:
         disk_backed_poles = bool(is_ppm)
     elif _force_dp_off or (not allow_auto_disk):
@@ -576,7 +584,7 @@ def screening_host_staging_plan(
         + gamma_bytes + _f_vacate_reserve
     )
     disk_backed_chi0 = collectives.should_use_disk_q_spill(
-        qm_bytes=QM, host_budget_bytes=host_budget_bytes,
+        qm_bytes=QM_probe, host_budget_bytes=host_budget_bytes,
         live_host_bytes=_chi0_live_before, is_cpu=(not is_accelerator), force=_force_disk_chi0,
     )
     staged_persist = 0.0 if disk_backed_w0 else ((M + F + persist_stage) if persist_w0 else 0.0)
@@ -587,6 +595,7 @@ def screening_host_staging_plan(
         disk_backed_w0=disk_backed_w0, m_bytes=M, release_v=release_v_eff,
         release_w0=release_w0_eff, eager_head_fold=eager_hf,
         disk_backed_poles=disk_backed_poles, disk_backed_chi0=disk_backed_chi0, mode=mode_s,
+        probe_qm_bytes=QM_probe,
     )
     if _force_host_staged is True:
         reason = f"forced_host_staged(T{dyson_tier})"

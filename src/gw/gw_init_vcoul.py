@@ -456,6 +456,7 @@ def _maybe_prespill_fit_factor_for_two_pass(
     return_host_spill: bool,
     stage_plan: _stage_plan_mod.StagePlan | None = None,
     room_bytes: int | None = None,
+    meta=None,
 ) -> None:
     """Spill a live route-G device ``L_q`` once before 2-pass Stage 1E when 1-q host will run."""
     if not hasattr(zeta_io, "contract_v"):
@@ -466,26 +467,39 @@ def _maybe_prespill_fit_factor_for_two_pass(
     q_cnt = int(getattr(getattr(zeta_io, "store", None), "Q", 1))
     if q_cnt <= 1 and not return_host_spill:
         return
+    mesh = getattr(zeta_io, "mesh", None)
+    qm_bytes = float(lq_store.nbytes_total()) / float(max(1, int(mesh.size)) if mesh is not None else 1)
     should_spill = bool(return_host_spill)
     if not should_spill:
         try:
-            mesh = getattr(zeta_io, "mesh", None)
-            qm_bytes = lq_store.nbytes_total() // (max(1, int(mesh.size)) if mesh is not None else 1)
             room, _ = _stage_plan_mod.resolve_room(
                 "gw_init.two_pass_vq_prespill",
                 mesh_xy=mesh, stage_plan=stage_plan, room_bytes=room_bytes,
             )
-            should_spill = 3 * qm_bytes > room
+            should_spill = 3.0 * qm_bytes > float(room)
         except Exception:
             should_spill = False
     if should_spill:
-        host_store = q_store.allocate_q_store(lq_store.shape, lq_store.dtype, lq_store.sharding, tier="host")
+        from common.q_sweep import allocate_q_spill_output
+        out_store = allocate_q_spill_output(
+            lq_store.shape, lq_store.dtype, lq_store.sharding,
+            qm_bytes=qm_bytes,
+            source_hint=(
+                getattr(meta, "tmp_dir", None),
+                getattr(zeta_io, "scratch_dir", None),
+                getattr(zeta_io, "tmp_dir", None),
+            ),
+            tag="two_pass_lq",
+            as_q_store=True,
+        )
         try:
-            host_store.put_device(0, lq_store.materialize_device(consume=True), delete=True)
+            out_store.put_device(0, lq_store.materialize_device(consume=True), delete=True)
+            if out_store.tier == "disk":
+                out_store.flush(agree=True)
         except BaseException:
-            host_store.release()
+            out_store.release()
             raise
-        zeta_io.L_q = host_store.raw
+        zeta_io.L_q = out_store.raw
 
 
 def _bispinor_charge_tile(zeta_g, *, cfg, meta, wfn, sym, centroid_indices,
@@ -517,7 +531,7 @@ def _bispinor_charge_tile(zeta_g, *, cfg, meta, wfn, sym, centroid_indices,
     try:
         if hyb_sr_mu > 0.0:
             _maybe_prespill_fit_factor_for_two_pass(
-                zeta_g, return_host_spill=False, stage_plan=_cc_stage_plan,
+                zeta_g, return_host_spill=False, stage_plan=_cc_stage_plan, meta=meta,
             )
             _saved_pending_hyb = getattr(zeta_g, "pending_file", None)
             if hasattr(zeta_g, "pending_file"):
@@ -554,7 +568,7 @@ def _bispinor_charge_tile(zeta_g, *, cfg, meta, wfn, sym, centroid_indices,
                     zeta_g.pending_file = _saved_pending_hyb
         if split_v_scr:
             _maybe_prespill_fit_factor_for_two_pass(
-                zeta_g, return_host_spill=False, stage_plan=_cc_stage_plan,
+                zeta_g, return_host_spill=False, stage_plan=_cc_stage_plan, meta=meta,
             )
             _saved_pending = getattr(zeta_g, "pending_file", None)
             if hasattr(zeta_g, "pending_file"):
@@ -1067,6 +1081,7 @@ def _compute_scalar_vq(
                         zeta_io,
                         return_host_spill=bool(return_host_spill),
                         stage_plan=_vq_stage_plan,
+                        meta=meta,
                     )
                     log.info(
                         f"  [V_q hybrid SR] screening_parameter = {_hyb_sr_mu:.6g} bohr^-1: "
@@ -1120,6 +1135,7 @@ def _compute_scalar_vq(
                         zeta_io,
                         return_host_spill=bool(return_host_spill),
                         stage_plan=_vq_stage_plan,
+                        meta=meta,
                     )
                     log.info(
                         f"  [V_q 2-pass] screened_coulomb_cutoff = {scr_ry:.2f} Ry "

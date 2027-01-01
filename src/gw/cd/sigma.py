@@ -1984,19 +1984,62 @@ def compute_sigma_c_cd_omega_grid(
     q_unfold = False
     n_q_spatial = 0
     if hasattr(V_q, "unfold"):
-        v_irr = V_q.values
         if not np.array_equal(np.asarray(V_q.full_rows), q_irr):
             raise ValueError(f"GATE cd_vq_wedge: V_q.full_rows {np.asarray(V_q.full_rows).tolist()} differ from "
                              f"sym.q_irr_full_idx {q_irr.tolist()}")
         q_unfold = not V_q.is_whole_zone()
     else:
-        v_irr = V_q
         if nq_irr != nk:
             raise ValueError("GATE cd_vq_wedge: V_q carries no unfold but the q wedge is reduced")
     if not q_unfold and not np.array_equal(q_irr, np.arange(nk)):
         raise ValueError("GATE cd_vq_wedge: whole-zone V_q but sym.q_irr_full_idx is not 0..nk-1")
-    if int(v_irr.shape[-1]) != n:
-        v_irr = meta.mu_basis.pack_operator(v_irr, spec=P(None, "x", "y"))
+
+    def _materialize_cd_coulomb(v_obj):
+        from common import collectives as _cd_coll
+        from common.q_sweep import concat_face_q
+        from gw.v_source import VSource
+
+        v_src = VSource.of(v_obj, mesh_xy=mesh_xy)
+        nq_v = int(v_src.shape[0])
+        need_pack = (int(v_src.shape[-1]) != n)
+        if v_src.is_resident and v_src._row_indices is None:
+            arr = v_src.source
+            if need_pack:
+                return meta.mu_basis.pack_operator(arr, spec=P(None, "x", "y")), True
+            return arr, False
+        if need_pack and nq_v > 1:
+            parts: list = []
+            try:
+                with v_src.open_session(q_order=range(nq_v)):
+                    v_src.prefetch(0)
+                    for qi in range(nq_v):
+                        if qi + 1 < nq_v:
+                            v_src.prefetch(qi + 1)
+                        row = v_src.read_1q(qi, mesh_xy)
+                        packed = None
+                        try:
+                            packed = meta.mu_basis.pack_operator(row, spec=P(None, "x", "y"), consume=True)
+                        finally:
+                            if packed is not row:
+                                _cd_coll.release_host_spill(row)
+                        parts.append(packed)
+                return concat_face_q(parts, mesh_xy, release_parts=True), True
+            except BaseException:
+                for part in parts:
+                    _cd_coll.release_host_spill(part)
+                raise
+        arr = v_src.read_q_span(0, nq_v, mesh_xy)
+        if need_pack:
+            packed = None
+            try:
+                packed = meta.mu_basis.pack_operator(arr, spec=P(None, "x", "y"), consume=True)
+            finally:
+                if packed is not arr:
+                    _cd_coll.release_host_spill(arr)
+            return packed, True
+        return arr, True
+
+    v_irr, v_irr_owned = _materialize_cd_coulomb(V_q)
 
     if q_unfold:
         q_irr_idx_arr = np.asarray(V_q.irr_idx, dtype=np.int32)
@@ -2087,20 +2130,23 @@ def compute_sigma_c_cd_omega_grid(
 
     V_q_scr = cd_handle.get("V_q_scr", V_q)
     if V_q_scr is V_q:
-        v_scr_irr = v_irr
+        v_scr_irr, v_scr_owned = v_irr, False
     else:
-        v_scr_raw = V_q_scr.values if hasattr(V_q_scr, "unfold") else V_q_scr
-        from common import collectives as _cd_coll
-        if _cd_coll.is_host_spill(v_scr_raw):
-            v_scr_raw = _cd_coll.restore_any_host_spill(v_scr_raw, consume=False)
-        v_scr_irr = (
-            meta.mu_basis.pack_operator(v_scr_raw, spec=P(None, "x", "y"))
-            if int(v_scr_raw.shape[-1]) != n else v_scr_raw
-        )
+        v_scr_irr, v_scr_owned = _materialize_cd_coulomb(V_q_scr)
 
     sqrt_v = rb._coulomb_algebra(mesh_xy, n, int(meta.mu_basis.n_logical), cd_layout)
-    h_irr, _, negative, support = sqrt_v(v_scr_irr)
+    try:
+        h_irr, _, negative, support = sqrt_v(v_scr_irr)
+    finally:
+        if v_scr_owned and v_scr_irr is not v_irr:
+            from common import collectives as _cd_coll_rel
+            _cd_coll_rel.release_host_spill(v_scr_irr)
+            v_scr_irr = None
     if bool(np.any(host(negative))):
+        if v_irr_owned:
+            from common import collectives as _cd_coll_rel
+            _cd_coll_rel.release_host_spill(v_irr)
+            v_irr = None
         raise ValueError("GATE cd_coulomb_psd: negative eigenvalue in V_q_scr")
     QZ = qz_flat_programs(mesh_xy, nq_irr=nq_irr, n=n)
     slot_idx_dev = _rep(slot_to_pirr)
@@ -2214,17 +2260,31 @@ def compute_sigma_c_cd_omega_grid(
         and all(hasattr(meta, a) for a in ("nb_sigma", "nelec", "nspinor", "n_rmu"))
         and m1 <= int(meta.nb_sigma)
     )
-    if _use_fast_sx:
-        from gw.cohsex_sigma import compute_sigma_x
-        sx_full = compute_sigma_x(wfns, V_q, meta, mesh_xy, occupation_state=occupation_state)
-        sx_cd_h = np.asarray(host(sx_full))[kw_rows][:, m0:m1, m0:m1]
-        del sx_full
-    else:
-        v_wedge = wedge_from_face3(v_irr, slot_idx_dev, mesh_xy)
-        sx_cd = K.sigma_x(v_wedge, zeros(n_rows, nb_s, nb_s), tabs)
-        sx_cd = sx_cd[:nk_red] if cert else sx_cd
-        del v_wedge
-        sx_cd_h = host(sx_cd)
+    try:
+        if _use_fast_sx:
+            from common import q_store as _cd_qs
+            from gw.cohsex_sigma import compute_sigma_x
+            from gw.v_source import VSource as _cd_VSource
+            _vq_raw_sx = V_q.values if hasattr(V_q, "values") else V_q
+            if _cd_qs.is_q_store(_vq_raw_sx):
+                _vq_vs_sx = _cd_VSource.of(_vq_raw_sx, mesh_xy=mesh_xy)
+                _vq_for_sx = V_q.with_values(_vq_vs_sx) if hasattr(V_q, "with_values") else _vq_vs_sx
+            else:
+                _vq_for_sx = V_q
+            sx_full = compute_sigma_x(wfns, _vq_for_sx, meta, mesh_xy, occupation_state=occupation_state)
+            sx_cd_h = np.asarray(host(sx_full))[kw_rows][:, m0:m1, m0:m1]
+            del sx_full
+        else:
+            v_wedge = wedge_from_face3(v_irr, slot_idx_dev, mesh_xy)
+            sx_cd = K.sigma_x(v_wedge, zeros(n_rows, nb_s, nb_s), tabs)
+            sx_cd = sx_cd[:nk_red] if cert else sx_cd
+            del v_wedge
+            sx_cd_h = host(sx_cd)
+    finally:
+        if v_irr_owned and v_irr is not None:
+            from common import collectives as _cd_coll_rel
+            _cd_coll_rel.release_host_spill(v_irr)
+            v_irr = None
     clock("sigma_x", t0)
     sx_note = "sig_x not comparable (shape)"
     if sig_x is not None:

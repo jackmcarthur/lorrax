@@ -15,7 +15,7 @@ symbol is re-exported here):
   streamed moment totals, and :func:`compute_moment_bank`.
 """
 import lxkit
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 import hashlib
@@ -1655,31 +1655,68 @@ def _minus_q_mirror(plan, sym, meta, mesh_xy):
     return mirror
 
 
-def _spill_line_panels(panels):
-    """Spill one line span's GPU panel arrays to host RAM so VRAM stays O(1 span)."""
-    from common import collectives
+def _spill_line_panels(panels, *, scratch_dir: str | None = None, live_host_bytes: float = 0.0):
+    """Spill one line span's GPU panel arrays to host/disk tier so VRAM and Host RAM stay bounded."""
+    from common import collectives, q_store
+    from common.q_sweep import allocate_q_spill_output
     out = dict(panels)
-    for key in ("panels", "cross"):
-        if key in panels and panels[key]:
-            out[key] = {
-                f: collectives.spill_to_host(arr, delete=True)
-                for f, arr in panels[key].items()
-            }
+    accum_host = float(live_host_bytes)
+    try:
+        for key in ("panels", "cross"):
+            if key in panels and panels[key]:
+                spilled_map = {}
+                out[key] = spilled_map
+                for f, arr in panels[key].items():
+                    spec = getattr(getattr(arr, "sharding", None), "spec", None)
+                    if (isinstance(arr, jax.Array) and arr.ndim >= 2
+                            and (spec is None or len(spec) == 0 or spec[0] is None)):
+                        mesh_a = getattr(getattr(arr, "sharding", None), "mesh", None)
+                        ranks_a = max(1, int(mesh_a.size)) if mesh_a is not None else 1
+                        st = allocate_q_spill_output(
+                            arr.shape, arr.dtype, arr.sharding,
+                            live_host_bytes=accum_host,
+                            scratch_dir=scratch_dir,
+                            tag=f"line_panel_{key}_{f}",
+                            as_q_store=True,
+                        )
+                        try:
+                            st.put_device(0, arr, delete=True)
+                            if st.tier == "disk":
+                                st.flush(agree=True)
+                        except BaseException:
+                            st.release()
+                            raise
+                        if st.tier == "host":
+                            accum_host += float(st.host_resident_bytes()) / float(ranks_a)
+                        spilled_map[f] = st
+                    else:
+                        spilled_map[f] = collectives.spill_to_host(arr, delete=True)
+    except BaseException:
+        for key in ("panels", "cross"):
+            for obj in (out.get(key) or {}).values():
+                if q_store.is_q_store(obj):
+                    obj.release()
+                else:
+                    collectives.release_host_spill(obj)
+        raise
     return out
 
 
 def _release_line_panels(held):
-    """Release any live GPU or host-spilled panel arrays inside ``span_panels``."""
-    from common import collectives
+    """Release any live GPU, host-spilled, or QStore panel arrays inside ``span_panels``."""
+    from common import collectives, q_store
     for _, panels in held:
         for key in ("panels", "cross"):
             for arr in (panels.get(key) or {}).values():
-                collectives.release_host_spill(arr)
+                if q_store.is_q_store(arr):
+                    arr.release()
+                else:
+                    collectives.release_host_spill(arr)
 
 
 def _widest(mesh, held):
     """``[(span, panels)]`` of one line sample with every family's panels zero-padded to widest span."""
-    from common import collectives
+    from common import collectives, q_store
     widths = {(key, f): max(p[key][f].shape[-1] for _, p in held)
               for key in ("panels", "cross") for f in held[0][1].get(key, {})}
     for span, panels in held:
@@ -1688,7 +1725,15 @@ def _widest(mesh, held):
         try:
             for (key, f), width in widths.items():
                 arr = out[key][f]
-                if collectives.is_host_spill(arr):
+                if q_store.is_q_store(arr):
+                    store_ref = arr
+                    agree = (store_ref.tier == "disk")
+                    try:
+                        arr = store_ref.get_device(0, store_ref.n_q, mesh_xy=mesh, consume=True, agree=agree)
+                    finally:
+                        store_ref.release()
+                    restored.append(arr)
+                elif collectives.is_host_spill(arr):
                     arr = collectives.restore_from_host(arr, consume=True)
                     restored.append(arr)
                 if arr.shape[-1] < width:
@@ -2272,19 +2317,46 @@ class _DysonVPlusCache:
             if callable(pf):
                 pf(int(q_idx))
 
+    def prefetch_span(self, q0: int, q1: int) -> None:
+        if self._face_store is None:
+            return
+        qs = [q for q in range(int(q0), int(q1)) if q in self._populated]
+        if not qs:
+            return
+        pf = getattr(self._face_store, "prefetch", None)
+        if callable(pf):
+            pf(qs)
+
+    def flush(self, *, agree: bool = True) -> None:
+        """Drain pending async writes on the face store with collective error agreement."""
+        if self._face_store is not None and self._face_tier == "disk":
+            self._face_store.flush(agree=agree)
+
     def read_1q(self, q_idx: int):
         q_i = int(q_idx)
         store = self._ensure_face_store()
         self.hits += 1
-        return store.get_device(q_i, q_i + 1, mesh_xy=self.mesh_xy)
+        agree = (self._face_tier == "disk")
+        out = store.get_device(q_i, q_i + 1, mesh_xy=self.mesh_xy, agree=agree)
+        if agree and (q_i + 1) in self._populated:
+            self.prefetch_1q(q_i + 1)
+        return out
 
     def read_span(self, q0: int, q1: int):
         q0_i, q1_i = int(q0), int(q1)
         store = self._ensure_face_store()
         self.hits += (q1_i - q0_i)
-        return store.get_device(q0_i, q1_i, mesh_xy=self.mesh_xy)
+        agree = (self._face_tier == "disk")
+        if agree and (q1_i - q0_i) > 1:
+            self.prefetch_span(q0_i, q1_i)
+        out = store.get_device(q0_i, q1_i, mesh_xy=self.mesh_xy, agree=agree)
+        if agree:
+            next_end = min(self.n_q, q1_i + (q1_i - q0_i))
+            if next_end > q1_i and self.has_span(q1_i, next_end):
+                self.prefetch_span(q1_i, next_end)
+        return out
 
-    def compute_and_store_1q(self, q_idx: int, h_1q, *, consume_h: bool = False):
+    def compute_and_store_1q(self, q_idx: int, h_1q, *, consume_h: bool = False, _flush: bool = True):
         """Compute ``V_+ = H @ H`` for one ``q`` (face), persist off-GPU, return live ``V_+``."""
         from common import collectives
 
@@ -2297,6 +2369,8 @@ class _DysonVPlusCache:
             store.put_device(q_i, v_1q, delete=False)
             self._populated.add(q_i)
             self.computes += 1
+            if _flush and self._face_tier == "disk":
+                store.flush(agree=True)
         except BaseException:
             collectives.release_host_spill(v_1q)
             raise
@@ -2320,11 +2394,12 @@ class _DysonVPlusCache:
                     if q_i in self._populated:
                         continue
                     h_1q = h_span if nb == 1 else _q_span_slice(h_span, pos, pos + 1, self.mesh_xy)
-                    v_1q = self.compute_and_store_1q(q_i, h_1q, consume_h=(nb > 1 or donate_h))
+                    v_1q = self.compute_and_store_1q(q_i, h_1q, consume_h=(nb > 1 or donate_h), _flush=False)
                     collectives.release_host_spill(v_1q)
             finally:
                 if donate_h:
                     collectives.release_host_spill(h_span)
+            self.flush(agree=True)
             return self.read_span(q0_i, q1_i)
         v_span = _dyson_v_plus_face_program(self.mesh_xy, self.n, donate_h=bool(donate_h))(h_span)
         if donate_h and v_span is not h_span:
@@ -2334,6 +2409,8 @@ class _DysonVPlusCache:
             store.put_device(q0_i, v_span, delete=False)
             self._populated.update(range(q0_i, q1_i))
             self.computes += nb
+            if self._face_tier == "disk":
+                store.flush(agree=True)
         except BaseException:
             collectives.release_host_spill(v_span)
             raise
@@ -2804,12 +2881,14 @@ def _live_v_plus_host_bytes(
     bank_residence: dict | None,
     mesh_xy,
     vertex=None,
+    roots_tier: str | None = None,
 ) -> int:
     """Per-rank live host bytes competing with ``_DysonVPlusCache`` (H + H_pinv + host V_q + host chi stream)."""
     from common import collectives as _coll
 
-    # Staged roots cache both H = V^(1/2) and H_pinv = V^(-1/2) in host RAM.
-    roots_host = 2 * int(nq) * int(face_bytes) if roots_staged else 0
+    # Charge staged roots only when they reside in host RAM (not when staged on disk).
+    roots_in_host = bool(roots_staged) and (roots_tier is None or str(roots_tier) == "host")
+    roots_host = 2 * int(nq) * int(face_bytes) if roots_in_host else 0
     v_q_host = 0
     if vertex is None and isinstance(bank_io, dict):
         coul_res = bank_io.get("coulomb")
@@ -3585,6 +3664,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         nq=len(qids),
         face_bytes=face_bytes,
         roots_staged=root_holder.roots_staged,
+        roots_tier=root_holder.tier,
         stream_bank=stream_bank,
         bank_residence=receipt.get("bank_residence"),
         mesh_xy=mesh_xy,
@@ -3816,6 +3896,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     with timing.section("bank.dispatch.sample_slope",
                                         label="tangential bank sample_slope dispatch"):
                         with roots_cur.open_session(range(q0, q1)):
+                            if v_plus_cache.face_enabled and q1 > q0 and v_plus_cache.has_q(q0):
+                                v_plus_cache.prefetch_1q(q0)
                             for pos, q_idx in enumerate(range(q0, q1)):
                                 h_1q = wc_1q = dchi_1q = v_1q = None
                                 try:
@@ -4288,6 +4370,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         ledger.at_phase()
 
     n_groups = len(rules["groups"])
+    _active_reader_ctx = None
     try:
         for g_idx, group in enumerate(rules["groups"], start=1):
             members = [int(m) for m in group["members"]]
@@ -4324,6 +4407,10 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     )
                 take = lambda row: _MemberRows(raw_group, 2 * row)
             else:
+                if hasattr(stream_bank, "reset_group"):
+                    stream_bank.reset_group()
+                elif hasattr(stream_bank, "written"):
+                    stream_bank.written[:] = False
                 with timing.section("spole.chi0"):
                     integrate_response_group(wfns, meta, mesh_xy, rules, group, q_ids=response_rows,
                         execute=execute, receipt=receipt, ordered=ordered, vertex=vertex, bank=stream_bank,
@@ -4353,7 +4440,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                         for _q0, _q1, _, _ in dense_spans(sample):
                             for _a in range(_q0, _q1, q_width):
                                 _reader_schedule.append((2 * row, 2 * row + 2, (_a, min(_q1, _a + q_width))))
-                raw_group = stream_bank.reader(_reader_schedule)
+                _active_reader_ctx = ExitStack()
+                raw_group = _active_reader_ctx.enter_context(closing(stream_bank.reader(_reader_schedule)))
                 take = ((lambda row: next(raw_group)) if finish is None
                         else (lambda row: finish(next(raw_group))))
             ledger.live_stages = dyson_ambient + (name,)
@@ -4499,6 +4587,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                 _prev_dir = str(_lp_prev.get("conjugate_direction", "output"))
                                 _prev_line_mask = np.full(len(qids), _prev_dir == "conj_q", dtype=bool)
                         span_panels = []
+                        _line_panels_host_b = 0.0
+                        _line_panels_sdir = bank_io.get("root") if isinstance(bank_io, dict) else None
                         try:
                             for span in _l_spans:
                                 nb_span = int(span[1] - span[0])
@@ -4632,7 +4722,16 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                 with timing.section('bank.line_panels'):
                                     _sp_panels = sel.panels(sample, lines, real_rows=nb_span if _pad_tail else None)
                                     if _multi_span:
-                                        _sp_panels = _spill_line_panels(_sp_panels)
+                                        _sp_panels = _spill_line_panels(
+                                            _sp_panels,
+                                            scratch_dir=_line_panels_sdir,
+                                            live_host_bytes=_line_panels_host_b,
+                                        )
+                                        _lp_ranks = float(max(1, int(mesh_xy.size)))
+                                        for _lp_k in ("panels", "cross"):
+                                            for _lp_v in (_sp_panels.get(_lp_k) or {}).values():
+                                                if q_store.is_q_store(_lp_v) and _lp_v.tier == "host":
+                                                    _line_panels_host_b += float(_lp_v.host_resident_bytes()) / _lp_ranks
                                     span_panels.append((span, _sp_panels))
                                 del lines, rows
                                 if _span_prog is not None:
@@ -4714,6 +4813,9 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     progress.step()
                 io_started = time.monotonic()
             receipt["seconds"]["io"] += time.monotonic() - io_started
+            if _active_reader_ctx is not None:
+                _active_reader_ctx.close()
+                _active_reader_ctx = None
             raw_group = take = None
         # Partial-resume deadlock guard: if every non-held sample was already committed
         # before this run (so all groups skipped) and omit_held=True has not yet been
@@ -4733,6 +4835,9 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 pass
             receipt["seconds"]["io"] = receipt["seconds"].get("io", 0.) + time.monotonic() - io_started
     finally:
+        if _active_reader_ctx is not None:
+            _active_reader_ctx.close()
+            _active_reader_ctx = None
         v_plus_cache.close()
         root_holder.release_held_spans()
     if v_plus_cache.computes > 0 or v_plus_cache.hits > 0:
