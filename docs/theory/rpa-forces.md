@@ -583,7 +583,7 @@ $E_x-E_{xc}$ is −4.26:
 With 600 points instead of 1500 the second row is half as large again. $E_x-E_{xc}$ is right to 0.01 to 0.03 eV/Å in all of them. Differences of the program's own $E_c$ agree with its force to 0.02 eV/Å with 150 bands. With
 60 bands $E_c$ jumps by 0.045 eV at a bond length of 1.39 Å, while the force keeps the error of the table: do not judge a force by such differences. The cause is the closure. It tries a few ways to make the moments of the omitted
 bands [safe to invert](band-tail.md#regular) and takes the first that works, and with few stored bands that can be another one at the next geometry. Below 1.39 Å it raised $M_3$ strongly, above it added an isotropic part of $10^{-4}$. With 150 bands it took the
-second way at all geometries.
+second way at each of the eight geometries that were looked at, and nothing jumps.
 
 **Conservation of energy.** The same molecule, its bond along a face diagonal, starts at rest at 1.222 Å, 0.08 Å longer than in equilibrium. Newton's equations are solved with these forces by velocity Verlet in steps of 0.5 fs for
 17 fs, one period. Every step has a DFT run, interpolation points and a force pass of its own, with the same numbers of points, bands and frequencies. The bond runs between 1.222 and 1.076 Å, and the atoms have up to 0.28 eV of kinetic
