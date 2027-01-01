@@ -1053,6 +1053,61 @@ def test_compact_kpath_and_qpath_syntax_and_bandstructure_header(tmp_path):
     assert table.shape == (4, 7)
 
 
+_RECIPE = dict(w_band_tail=True, sigma_band_tail=True, band_tail_outside=True, band_tail_moments=5, band_tail_exact=True,
+               sigma_w_accuracy="fine", sigma_w_qp_window_ev="-2.5:2.5")
+
+
+@pytest.mark.parametrize("form", ["toml", "ini"])
+def test_band_tail_switch_sets_what_the_deck_does_not_name(tmp_path, caplog, form):
+    """``band_tail = true`` equals the seven keys spelled out; a named key wins; forces get what their pass accepts."""
+    from dataclasses import fields
+    expert = {"sigma_w_accuracy", "sigma_w_qp_window_ev"}
+
+    def text(v):
+        return ("true" if v else "false") if isinstance(v, bool) else f'"{v}"' if form == "toml" and isinstance(v, str) else str(v)
+
+    def read(**keys):
+        deck = tmp_path / "deck.in"
+        if form == "toml":
+            gw = "".join(f"{k} = {text(v)}\n" for k, v in keys.items() if k not in expert)
+            ex = "".join(f"{k} = {text(v)}\n" for k, v in keys.items() if k in expert)
+            deck.write_text('[system]\ncoulomb_truncation = "none"\n[gw]\ncalculation = "g0w0"\nfrequency_dependence = "tangential"\n'
+                            f"number_bands = 60\nnval = 4\nncond = 4\n{gw}" + (f"[expert]\n{ex}" if ex else ""), encoding="utf-8")
+        else:
+            deck.write_text("[cohsex]\nsys_dim = 3\nbispinor = false\ncompute_mode = tangential\nqp_solver = one_shot_dft\n"
+                            "number_bands = 60\nnval = 4\nncond = 4\n" + "".join(f"{k} = {text(v)}\n" for k, v in keys.items()),
+                            encoding="utf-8")
+        flat = read_lorrax_input(str(deck))
+        return {k: flat[k] for k in _RECIPE}, LorraxConfig.from_input_file(
+            str(deck), resolve_hardware=False, print_fn=lambda *a: None)
+
+    plain, cfg_plain = read()
+    assert all(plain[k] != v for k, v in _RECIPE.items())           # the switch would change every key
+    with caplog.at_level("INFO"):
+        got, cfg = read(band_tail=True)
+    assert got == _RECIPE
+    assert any(all(f"{k} = " in r.getMessage() for k in _RECIPE) for r in caplog.records)
+    spelled, cfg_spelled = read(**_RECIPE)
+    assert spelled == got
+    for group in ("sigma", "screening"):
+        for f in fields(getattr(cfg, group)):
+            assert getattr(getattr(cfg, group), f.name) == getattr(getattr(cfg_spelled, group), f.name), f.name
+    assert cfg.sigma.band_tail_exact and not cfg_plain.sigma.band_tail_exact
+    other = dict(band_tail_outside=False, band_tail_moments=4, band_tail_exact=False, sigma_w_accuracy="production",
+                 sigma_w_qp_window_ev="-4.0:3.0")
+    for key, value in other.items():                                # a named key keeps its value, the others are set
+        want = {**_RECIPE, key: value}
+        if key == "sigma_w_accuracy":
+            want["sigma_w_qp_window_ev"] = ""
+        assert read(band_tail=True, **{key: value})[0] == want
+    assert read(band_tail=True, sigma_band_tail=False)[0] == {
+        **plain, "w_band_tail": True, "sigma_w_accuracy": "fine", "sigma_w_qp_window_ev": "-2.5:2.5"}
+    four = {**_RECIPE, "band_tail_outside": False, "band_tail_moments": 4, "band_tail_exact": False}
+    for ask in (dict(rpa_forces=True), dict(gw_density_file="exciton_gradient.h5")):
+        flat, cfg = read(band_tail=True, **ask)
+        assert flat == four and cfg.forces is not None
+
+
 def test_band_tail_five_outside_exact_and_fine_toml_roundtrip(tmp_path):
     """[gw] band_tail_exact, band_tail_outside, band_tail_moments=5 and [expert] fine tier round-trip cleanly."""
     from gw.gw_config import band_tail_identity

@@ -60,7 +60,7 @@ _GW_TOML_KEYS = frozenset({
     "number_bands_chi", "number_bands_sigma",
     "nval", "ncond", "number_bands_protected",
     "sigma_omega_range",
-    "broadening", "band_extrapolation", "w_band_tail", "sigma_band_tail",
+    "broadening", "band_extrapolation", "band_tail", "w_band_tail", "sigma_band_tail",
     "band_tail_outside", "band_tail_moments", "band_tail_exact",
     "head_correction",
     "rpa_forces", "gw_density_file", "gw_density_state", "force_frequencies", "forces_only", "energy_pseudo_dir",
@@ -869,7 +869,7 @@ def flatten_gw_bse_toml(
     for name, kind in (("force_frequencies", int), ("energy_pseudo_dir", str), ("level_shift", str)):
         if name in gw_tbl:
             _set_unique(flat, name, kind(gw_tbl[name]), f"[gw] {name}", origins)
-    for bk in ("w_band_tail", "sigma_band_tail", "band_tail_outside", "band_tail_exact",
+    for bk in ("band_tail", "w_band_tail", "sigma_band_tail", "band_tail_outside", "band_tail_exact",
                "rpa_forces", "forces_only", "nlcc"):
         if bk in gw_tbl:
             if not isinstance(gw_tbl[bk], bool):

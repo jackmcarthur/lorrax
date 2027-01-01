@@ -1612,6 +1612,9 @@ _DEFAULTS = {
     "screening_diagrams": "w_rpa",
     # WHERE THE W THAT SIGMA CONSUMES COMES FROM: ``compute`` | ``bgw_epsmat``.
     "screening_source": "compute",
+    # The recommended closure above the stored bands in W and Sigma, with the W sampling that goes with it:
+    # sets the keys of _BAND_TAIL_RECIPE that the deck does not name (_resolve_band_tail_recipe).
+    "band_tail": False,
     # The bands above number_bands in W, from closure moments (gw.band_tail).
     "w_band_tail": False,
     # The same bands in the sum over G (gw.band_tail_electrons); needs w_band_tail and
@@ -2484,6 +2487,41 @@ def resolve_optical_config(config, *, trs_allowed):
     if accuracy == config.sigma.w_accuracy:
         return config
     return _dc_replace(config, sigma=_dc_replace(config.sigma, w_accuracy=accuracy))
+
+
+#: What ``band_tail = true`` sets (docs/theory/band-tail.md, section 5d), in the order of their dependence.
+_BAND_TAIL_RECIPE = (
+    ("w_band_tail", True), ("sigma_band_tail", True), ("band_tail_outside", True), ("band_tail_moments", 5),
+    ("band_tail_exact", True), ("sigma_w_accuracy", "fine"), ("sigma_w_qp_window_ev", "-2.5:2.5"))
+
+
+def _resolve_band_tail_recipe(params) -> None:
+    """``band_tail = true``: the keys of :data:`_BAND_TAIL_RECIPE` as if the deck named them, unless it names them itself.
+
+    A key whose precondition the deck has switched off is left alone.  Forces, and the excitons they are made for, know
+    four moments without the two additions of Sigma_c, so a deck that asks for them gets these.
+    """
+    if not params["band_tail"]:
+        return
+    named = params[_DECK_NAMED_KEYS]
+    forces = bool(params["rpa_forces"]) or any(str(params.get(k) or "").strip() for k in ("gw_density_file", "exciton_weights"))
+    made = {}
+    for key, value in _BAND_TAIL_RECIPE:
+        if key in named:
+            continue
+        if key == "sigma_band_tail" and not (params["w_band_tail"] and not params["use_band_extrapolation"]):
+            continue
+        if key in ("band_tail_outside", "band_tail_moments", "band_tail_exact") and (forces or not params["sigma_band_tail"]):
+            continue
+        if key == "sigma_w_accuracy" and sigma_w_model_of(params["compute_mode"]) != "tangential":
+            continue
+        if key == "sigma_w_qp_window_ev" and str(params["sigma_w_accuracy"]).strip().lower() != "fine":
+            continue
+        params[key] = made[key] = value
+    params[_DECK_NAMED_KEYS] = frozenset(named) | frozenset(made)
+    shown = ", ".join(f"{k} = {str(v).lower() if isinstance(v, bool) else v}" for k, v in made.items())
+    _print_deck_report(f"  band_tail = true sets {shown or 'nothing: the deck names every key itself'}"
+                       + ("; for forces: four moments, band_tail_outside and band_tail_exact stay off" if forces else ""))
 
 
 def _resolve_tangential_inputs(params):
@@ -3614,6 +3652,7 @@ def read_lorrax_input(
             params[_DECK_NAMED_KEYS] = frozenset()
     _require_sys_dim(params, filename, allow_0d=allow_0d)
     _band_request_form(params, params[_DECK_NAMED_KEYS])
+    _resolve_band_tail_recipe(params)
     _resolve_tangential_inputs(params)
     _resolve_cd_inputs(params)
     _counts = resolve_band_counts(params, deck_named=params[_DECK_NAMED_KEYS])

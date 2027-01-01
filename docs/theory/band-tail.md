@@ -464,14 +464,22 @@ One number of bands for $W$ and $\Sigma$, about six per occupied band\*, the thr
 `sigma_w_accuracy = fine` for the pole model of $W$ ([sampling](tangential-w-model.md#small-sets)):
 
 ```toml
+[gw]
 number_bands = 59              # GaAs: 9 occupied bands with Ga 3d
 w_band_tail = true
 sigma_band_tail = true
 band_tail_outside = true
 band_tail_moments = 5
 band_tail_exact = true
+
+[expert]
 sigma_w_accuracy = "fine"
+sigma_w_qp_window_ev = "-2.5:2.5"
 ```
+
+The single key `band_tail = true` under `[gw]` stands for these seven settings below `number_bands`. A key that the deck names itself keeps its value, and the log lists the others.
+A deck that asks for forces, or for the exciton weights that they need, gets four moments without the outside term and the exact product instead, because the forces do not contain them;
+its levels are then those of the default closure, which are less accurate.
 
 Every occupied band counts, semicore bands too. The volume of the cell cancels: for free electrons six bands per occupied band end at
 $6^{2/3}=3.3$ Fermi energies of the electrons in the calculation, wherever that is in eV. A cutoff in eV instead gives a number of bands
