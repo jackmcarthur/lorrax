@@ -876,7 +876,7 @@ class Preparation:
     """
 
     #: ``(own atom, l, s)``: the functions that span the orbitals on a sphere, :class:`gw.band_tail_moments.AtomStates`.
-    states, shift, local_functions = None, 0.0, None
+    states, shift, local_functions, envelope = None, 0.0, None, None
 
     def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None, states=None,
                  keep_handoff: bool = False, handoff_defer_frame: bool = False,
@@ -1032,6 +1032,7 @@ class Preparation:
                     self.local_functions = singles.local
                     self._local_functions_set0 = self.local_functions
                     self._local_functions_set1 = self.local_functions
+                    self.envelope = self._envelope_set0 = self._envelope_set1 = getattr(singles, "envelope", None)
                     parts = (singles.g, singles.fold, singles.c)
                     if self._has_bt_window:
                         self._handoff_atom_states = btm.AtomStates(
@@ -1314,6 +1315,14 @@ class Preparation:
             safe_delete(loc_s0)
         safe_delete(self.local_functions)
         self.local_functions = None
+        env_s1, self._envelope_set1 = getattr(self, "_envelope_set1", None), None
+        env_s0, self._envelope_set0 = getattr(self, "_envelope_set0", None), None
+        env_cur, self.envelope = getattr(self, "envelope", None), None
+        if env_s1 is not None and env_s1 is not env_cur and env_s1 is not env_s0:
+            safe_delete(env_s1)
+        if env_s0 is not None and env_s0 is not env_cur:
+            safe_delete(env_s0)
+        safe_delete(env_cur)
 
     @property
     def n_sets(self) -> int:
@@ -1604,7 +1613,7 @@ class Preparation:
 
         k_chunk = blocks.k_chunk_size(blocks.n_bands)
         n_padded = None if share is None else len(share.places) * ranks
-        table = k_sh = u = atoms_s1 = ast_1 = local_s1 = None
+        table = k_sh = u = atoms_s1 = ast_1 = local_s1 = env_s1 = None
         set1_list = None
         try:
             table, _, u = blocks.tables(
@@ -1633,6 +1642,7 @@ class Preparation:
                 blocks.release_device_cache()
                 if ast_1 is not None:
                     local_s1 = getattr(ast_1, "local", None)
+                    env_s1 = getattr(ast_1, "envelope", None)
                     safe_delete(ast_1.g, ast_1.fold)
                     safe_delete_owned(ast_1.c, getattr(own, "c", None))
                     ast_1 = None
@@ -1662,6 +1672,11 @@ class Preparation:
             if prev_loc_s1 is not None and prev_loc_s1 is not loc_s0 and prev_loc_s1 is not self.local_functions:
                 safe_delete(prev_loc_s1)
             self._local_functions_set1 = local_s1
+            prev_env_s1 = getattr(self, "_envelope_set1", None)
+            env_s0 = getattr(self, "_envelope_set0", None)
+            if prev_env_s1 is not None and prev_env_s1 is not env_s0 and prev_env_s1 is not self.envelope:
+                safe_delete(prev_env_s1)
+            self._envelope_set1 = env_s1
 
             fields_is_qs = is_q_store(self.fields)
             fields_raw = getattr(self.fields, "raw", None) if fields_is_qs else self.fields
@@ -1725,8 +1740,10 @@ class Preparation:
                 release_spill_tree(atoms_s1, is_leaf=is_host_spill)
             if local_s1 is not None and local_s1 is not getattr(self, "_local_functions_set1", None):
                 safe_delete(local_s1)
+            if env_s1 is not None and env_s1 is not getattr(self, "_envelope_set1", None):
+                safe_delete(env_s1)
             if ast_1 is not None:
-                safe_delete(ast_1.g, ast_1.fold, getattr(ast_1, "local", None))
+                safe_delete(ast_1.g, ast_1.fold, getattr(ast_1, "local", None), getattr(ast_1, "envelope", None))
                 safe_delete_owned(ast_1.c, getattr(own, "c", None))
             raise
         finally:

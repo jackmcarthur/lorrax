@@ -412,3 +412,61 @@ def test_8abd_p2_3_qp_apart_overwrites_existing_between(tmp_path, monkeypatch):
     with h5py.File(out2, "r") as f:
         assert "between" in f[qp_apart.GROUP]
         assert f[qp_apart.GROUP]["between"].shape == (n_k, n_b, n_b)
+
+
+def test_read_exciton_gradient_slab_io_chunked_and_gate(cpu_mesh_2x2, tmp_path, monkeypatch):
+    """M4 Task 1: amplitudes bypass rank0_read_payload and read via chunked SlabIO; gate holds on mesh."""
+    from file_io import commit_state
+    from file_io.slab_io import SlabIO
+
+    rng = np.random.default_rng(2027)
+    data, out = _slopes(_model(rng), cpu_mesh_2x2, (0.3, 0.5, 0.7, 0.9, 1.1))
+    path = str(tmp_path / bse_gradient.FILE)
+    bse_gradient.write_exciton_gradient(path, out, data, cpu_mesh_2x2, n_occ=4)
+    order = np.random.default_rng(2028).permutation(N_K)
+    k_shuf = CELLS[order] / np.asarray(KGRID) + np.array([1.0, -1.0, 2.0])
+    ref = bse_gradient.read_exciton_gradient(path, k_crys=k_shuf, mesh=None)
+
+    meta_payloads = []
+    real_payload = commit_state.rank0_read_payload
+
+    def _spy_payload(p, *, stage, read, mesh=None):
+        res = real_payload(p, stage=stage, read=read, mesh=mesh)
+        meta_payloads.append(res)
+        return res
+
+    slab_calls = []
+    real_read_slab = SlabIO.read_slab
+
+    def _spy_read_slab(self, name, **kw):
+        slab_calls.append((name, kw.get("shape"), kw.get("offset"), kw.get("valid_shape"), kw.get("as_numpy")))
+        return real_read_slab(self, name, **kw)
+
+    monkeypatch.setattr(commit_state, "rank0_read_payload", _spy_payload)
+    monkeypatch.setattr(SlabIO, "read_slab", _spy_read_slab)
+
+    # 1. Default single-chunk SlabIO read: amplitudes NOT in rank0_read_payload!
+    got1 = bse_gradient.read_exciton_gradient(path, k_crys=k_shuf, mesh=cpu_mesh_2x2)
+    assert len(meta_payloads) == 1
+    _nums, meta_by_k, amp_shape, amps_direct = meta_payloads[0]
+    assert "amplitudes" not in meta_by_k and amps_direct is None
+    assert amp_shape == (5, N_C, N_V, N_K)
+    assert slab_calls == [("amplitudes", (5, N_C, N_V, N_K), (0, 0, 0, 0), (5, N_C, N_V, N_K), True)]
+    np.testing.assert_array_equal(got1.amplitudes, ref.amplitudes)
+    assert got1.amplitudes.flags["C_CONTIGUOUS"]
+
+    # 2. Forced chunked SlabIO path (2 excitons/slab -> 3 slabs: 2 + 2 + 1)
+    slab_calls.clear()
+    monkeypatch.setattr(bse_gradient, "_AMPLITUDES_SLAB_BYTES", 2 * 16 * N_C * N_V * N_K)
+    got2 = bse_gradient.read_exciton_gradient(path, k_crys=k_shuf, mesh=cpu_mesh_2x2)
+    assert [c[1][0] for c in slab_calls] == [2, 2, 1]
+    assert [c[2][0] for c in slab_calls] == [0, 2, 4]
+    np.testing.assert_array_equal(got2.amplitudes, ref.amplitudes)
+
+    # 3. GATE exciton_gradient_amplitudes raises identically on cpu_mesh_2x2 and mesh=None
+    old_path = str(tmp_path / "no_amps.h5")
+    with h5py.File(old_path, "w") as f:
+        f["pair_distribution"] = np.zeros((N_K, N_MU, N_MU))
+    for m_arg in (None, cpu_mesh_2x2):
+        with pytest.raises(ValueError, match="GATE exciton_gradient_amplitudes"):
+            bse_gradient.read_exciton_gradient(old_path, k_crys=k_shuf, mesh=m_arg)

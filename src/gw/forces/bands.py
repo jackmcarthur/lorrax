@@ -767,7 +767,6 @@ class StoredBands:
                 for i, what in enumerate([*spreads, *((outer.orbitals.points, x, outer_rg) for x in y)]):
                     found = spread(*what)
                     total[i] = found if start == 0 else _add_into_program()(total[i], found)
-                    jax.block_until_ready(total[i])
                 inner = final = final_g = f_sums = g_sums = out_grp = t = y = spreads = what = found = None
         finally:
             if owned_slices:
@@ -812,6 +811,127 @@ class StoredBands:
                 yield made[0], self.occupied_of(made[0]) if slice_occ else made[1]
                 made = None
         return results(), y_list
+
+    def act_excitons(self, half, orbitals: Orbitals, partner_points, shares, kinds, *, mirrored_orbitals=None):
+        """Batched attraction ``sum_s share_s sum_k kind_k * Y_{s,k}`` over ``B`` excitons sharing one ``_potentials``.
+
+        Shares one ``self._potentials`` call, one ``combine_all`` over ``2*B`` masked ``by_point`` slices,
+        and one ``self.convolution(..., need_t=False)`` per ``mu`` strip, accumulating directly into one
+        donated ``ROWS`` buffer (converting real rows once after the ``mu`` loop when ``real``).
+        """
+        from common.host_spill import safe_delete
+        partner_points, shares, kinds = list(partner_points), list(shares), list(kinds)
+        n_ex, n_kinds = len(partner_points), len(kinds)
+        if n_ex == 0 or n_kinds == 0:
+            return jnp.zeros_like(orbitals.rows)
+        mesh, per_rank, spins = self.mesh, self.prep.n_mu // self.mesh.size, self.spheres.spins
+        real = bool(self.opposite is not None and not jnp.iscomplexobj(half))
+        orb_rg = bool(getattr(orbitals, "real_gamma", False))
+        room = 2 if real else 1
+        n_ref = max(1 + 2 * n_kinds * n_ex, 5)
+        raw_chunk = max(1, min(per_rank, room * 5 * self.chunk // n_ref))
+        n_chunks = -(-per_rank // raw_chunk)
+        chunk = -(-per_rank // n_chunks)
+        raw_wmult = max(1, min(n_chunks, room * self.wide // chunk))
+        n_wide = -(-n_chunks // raw_wmult)
+        wide = chunk * (-(-n_chunks // n_wide))
+        padded_kinds = [orbitals.pad(k) for k in kinds]
+        g_weights = [everywhere((np.real(w) if real else w)[:, None], mesh) for w in padded_kinds]
+        row_weights = [
+            [everywhere((float(sh) * (np.real(w) if real else w))[..., None], mesh) for w in padded_kinds]
+            for sh in shares
+        ]
+        table = tuple((0, idx, idx, 1.0) for idx in range(n_kinds * n_ex))
+        orb_rows = orbitals.split if real else orbitals.rows
+        mir_use = (
+            mirrored_orbitals
+            if (mirrored_orbitals is not None and (not real or not jnp.iscomplexobj(mirrored_orbitals)))
+            else None
+        )
+        by_points = [collectives.transpose_xy(p, mesh) for p in partner_points]
+        potentials = None
+        acc = None
+        try:
+            for start in range(0, per_rank, chunk):
+                count, inside = min(chunk, per_rank - start), start % wide
+
+                def cut(a, axis, start=start, count=count, each=spins):
+                    return part(a, axis, start * each, count * each, mesh)
+
+                if inside == 0:
+                    if potentials is not None:
+                        safe_delete(*potentials)
+                        potentials = None
+                    h_sl = cut(half, 1, count=min(wide, per_rank - start), each=1)
+                    try:
+                        potentials = self._potentials([h_sl], real)
+                    finally:
+                        if h_sl is not half:
+                            safe_delete(h_sl)
+                mats = []
+                for bp in by_points:
+                    bp_sl = cut(bp, 1)
+                    try:
+                        for gw in g_weights:
+                            m = bp_sl * gw
+                            if real and not orb_rg:
+                                mp = parts(m, 2, mesh)
+                                safe_delete(m)
+                                m = mp
+                            mats.append(m)
+                    finally:
+                        if bp_sl is not bp:
+                            safe_delete(bp_sl)
+                try:
+                    g_sums = combine_all(mats, orb_rows, mesh, conj=not real, mirrored_rows=mir_use)
+                finally:
+                    safe_delete(*mats)
+                pot_chunk = piece(potentials[0], inside, count, mesh)
+                try:
+                    _, y = self.convolution([pot_chunk], (), g_sums, table, need_t=False)
+                finally:
+                    if pot_chunk is not potentials[0]:
+                        safe_delete(pot_chunk)
+                    safe_delete(*g_sums)
+                try:
+                    for s, pts_full in enumerate(partner_points):
+                        pts = cut(pts_full, 2)
+                        try:
+                            for k in range(n_kinds):
+                                pts_k = pts * row_weights[s][k]
+                                if real and not orb_rg:
+                                    pts_p = parts(pts_k, 1, mesh)
+                                    safe_delete(pts_k)
+                                    pts_k = pts_p
+                                try:
+                                    found = combine(pts_k, y[n_kinds * s + k], mesh)
+                                finally:
+                                    safe_delete(pts_k)
+                                if acc is None:
+                                    acc = found
+                                else:
+                                    acc = _add_into_program()(acc, found)
+                                    safe_delete(found)
+                        finally:
+                            if pts is not pts_full:
+                                safe_delete(pts)
+                finally:
+                    safe_delete(*y)
+            if real:
+                out = (complex_rows if orb_rg else join)(acc, self.opposite[0], mesh)
+                safe_delete(acc)
+                acc = out
+            return acc
+        except BaseException:
+            if acc is not None:
+                safe_delete(acc)
+            raise
+        finally:
+            if potentials is not None:
+                safe_delete(*potentials)
+            for bp, pp in zip(by_points, partner_points):
+                if bp is not pp:
+                    safe_delete(bp)
 
     def occupied_of(self, rows):
         """The rows of the occupied bands out of those of all, where these begin with them."""
@@ -1037,8 +1157,6 @@ class Backward:
                     for idx_f, (x, dx, rows) in enumerate(zip(f, df, y)):
                         y_ov = y_ovs[idx_f] if (y_ovs is not None and idx_f < len(y_ovs)) else None
                         outer.add(rows, *(scale * np.conj(outer.orbitals.pad(turn(w))) for w in (x, dx)), ov=y_ov)
-                    # A rank that ran out of memory fails here; else the others wait for it in a collective.
-                    jax.block_until_ready((self.mixing, self.final, self.open, outer.open))
                     # The next block needs the room of what this one leaves: as much as all stored bands take, and more.
                     inner = y = ov_out = t_ovs = y_ovs = ov = y_ov = t_bands = t_occupied = rows = halves = made = None
                 made_groups = None

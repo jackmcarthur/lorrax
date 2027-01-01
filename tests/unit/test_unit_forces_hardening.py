@@ -1833,3 +1833,305 @@ def test_states_of_broadcasts_from_rank0_and_across_gap_guard(cpu_mesh_2x2, monk
     assert np.all(np.isfinite(mix_gap))
     assert mix_gap[0, 1, 2] == 0.0 and mix_gap[0, 2, 1] == 0.0
     assert abs(mix_gap[0, 0, 3]) > 0.0
+
+
+def test_m4_envelope_handoff_gate_release_and_swap_local(cpu_mesh_2x2, monkeypatch):
+    """M4 Task 3.1: Preparation envelope cleanup, Closure envelope gate + duck-check, and _outer_slope swap."""
+    from jax.sharding import Mesh
+    from gw import band_tail_moments as btm
+    from gw.forces import closure as clos_mod, energies, preparation as prep_mod
+
+    mesh = cpu_mesh_2x2
+    # 1. Preparation.release() frees distinct _envelope_set1 / _envelope_set0 / envelope cleanly without aliasing errors.
+    p_rel = object.__new__(prep_mod.Preparation)
+    p_rel.stacks, p_rel.local_functions = set(), None
+    e0 = jnp.ones((2, 4), dtype=jnp.float64)
+    e1 = jnp.full((2, 4), 2.0, dtype=jnp.float64)
+    p_rel.envelope = p_rel._envelope_set0 = e0
+    p_rel._envelope_set1 = e1
+    p_rel.release()
+    assert e0.is_deleted() and e1.is_deleted()
+    assert p_rel.envelope is None and p_rel._envelope_set0 is None and p_rel._envelope_set1 is None
+
+    # 2. Closure._resolve_envelope verifies agreement, avoids P=1 alias double-free, and fires GATE on mismatch.
+    assert not clos_mod._accepts_kwarg(lambda a, b: None, "with_envelope")
+    assert clos_mod._accepts_kwarg(lambda a, b, with_envelope=False: None, "with_envelope")
+    p1_mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    b_sample = jnp.asarray([[[1.0, 2.0], [3.0, 4.0], [0.5, 1.5]]], dtype=jnp.float64)
+    env_exact = btm._envelope_weights(b_sample)
+    clos_p1 = object.__new__(clos_mod.Closure)
+    clos_p1.prep = NS(mesh=p1_mesh, envelope=env_exact)
+    clos_p1.b = clos_p1.c = clos_p1.local = None
+    env_used = clos_p1._resolve_envelope(b_sample)
+    np.testing.assert_allclose(np.asarray(env_used), np.asarray(env_exact))
+    np.testing.assert_allclose(np.asarray(clos_p1.envelope), np.asarray(env_exact))
+    clos_p1.release()
+    assert not env_exact.is_deleted(), "P=1 Closure.release() must not free aliased prep.envelope"
+    assert clos_p1.envelope is None
+
+    # Negative controls: value mismatch and shape mismatch fire GATE forces_closure_envelope.
+    clos_p1.prep = NS(mesh=p1_mesh, envelope=env_exact + 1.0e-5)
+    with pytest.raises(ValueError, match="GATE forces_closure_envelope"):
+        clos_p1._resolve_envelope(b_sample)
+    clos_p1.prep = NS(mesh=p1_mesh, envelope=jnp.ones((2, 2), dtype=jnp.float64))
+    with pytest.raises(ValueError, match="GATE forces_closure_envelope"):
+        clos_p1._resolve_envelope(b_sample)
+
+    # Also test 2x2 mesh Closure._resolve_envelope + release.
+    clos = object.__new__(clos_mod.Closure)
+    b_4 = jnp.tile(b_sample, (4, 1, 1))
+    env_4 = btm._envelope_weights(b_4)
+    clos.prep = NS(mesh=mesh, envelope=env_4)
+    clos.b = clos._by_atom(b_4)
+    clos.c = clos._by_atom(jnp.ones((4, 3, 1, 1, 3, 3), dtype=jnp.float64))
+    clos.local = clos._by_atom(jnp.ones((4, 2, 2), dtype=jnp.float64))
+    clos._resolve_envelope(b_4)
+    clos.release()
+    assert not env_4.is_deleted()
+    assert clos.envelope is None and clos.local is None
+
+    # 3. _outer_slope swap_local swaps BOTH clos.local and clos.envelope without deleting prep._envelope_set1.
+    env_s0 = jnp.ones((4, 2), dtype=jnp.float64)
+    env_s1 = jnp.full((4, 2), 3.0, dtype=jnp.float64)
+    loc_s1 = jnp.full((4, 2, 2), 5.0, dtype=jnp.float64)
+    orig_local = clos._by_atom(jnp.ones((4, 2, 2), dtype=jnp.float64))
+    orig_env = clos._by_atom(jnp.copy(env_s0))
+    seen_in_clos = {}
+
+    class _StubClos:
+        def __init__(self):
+            self.prep = NS(mesh=mesh)
+            self.crystal = NS(atoms=NS(tag="a0"))
+            self.local = orig_local
+            self.envelope = orig_env
+            self.b = clos._by_atom(jnp.ones((4, 3, 2), dtype=jnp.float64))
+
+        def _by_atom(self, own):
+            return clos._by_atom(own)
+
+        def __call__(self, pulls, row, orbitals, weight, **kw):
+            seen_in_clos["local"] = np.asarray(self.local).copy()
+            seen_in_clos["envelope"] = np.asarray(self.envelope).copy()
+            z_r = jnp.zeros_like(orbitals.rows)
+            return z_r, z_r, np.zeros(1), np.zeros((1, 3))
+
+    stub_clos = _StubClos()
+    orb = pw.Orbitals(
+        _rows(np.ones((1, 4, 2), complex), mesh),
+        _face(np.ones((1, 4, 4), complex), mesh),
+        np.zeros((1, 4)), 0, 4,
+    )
+    outer = bands.Outer(orb, mesh)
+    prep_stub = NS(
+        mesh=mesh, lap=lambda *_a: None,
+        _atoms_set1=stub_clos.crystal.atoms,
+        _local_functions_set0=None, _local_functions_set1=loc_s1, local_functions=None,
+        _envelope_set1=env_s1,
+    )
+    work_stub = NS(prep=prep_stub, field=NS(rest=lambda: None), closure=stub_clos)
+    back_stub = NS(add=lambda *_a, **_kw: None, mixing=jnp.zeros((1, 1)))
+    energies._outer_slope(work_stub, [], None, None, 4, outer, np.ones((1, 4)), back_stub, release_z=False)
+    np.testing.assert_allclose(seen_in_clos["envelope"], np.full((4, 2), 3.0))
+    np.testing.assert_allclose(seen_in_clos["local"], np.full((4, 2, 2), 15.0))
+    assert stub_clos.local is orig_local and stub_clos.envelope is orig_env
+    assert not env_s1.is_deleted() and not orig_env.is_deleted() and not orig_local.is_deleted()
+
+
+def test_m4_tail_moments_gate_picks_and_early_release(cpu_mesh_2x2, monkeypatch, caplog):
+    """M4 Tasks 3.2 & 3.4: GATE forces_tail_moments on NaN, sequence_picks logging, and pre-closing release."""
+    import logging
+    from gw.forces import energies, matrices, preparation as prep_mod
+
+    mesh = cpu_mesh_2x2
+    n_mu = 4
+
+    def _make_prep_and_work():
+        eye_f = _face(np.eye(n_mu, dtype=np.complex128)[None], mesh)
+        prep = object.__new__(prep_mod.Preparation)
+        prep.mesh = mesh
+        prep.n_q, prep.n_mu, prep.g_s = 1, n_mu, 2.0
+        prep.real = np.array([False])
+        prep.q_weight = np.array([1.0])
+        prep.levels = NS(edge_ry=1.0, top_ry=0.0, n_stored=2)
+        prep.energy = np.array([[-0.5, 0.5]])
+        prep.n_occ = 1
+        prep.carriers = None
+        prep.device_budget = 1e10
+        prep.stacks = set()
+        prep.receipt = {}
+        prep.roomy = lambda *_a, **_kw: True
+        prep.short = lambda *_a, **_kw: False
+        prep.blocks = lambda n, _r, _h: [np.arange(n)] if n else []
+        prep.frame = NS(get=lambda _r, _rows: eye_f)
+        prep.closure = NS(get=lambda _r, _rows: eye_f)
+        prep.stored = NS(get=lambda _r, _rows: eye_f)
+        prep.run = lambda stage, ops, *tbls, **kw: stage(None, ops, *tbls, **kw)
+        rule = NS(nu=np.array([0.5]), weight=np.array([0.2]), tau=np.array([0.1]), static=np.array([1.0]))
+        return prep, NS(prep=prep, rule=rule), eye_f
+
+    # 1. Non-finite tail_stage output raises GATE forces_tail_moments.
+    prep1, work1, eye1 = _make_prep_and_work()
+    nan_f = _face(np.full((1, n_mu, n_mu), np.nan + 0j), mesh)
+    chi_stub1 = NS(mixed=lambda c, rows: [eye1] * len(c))
+    with monkeypatch.context() as mp:
+        mp.setattr(matrices, "tail_stage", lambda _ops, _in, **_kw: {
+            "trial": [nan_f, eye1, eye1, eye1, eye1],
+            "t": [eye1, eye1],
+            "occupied": [eye1] * 5,
+            "choice": (np.array([1.0]), np.array([1.0]), np.array([0.0])),
+        })
+        with pytest.raises(ValueError, match="GATE forces_tail_moments"):
+            energies._screen(work1, chi_stub1, np.ones((1, 5)))
+
+    # 2. Sequence picks recorded + warning logged when >0 or -1, and trial/occupied freed BEFORE closing_stage!
+    prep2, work2, eye2 = _make_prep_and_work()
+    chi_stub2 = NS(mixed=lambda c, rows: [eye2] * len(c))
+    owned_trial = [_face(np.eye(n_mu, dtype=np.complex128)[None] * (k + 1), mesh) for k in range(5)]
+    owned_occ = [_face(np.eye(n_mu, dtype=np.complex128)[None] * (k + 6), mesh) for k in range(5)]
+    owned_t0 = [_face(np.eye(n_mu, dtype=np.complex128)[None] * (k + 11), mesh) for k in range(2)]
+    closing_saw = {}
+
+    def _spy_closing(_ops, operands, **_kw):
+        closing_saw["trial_deleted"] = all(x.is_deleted() for x in owned_trial)
+        closing_saw["occ_deleted"] = all(x.is_deleted() for x in owned_occ)
+        closing_saw["t0_alive"] = all(not x.is_deleted() for x in owned_t0)
+        return [_face(np.eye(n_mu, dtype=np.complex128)[None], mesh) for _ in range(4)]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(matrices, "FOLLOW_TRIAL", False)
+        mp.setattr(matrices, "tail_stage", lambda _ops, _in, **_kw: {
+            "trial": list(owned_trial), "t": list(owned_t0), "occupied": list(owned_occ),
+            "choice": (np.array([1.0]), np.array([1.0]), np.array([0.0])),
+            "picks": {"clip": np.array([0]), "regular": np.array([2])},
+        })
+        mp.setattr(matrices, "frequency_stage", lambda _ops, _in, **_kw: {
+            "value": _face(np.eye(n_mu, dtype=np.complex128)[None], mesh),
+            "k_bar": _face(np.eye(n_mu, dtype=np.complex128)[None], mesh),
+            "pull": [_face(np.eye(n_mu, dtype=np.complex128)[None], mesh) for _ in range(5)],
+        })
+        mp.setattr(matrices, "closing_stage", _spy_closing)
+        with caplog.at_level(logging.WARNING):
+            _, z, _, pulls = energies._screen(work2, chi_stub2, np.ones((1, 5)))
+        z.release()
+        pulls.release()
+
+    assert prep2.receipt["sequence_picks"] == {"clip": [0], "regular": [2]}
+    assert any("sequence fallback regular" in rec.message for rec in caplog.records)
+    assert closing_saw == {"trial_deleted": True, "occ_deleted": True, "t0_alive": True}
+    assert all(x.is_deleted() for x in owned_t0)
+
+
+def test_m4_convolution_and_band_tail_samples_compile_hygiene(cpu_mesh_2x2):
+    """M4 Task 3.5: _convolution_program weight changes and band_tail_samples traced tables reuse compiles."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw import band_tail_algebra as algebra, band_tail_samples as bts
+    from solvers.moment_tail import local_ops
+
+    mesh = cpu_mesh_2x2
+    rng = np.random.default_rng(404)
+    # 1. _convolution_program shares ONE cache entry across distinct float weights/signs.
+    k = np.array([[0.0, 0.0, 0.0]])
+    g = np.array([[i, j, 0] for i in (-1, 0, 1) for j in (-1, 0, 1)])[None]
+    live = np.ones((1, 9), bool)
+    spheres = pw.Spheres((9, 9, 1), (1, 1, 1), k, np.arange(1), g, live, spins=1)
+    conv = pw.Convolution(spheres, k, g, live, mesh)
+    a = _rows(_random(rng, 1, 4, 9), mesh)
+    v = _rows(_random(rng, 1, 4, 9), mesh)
+    pw._convolution_program.cache_clear()
+    t1, y1 = conv([a], [v], [v], ((0, 0, 0, 1.0),))
+    hits0 = pw._convolution_program.cache_info()
+    t2, y2 = conv([a], [v], [v], ((0, 0, 0, -2.5),))
+    hits1 = pw._convolution_program.cache_info()
+    assert hits1.misses == hits0.misses and hits1.hits == hits0.hits + 1
+    np.testing.assert_allclose(np.asarray(t2[0]), -2.5 * np.asarray(t1[0]), rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(np.asarray(y2[0]), -2.5 * np.asarray(y1[0]), rtol=1e-13, atol=1e-13)
+
+    # 2. band_tail_samples: traced tables match legacy tuples & avoid _local_program recompiles on cutoff/window shifts.
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    b, n_mat = 2, 8
+    edge = 2.5
+    draw = lambda *sh: rng.standard_normal(sh) + 1j * rng.standard_normal(sh)
+    dag = lambda x: np.conj(np.swapaxes(x, 1, 2))
+    a_m = draw(b, n_mat, 2 * n_mat)
+    h = np.linalg.cholesky(a_m @ dag(a_m) / n_mat)
+    x_e, low_m = 1.0 + rng.gamma(2.0, 0.5, 100), draw(b, n_mat, 20)
+    f_m = draw(b, n_mat, 100) * np.exp(-0.3 * x_e) / 8.0
+    closure = [((f_m * (edge * x_e) ** p) @ dag(f_m) + dag(h) @ (low_m @ dag(low_m)) * 0.02**p @ h) for p in range(5)]
+    stored = [(low_m @ dag(low_m)) * 0.02**p for p in range(5)]
+    v_mat = h @ dag(h)
+
+    rule1, rule2 = bts.sample_rule(60.0, 2.5), bts.sample_rule(90.0, 3.5)
+    for five in (False, True):
+        algebra._local_program.cache_clear()
+        nodes1 = tuple(float(u) / edge for u in rule1.nodes)
+        nodes2 = tuple(float(u) / edge for u in rule2.nodes)
+        between = [(low_m / (0.02 + 0.5 * u**2)) @ dag(low_m) * 0.01 for u in nodes1]
+        ops_raw = [*closure[:4], *stored[:4], h, v_mat, *((closure[4], stored[4]) if five else ()), *between]
+        ops_dev = [jax.device_put(jnp.asarray(x), face) for x in ops_raw]
+        want = bts.samples_stage(
+            local_ops(), [jnp.asarray(x) for x in ops_raw], n_sets=1, g_s=2.0, edge=edge, first=0.8,
+            nodes=nodes1, weights=tuple(tuple(float(c) for c in r) for r in rule1.weights), with_v=True,
+        )
+        t1 = bts.samples_tables(nodes1, rule1.weights, b, mesh)
+        got1 = algebra.run_stage(
+            bts.samples_stage, mesh, list(ops_dev), *t1,
+            whole=True, n_sets=1, g_s=2.0, edge=edge, first=0.8, with_v=True,
+        )
+        for x, y in zip(jax.tree.leaves(want), jax.tree.leaves(got1)):
+            np.testing.assert_allclose(np.asarray(y), np.asarray(x), atol=1e-9 * max(np.abs(np.asarray(x)).max(), 1e-30))
+        ci1 = algebra._local_program.cache_info()
+        t2 = bts.samples_tables(nodes2, rule2.weights, b, mesh)
+        algebra.run_stage(
+            bts.samples_stage, mesh, list(ops_dev), *t2,
+            whole=True, n_sets=1, g_s=2.0, edge=edge + 0.4, first=0.9, with_v=True,
+        )
+        ci2 = algebra._local_program.cache_info()
+        assert ci2.misses == ci1.misses and ci2.hits == ci1.hits + 1
+
+    # 3. linear_stage with poles2 (n_low=2) & 5 moments: traced tables match legacy tuples with 0 extra compiles.
+    algebra._local_program.cache_clear()
+    y_hi = 0.2 * draw(15, n_mat)
+    w_hi = (6.0 / 13.605693) * 50.0 ** rng.random(15)
+    y_lo = 0.2 * draw(2, n_mat)
+    w_lo = np.array([1.5, 3.0]) / 13.605693
+
+    def _samp(rule, u):
+        return (np.einsum("jm,j,jn->mn", y_hi, w_hi**2 / (w_hi**2 + u**2), y_hi.conj())
+                + np.einsum("jm,j,jn->mn", y_lo, w_lo**2 / (w_lo**2 + u**2), y_lo.conj()))
+
+    parts1 = np.einsum("pa,amn->pmn", rule1.weights, np.stack([_samp(rule1, u) for u in rule1.nodes]))
+    c_win = draw(30, n_mat)
+    x_win = 1.2 * edge * (1.0 + 2.0 * rng.random(30))
+    win_m = [np.einsum("im,i,in->mn", c_win, (x_win / edge) ** p, c_win.conj()) for p in range(5)]
+    b_mod = np.concatenate([y_lo, y_hi[:2]]).T * np.concatenate([w_lo, w_hi[:2]])[None]
+    p2_arr = np.broadcast_to((np.concatenate([w_lo, w_hi[:2]]) ** 2)[None], (b, 4))
+    lin_ops = [h, np.broadcast_to(np.eye(n_mat, dtype=np.complex128)[None], (b, n_mat, n_mat)),
+               np.broadcast_to(b_mod[None], (b, n_mat, 4)),
+               *(np.broadcast_to(d[None], (b, n_mat, n_mat)) for d in parts1),
+               *(np.broadcast_to(m[None], (b, n_mat, n_mat)) for m in win_m)]
+    poles1 = tuple(float(g_p) / edge for g_p in rule1.energies)
+    poles2_t = tuple(float(g_p) / (edge + 0.3) for g_p in rule2.energies)
+    nodes1 = tuple(float(u) / edge for u in rule1.nodes)
+    nodes2 = tuple(float(u) / (edge + 0.3) for u in rule2.nodes)
+    ceil1 = 5.0 / 13.605693
+    want_lin = bts.linear_stage(
+        local_ops(), [jnp.asarray(x) for x in lin_ops], jnp.asarray(p2_arr),
+        edge=edge, first=1.2, poles=poles1,
+        weights=tuple(tuple(float(c) for c in r) for r in rule1.weights), nodes=nodes1, ceiling=ceil1,
+    )
+    lin_dev = [jax.device_put(jnp.asarray(x), face) for x in lin_ops]
+    p2_dev = jax.device_put(jnp.asarray(p2_arr), rep)
+    lt1 = bts.linear_tables(poles1, poles2=p2_dev, weights=rule1.weights, nodes=nodes1, n_q=b, mesh=mesh)
+    got_lin1 = algebra.run_stage(
+        bts.linear_stage, mesh, list(lin_dev), *lt1, whole=True, edge=edge, first=1.2, ceiling=ceil1,
+    )
+    for x, y in zip(jax.tree.leaves(want_lin), jax.tree.leaves(got_lin1)):
+        np.testing.assert_allclose(np.asarray(y), np.asarray(x), atol=1e-8 * max(np.abs(np.asarray(x)).max(), 1e-30))
+    lci1 = algebra._local_program.cache_info()
+    lt2 = bts.linear_tables(poles2_t, poles2=p2_dev, weights=rule2.weights, nodes=nodes2, n_q=b, mesh=mesh)
+    algebra.run_stage(
+        bts.linear_stage, mesh, list(lin_dev), *lt2, whole=True, edge=edge + 0.3, first=1.3, ceiling=ceil1 + 0.05,
+    )
+    lci2 = algebra._local_program.cache_info()
+    assert lci2.misses == lci1.misses and lci2.hits == lci1.hits + 1

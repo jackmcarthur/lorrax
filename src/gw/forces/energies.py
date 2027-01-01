@@ -290,7 +290,26 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         tail = prep.run(matrices.tail_stage, [*moments(0, share), *h_args], **units, **h_kw)
         trial, t0, occupied = tail["trial"], tail["t"], tail["occupied"]
         choice = tail.get("choice")
+        picks = tail.get("picks")
         del tail
+        if not algebra.all_finite([*trial, *t0, *occupied], prep.mesh):
+            safe_delete(*trial, *t0, *occupied)
+            raise ValueError(
+                "GATE forces_tail_moments: got: non-finite trial, t0, or occupied moments from tail_stage; "
+                "want: all tail moments finite across every q; why: closure minus stored bands lost "
+                "positivity or diverged during omitted-moment repair; fix: raise number_bands or the "
+                "centroid count, or check WFN/projector convergence."
+            )
+        if isinstance(picks, dict) and picks:
+            rec_picks = prep.receipt.setdefault("sequence_picks", {})
+            for name, val in picks.items():
+                vals = [int(v) for v in np.asarray(val, dtype=int).ravel()]
+                rec_picks.setdefault(str(name), []).extend(vals)
+                if any(v > 0 or v == -1 for v in vals):
+                    log.warning(
+                        "forces tail_stage sequence fallback %s on q[%d:%d]: picks=%s",
+                        name, rows.start, rows.stop, vals,
+                    )
         mine = prep.run(matrices.carrier_stage, [*moments(1), *h_args, *t0], edge=edge, **h_kw) if carriers else ()
         if choice is not None:
             kept_c = np.asarray(choice[0], dtype=np.float64)
@@ -487,16 +506,21 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
                 return acc if acc is not None else pulls.get(r_idx, rows)
 
             if not matrices.FOLLOW_TRIAL:                           # the trial vectors, and with them the regular part, stay fixed
-                for i, use in enumerate((kept, 1.0)[:sets]):
-                    weight = np.zeros(prep.n_q)
-                    weight[rows.start:rows.stop] = q_weight * use
-                    part = [_take_pull(r_idx) for r_idx in (*range(4 * i, 4 * i + 4), 4 * sets + i)]
-                    closed = prep.run(matrices.closing_stage, [*part, *t0])
-                    safe_delete(*part)
-                    for kappa, m in enumerate(closed):
-                        pulls.put(4 * i + kappa, rows, m, weight * edge**-kappa)
-                    del closed
-                safe_delete(*trial, *occupied, *t0, *(mine if carriers else ()))
+                t0_ids = {id(x) for x in t0}
+                safe_delete(*(x for x in (*trial, *occupied, *(mine if carriers else ())) if id(x) not in t0_ids))
+                trial = occupied = mine = ()
+                try:
+                    for i, use in enumerate((kept, 1.0)[:sets]):
+                        weight = np.zeros(prep.n_q)
+                        weight[rows.start:rows.stop] = q_weight * use
+                        part = [_take_pull(r_idx) for r_idx in (*range(4 * i, 4 * i + 4), 4 * sets + i)]
+                        closed = prep.run(matrices.closing_stage, [*part, *t0])
+                        safe_delete(*part)
+                        for kappa, m in enumerate(closed):
+                            pulls.put(4 * i + kappa, rows, m, weight * edge**-kappa)
+                        del closed
+                finally:
+                    safe_delete(*t0)
                 return
             p_occ_in = [_take_pull(r_idx) for r_idx in (0, 1, 2, 3, 4 * sets)]
             p_m1_trial = trial_acc["static"]
@@ -619,23 +643,34 @@ def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer
         and hasattr(clos, "_by_atom")
     )
     old_crystal, old_local, tmp_local = clos_crystal, getattr(clos, "local", None), None
+    old_env, tmp_env, env_s1 = getattr(clos, "envelope", None), None, None
     with _aside(back):
         try:
             if swap_atoms:
                 clos.crystal = replace(clos_crystal, atoms=atoms_s1)
             if swap_local:
-                reuse = getattr(prep, "_carrier_reuse", None)
-                own_obj = reuse.get("own") if isinstance(reuse, dict) else None
-                b_own = getattr(own_obj, "b", None)
-                if b_own is None and getattr(clos, "b", None) is not None:
-                    b_own = (
-                        clos.b.addressable_shards[0].data
-                        if len(mesh.local_devices) == 1
-                        else jnp.asarray(np.asarray(clos.b)[:int(loc_s1.shape[0])])
-                    )
-                b_real = b_own.real if jnp.iscomplexobj(b_own) else b_own
-                env = btm._envelope_weights(b_real)[:, None, :]
-                tmp_local = clos._by_atom(loc_s1 * env)
+                env_s1 = getattr(prep, "_envelope_set1", None)
+                if env_s1 is not None and not (isinstance(env_s1, jax.Array) and env_s1.is_deleted()):
+                    env_use = jnp.asarray(env_s1, dtype=jnp.float64)
+                    tmp_env = clos._by_atom(jnp.copy(env_use))
+                    clos.envelope = tmp_env
+                else:
+                    env_s1 = None
+                    reuse = getattr(prep, "_carrier_reuse", None)
+                    own_obj = reuse.get("own") if isinstance(reuse, dict) else None
+                    b_own = getattr(own_obj, "b", None)
+                    if b_own is None and getattr(clos, "b", None) is not None:
+                        b_own = (
+                            clos.b.addressable_shards[0].data
+                            if len(mesh.local_devices) == 1
+                            else jnp.asarray(np.asarray(clos.b)[:int(loc_s1.shape[0])])
+                        )
+                    b_real = b_own.real if jnp.iscomplexobj(b_own) else b_own
+                    env_use = btm._envelope_weights(b_real)
+                    if old_env is not None:
+                        tmp_env = clos._by_atom(jnp.copy(env_use))
+                        clos.envelope = tmp_env
+                tmp_local = clos._by_atom(loc_s1 * env_use[:, None, :])
                 clos.local = tmp_local
             opened, slope, local, projector = clos(
                 pulls, row, orbitals, weight, **({} if exterior is None else dict(exterior=exterior)))
@@ -644,6 +679,10 @@ def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer
                 clos.crystal = old_crystal
             if swap_local:
                 clos.local = old_local
+                if tmp_env is not None:
+                    clos.envelope = old_env
+                    if tmp_env is not env_s1:
+                        safe_delete(tmp_env)
                 safe_delete(tmp_local)
     # <m|A(e_n)|n> is linear in e_n, with the same weight its slope mixes two states, else its difference.
     r = overlaps(orbitals.rows, opened, mesh)

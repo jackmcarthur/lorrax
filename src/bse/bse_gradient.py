@@ -42,6 +42,8 @@ _ENERGY_ERROR = 1.0e-5
 _ONE_LEVEL = 1.0e-4
 #: Share of the device budget the pair amplitudes of one exciton may take.
 _TILE_SHARE = 0.15
+#: Maximum SlabIO chunk size (bytes) when reading ``amplitudes`` collectively (<= 64 MiB).
+_AMPLITUDES_SLAB_BYTES = 64 << 20
 
 _X = P("x", "y", None)                                              # (c, v, k)
 _AT_X, _AT_Y = P(None, None, None, "x"), P(None, None, None, "y")   # orbitals (k, n, s, point), all bands
@@ -443,7 +445,7 @@ def read_exciton_gradient(path: str, *, k_crys=None, mesh=None) -> ExcitonGradie
     from common.kpoint_utils import match_kpoints_periodic
     from file_io.commit_state import open_h5_settled, rank0_read_payload
 
-    def _read():
+    def _read_meta():
         with open_h5_settled(path, "r") as f:
             if "pair_distribution" not in f:
                 return None
@@ -456,17 +458,38 @@ def read_exciton_gradient(path: str, *, k_crys=None, mesh=None) -> ExcitonGradie
             numbers |= dict(first=int(of["first_band"]), kgrid=tuple(int(n) for n in of["kgrid"]), shares=weights[weights != 0.0],
                             exciton_weights=weights)
             by_k = {k: np.asarray(f[k][()]) for k in ("kpts", "density_matrix", "energies")}
-            by_k["amplitudes"] = np.moveaxis(np.asarray(f["amplitudes"][()]), 3, 0)
             if "rotation" in f:
                 numbers["rotation_first"] = int(of["rotation_first"])
                 by_k |= {k: np.asarray(f[k][()]) for k in ("rotation", "rotation_energy", "rotation_between") if k in f}
-            return numbers, by_k
+            amp_shape = tuple(int(d) for d in f["amplitudes"].shape)
+            amps_direct = np.asarray(f["amplitudes"][()], dtype=np.complex128) if mesh is None else None
+            return numbers, by_k, amp_shape, amps_direct
 
-    found = (_read() if mesh is None
-             else rank0_read_payload(path, stage="bse.exciton_gradient.read", read=_read, mesh=mesh))
+    found = (_read_meta() if mesh is None
+             else rank0_read_payload(path, stage="bse.exciton_gradient.read", read=_read_meta, mesh=mesh))
     if found is None:
         return None
-    numbers, by_k = found
+    numbers, by_k, amp_shape, amps = found
+    if mesh is not None:
+        from file_io.slab_io import SlabIO
+        n_s, n_c, n_v, n_k = amp_shape
+        amps = np.empty(amp_shape, dtype=np.complex128)
+        if n_s > 0:
+            s_chunk = max(1, min(n_s, int(_AMPLITUDES_SLAB_BYTES // max(1, 16 * n_c * n_v * n_k))))
+            with SlabIO(path, mode="r", mesh=mesh) as io:
+                for s0 in range(0, n_s, s_chunk):
+                    cnt = min(s_chunk, n_s - s0)
+                    amps[s0:s0 + cnt] = io.read_slab(
+                        "amplitudes",
+                        shape=(cnt, n_c, n_v, n_k),
+                        dtype=np.complex128,
+                        offset=(s0, 0, 0, 0),
+                        valid_shape=(cnt, n_c, n_v, n_k),
+                        mesh=mesh,
+                        partition_spec=P(),
+                        as_numpy=True,
+                    )
+    at = None
     if k_crys is not None:
         try:
             at, _ = match_kpoints_periodic(k_crys, by_k["kpts"], sign=-1, tol=1.0e-6, require_bijection=True)
@@ -476,7 +499,8 @@ def read_exciton_gradient(path: str, *, k_crys=None, mesh=None) -> ExcitonGradie
                 "fix: match WFN k-grid to the BSE run that produced exciton_gradient.h5."
             ) from exc
         by_k = {k: x[at] for k, x in by_k.items()}
-    by_k["amplitudes"] = np.moveaxis(by_k["amplitudes"], 0, 1)
+    amps_k = np.moveaxis(amps, 3, 1)
+    by_k["amplitudes"] = np.ascontiguousarray(amps_k[:, at] if at is not None else amps_k)
     return ExcitonGradient(path=path, **numbers, **by_k)
 
 

@@ -15,7 +15,6 @@ at Gamma with real orbitals if the amplitude is complex.  Theory: docs/theory/ex
 """
 from __future__ import annotations
 
-from copy import copy
 from dataclasses import dataclass, replace
 from functools import lru_cache
 
@@ -24,7 +23,7 @@ import numpy as np
 
 from common.units import RYD_TO_EV
 
-from .bands import Outer
+from .bands import _add_into_program, _maybe_mirror_rows
 from .planewaves import FACE, REP, Orbitals, _compiled, at_points, combine, device_face, everywhere, overlaps
 from .preparation import Preparation, Stack
 
@@ -98,32 +97,109 @@ class Kernel:
         those the interpolation vectors were fitted to.  ``row`` of ``matrices``: ``-(1 + K)^-1`` at zero frequency, weights
         of q included.
         """
+        from common.host_spill import safe_delete
         from distrib_la import matmul
+        from lxkit import memory
         mesh, prep, n_v = stored.mesh, stored.prep, self.amplitudes.shape[3]
         n = self.first + np.arange(self.stop - self.first)
         kinds = [np.pad(on * np.ones((len(orbitals.energy), 1)), ((0, 0), (self.first, 0)))
                  for on in (n >= prep.n_occ, n < prep.n_occ)]       # electrons and holes, over all bands
         only = [everywhere(orbitals.pad(x)[..., None], mesh) for x in kinds]
+        only_both = only[0] + only[1]
         half = matmul(stored.frame, matrices.all_q(row), mesh=mesh, batched_route="auto")
         total, excitons = jnp.zeros_like(orbitals.rows), list(zip(self.shares, self.amplitudes))
         if orbitals.real_gamma:                                     # both energies are sums over the two real parts of A
             excitons = [(share, x + 0.0j) for share, a in excitons for x in _real_parts(a)]
         else:                                                       # sum_a psi_a(r) P_a(nu)^* is not real, whatever W is
-            half = half + 0.0j
-        for share, a in excitons:
-            mix = np.zeros((len(a), len(n), len(n)), complex)       # |P_n> = sum_m mix[n, m] |m>
-            mix[:, n_v:, :n_v], mix[:, :n_v, n_v:] = np.conj(a), np.swapaxes(a, 1, 2)
-            partner = combine(device_face(self.on_rows(orbitals, self.on_rows(orbitals, mix, 1), 2), mesh), orbitals.rows, mesh)
-            pair = replace(orbitals, points=at_points(partner, stored.spheres, prep.meta, mesh, real_gamma=orbitals.real_gamma))
-            outer, inside = Outer(pair, mesh), copy(stored)         # the points of the partners in the place of their own
-            inside.bands = inside.occupied = pair
-            inside.by_point = outer.by_point
-            made = inside.act([half], outer, kinds, kinds, ((0, 0, 0, 1.0), (0, 1, 1, 1.0)), need_t=False)[1]
-            if self.exchange_weight != 0.0:
-                re, im = (field.density(pair, z * partner * only[0]) for z in (1.0, -1.0j))
-                u = self.exchange_weight * _potential_at_zero(prep.potentials, 0.5 * (re - 1.0j * im).reshape(field.grid))
-                made = [x + field.on(v, replace(pair, rows=partner)) for x, v in zip(made, (u, np.conj(u)))]
-            total = total + float(share) * sum(x * on for x, on in zip(made, only))
+            half_c = half + 0.0j
+            if half_c is not half:
+                safe_delete(half)
+                half = half_c
+        real = bool(getattr(stored, "opposite", None) is not None and not jnp.iscomplexobj(half))
+        n_ex = len(excitons)
+        if n_ex > 0:
+            spins = int(getattr(getattr(stored, "spheres", None), "spins", 1))
+            ranks = max(1, int(mesh.size))
+            pts_bytes = 2.0 * float(orbitals.points.nbytes) / ranks
+            row_bytes = (
+                4.0 * float(8 if real else 16) * float(orbitals.rows.shape[0])
+                * float(spins) * float(orbitals.rows.shape[2]) / ranks
+            )
+            per_ex_bytes = max(1.0, pts_bytes + row_bytes)
+            budget = getattr(prep, "device_budget", None)
+            if budget is None or float(budget) <= 0.0:
+                batch = min(4, n_ex)
+            else:
+                batch = max(1, min(4, n_ex, int(0.10 * float(budget) / per_ex_bytes)))
+        else:
+            batch = 1
+        own_fields_cache = False
+        mir_orb = None
+        try:
+            if hasattr(stored, "acquire_mirrored_fields") and getattr(stored, "_mirrored_fields", None) is None:
+                own_fields_cache = bool(stored.acquire_mirrored_fields())
+            orb_basis = (
+                orbitals.split
+                if (real and getattr(orbitals, "split", None) is not None)
+                else (None if real else orbitals.rows)
+            )
+            if orb_basis is not None:
+                room = memory.room_or_none(bucketed=True)
+                if room is None:
+                    room = getattr(prep, "device_budget", None)
+                mir_orb = _maybe_mirror_rows(orb_basis, mesh, room)
+            for c0 in range(0, n_ex, batch):
+                partner_points, chunk_shares = [], []
+                try:
+                    for share, a in excitons[c0:c0 + batch]:
+                        mix = np.zeros((len(a), len(n), len(n)), complex)       # |P_n> = sum_m mix[n, m] |m>
+                        mix[:, n_v:, :n_v], mix[:, :n_v, n_v:] = np.conj(a), np.swapaxes(a, 1, 2)
+                        mix_dev = device_face(self.on_rows(orbitals, self.on_rows(orbitals, mix, 1), 2), mesh)
+                        partner = combine(mix_dev, orbitals.rows, mesh)
+                        safe_delete(mix_dev)
+                        try:
+                            pts = at_points(partner, stored.spheres, prep.meta, mesh, real_gamma=orbitals.real_gamma)
+                            partner_points.append(pts)
+                            chunk_shares.append(float(share))
+                            if self.exchange_weight != 0.0:
+                                partner_orb = replace(orbitals, rows=partner, points=pts)
+                                if orbitals.real_gamma:
+                                    re = field.density(orbitals, partner * only[0])
+                                    u = self.exchange_weight * _potential_at_zero(
+                                        prep.potentials, (0.5 * re).reshape(field.grid))
+                                    if float(np.max(np.abs(u.imag))) <= 1.0e-12 * max(float(np.max(np.abs(u.real))), 1.0e-30):
+                                        ex = field.on(np.real(u), partner_orb)
+                                        ex_term = float(share) * (ex * only_both)
+                                        safe_delete(ex)
+                                    else:
+                                        ex_e = field.on(u, partner_orb)
+                                        ex_h = field.on(np.conj(u), partner_orb)
+                                        ex_term = float(share) * (ex_e * only[0] + ex_h * only[1])
+                                        safe_delete(ex_e, ex_h)
+                                else:
+                                    re, im = (field.density(orbitals, z * partner * only[0]) for z in (1.0, -1.0j))
+                                    u = self.exchange_weight * _potential_at_zero(
+                                        prep.potentials, 0.5 * (re - 1.0j * im).reshape(field.grid))
+                                    ex_e = field.on(u, partner_orb)
+                                    ex_h = field.on(np.conj(u), partner_orb)
+                                    ex_term = float(share) * (ex_e * only[0] + ex_h * only[1])
+                                    safe_delete(ex_e, ex_h)
+                                total = _add_into_program()(total, ex_term)
+                                safe_delete(ex_term)
+                        finally:
+                            safe_delete(partner)
+                    attr = stored.act_excitons(
+                        half, orbitals, partner_points, chunk_shares, kinds, mirrored_orbitals=mir_orb)
+                    total = _add_into_program()(total, attr)
+                    safe_delete(attr)
+                finally:
+                    safe_delete(*partner_points)
+        finally:
+            if mir_orb is not None:
+                safe_delete(mir_orb)
+            if own_fields_cache and hasattr(stored, "release_mirrored_fields"):
+                stored.release_mirrored_fields()
+            safe_delete(half)
         prep.lap("exchange and attraction", total)
         return total
 
