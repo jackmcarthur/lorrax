@@ -196,7 +196,7 @@ $$
 Because $t$ solves $\hat K t=\tilde g$ on the regularized trial moments $\tilde m$ rather than $Bt=g$ on $m$, the residual
 $r=g(m)-B(m,m_{-1};\nu^2)\,t$ is of first order in the regularizer weight $w$ (and also nonzero for carriers, which share
 one $t$ with the occupied states). The exact trial-vector derivative $dt=\hat K^{-1}(d\tilde g-d\tilde K\,t)$ therefore
-contributes
+contributes the following, which is [small](#accuracy) and off by default (`gw.forces.matrices.FOLLOW_TRIAL`); without it the slope keeps $t$ and the regular part fixed:
 
 $$
 {\rm Tr}[C\,d\mathcal F]\Big\vert_m=2\,{\rm Re}\,{\rm Tr}[\bar t^\dagger dt]
@@ -657,11 +657,21 @@ chosen anew at every step, and two sets for the same geometry give values of $E_
 In the cell with 46 atoms two sets of 50 points per occupied band differ by 136 meV in $E_c$, and by 8 meV if both keep 5,700 functions. The forces do not notice: on O they change by 0.001 eV/Å, and those on Na scatter as before.
 
 **What the trial vectors of the omitted bands contribute.** They are made from moments with a [regular part](band-tail.md#regular) of 1 %, so the functional is not
-quite stationary in them, and their change with the atoms adds to the slope (RF 11a). It is included. The [repairs](band-tail.md#consistent) of $M_3$ and $M_0$ are held fixed.
-The slope of a small model agrees with differences of its energy to $10^{-5}$ with it. The crystals stay about as far from their exact forces as without it, because that
-error comes from the closure and the interpolation: TRIALTABLE. In 184 atoms of hackmanite the term changes the force on O by 0.005 eV/Å (rms) and that on the two S atoms by 0.025.
-Between a regular part of 1 and 0.3 % $E_c$ changes by 0.45 eV there and the force on O by 0.015 eV/Å (rms), without the term by 0.012; on S by 0.16, without it by 0.03.
-The force of an exciton in a cell of the same size moves by 0.0004 eV/Å (rms) and at most 0.006.
+quite stationary in them, and their change with the atoms would add to the slope (RF 11a). The code holds them fixed, and the
+[repairs](band-tail.md#consistent) of $M_3$ and $M_0$ as well. The switch `gw.forces.matrices.FOLLOW_TRIAL` adds the change of the trial vectors, but not that of the
+repairs. The forces do not get closer to the exact ones with it:
+
+| error against exact forces | trial vectors fixed | with their change |
+|---|---|---|
+| $E_c$, Si | 0.04 % | 0.05 % |
+| $E_c$, GaAs | 1.78 % | 1.82 % |
+| $E_c$, hBN | 1.85 % | 1.95 % |
+| $E_c$, MoS₂ with spin-orbit coupling, rms of four components of 279 meV/bohr | 1.31 meV/bohr | 1.43 meV/bohr |
+| exciton of CO (60 bands), 9.34 eV/Å | +0.27 % | +0.20 % |
+
+What remains comes from the closure and the interpolation. In 184 atoms of hackmanite the complete slope, repairs included, changes the force on O by 0.005 eV/Å (rms) and that on the two
+S atoms by 0.025, and the step takes 8 % longer. Between a regular part of 1 and 0.3 % $E_c$ changes by 0.45 eV there and the force on O by 0.012 eV/Å (rms), with the complete slope by 0.015;
+on S it is 0.03 and 0.16. The force of an exciton in a cell of the same size moves by 0.0004 eV/Å (rms) and at most 0.006.
 
 The forces sum to zero if the energy does not change when all atoms shift together and if its derivative is complete. Rank 0 prints the net sum $\vert\sum_A F_A\vert$, its per-atom value, and the per-atom RMS error $\sqrt{\frac{1}{3N_{\rm at}}\sum_\alpha(\sum_A F_{A\alpha})^2 / N_{\rm at}}$ as a fraction of the RMS force (`driver.check_net_force`, warning above 5 %), and the code does not remove it. In a
 two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 86 and 83 meV/bohr. Cells folded from the small ones and with their atoms in another order
