@@ -2276,6 +2276,18 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                     f"({r['sample_distance_ev'][0]:+.2f} eV from the external energy; negative: it can be reached) "
                     f"and {r['sample_amplification'][1]:.1f} times for the farthest ({r['sample_distance_ev'][1]:+.2f} eV)"
                     + (f"; {r['low_poles']} single poles" if model else ""))
+                if r["sample_outside"]["states"]:
+                    lo, top, bottom, hi = r["sample_window_ev"]
+                    log.warning(
+                        "Sigma_c of states outside of the window of the samples of W is not accurate",
+                        extra=message(
+                            "w_imaginary_samples_outside",
+                            found=("states", f"{r['sample_outside']['states']} of {r['sample_outside']['of']}, in bands "
+                                   + ", ".join(str(b) for b in r["sample_outside"]["bands"])),
+                            needs=f"DFT energies between {lo:.2f} and {top:.2f} eV or between {bottom:.2f} and {hi:.2f} eV; "
+                                  "outside, Sigma_c is the value at the end of the range (off by tens of meV and more) "
+                                  "and Z is 1",
+                            fix="widen sigma_w_qp_window_ev, do not use these states, or set w_imaginary_samples = false"))
     except BaseException as exc:
         _finish_zeta(exc)
         if acc is not None:

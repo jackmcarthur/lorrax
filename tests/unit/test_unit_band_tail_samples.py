@@ -184,10 +184,11 @@ def test_samples_stage_inverts_the_sum_of_both_responses(monkeypatch):
     assert parts.shape == exact.shape and np.abs(parts - exact).max() < 1.0e-10 * np.abs(exact).max()
 
 
-@pytest.mark.parametrize("n_low,n_moments", [(0, 5), (3, 5), (0, 4)])
-def test_linear_stage_against_the_sum_over_excitations(n_low, n_moments):
-    """Residues are the D_p between centroids; the closure of the omitted internal states is 0.2 % of the exact sum,
-    with five moments of the window (mean of two bounds) and with four (one bound; 0.06 % in this model)."""
+def _linear_case(n_low, n_moments, extra=()):
+    """:func:`bts.linear_stage` on a dense model: excitations of W, a few of them below the ceiling, and omitted charges.
+
+    ``extra``: further energies (eV) behind the eight, with matrices of zero.  Returns what the stage gave, the exact
+    sum over charges and excitations, and the model."""
     rng = np.random.default_rng(5)
     rule = bts.sample_rule(80.0, poles=n_low > 0)
     n, edge, first = 6, 2.5, 1.2
@@ -198,15 +199,17 @@ def test_linear_stage_against_the_sum_over_excitations(n_low, n_moments):
     w = 6.0 * EV * 100.0 ** rng.random(25)
     y_low = 0.2 * (rng.standard_normal((n_low, n)) + 1.0j * rng.standard_normal((n_low, n)))
     w_low = np.array([1.5, 2.5, 4.0])[:n_low] * EV
+
     def sample(u, vectors, energies):
         return np.einsum("jm,j,jn->mn", vectors, energies**2 / (energies**2 + u**2), vectors.conj())
     samples = np.stack([sample(u, y, w) + sample(u, y_low, w_low) for u in rule.nodes])
     parts = np.einsum("pa,amn->pmn", rule.weights, samples)
+    parts = np.concatenate([parts, np.zeros((len(extra), n, n))])
     # Omitted internal states: 40 charges c with energies from the lowest one up, and their moments over the edge.
     c = rng.standard_normal((40, n)) + 1.0j * rng.standard_normal((40, n))
     x = first * edge * (1.0 + 2.0 * rng.random(40))
     window = [np.einsum("im,i,in->mn", c, (x / edge) ** l, c.conj()) for l in range(n_moments)]
-    poles = tuple(float(g) / edge for g in rule.energies)
+    poles = tuple(float(g) / edge for g in (*rule.energies, *(e * EV for e in extra)))
     operands = [jax.numpy.asarray(h[None])]
     tables, more = (), {}
     if n_low:
@@ -214,27 +217,50 @@ def test_linear_stage_against_the_sum_over_excitations(n_low, n_moments):
         b = np.concatenate([y_low, y[:2], np.zeros((1, n))]).T * np.concatenate([w_low, w[:2], [1.0]])[None]
         operands += [jax.numpy.asarray(np.eye(n)[None] + 0.0j), jax.numpy.asarray(b[None])]
         tables = (jax.numpy.asarray(np.concatenate([w_low, w[:2], [0.0]])[None] ** 2),)
+        rows = [*rule.weights, *np.zeros((len(extra), len(rule.nodes)))]
         more = dict(nodes=tuple(float(u) / edge for u in rule.nodes), ceiling=float(rule.ceiling),
-                    weights=tuple(tuple(float(t) for t in row) for row in rule.weights))
+                    weights=tuple(tuple(float(t) for t in row) for row in rows))
     operands += [jax.numpy.asarray(d[None]) for d in parts] + [jax.numpy.asarray(m[None]) for m in window]
     out = bts.linear_stage(local_ops(), operands, *tables, edge=edge, first=first, poles=poles, **more)
-    # What is left of the D_p are those of the excitations above the ceiling alone.
-    above = np.einsum("pa,amn->pmn", rule.weights, np.stack([sample(u, y, w) for u in rule.nodes]))
-    for i in range(len(poles)):
-        exact = h @ above[i] @ h.conj().T
-        assert np.abs(np.asarray(out["residues"][i][0]) - exact).max() < 1.0e-9 * np.abs(above).max(), i
-    if n_low:
-        assert float(out["n_low"][0]) == n_low
     # sum_l Tr[S_l M_l] against sum_i c_i^+ B(x_i) c_i, B(x) = sum_j y_j y_j^+ w_j / (2 (x + w_j)).
     moments = [np.einsum("im,i,in->mn", c, x**l, c.conj()) for l in range(n_moments)]
-    assert len(out["pull"]) == n_moments
     got = sum(np.trace(np.asarray(s[0]) @ m).real for s, m in zip(out["pull"], moments))
     every, energies = np.concatenate([y, y_low]), np.concatenate([w, w_low])
     exact = np.einsum("im,jm,j,ij,jn,in->", c.conj(), every, 0.5 * energies, 1.0 / (x[:, None] + energies[None]),
                       every.conj(), c).real
+    above = np.einsum("pa,amn->pmn", rule.weights, np.stack([sample(u, y, w) for u in rule.nodes]))
+    return out, got, exact, h, above
+
+
+@pytest.mark.parametrize("n_low,n_moments", [(0, 5), (3, 5), (0, 4), (3, 4)])
+def test_linear_stage_against_the_sum_over_excitations(n_low, n_moments):
+    """Residues are the D_p between centroids; the closure of the omitted internal states is 0.2 % of the exact sum,
+    with five moments of the window (mean of two bounds) and with four (one bound; 0.06 % in this model)."""
+    out, got, exact, h, above = _linear_case(n_low, n_moments)
+    # What is left of the D_p are those of the excitations above the ceiling alone.
+    for i in range(len(above)):
+        want = h @ above[i] @ h.conj().T
+        assert np.abs(np.asarray(out["residues"][i][0]) - want).max() < 1.0e-9 * np.abs(above).max(), i
+    if n_low:
+        assert float(out["n_low"][0]) == n_low
+    assert len(out["pull"]) == n_moments
     assert abs(got / exact - 1.0) < CLOSURE_ERROR, (got, exact, got / exact - 1.0)
     for s, low in zip(out["pull"], out["low"]):
         assert np.abs(np.asarray(low[0]) - h @ np.asarray(s[0]) @ h.conj().T).max() < 1.0e-9 * np.abs(np.asarray(low[0])).max()
+
+
+def test_trials_of_the_single_poles_do_not_feel_high_energies(monkeypatch):
+    """Two more energies with matrices of zero leave the closure as it is.
+
+    The trial functions of the single poles are interpolated between zero and the lowest three energies.  Between
+    all energies (a prototype did that) the added ones change the result, although they carry nothing."""
+    _, plain, exact, _, _ = _linear_case(3, 5)
+    _, more, _, _, _ = _linear_case(3, 5, extra=(2000.0, 6000.0))
+    assert abs(more / plain - 1.0) < 1.0e-10 and abs(plain / exact - 1.0) < CLOSURE_ERROR
+    monkeypatch.setattr(bts, "_POLE_TRIALS", None)
+    _, every, _, _, _ = _linear_case(3, 5)
+    _, every_more, _, _, _ = _linear_case(3, 5, extra=(2000.0, 6000.0))
+    assert abs(every_more / every - 1.0) > 1.0e-8, (every, every_more)
 
 
 def test_keys_refuse_without_the_band_tail():

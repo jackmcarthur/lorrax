@@ -60,6 +60,9 @@ _TIME_ERROR = 1.0e-6
 _WIDER = 30.0
 #: Occupations further than this from 0 and 1 belong to a metal.
 _WHOLE = 1.0e-6
+#: The trial functions of the single poles are interpolated between zero and the lowest three energies: the
+#: poles lie below all of them, and a polynomial through every energy up to the cutoff oscillates there.
+_POLE_TRIALS = 4
 
 _FACE4 = P(None, None, "x", "y")
 
@@ -425,10 +428,11 @@ def linear_stage(ops: DenseOps, operands, poles2=None, *, edge: float, first: fl
     trial_nodes = (0.0, *poles)
     pairs = [ritz_vectors(ops, window[:4], g, assume_hermitian=True) for g in trial_nodes]
     s = stationary_moments(ops, pairs, trial_nodes, vectors=vectors, energies=energies, residues=parts,
-                           residue_nodes=poles)
+                           residue_nodes=poles, vector_trials=_POLE_TRIALS)
     del pairs
     if len(window) == 5:
-        upper = upper_moments(ops, window, vectors, energies, parts, first=first, poles=poles)
+        upper = upper_moments(ops, window, vectors, energies, parts, first=first, poles=poles,
+                              vector_trials=_POLE_TRIALS)
         s = [ops.lin((0.5, x), (0.5, y)) for x, y in zip(s, upper)] + [ops.lin((0.5, upper[4]))]
         del upper
     del window
@@ -505,6 +509,12 @@ def stored_electron_sigma(tail, wfns, meta, mesh_xy, *, irr_idx, eta: float, roo
     fit = [window_fit(own, got[i * rule.n_energy:(i + 1) * rule.n_energy], grid, rule.window)
            for i, grid in enumerate(grids)]
     out = np.where(below[None], fit[0], fit[1])
+    # Levels outside of the two ranges have the value at the nearer end and no slope: they are named in the log.
+    outside = (own < top - rule.window) | (own > bottom + rule.window)
+    bands = np.flatnonzero(outside.any(axis=0))
+    tail.receipt.update(
+        sample_window_ev=[round(float(e) * RYD_TO_EV, 3) for e in (top - rule.window, top, bottom, bottom + rule.window)],
+        sample_outside=dict(states=int(outside.sum()), of=int(outside.size), bands=[int(i) + 1 for i in bands]))
     return symmetrized(out, levels.energy[:, :n], irr_idx), own
 
 

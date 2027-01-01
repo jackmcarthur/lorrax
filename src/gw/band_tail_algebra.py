@@ -1032,7 +1032,8 @@ def fourth_moment(ops: DenseOps, moments, regular, h_sub, closure4, stored4, uni
     return res
 
 
-def upper_moments(ops: DenseOps, window, v, energies, residues, *, first, poles: tuple = WIDE_POLES) -> list:
+def upper_moments(ops: DenseOps, window, v, energies, residues, *, first, poles: tuple = WIDE_POLES,
+                  vector_trials: int | None = None) -> list:
     """Five matrices ``S_l`` of an upper bound, from the moments ``M_0 .. M_4`` of a representative measure.
 
     :func:`stationary_moments` is a lower bound of ``int Tr[dnu(x) B(x)]`` for every measure ``dnu``.  With
@@ -1042,7 +1043,8 @@ def upper_moments(ops: DenseOps, window, v, energies, residues, *, first, poles:
 
     and the lower bound for the positive measure ``(x - a) dnu``, whose moments are ``M_(l+1) - a M_l``,
     gives an upper one.  The two errors nearly cancel, for the average and for single states.  ``poles``: the
-    energies of ``residues`` over the edge; ``v = None``: no single poles beside them.
+    energies of ``residues`` over the edge; ``v = None``: no single poles beside them; ``vector_trials`` as in
+    :func:`solvers.moment_tail.stationary_moments`.
     """
     if v is not None:
         live = energies > 0.0
@@ -1058,7 +1060,7 @@ def upper_moments(ops: DenseOps, window, v, energies, residues, *, first, poles:
         vectors = None if v is None else ops.col_scale(v, jnp.where(live, 1.0 / jnp.sqrt(a + w), 0.0))
         parts = [ops.lin((1.0 / (a + g), d)) for g, d in zip(poles, residues)]
         s = stationary_moments(ops, pairs, (0.0, *poles), vectors=vectors, energies=energies, residues=parts,
-                               residue_nodes=poles)
+                               residue_nodes=poles, vector_trials=vector_trials)
         for pair in pairs:
             _free_device(*pair)
         del pairs
