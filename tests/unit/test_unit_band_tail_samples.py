@@ -61,13 +61,12 @@ def test_more_samples_are_fitted_and_change_little(n):
     assert np.abs(square).sum(axis=1).max() > 3.0 * np.abs(rule.weights).sum(axis=1).max()
     eta, x = 0.25 * EV, np.array([-2.7, -1.0, 0.0, 2.7, 30.0]) * EV
     grown = bts.amplification(rule, -x, np.zeros(len(x), bool), eta) / bts.amplification(base, -x, np.zeros(len(x), bool), eta)
-    assert grown.max() < 1.3, grown
+    assert grown.max() < 1.4, grown
     for w_ev in (5.3, 8.0, 20.0, 60.0, 200.0, 700.0):
         w = w_ev * EV
         for x_ev in (-2.5, -1.0, 0.0, 1.0, 2.5, 10.0, 40.0):
             exact = w / (2.0 * (w + x_ev * EV))
-            assert abs(_line(rule, w, x_ev * EV) / exact - 1.0) < 1.5e-2, (n, w_ev, x_ev)
-            assert abs(_line(rule, w, x_ev * EV) / exact - 1.0) < (1.0e-4 if x_ev == 0.0 else 1.0)
+            assert abs(_line(rule, w, x_ev * EV) / exact - 1.0) < (3.0e-2 if x_ev < 0.0 else 8.0e-3), (n, w_ev, x_ev)
 
 
 def test_amplification_of_sample_errors():

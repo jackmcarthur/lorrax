@@ -45,9 +45,6 @@ from solvers.moment_tail import (
 #: cover the spectrum up to the plane-wave cutoff; more samples than energies are fitted, not interpolated.
 N_SAMPLES = 8
 N_ENERGIES = 8
-#: Weight of a sample in that fit, ``1 / (1 + u / scale)`` (eV), and of the sample at zero frequency: the
-#: static interaction and the low frequencies are what the states near the gap read.
-_FIT_SCALE_EV, _FIT_STATIC = 20.0, 1.0e3
 #: The second frequency (eV); the last one and the highest energy in units of the plane-wave cutoff of the
 #: orbitals, above which no omitted state lies much higher.
 _FIRST_EV, _LAST, _HIGHEST = 4.0, 0.4, 1.08
@@ -101,17 +98,16 @@ def markov_energies(nodes, lowest: float, highest: float) -> np.ndarray:
 def sample_weights(nodes, energies) -> np.ndarray:
     """``C`` ``(p, a)`` with ``D_p = sum_a C_pa S(i u_a)`` for ``S(i u) = sum_p D_p g_p^2 / (g_p^2 + u^2)``.
 
-    As many samples as energies: the inverse of ``R_ap = g_p^2 / (g_p^2 + u_a^2)``.  More samples: the weighted
-    least-squares fit, whose norm does not grow with their number.
+    As many samples as energies: the inverse of ``R_ap = g_p^2 / (g_p^2 + u_a^2)``.  More samples: the
+    least-squares fit, whose norm does not grow with their number (the inverse for as many energies as
+    samples does: its largest row sum is 180 for 8, 950 for 10 and 5400 for 12 at 80 Ry; the fit stays at 220).
     """
     nodes, energies = np.asarray(nodes, float), np.asarray(energies, float)
     value = energies[None] ** 2 / (energies[None] ** 2 + nodes[:, None] ** 2)
     if len(nodes) == len(energies):
         scale = 1.0 / np.abs(value).max(axis=1)
         return np.linalg.inv(value * scale[:, None]) * scale
-    weight = 1.0 / (1.0 + nodes * RYD_TO_EV / _FIT_SCALE_EV) if _FIT_SCALE_EV else np.ones(len(nodes))
-    weight = np.where(nodes == 0.0, _FIT_STATIC, weight)
-    return np.linalg.lstsq(weight[:, None] * value, np.diag(weight), rcond=None)[0]
+    return np.linalg.pinv(value)
 
 
 def sample_rule(cutoff_ry: float, window_ev: float = WINDOW_EV, n: int | None = None, *,

@@ -537,7 +537,7 @@ every stored transition with 17 to 32 times. $K_t(iu_a)$ is the mean of the two 
 made positive and decreasing along the axis as in section 3. $1+K$ is positive definite, and $S_a$ follows from one
 Cholesky factorization per frequency and q.
 
-**Interpolation between the samples.** With fixed energies $g_p$, $p=1\ldots N_u$,
+**Representation between the samples.** With eight fixed energies $g_p$,
 
 $$
 S(iu)=\sum_pD_p\,\frac{g_p^2}{g_p^2+u^2},\qquad D_p=\sum_aC_{pa}S_a,\qquad C=R^{-1},\quad R_{ap}=\frac{g_p^2}{g_p^2+u_a^2}.
@@ -550,8 +550,20 @@ Chebyshev–Markov function on $[X+2.5\ {\rm eV},\,1.08\,E_{\rm cut}]$ with pole
 orbitals, above which no omitted state lies much higher, and $X$ the half width of the window of the wanted states around
 the gap (`sigma_w_qp_window_ev`; 2.5 eV if it is not given). At 80 Ry and $X=2.5$ eV: $u_a$ = 0, 4.00, 8.74, 19.1, 41.7,
 91.2, 199, 435 eV and $g_p$ = 5.21, 7.05, 11.8, 22.5, 46.5, 102, 246, 743 eV. Nothing depends on the material. The
-$D_p$ are Hermitian, not positive, and their coefficients $C_{pa}$ add up to 6 to 180 in magnitude: they are never
-integrated over time.
+$D_p$ are formed in the first stage, so that eight matrices per q wait for the second one whatever $N_u$ is. They are
+Hermitian, not positive, and their coefficients $C_{pa}$ add up to 6 to 180 in magnitude: they are never integrated
+over time.
+
+*Conditioning.* The number of energies is fixed by the range of the spectrum; the number of samples may be raised
+(`gw.band_tail_samples.N_SAMPLES`), and $C$ is then the least-squares fit $R^+$ of the same eight energies. Its norm
+does not grow (largest row sum of $|C|$: 180 with 8 samples, 220 with 10 to 16), whereas the inverse for as many
+energies as samples does (950 with 10, 5,400 with 12; condition number of $R$ 620, 4,000, 28,000), and with it the
+closure errors of runs with few bands. An error of one sample enters $\Sigma_c$ of a stored internal state at the
+distance $y$ from the external energy with the weight $c_a(y)=\sum_pC_{pa}w_p(y)$, $w_p$ the factor of $D_p$ in (BT 19).
+The amplification $\sum_a|c_a|/|\sum_ac_a|$ is 1.0 to 1.1 for every internal state that cannot be reached (all
+$c_a\ge0$: a positive quadrature of the Lorentzian that gives $B$), and 2.8, 8.1 and 17 for a state that lies 1.0, 2.0 and
+2.63 eV inside, the last being the outermost energy of the fit for $X=2.5$ eV. The log of a run names the condition
+number and these two ends.
 
 **$\Sigma_c$.** A stored internal state $j$ of energy $\varepsilon_j$ contributes, with its fitted charge $\tilde c_{nj}$,
 
