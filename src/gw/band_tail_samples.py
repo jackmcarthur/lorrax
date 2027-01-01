@@ -1,0 +1,435 @@
+"""W from a few complete samples on the imaginary axis (``w_imaginary_samples``).
+
+With the band tail the response of all transitions is known at any imaginary frequency without a pole
+model.  Between the Coulomb-orthonormal fields of :mod:`gw.band_tail`
+
+    K(i u) = K_stored(i u) + K_t(i u),        S(i u) = (1 + K)^-1 K = 1 - h^-1 W(i u) h^-+,
+
+``K_stored`` from the stored bands, ``K_t`` from the closure moments of the omitted ones.  ``S`` is sampled at
+:data:`N_SAMPLES` fixed frequencies ``u_a`` with one factorization each and interpolated with as many fixed
+energies ``g_p``,
+
+    S(i u) = sum_p D_p g_p^2 / (g_p^2 + u^2),        D_p = sum_a C_pa S(i u_a).
+
+``Sigma_c`` of a state at the energy ``E`` is linear in the samples.  A stored internal state ``m`` gives
+
+    +- sum_a c_a(E - e_m) <n m|S(i u_a)|n m>,   c_a(x) = sum_p C_pa (g_p / 2) Re 1 / (+-x - g_p + i eta),
+
+upper signs for an empty ``m``: an exchange energy with weights for every sample.  The omitted internal
+states, the products outside of the interpolation space and the exact product read the ``D_p`` in the place of
+the common poles of :mod:`gw.band_tail`.  No W model is fitted and nothing is integrated over time.
+
+The ``g_p`` begin above the energy window of the wanted states, and excitations of W below them are not
+resolved one by one: the form holds for states closer to their band edge than the lowest excitation.
+Theory: docs/theory/w-imaginary-samples.md.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.sharding import NamedSharding, PartitionSpec as P
+
+from common.units import RYD_TO_EV
+from solvers.moment_tail import (
+    DenseOps, cap_psd, cho_solve_fwd, positive_part, ritz_vectors, stationary_moments)
+
+#: Number of imaginary frequencies, the first of them zero.
+N_SAMPLES = 8
+#: The second frequency (eV); the last one and the highest energy in units of the plane-wave cutoff of the
+#: orbitals, above which no omitted state lies much higher.
+_FIRST_EV, _LAST, _HIGHEST = 4.0, 0.4, 1.08
+#: The lowest energy lies this far (eV) above the half width of the window of the wanted states.
+_MARGIN_EV = 2.5
+#: Half width of that window (eV) where ``sigma_w_qp_window_ev`` is not given, and what the energies
+#: of the fit of Sigma_c reach beyond it.
+WINDOW_EV, _REACH_EV = 2.5, 0.2
+#: Largest error of the stored bands' response, relative to its value for every transition.
+_TIME_ERROR = 1.0e-6
+#: Times are taken for transitions up to this multiple of the highest one: the short ones give the
+#: odd powers of a transition energy far below a frequency.
+_WIDER = 30.0
+#: Occupations further than this from 0 and 1 belong to a metal.
+_WHOLE = 1.0e-6
+
+_FACE4 = P(None, None, "x", "y")
+
+
+@dataclass(frozen=True)
+class SampleRule:
+    """Frequencies ``u_a`` and energies ``g_p`` (Ry), the weights ``C_pa`` between them, the window (Ry)."""
+
+    nodes: np.ndarray                   # (n,), the first is zero
+    energies: np.ndarray                # (n,)
+    weights: np.ndarray                 # (n, n): D_p = sum_a weights[p, a] S(i u_a)
+    window: float                       # range on each side of the gap that Sigma_c is fitted in
+    n_energy: int                       # energies of that fit on each side
+
+
+def markov_energies(nodes, lowest: float, highest: float) -> np.ndarray:
+    """The energies that interpolate best between samples at ``nodes`` for excitations in ``[lowest, highest]``.
+
+    ``w^2 / (w^2 + u^2)`` is a rational function of ``w^2`` with its pole at ``-u^2``.  The interpolation
+    error of a sum of them is smallest, uniformly over the interval, at the zeros of the Chebyshev-Markov
+    function with these poles: its phase rises by pi from one zero to the next.
+    """
+    a, b = float(lowest) ** 2, float(highest) ** 2
+    y = (-2.0 * np.asarray(nodes, float) ** 2 - a - b) / (b - a)
+    inside = y + np.sqrt(y * y - 1.0)                               # the poles, mapped into the unit disk
+    theta = np.concatenate([[0.0], np.geomspace(1.0e-7, np.pi, 20001)])
+    theta = np.unique(np.concatenate([theta, np.pi - theta]))
+    circle, phase = np.exp(1.0j * theta), np.zeros(len(theta))
+    for x in inside:
+        phase = phase + np.unwrap(np.angle((circle - x) / (1.0 - x * circle)))
+    at = np.interp((np.arange(len(inside)) + 0.5) * np.pi, phase, theta)
+    return np.sqrt(np.sort(0.5 * (np.cos(at) * (b - a) + a + b)))
+
+
+def sample_rule(cutoff_ry: float, window_ev: float = WINDOW_EV, n: int = N_SAMPLES) -> SampleRule:
+    """The rule for orbitals with the plane-wave cutoff ``cutoff_ry`` and states within ``window_ev`` of the gap.
+
+    Frequencies: zero and a geometric series from 4 eV to 0.4 cutoffs.  Energies: from 2.5 eV above the
+    window to 1.08 cutoffs.  Nothing depends on the material.
+    """
+    cutoff_ev = float(cutoff_ry) * RYD_TO_EV
+    if not _LAST * cutoff_ev > 2.0 * _FIRST_EV:
+        raise ValueError(
+            f"GATE w_imaginary_samples_cutoff: got: a plane-wave cutoff of {cutoff_ry:g} Ry; want: more than "
+            f"{2.0 * _FIRST_EV / _LAST / RYD_TO_EV:.1f} Ry; why: the frequencies run from {_FIRST_EV:g} eV to "
+            f"{_LAST:g} cutoffs; fix: set w_imaginary_samples = false.")
+    nodes = np.concatenate([[0.0], np.geomspace(_FIRST_EV, _LAST * cutoff_ev, int(n) - 1)]) / RYD_TO_EV
+    energies = markov_energies(nodes, (float(window_ev) + _MARGIN_EV) / RYD_TO_EV, _HIGHEST * float(cutoff_ry))
+    value = energies[None] ** 2 / (energies[None] ** 2 + nodes[:, None] ** 2)
+    scale = 1.0 / np.abs(value).max(axis=1)
+    weights = np.linalg.inv(value * scale[:, None]) * scale
+    return SampleRule(nodes, energies, weights, (float(window_ev) + _REACH_EV) / RYD_TO_EV,
+                      5 + 2 * int(np.ceil(max(float(window_ev) - WINDOW_EV, 0.0) / WINDOW_EV)))
+
+
+def rule_for_run(wfns, wfn, meta, config, *, five: bool) -> SampleRule:
+    """The rule of a run; refuses what the samples do not describe.
+
+    A state farther from its band edge than the lowest excitation of W can emit it.  That needs the single
+    poles of W below the window half width plus 2.5 eV, which this form does not build yet: such windows and
+    metals refuse (``w_samples_without_poles`` accepts the missing term for comparisons).
+    """
+    if not five:
+        raise ValueError(
+            "GATE w_imaginary_samples_tail: got: w_imaginary_samples without the five moments of both closures, "
+            "or with forces; want: sigma_band_tail = true and band_tail_moments = 5 in a run without forces; "
+            "why: the samples hold the omitted bands as the mean of two bounds; fix: set the keys, or set "
+            "w_imaginary_samples = false.")
+    sigma, screening = config.sigma, config.screening
+    window = sigma.w_qp_window_ev if bool(getattr(sigma, "w_qp_window_given", False)) else (-WINDOW_EV, WINDOW_EV)
+    window_ev = max(abs(float(e)) for e in window)
+    lowest_ev = transitions(wfns, meta)[3] * RYD_TO_EV
+    if window_ev > lowest_ev and not bool(getattr(screening, "w_samples_without_poles", False)):
+        raise ValueError(
+            f"GATE w_imaginary_samples_window: got: states up to {window_ev:.2f} eV from the band edges and a "
+            f"lowest transition energy of {lowest_ev:.2f} eV; want: a window (sigma_w_qp_window_ev) inside that "
+            "energy; why: a state farther from its band edge than an excitation of W can emit it, and the "
+            "single poles that describe this are not built in this form; fix: set sigma_w_qp_window_ev = "
+            f"-{0.95 * lowest_ev:.2f}:{0.95 * lowest_ev:.2f} (with sigma_w_accuracy = fine), or set "
+            "w_imaginary_samples = false; w_samples_without_poles = true runs without the term.")
+    return sample_rule(float(wfn.ecutwfc), window_ev)
+
+
+def line_weights(rule: SampleRule, x, filled, eta: float) -> np.ndarray:
+    """``c_a`` ``(n, ...)`` of internal states at ``x = E - e_m`` (Ry); ``filled`` says which are occupied.
+
+    One excitation ``g`` of W and an empty state give ``(g / 2) / (x - g + i eta)``, a filled one
+    ``(g / 2) / (x + g - i eta)``; the real part is taken, as everywhere in Sigma_c.
+    """
+    x, filled = np.asarray(x, float), np.asarray(filled, bool)
+    g = rule.energies.reshape(-1, *([1] * x.ndim))
+    line = (0.5 * g / (np.where(filled, -x, x)[None] + 1.0j * float(eta) - g)).real
+    return np.where(filled, -1.0, 1.0)[None] * np.tensordot(rule.weights.T, line, axes=1)
+
+
+def exponential_rule(nodes, lowest: float, highest: float, *, tol: float = _TIME_ERROR) -> tuple:
+    """``(tau, c, error)`` with ``x / (x^2 + u_a^2) = sum_l c[a, l] exp(-x tau_l)`` for ``lowest <= x <= highest``.
+
+    The times are LorraX's best ones for ``1/x`` (:mod:`minimax`) on a wider interval, and zero; the weights of
+    every frequency come from a least-squares fit of the relative error.  ``error`` is the largest one left.
+    """
+    from minimax import noncrossing_levelled
+    nodes = np.asarray(nodes, float)
+    ratio = max(float(highest) / float(lowest), 1.5)
+    x = lowest * ratio ** (0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, 400)))
+    fine = lowest * ratio ** np.linspace(0.0, 1.0, 3000)
+
+    def target(at):
+        return at[None] / (at[None] ** 2 + nodes[:, None] ** 2)
+    best = None
+    for eps in 10.0 ** -np.arange(5.0, 12.5, 1.0):
+        tau = np.concatenate([[0.0], np.sort(np.asarray(noncrossing_levelled(_WIDER * ratio, eps)[0])) / lowest])
+        basis = np.exp(-x[:, None] * tau[None])
+        c = np.stack([np.linalg.lstsq(basis / t[:, None], np.ones(len(x)), rcond=1.0e-14)[0] for t in target(x)])
+        error = float(np.abs(np.exp(-fine[:, None] * tau[None]) @ c.T / target(fine).T - 1.0).max())
+        if best is None or error < best[2]:
+            best = (tau, c, error)
+        if error <= tol:
+            break
+    return best
+
+
+# ---------------------------------------------------------------------------
+# The stored bands at the frequencies
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=2)
+def _mix_program(mesh):
+    """``old[a] + sum_j c[a, j] x[j]`` for the four sums ``x`` of one call."""
+    def mix(x, c, old):
+        for j in range(int(x.shape[0])):
+            old = old + c[:, j, None, None, None] * x[j][None]
+        return old
+    return jax.jit(mix, out_shardings=NamedSharding(mesh, _FACE4))
+
+
+def transitions(wfns, meta) -> tuple:
+    """``(energy - midgap, f, u, lowest, highest)`` of the screening bands (Ry); refuses a metal."""
+    from ._bank_quadrature import response_weights
+    energy, f, u, _, _ = response_weights(wfns, meta)
+    filled, empty = f > 0.5, u > 0.5
+    whole = (np.abs(f - filled) < _WHOLE).all() and (np.abs(u - empty) < _WHOLE).all()
+    gap = float(energy[empty].min() - energy[filled].max()) if (filled.any() and empty.any()) else -1.0
+    if not (whole and gap > 0.0):
+        raise ValueError(
+            "GATE w_imaginary_samples_gap: got: partly filled bands or no gap between filled and empty ones; "
+            "want: an insulator; why: excitations below the energy window need single poles of W, which this "
+            "form does not build yet; fix: set w_imaginary_samples = false.")
+    middle = 0.5 * float(energy[empty].min() + energy[filled].max())
+    return energy - middle, f, u, gap, float(energy[empty].max() - energy[filled].min())
+
+
+def stored_response(wfns, meta, config, qids, mesh, nodes, *, store, receipt: dict | None = None):
+    """``X(i u_a) = (1/N_k) sum_ia rho_ai rho_ai^+ x / (x^2 + u_a^2)`` of the stored bands, row ``a n_q + iq``.
+
+    ``x = e_a - e_i`` between a filled ``i`` and an empty stored ``a``.  ``exp(-x tau)`` separates the two
+    states, so every time is one sum of :func:`gw._bank_moments.stored_band_products`, four at a call, and
+    costs as much as one moment of the stored bands.  Orientation and normalization are those of the stored
+    moments: ``2 g_s h^+ X h`` is the response between the fields.
+    """
+    from common.collectives import device_put_process_local
+    from common.host_spill import safe_delete
+    from ._bank_moments import stored_band_products
+    from .response_bank import _bank_execution
+    try:
+        e, f, u, lowest, highest = transitions(wfns, meta)
+        tau, c, error = exponential_rule(nodes, lowest, highest)
+        if receipt is not None:
+            receipt.update(sample_times=len(tau), sample_time_error=error)
+        filled, empty = f > 0.5, u > 0.5
+        below, above = np.where(filled, e, 0.0), np.where(empty, e, 0.0)
+        execute = _bank_execution(meta, mesh, dict(seconds={}, memory=[], compiled=[]), config)
+        rep, n_q, n = NamedSharding(mesh, P()), len(qids), len(nodes)
+        for iq in range(n_q):
+            total = device_put_process_local(np.zeros((), np.complex128), rep)
+            for first in range(0, len(tau), 4):
+                times = tau[first:first + 4]
+                left, right = np.zeros((4, *e.shape)), np.zeros((4, *e.shape))
+                for j, t in enumerate(times):
+                    left[j], right[j] = filled * np.exp(below * t), empty * np.exp(-above * t)
+                x = stored_band_products(wfns, meta, left, right, waves=False, mesh_xy=mesh,
+                                         q_ids=(int(qids[iq]),), execute=execute)
+                part = np.zeros((n, 4))
+                part[:, :len(times)] = c[:, first:first + 4]
+                new = _mix_program(mesh)(x, device_put_process_local(part, rep), total)
+                safe_delete(x, total)
+                total = new
+            for a in range(n):
+                store.put_device(a * n_q + iq, total[a], delete=True)
+            safe_delete(total)
+        if not store.is_resident:
+            store.flush(agree=True)
+        return store
+    except BaseException:
+        store.release()
+        raise
+
+
+# ---------------------------------------------------------------------------
+# The two stages of the algebra
+# ---------------------------------------------------------------------------
+
+def screened(ops: DenseOps, k):
+    """``S = (1 + K)^-1 K`` of a positive ``K`` from one Cholesky factorization, without ``1 - (1 + K)^-1``."""
+    one_plus_k = ops.lin((1.0, k), one=1.0)
+    low, y = cho_solve_fwd(ops, one_plus_k, k, return_factor=True, assume_hermitian=True)
+    del one_plus_k
+    s = ops.tri_solve(low, y, trans="C")
+    del low, y
+    return ops.herm(s)
+
+
+def samples_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: float, first: float,
+                  nodes: tuple, return_trials: bool = True) -> dict:
+    """The samples ``S(i u_a)`` of a group of q, in the place of :func:`gw.band_tail_algebra.static_stage`.
+
+    ``operands``: closure moments and stored moments (set by set) and ``h_sub`` as there, the fifth moments
+    of the closure and of the stored bands (set by set), then the stored bands' ``X(i u_a)`` between
+    centroids.  ``nodes``: the frequencies over the edge.  ``weak`` is the first sample, ``change`` the
+    others (they take the places of the static stage's matrices between the stages); ``tail`` the size of
+    the static response of the omitted bands of every q.
+    """
+    from .band_tail_algebra import fourth_moment, omitted_moments, response_mean, trial_stage
+    n = len(nodes)
+    between = list(operands[len(operands) - n:])
+    more = list(operands[8 * n_sets + 1:len(operands) - n])
+    if len(more) != 2 * n_sets:
+        raise ValueError(f"samples_stage: expected {2 * n_sets} fifth-moment operands, got {len(more)}")
+    fourth = [tuple(more[i::n_sets]) for i in range(n_sets)]
+    h_sub = operands[8 * n_sets]
+    factor = 2.0 * g_s / edge
+    closure, stored = ([operands[4 * (k + i):4 * (k + i + 1)] for i in range(n_sets)] for k in (0, n_sets))
+    operands.clear()                                                # each is used once
+    del more
+    moments, regular, _, _ = omitted_moments(
+        ops, closure[0], stored[0], h_sub, edge, factor=factor, return_static=True)
+    m4 = fourth_moment(ops, moments, regular, h_sub, *fourth[0], edge)
+    fourth[0] = None
+    values = response_mean(ops, [*moments, m4], regular, nodes=tuple(nodes))
+    del moments, regular, m4
+    # The response of the omitted bands: positive, and falling along the imaginary axis.
+    k_tail = [positive_part(ops, ops.lin((factor, values.pop(0))))]
+    while values:
+        k_tail.append(cap_psd(ops, k_tail[-1], ops.lin((factor, values.pop(0)))))
+    tail = ops.top(k_tail[0])
+    h_dag, samples = ops.adj(h_sub), []
+    for a in range(n):
+        xh = ops.mm(between[a], h_sub)
+        between[a] = None
+        framed = ops.herm(ops.mm(h_dag, xh))
+        del xh
+        k = ops.lin((2.0 * g_s, framed), (1.0, k_tail[a]))
+        k_tail[a] = None
+        del framed
+        samples.append(screened(ops, k))
+        del k
+    del h_dag
+    out = dict(weak=samples[0], change=samples[1:], tail=tail, window=[], trials=[], check=[])
+    if n_sets == 2:
+        tr = trial_stage(ops, closure[1], stored[1], h_sub, edge=edge, first=first,
+                         return_trials=return_trials, fourth=fourth[1])
+        out["window"], out["trials"], out["check"] = tr["window"], tr["trials"], tr["check"]
+    return out
+
+
+def linear_stage(ops: DenseOps, operands, *, edge: float, first: float, poles: tuple, weights: tuple,
+                 reach: tuple | None = None) -> dict:
+    """What Sigma_c reads of the samples, in the place of :func:`gw.band_tail_algebra.pole_stage`.
+
+    ``operands``: ``h_sub``, the samples ``S(i u_a)``, and the five matrices of the window.  ``poles``: the
+    energies ``g_p`` over the edge; ``weights[p][a]``: ``C_pa``.  ``residues[a]`` is the sample between
+    centroids, ``h S h^+``, for the stored internal states; ``pull`` and ``low`` are the five matrices of
+    the omitted internal states, mean of the two bounds, and ``dressed``, ``between`` the interactions of
+    :mod:`gw.band_tail_exact` (with ``reach``), all with ``D_p`` at ``g_p`` and no single poles.
+    """
+    from .band_tail_algebra import upper_moments
+    n = len(poles)
+    h, samples, window = operands[0], list(operands[1:1 + n]), list(operands[1 + n:])
+    if len(window) != 5:
+        raise ValueError(f"linear_stage: expected the 5 matrices of the window, got {len(window)}")
+    operands.clear()
+    parts = [ops.lin(*zip(map(float, row), samples)) for row in weights]
+
+    def between_centroids(d):
+        hd = ops.mm(h, d)
+        return ops.herm(ops.mm(hd, h, tb="C"))
+
+    residues = []
+    while samples:
+        residues.append(between_centroids(samples.pop(0)))
+    trial_nodes = (0.0, *poles)
+    pairs = [ritz_vectors(ops, window[:4], g, assume_hermitian=True) for g in trial_nodes]
+    s = stationary_moments(ops, pairs, trial_nodes, vectors=None, energies=None, residues=parts,
+                           residue_nodes=poles)
+    del pairs
+    upper = upper_moments(ops, window, None, None, parts, first=first, poles=poles)
+    del window
+    s = [ops.lin((0.5, x), (0.5, y)) for x, y in zip(s, upper)] + [ops.lin((0.5, upper[4]))]
+    del upper
+    pull = [x if power == 0 else ops.lin((edge ** -power, x)) for power, x in enumerate(s)]
+    del s
+    out = dict(residues=residues, pull=pull, low=[between_centroids(x) for x in pull])
+    if reach is not None:
+        from .band_tail_exact import interactions
+        out["dressed"], out["between"] = interactions(
+            ops, h, None, None, parts, poles, pull, edge=edge, filled=reach[0], empty=reach[1])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Sigma_c of the stored internal states
+# ---------------------------------------------------------------------------
+
+def window_fit(energy, values, grid, width: float) -> np.ndarray:
+    """Value and slope ``(2, ...)`` at ``energy`` of the polynomial through ``values`` ``(n, ...)`` at ``grid``.
+
+    Outside of the range of the grid by more than 2 % of ``width`` the value is that at its end, with no slope.
+    """
+    grid = np.asarray(grid, float)
+    middle = grid.mean()
+    at = np.clip(energy, middle - 0.51 * width, middle + 0.51 * width)
+    powers = np.stack([(grid - middle) ** p for p in range(len(grid))], axis=1)
+    c = np.linalg.solve(powers, np.asarray(values).reshape(len(grid), -1)).reshape(np.shape(values))
+    u = at - middle
+    value = sum(c[p] * u**p for p in range(len(grid)))
+    slope = (energy == at) * sum(p * c[p] * u ** (p - 1) for p in range(1, len(grid)))
+    return np.stack([value, slope])
+
+
+def stored_electron_sigma(tail, wfns, meta, mesh_xy, *, irr_idx, eta: float, room_bytes: int | None = None):
+    """``(value, slope)`` ``(n_k, n_external)`` of Sigma_c from the stored internal states, at each state's energy.
+
+    Every sample is contracted like an exchange energy with the weights :func:`line_weights` of the internal
+    states, at :attr:`SampleRule.n_energy` Chebyshev energies below the highest filled level and as many above
+    the lowest empty one; between them Sigma_c is a polynomial.  ``tail.residues`` are used up.
+    """
+    from . import cohsex_sigma
+    from ._bank_quadrature import response_weights
+    from .band_tail_electrons import symmetrized
+    rule, levels, n = tail.samples, tail.crystal.levels, int(tail.n_external)
+    energy = np.asarray(response_weights(wfns, meta)[0], float)[:, : levels.band_energy.shape[1]]
+    filled = np.zeros(energy.shape, bool)
+    filled[:, : levels.occupation.shape[1]] = levels.occupation > 0.5
+    internal = np.arange(energy.shape[1]) < levels.n_internal
+    top, bottom = float(energy[filled].max()), float(energy[~filled & internal[None]].min())
+    half = 0.5 * rule.window
+    points = half * np.cos(np.pi * (np.arange(rule.n_energy) + 0.5) / rule.n_energy)
+    grids = [top - half + points, bottom + half + points]
+    at = np.concatenate(grids)
+    weights = [line_weights(rule, e_ext - energy, filled, eta) * internal[None] for e_ext in at]
+    pairs = [(a, i * len(rule.nodes) + a) for i in range(len(at)) for a in range(len(rule.nodes))]
+    stores, tail.residues = tail.residues, []
+    kw = {} if room_bytes is None else dict(room_bytes=room_bytes)
+    diagonals = cohsex_sigma.compute_sigma_x_stored_tail(
+        wfns, stores, tail.wedge, [w[a] for w in weights for a in range(len(rule.nodes))], pairs, meta, mesh_xy,
+        nb_out=n, **kw)
+    got = np.zeros((len(at), energy.shape[0], n))
+    for (_, m), d in zip(pairs, diagonals):
+        got[m // len(rule.nodes)] -= np.real(d)[:, :n]
+    own = energy[:, :n]
+    below = own <= 0.5 * (top + bottom)
+    fit = [window_fit(own, got[i * rule.n_energy:(i + 1) * rule.n_energy], grid, rule.window)
+           for i, grid in enumerate(grids)]
+    out = np.where(below[None], fit[0], fit[1])
+    return symmetrized(out, levels.energy[:, :n], irr_idx), own
+
+
+def empty_body(wfns, request, mesh_xy, *, n_k: int):
+    """A Sigma_c of zero on the states of ``request``, laid out as a sweep over a pole model returns it."""
+    from .ppm_sigma import OnShellSigma, SigmaOmegaResult, sigma_band_axis
+    axis = sigma_band_axis(int(wfns.slices.nb_sigma), mesh_xy, ansatz="dynamic")
+    face = NamedSharding(mesh_xy, _FACE4)
+    carrier = int(axis.carrier)
+    pair = jnp.zeros((2, int(n_k), carrier, carrier), jnp.complex128, device=face)
+    slots = jnp.zeros((int(request.n_slot), int(n_k), carrier, int(mesh_xy.shape["y"])), jnp.complex128,
+                      device=face)
+    return SigmaOmegaResult(
+        sigma_c_kij=OnShellSigma(pair=pair, slots=slots, request=request, mesh_xy=mesh_xy),
+        band_axis=axis, band_counts=(), omega_ry=None, omega_ev=None)

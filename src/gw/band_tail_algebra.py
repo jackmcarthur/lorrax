@@ -886,8 +886,8 @@ _SPAN, _N_SHIFT, _NEAREST = 100.0, 6, 0.25
 
 
 @lru_cache(maxsize=4)
-def _axis_table(a: float) -> tuple:
-    """Shifts ``z_i >= 0``, ``g_si`` and ``p_sl`` with ``Re f(i nu_s) = sum_i g_si f(z_i) + sum_l p_sl M_l``.
+def _axis_table(a: float, nodes: tuple = WIDE_NODES) -> tuple:
+    """Shifts ``z_i >= 0``, ``g_si`` and ``p_sl`` with ``Re f(i nu_s) = sum_i g_si f(z_i) + sum_l p_sl M_l``, ``nu_s`` in ``nodes``.
 
     ``f(z) = int dmu / (x + z)`` with ``mu`` on ``[a, b]`` and its moments ``M_0 .. M_3``.  With
     ``r = (sqrt(z + a) - sqrt(z + b)) / (sqrt(z + a) + sqrt(z + b))``, ``eta = ((z + a)(z + b))^-1/2`` and
@@ -919,7 +919,7 @@ def _axis_table(a: float) -> tuple:
     z = 0.5 * ((b - a) * (-0.5 * (r + 1.0 / r)) - (a + b))
     z[0] = 0.0
     table, rest = [], []
-    for nu in WIDE_NODES:
+    for nu in nodes:
         x, eta = disk(1j * float(nu))
         row = []
         for i, y in enumerate(r):
@@ -948,14 +948,14 @@ def _regular_at(ops: DenseOps, regular, trial, parts, z):
     return res
 
 
-def response_mean(ops: DenseOps, m, regular) -> list:
-    """Mean of the two bounds of ``int dmu x / (x^2 + nu^2)`` at :data:`WIDE_NODES`, omitted bands only.
+def response_mean(ops: DenseOps, m, regular, *, nodes: tuple = WIDE_NODES) -> list:
+    """Mean of the two bounds of ``int dmu x / (x^2 + nu^2)`` at ``nodes`` (:data:`WIDE_NODES`), omitted bands only.
 
     ``m``: ``M_0 .. M_4`` with the regular part in them, energies over the lowest one.  Lower bound: the
     two-point quadrature; upper bound: as in :func:`upper_moments`.  Both are formed at real shifts, first
     order in the regular part, and the mean is carried to the imaginary axis (:func:`_axis_table`).
     """
-    shifts, table, rest = _axis_table(_LOWEST[0][0])
+    shifts, table, rest = _axis_table(_LOWEST[0][0], tuple(float(nu) for nu in nodes))
     given = m
 
     def mean(choice):
@@ -1013,7 +1013,7 @@ def fourth_moment(ops: DenseOps, moments, regular, h_sub, closure4, stored4, uni
     return res
 
 
-def upper_moments(ops: DenseOps, window, v, energies, residues, *, first) -> list:
+def upper_moments(ops: DenseOps, window, v, energies, residues, *, first, poles: tuple = WIDE_POLES) -> list:
     """Five matrices ``S_l`` of an upper bound, from the moments ``M_0 .. M_4`` of a representative measure.
 
     :func:`stationary_moments` is a lower bound of ``int Tr[dnu(x) B(x)]`` for every measure ``dnu``.  With
@@ -1022,30 +1022,36 @@ def upper_moments(ops: DenseOps, window, v, energies, residues, *, first) -> lis
         1 / (x + w) = 1 / (a + w) - (x - a) / ((a + w)(x + w)),
 
     and the lower bound for the positive measure ``(x - a) dnu``, whose moments are ``M_(l+1) - a M_l``,
-    gives an upper one.  The two errors nearly cancel, for the average and for single states.
+    gives an upper one.  The two errors nearly cancel, for the average and for single states.  ``poles``: the
+    energies of ``residues`` over the edge; ``v = None``: no single poles beside them.
     """
-    live = energies > 0.0
-    w = jnp.where(live, energies, 1.0)
-    inv_2w = jnp.where(live, 0.5 / w, 0.0)
+    if v is not None:
+        live = energies > 0.0
+        w = jnp.where(live, energies, 1.0)
+        inv_2w = jnp.where(live, 0.5 / w, 0.0)
 
     def bound(choice):
         a = choice[0] * first
         shifted = moments_above(ops, window, a)
-        pairs = [ritz_vectors(ops, shifted, g, assume_hermitian=True) for g in (0.0, *WIDE_POLES)]
+        pairs = [ritz_vectors(ops, shifted, g, assume_hermitian=True) for g in (0.0, *poles)]
         _free_device(*shifted)
         del shifted
-        vectors = ops.col_scale(v, jnp.where(live, 1.0 / jnp.sqrt(a + w), 0.0))
-        parts = [ops.lin((1.0 / (a + g), d)) for g, d in zip(WIDE_POLES, residues)]
-        s = stationary_moments(ops, pairs, (0.0, *WIDE_POLES), vectors=vectors, energies=energies, residues=parts,
-                               residue_nodes=WIDE_POLES)
+        vectors = None if v is None else ops.col_scale(v, jnp.where(live, 1.0 / jnp.sqrt(a + w), 0.0))
+        parts = [ops.lin((1.0 / (a + g), d)) for g, d in zip(poles, residues)]
+        s = stationary_moments(ops, pairs, (0.0, *poles), vectors=vectors, energies=energies, residues=parts,
+                               residue_nodes=poles)
         for pair in pairs:
             _free_device(*pair)
         del pairs
-        vec_w = ops.col_scale(vectors, inv_2w)
-        static_v = ops.herm(ops.mm(vec_w, vectors, tb="C"))
-        _free_device(vec_w, vectors)
-        static = ops.lin((1.0, static_v), *((0.5 * g, d) for g, d in zip(WIDE_POLES, parts)))
-        _free_device(static_v, *parts)
+        if v is None:
+            static = ops.lin(*((0.5 * g, d) for g, d in zip(poles, parts)))
+        else:
+            vec_w = ops.col_scale(vectors, inv_2w)
+            static_v = ops.herm(ops.mm(vec_w, vectors, tb="C"))
+            _free_device(vec_w, vectors)
+            static = ops.lin((1.0, static_v), *((0.5 * g, d) for g, d in zip(poles, parts)))
+            _free_device(static_v)
+        _free_device(*parts)
         del parts
         res = (ops.lin((1.0, static), (a, s[0])),
                *(ops.lin((-1.0, s[l - 1]), (a, s[l])) for l in (1, 2, 3)),

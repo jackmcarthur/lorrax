@@ -760,7 +760,7 @@ def refuse_unsupported_screening_source(config) -> None:
 
 
 def refuse_unsupported_band_tail(config) -> None:
-    """``GATE w_band_tail_*``, ``sigma_band_tail_shell``: what the deck alone decides.
+    """``GATE w_band_tail_*``, ``sigma_band_tail_shell``, ``w_imaginary_samples_*``: what the deck alone decides.
 
     The band tail belongs to one route: a one-shot tangential RPA run on scalar or
     two-component orbitals (:mod:`gw.band_tail`).  No other route reads the keys, and
@@ -769,6 +769,12 @@ def refuse_unsupported_band_tail(config) -> None:
     edge) are refused when it is read.
     """
     if not config.screening.w_band_tail:      # GATE sigma_band_tail_needs_w covers the other key
+        if config.screening.w_imaginary_samples:
+            raise ValueError(
+                "GATE w_imaginary_samples_tail: got: w_imaginary_samples = true without w_band_tail; want: "
+                "w_band_tail, sigma_band_tail and band_tail_moments = 5; why: the samples of W hold the "
+                "bands above number_bands, and Sigma_c of all internal states is read from them; fix: set "
+                "the three keys, or set w_imaginary_samples = false.")
         return
     bad, head = [], config.head
     if config.compute_mode is not ComputeMode.TANGENTIAL:
@@ -830,6 +836,27 @@ def refuse_unsupported_band_tail(config) -> None:
                     "sigma_omega_grid_debug = false",
                     "the term is known at each state's own energy, not on a grid",
                     "set sigma_omega_grid_debug = false, or set sigma_band_tail = false"))
+    if config.screening.w_imaginary_samples:
+        off = "or set w_imaginary_samples = false"
+        if not (config.sigma.band_tail and int(config.sigma.band_tail_moments) == 5):
+            bad.append(("w_imaginary_samples_tail",
+                        f"sigma_band_tail = {str(bool(config.sigma.band_tail)).lower()}, "
+                        f"band_tail_moments = {int(config.sigma.band_tail_moments)}",
+                        "sigma_band_tail = true and band_tail_moments = 5",
+                        "the samples hold the omitted bands as the mean of two bounds, and Sigma_c of all "
+                        "internal states is read from them",
+                        f"set both, {off}"))
+        if head.correction is not HeadCorrection.OFF:
+            bad.append(("w_imaginary_samples_head", f"head_correction = {head.correction.value}",
+                        "head_correction = off",
+                        "head and wings of W are not yet read at the frequencies of the samples",
+                        f"set head_correction = off, {off}"))
+        if config.write_restart_tensors:
+            bad.append(("w_imaginary_samples_static_w", "write_restart_tensors = true",
+                        "write_restart_tensors = false",
+                        "the static W that a restart or a BSE reads would have to come from a W model, "
+                        "which this form does not build",
+                        f"set write_restart_tensors = false, {off}"))
     if bad:
         raise ValueError("; ".join(
             f"GATE {gid}: got: {got}; want: {want}; why: {why}; fix: {fix}"
@@ -1636,6 +1663,12 @@ _DEFAULTS = {
     "band_tail_moments": 4,
     # One exact product for the stored bands in Sigma_x and Sigma_c (gw.band_tail_exact).
     "band_tail_exact": False,
+    # W from a few complete samples on the imaginary axis, with the band tail in them, and Sigma_c linear
+    # in the samples (gw.band_tail_samples): no W model is fitted.  Needs both closures and five moments.
+    "w_imaginary_samples": False,
+    # With w_imaginary_samples: accept states farther from their band edge than the lowest transition
+    # energy, which lack the single poles of W (for comparisons; the term is missing).
+    "w_samples_without_poles": False,
     # Forces from one backward pass (gw.forces); both need w_band_tail.
     "rpa_forces": False,
     # Weights of excited bands (HDF5 dataset 'density'), or an eigenvectors.h5 and its exciton, from 1.
@@ -2243,6 +2276,8 @@ def band_tail_identity(config, *, sigma_sum: bool = True) -> dict:
         out["band_tail_exact"] = True
     if five != 4:
         out["band_tail_moments"] = five
+    if bool(getattr(getattr(config, "screening", None), "w_imaginary_samples", False)):
+        out["w_imaginary_samples"] = True
     return out
 
 
@@ -2788,6 +2823,8 @@ def _input_response(
         ladder_probe_chunk=env_ladder_probe_chunk(),
         source=str(params["screening_source"]).strip().lower(),
         w_band_tail=bool(params["w_band_tail"]),
+        w_imaginary_samples=bool(params["w_imaginary_samples"]),
+        w_samples_without_poles=bool(params["w_samples_without_poles"]),
     )
     ppm = PPMConfig(
         model=("hl" if _cmode == ComputeMode.HL_PPM.value else "gn"),
@@ -4313,6 +4350,11 @@ class ScreeningConfig:
     # Complete W with the bands above ``number_bands`` (gw.band_tail): static part in
     # the Coulomb matrix, the rest as three common poles.  Deck key: w_band_tail.
     w_band_tail: bool = False
+    # W from complete samples on the imaginary axis instead of a pole model (gw.band_tail_samples).
+    # Deck key: w_imaginary_samples.
+    w_imaginary_samples: bool = False
+    # Accept states that would need single poles of W without them.  Deck key: w_samples_without_poles.
+    w_samples_without_poles: bool = False
 
     def __post_init__(self):
         if self.occ_broadening_ev < 0.0:

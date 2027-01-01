@@ -1633,7 +1633,13 @@ def _compute_mpa_sigma(
     from .ppm_windows import sigma_regularization_for_config
     sigma_w_model = getattr(config.sigma, "w_model", "tangential")
     cd_handle = W_by_role.get("cd_stream")
-    if cd_handle is not None:
+    # W from samples on the imaginary axis (gw.band_tail_samples): no fitted model, and Sigma_c is the
+    # band-diagonal term of the band tail alone.
+    w_samples = getattr(W_by_role.get("_band_tail"), "samples", None) is not None
+    if w_samples:
+        fit_path = head_fit_path = fit_identity = fit_digest = None
+        log.debug("  Sigma frequency integration: none (samples of W on the imaginary axis)")
+    elif cd_handle is not None:
         # Contour deformation (gw.cd.sigma is the body kernel below): no fitted
         # model and no body-bound head; head_correction = off is enforced at
         # parse (GATE cd_head_unimplemented).  Everything else on this seam --
@@ -1860,6 +1866,9 @@ def _compute_mpa_sigma(
             sigma_lorentz = sigma_lorentz.at[1].add(ct_shell).at[2].add(tt_shell)
         else:
             body = sector_result
+    elif w_samples:
+        from .band_tail_samples import empty_body
+        body = empty_body(wfns, request, mesh_xy, n_k=int(sym.nk_tot))
     elif cd_handle is not None:
         from .cd.sigma import compute_sigma_c_cd_omega_grid
         # The CD body takes an explicit frequency axis: the on-shell request's
