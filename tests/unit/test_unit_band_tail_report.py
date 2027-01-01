@@ -225,9 +225,10 @@ def test_the_memory_plan_prices_the_tail():
                                             band_tail_sets=2)
     assert any("Band tail (W +" in line for line in lines_bt)
 
-    # Every dense, G-table, and atomic-sphere term shrinks as 1/P (with O(1) bounded slab tile).
-    large = (240, 240, 240)
-    mid = (160, 160, 160)
+    # Every dense, G-table, and atomic-sphere term shrinks as 1/P (with O(1) bounded slab/on_atoms tiles).
+    # Above the Phase-1a/1b crossover (240^3 -> 320^3), Stage-1 atomic-basis HBM scales strictly as 1/P.
+    large = (320, 320, 320)
+    mid = (240, 240, 240)
     assert tail_stage(plan(2, side=4)).peak_bytes < tail_stage(plan(2, side=2)).peak_bytes
     delta_p4_s1 = tail_stage(plan(1, 2, large)).peak_bytes - tail_stage(plan(1, 2, mid)).peak_bytes
     delta_p16_s1 = tail_stage(plan(1, 4, large)).peak_bytes - tail_stage(plan(1, 4, mid)).peak_bytes
@@ -320,31 +321,41 @@ def test_band_tail_plan_parity_with_runtime_and_concurrent_disk():
         assert est["n_held"] == pytest.approx(3.5)
         assert (est["park_bytes"], est["park_to_disk"]) == (pytest.approx(parked), to_disk)
 
-    # 2. Sharded acc_G (101 * 8 * n_2zeta / P) and sharded crystal_keep (250 * 8 * n_r / P)
-    #    plus device-resident low stores priced in s2_hbm.
+    # 2. Sharded acc_G (101 * 8 * n_2zeta / P) and Stage-2 Phase 2a basis (FORCES_BASES * 8 * n_r / P)
+    #    with low stores always parked off-GPU (waits=True, Lever L4-bt).
+    from gw.stage_inventory import FORCES_BASES
     fft_big = (64, 64, 64)
     d_s2 = Deck(
         nk=8, n_parent=4, nq=4, ns=1, nb=64, nb_qp=16, ng=200000, ng_zeta=200000,
         fft=fft_big, nmu=1000, kgrid=(4, 4, 4),
         compute_mode="tangential", band_tail_sets=2,
     )
-    qm_s2 = 16.0 * 4 * 1000 * 1000 / 4.0  # 16 MB
     est_dev_low = band_tail_plan(d_s2, 4, budget_bytes=32e9, resident_bytes=0.0)
     est_host_low = band_tail_plan(d_s2, 4, budget_bytes=100e6, resident_bytes=0.0)
-    assert est_dev_low["low_dev_bytes"] == pytest.approx(4.0 * qm_s2)
+    assert est_dev_low["low_dev_bytes"] == 0.0
     assert est_host_low["low_dev_bytes"] == 0.0
     assert est_dev_low["s2_hbm_bytes"] - est_host_low["s2_hbm_bytes"] == pytest.approx(
-        4.0 * qm_s2 + est_dev_low["turned_bytes"] - est_host_low["turned_bytes"])
-    # Use large FFT grids where slab_tile is saturated at slab_cap so delta comes purely from /P arrays.
+        est_dev_low["turned_bytes"] - est_host_low["turned_bytes"])
+    # Use large FFT grids where Phase 2b (crystal_keep + acc_G, AFTER fields/turned are freed) dominates,
+    # and a high-ng_zeta deck where Phase 2a (atoms_basis + acc_G + fields_1q + turned) dominates.
     d_s2_a = Deck(**{**d_s2.__dict__, "fft": (128, 128, 128), "ng_zeta": 500000})
     d_s2_b = Deck(**{**d_s2.__dict__, "fft": (128, 128, 256), "ng_zeta": 1000000})
     est_a = band_tail_plan(d_s2_a, 4, budget_bytes=100e6, resident_bytes=0.0)
     est_b = band_tail_plan(d_s2_b, 4, budget_bytes=100e6, resident_bytes=0.0)
     delta_nr = float(math.prod((128, 128, 256)) - math.prod((128, 128, 128)))
+    # Phase 2b dominates on large FFT grids: fields_1q does NOT add onto crystal_keep (Lever L4-bt)!
     assert est_b["s2_hbm_bytes"] - est_a["s2_hbm_bytes"] == pytest.approx(
         8.0 * delta_nr * (float(BAND_TAIL_BASES) + float(BAND_TAIL_ACC_FIELDS)) / 4.0
-        + 16.0 * 1000.0 * (1000000 - 500000) / 4.0
     )
+    # On smaller FFT grids with huge ng_zeta, Phase 2a dominates with FORCES_BASES + acc_G + fields_1q.
+    d_s2_f1 = Deck(**{**d_s2.__dict__, "fft": (64, 64, 64), "ng_zeta": 2000000})
+    d_s2_f2 = Deck(**{**d_s2.__dict__, "fft": (64, 64, 64), "ng_zeta": 3000000})
+    est_f1 = band_tail_plan(d_s2_f1, 4, budget_bytes=100e6, resident_bytes=0.0)
+    est_f2 = band_tail_plan(d_s2_f2, 4, budget_bytes=100e6, resident_bytes=0.0)
+    assert est_f2["s2_hbm_bytes"] - est_f1["s2_hbm_bytes"] == pytest.approx(
+        16.0 * 1000.0 * (3000000 - 2000000) / 4.0
+    )
+    assert FORCES_BASES < BAND_TAIL_BASES
 
     # 3. Stage 2 store tiering starts cum_h = park_host (when park_host stays in RAM,
     #    s2_host_bytes includes both park_host and the 3 residue stores).
@@ -370,14 +381,14 @@ def test_band_tail_plan_parity_with_runtime_and_concurrent_disk():
     est_cap1 = band_tail_plan(d_large_g, 4, budget_bytes=64e9, resident_bytes=0.0)
     d_large_g2 = Deck(**{**d_large_g.__dict__, "ng_zeta": 400000})
     est_cap2 = band_tail_plan(d_large_g2, 4, budget_bytes=64e9, resident_bytes=0.0)
-    # Untiled r_s would grow by 16*4000*200000*8/4 = 25.6 GB; it is capped at r_super_cap (4 GiB).  In the loop over
-    # the moments the fields lie once, 16*4000*ng/4; while they are made, the largest step for more waves, twice.
+    # Untiled r_s would grow by 16*4000*200000*8/4 = 25.6 GB; it is capped at r_super_cap (4 GiB).
+    # With streaming Potentials.make (Lever L3-bt), both field assembly and moment_program hold 1x fields_1q.
     d_large_g3 = Deck(**{**d_large_g.__dict__, "ng_zeta": 230000})
     est_cap3 = band_tail_plan(d_large_g3, 4, budget_bytes=64e9, resident_bytes=0.0)
     assert est_cap3["s1_hbm_bytes"] - est_cap1["s1_hbm_bytes"] == pytest.approx(16.0 * 4000.0 * 30000.0 / 4.0)
     d_large_g4 = Deck(**{**d_large_g.__dict__, "ng_zeta": 500000})
     est_cap4 = band_tail_plan(d_large_g4, 4, budget_bytes=64e9, resident_bytes=0.0)
-    assert est_cap4["s1_hbm_bytes"] - est_cap2["s1_hbm_bytes"] == pytest.approx(2.0 * 16.0 * 4000.0 * 100000.0 / 4.0)
+    assert est_cap4["s1_hbm_bytes"] - est_cap2["s1_hbm_bytes"] == pytest.approx(16.0 * 4000.0 * 100000.0 / 4.0)
     assert est_cap1["r_super_cap_bytes"] == pytest.approx(float(4 << 30))
     est_small_b = band_tail_plan(d_large_g, 4, budget_bytes=8e9, resident_bytes=0.0)
     assert est_small_b["r_super_cap_bytes"] == pytest.approx(float(512 << 20))

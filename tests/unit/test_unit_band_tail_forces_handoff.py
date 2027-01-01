@@ -416,8 +416,37 @@ def _write_fake_tangential_model(path: Path, n_q: int, n_mu: int, mesh, *, seed:
 
 
 def _extract_group_held(group, mesh):
-    """Non-destructively read a group's host-spilled ``held`` arrays as NumPy for parity checks."""
-    unpack = bt._unpack_hermitian_face_program(mesh) if group.packed_herm else None
+    """Non-destructively read a group's parked ``held`` arrays as NumPy for parity checks."""
+    if "store_key" in group.held:
+        from common.host_spill import safe_delete
+        stores = group._stores
+        h_store = stores[group.held["store_key"]]
+        slot, n_grp = int(group.held["slot"]), int(group.held["n_grp"])
+        n_mats, n_win = int(group.held["n_mats"]), int(group.held["n_window"])
+        mats = []
+        for m_idx in range(n_mats):
+            arr = h_store.get_device(
+                slot + m_idx * n_grp, slot + (m_idx + 1) * n_grp,
+                mesh_xy=mesh, consume=False, agree=(h_store.tier == "disk"),
+            )
+            mats.append(np.asarray(arr))
+            safe_delete(arr)
+        at = n_mats - n_win
+        out = dict(weak=mats[0], change=mats[1:at], window=mats[at:])
+        frame_ref = group.held.get("frame_ref")
+        if frame_ref is not None:
+            f_key, f_slot = frame_ref
+            f_store = stores[f_key]
+            for f_idx, key in enumerate(("h_sub", "h_inv")):
+                arr = f_store.get_device(
+                    int(f_slot) + f_idx * n_grp, int(f_slot) + (f_idx + 1) * n_grp,
+                    mesh_xy=mesh, consume=False, agree=(f_store.tier == "disk"),
+                )
+                out[key] = np.asarray(arr)
+                safe_delete(arr)
+        return out
+    from common.hermitian_pack import unpack_hermitian_face_program
+    unpack = unpack_hermitian_face_program(mesh) if group.packed_herm else None
     restored = restore_tree_from_host(group.held, consume=False)
     out = {}
     for k, val in restored.items():

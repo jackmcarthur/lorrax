@@ -439,24 +439,15 @@ class OutsideTerm:
         finally:
             safe_delete(t)
 
-    def join(self, s, local_or_parked, weight: float):
-        """The pull matrices ``s`` of one q with the part inside the space (:func:`_join_program`).
+    def join(self, s, local, weight: float):
+        """The pull matrices ``s`` of one q with the part inside the space (:func:`_join_program`)."""
+        from common.collectives import replicate_to_mesh
 
-        Accepts either an already-restored device array ``(3, nu, mu)`` (preferred; caller owns lifetime)
-        or a legacy ``HostSpill`` (restored and deleted locally).
-        """
-        from common.collectives import is_host_spill, replicate_to_mesh
-        from common.host_spill import restore_tree_from_host
-
-        owns_c = bool(is_host_spill(local_or_parked))
-        c = restore_tree_from_host(local_or_parked, consume=True) if owns_c else local_or_parked
         k_dev = replicate_to_mesh(-float(weight) * self.coefficients, self.mesh)
         try:
-            return _join_program(self.mesh)(s, c, k_dev)
+            return _join_program(self.mesh)(s, local, k_dev)
         finally:
             safe_delete(k_dev)
-            if owns_c:
-                safe_delete(c)
 
 
 def add_to_table(table, grids, g_grid, g_tables, mesh):

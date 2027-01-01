@@ -298,6 +298,63 @@ def _gather_wyckoff_reps_program(mesh):
     ))
 
 
+def _pack_tree_to_parked_set(
+    tree, *, mesh, tag: str, scratch_dir: str | None = None,
+    live_host_bytes: float = 0.0, force_disk: bool | None = None,
+):
+    """Flatten ``tree`` and park all live ``jax.Array`` leaves in one :class:`ParkedArraySet`."""
+    from common.collectives import is_host_spill
+    from common.q_sweep import ParkedArraySet
+
+    leaves, treedef = jax.tree_util.tree_flatten(tree, is_leaf=is_host_spill)
+    dev_idx = [i for i, x in enumerate(leaves) if isinstance(x, jax.Array) and not x.is_deleted()]
+    dev_arrs = [leaves[i] for i in dev_idx]
+    parked = ParkedArraySet.park(
+        dev_arrs, mesh=mesh, live_host_bytes=float(live_host_bytes),
+        tag=str(tag), force_disk=force_disk, scratch_dir=scratch_dir, delete=True,
+    )
+    template = list(leaves)
+    for i in dev_idx:
+        template[i] = None
+    return parked, treedef, tuple(dev_idx), template
+
+
+def _restore_tree_from_parked_set(bundle, *, consume: bool = True):
+    """Restore a tree previously packed by :func:`_pack_tree_to_parked_set`."""
+    parked, treedef, dev_idx, template = bundle
+    restored = parked.restore(consume=bool(consume))
+    out = list(template)
+    for i, arr in zip(dev_idx, restored):
+        out[i] = arr
+    return jax.tree_util.tree_unflatten(treedef, out)
+
+
+def _release_parked_bundle(bundle) -> None:
+    if bundle is None:
+        return
+    from common.collectives import is_host_spill
+    from common.host_spill import release_spill_tree
+
+    parked, _treedef, _dev_idx, template = bundle
+    if parked is not None:
+        parked.release()
+    release_spill_tree(template, is_leaf=is_host_spill)
+
+
+def _parked_bundle_host_bytes(bundle, mesh_xy=None) -> float:
+    """Per-local-device host bytes held by a parked bundle."""
+    if bundle is None:
+        return 0.0
+    from common.collectives import is_host_spill
+    from common.host_spill import spill_tree_host_bytes
+
+    n_loc = max(1, len(mesh_xy.local_devices)) if mesh_xy is not None else 1
+    parked, _treedef, _dev_idx, template = bundle
+    total = 0.0 if parked is None else float(parked.host_bytes)
+    total += float(spill_tree_host_bytes(template, is_leaf=is_host_spill, include_numpy=False)) / float(n_loc)
+    return total
+
+
 @dataclass
 class Crystal:
     """What the closure moments need that does not depend on q.
@@ -331,10 +388,18 @@ class Crystal:
     atom_order: np.ndarray | None = None
     #: The sets have the tables of ``M_4`` and the atoms four kernels.
     five: bool = False
+    #: Parked Stage-2-only leaves ``((bundle, ast_meta))`` (``hamiltonian`` + ``atom_states.(g, fold, c)``).
+    _parked_stage2: tuple | None = field(default=None, repr=False)
+    #: Parked ``atoms.basis`` (``ParkedArraySet``) kept across Stage-1 moment_program and Stage-1->2.
+    _parked_basis: object | None = field(default=None, repr=False)
+    #: Parked ``[s.kernel for s in sets]`` (``(ParkedArraySet, indices)``) during Stage-1 moment_program.
+    _parked_kernels: tuple | None = field(default=None, repr=False)
+    #: Parked ``atoms`` metadata leaves ``(bundle, n_atoms, n_s, rank, grid)`` between Stage 1 and Stage 2.
+    _parked_atoms: tuple | None = field(default=None, repr=False)
 
     def atom_positions_for_waves(self) -> np.ndarray | None:
         """Return host ``(n_at, n_s, 3)`` sphere positions for :func:`btf.make_waves`, or ``None``."""
-        if self.atoms is None:
+        if self.atoms is None and self._parked_atoms is None:
             return None
         if self._atom_positions_host is not None:
             return None if int(self._atom_positions_host.shape[0]) == 0 else self._atom_positions_host
@@ -349,8 +414,210 @@ class Crystal:
             return self._atom_positions_host
         return None
 
+    @property
+    def has_parked_stage1_atoms(self) -> bool:
+        """True when ``atoms.basis`` or ``sets[i].kernel`` are currently parked off-GPU for Stage 1."""
+        return bool(
+            self._parked_basis is not None
+            or self._parked_kernels is not None
+            or (isinstance(self.atoms, ShardedAtoms) and self.atoms.basis is None
+                and self._wyckoff_basis_reps is not None)
+        )
+
+    def drop_stage2_only(self) -> None:
+        """Release Stage-2-only ``hamiltonian`` and ``atom_states`` immediately when ``sigma_band_tail=False``."""
+        from common.collectives import is_host_spill
+        from common.host_spill import release_spill_tree
+
+        self.atom_positions_for_waves()
+        if self._parked_stage2 is not None:
+            _release_parked_bundle(self._parked_stage2[0])
+            self._parked_stage2 = None
+        ast_tree = None if self.atom_states is None else (
+            self.atom_states.g, self.atom_states.fold, self.atom_states.c,
+        )
+        release_spill_tree((self.hamiltonian, ast_tree), is_leaf=is_host_spill)
+        self.hamiltonian = None
+        self.atom_states = None
+
+    def park_stage2_only(
+        self, mesh, *, scratch_dir: str | None = None,
+        live_host_bytes: float = 0.0, force_disk: bool | None = None,
+    ) -> float:
+        """Early-park Stage-2-only ``hamiltonian`` and ``atom_states.(g, fold, c)`` via :class:`ParkedArraySet`.
+
+        Returns per-local-device host bytes parked (``0.0`` when spilled to disk).
+        """
+        from common.host_spill import safe_delete
+
+        self.atom_positions_for_waves()
+        if self._parked_stage2 is not None:
+            return _parked_bundle_host_bytes(self._parked_stage2[0], mesh)
+        if self.hamiltonian is None and self.atom_states is None:
+            return 0.0
+        ham_for_spill = self.hamiltonian
+        if isinstance(self.hamiltonian, btm.Hamiltonian):
+            if self._cart_host is None and self.hamiltonian.cart is not None:
+                self._cart_host = np.asarray(here(self.hamiltonian.cart), dtype=np.float64)
+            if self.hamiltonian.g_cart is not None:
+                if isinstance(self.hamiltonian.g_cart, jax.Array):
+                    safe_delete(self.hamiltonian.g_cart)
+                ham_for_spill = btm.Hamiltonian(
+                    None, self.hamiltonian.cart, self.hamiltonian.v_scf, self.hamiltonian.projectors,
+                )
+        ast_in = None if self.atom_states is None else (
+            self.atom_states.g, self.atom_states.fold, self.atom_states.c,
+        )
+        ast_meta = None if self.atom_states is None else (
+            self.atom_states.own, self.atom_states.shift, self.atom_states.n_r,
+        )
+        bundle = _pack_tree_to_parked_set(
+            (ham_for_spill, ast_in), mesh=mesh, tag="band_tail_crystal_s2",
+            scratch_dir=scratch_dir, live_host_bytes=live_host_bytes, force_disk=force_disk,
+        )
+        self._parked_stage2 = (bundle, ast_meta)
+        self.hamiltonian = None
+        self.atom_states = None
+        return _parked_bundle_host_bytes(bundle, mesh)
+
+    def restore_stage2_only(self, mesh) -> None:
+        """Restore Stage-2-only ``hamiltonian`` (regenerating ``g_cart``) and ``atom_states`` onto GPU."""
+        if self._parked_stage2 is not None:
+            bundle, ast_meta = self._parked_stage2
+            self._parked_stage2 = None
+            ham, ast_d = _restore_tree_from_parked_set(bundle, consume=True)
+            if isinstance(ham, btm.Hamiltonian) and ham.g_cart is None:
+                cart_np = (self._cart_host if self._cart_host is not None
+                           else np.asarray(here(ham.cart), dtype=np.float64))
+                ham = btm.Hamiltonian(
+                    btm.box_momenta_device(self.grid, cart_np), ham.cart, ham.v_scf, ham.projectors,
+                )
+            self.hamiltonian = ham
+            if ast_meta is not None and ast_d is not None:
+                own, shift, n_r = ast_meta
+                self.atom_states = btm.AtomStates(own, *ast_d, shift, n_r)
+            return
+        # Handle legacy HostSpill-parked hamiltonian/atom_states if to_host() was called without mesh.
+        from common.collectives import is_host_spill
+        from common.host_spill import restore_tree_from_host
+
+        ast_sp = None if self.atom_states is None else (
+            self.atom_states.g, self.atom_states.fold, self.atom_states.c,
+        )
+        ham, ast_d = restore_tree_from_host(
+            (self.hamiltonian, ast_sp), consume=True, is_leaf=is_host_spill,
+        )
+        if isinstance(ham, btm.Hamiltonian) and ham.g_cart is None:
+            cart_np = (self._cart_host if self._cart_host is not None
+                       else np.asarray(here(ham.cart), dtype=np.float64))
+            ham = btm.Hamiltonian(
+                btm.box_momenta_device(self.grid, cart_np), ham.cart, ham.v_scf, ham.projectors,
+            )
+        self.hamiltonian = ham
+        if self.atom_states is not None:
+            self.atom_states = btm.AtomStates(
+                self.atom_states.own, *ast_d, self.atom_states.shift, self.atom_states.n_r,
+            )
+
+    def park_stage1_atoms(
+        self, mesh, *, scratch_dir: str | None = None,
+        live_host_bytes: float = 0.0, force_disk: bool | None = None,
+    ) -> float:
+        """Park ``atoms.basis`` and ``sets[i].kernel`` off GPU during ``Potentials.make`` & ``moment_program``."""
+        from common.host_spill import safe_delete
+        from common.q_sweep import ParkedArraySet
+
+        parked_b = 0.0
+        if isinstance(self.atoms, ShardedAtoms) and self.atoms.basis is not None:
+            if self._wyckoff_basis_reps is not None:
+                safe_delete(self.atoms.basis)
+                self.atoms = replace(self.atoms, basis=None)
+            elif self._parked_basis is None:
+                self._parked_basis = ParkedArraySet.park(
+                    [self.atoms.basis], mesh=mesh, live_host_bytes=float(live_host_bytes),
+                    tag="band_tail_basis", force_disk=force_disk, scratch_dir=scratch_dir, delete=True,
+                )
+                self.atoms = replace(self.atoms, basis=None)
+                parked_b += float(self._parked_basis.host_bytes)
+        if self._parked_kernels is None and self.sets:
+            k_indices = [
+                i for i, s in enumerate(self.sets)
+                if getattr(s, "kernel", None) is not None and isinstance(s.kernel, jax.Array)
+            ]
+            if k_indices:
+                k_set = ParkedArraySet.park(
+                    [self.sets[i].kernel for i in k_indices],
+                    mesh=mesh, live_host_bytes=float(live_host_bytes) + parked_b,
+                    tag="band_tail_kernels", force_disk=force_disk, scratch_dir=scratch_dir, delete=True,
+                )
+                self._parked_kernels = (k_set, tuple(k_indices))
+                self.sets = [
+                    replace(s, kernel=None) if i in k_indices else s
+                    for i, s in enumerate(self.sets)
+                ]
+                parked_b += float(k_set.host_bytes)
+        return parked_b
+
+    def restore_stage1_atoms(self, mesh, *, consume: bool = False) -> None:
+        """Restore ``atoms.basis`` and ``sets[i].kernel`` onto GPU for ``atom_projection_program``."""
+        if isinstance(self.atoms, ShardedAtoms) and self.atoms.basis is None:
+            if (self._wyckoff_basis_reps is not None and self.k_star is not None
+                    and self.k_star.orbits is not None and self.k_star.sym_spheres is not None):
+                rebuilt = _reconstruct_wyckoff_basis_sharded(
+                    self._wyckoff_basis_reps, self.k_star.orbits, self.k_star.sym_spheres,
+                    n_atoms=self.atoms.n_atoms, mesh=mesh,
+                )
+                self.atoms = replace(self.atoms, basis=rebuilt)
+            elif self._parked_basis is not None:
+                (bas,) = self._parked_basis.restore(consume=bool(consume))
+                if consume:
+                    self._parked_basis = None
+                self.atoms = replace(self.atoms, basis=bas)
+        if self._parked_kernels is not None:
+            k_set, k_indices = self._parked_kernels
+            restored_k = k_set.restore(consume=bool(consume))
+            if consume:
+                self._parked_kernels = None
+            k_map = dict(zip(k_indices, restored_k))
+            self.sets = [
+                replace(s, kernel=k_map[i]) if i in k_map else s
+                for i, s in enumerate(self.sets)
+            ]
+
+    def drop_live_stage1_atoms(self) -> None:
+        """Free GPU copies of ``atoms.basis`` and ``sets[i].kernel`` while keeping parked copies intact."""
+        from common.host_spill import safe_delete
+
+        if isinstance(self.atoms, ShardedAtoms) and self.atoms.basis is not None:
+            if self._parked_basis is not None or self._wyckoff_basis_reps is not None:
+                safe_delete(self.atoms.basis)
+                self.atoms = replace(self.atoms, basis=None)
+        if self._parked_kernels is not None and self.sets:
+            _, k_indices = self._parked_kernels
+            to_del = [self.sets[i].kernel for i in k_indices if i < len(self.sets) and self.sets[i].kernel is not None]
+            if to_del:
+                safe_delete(*to_del)
+            self.sets = [
+                replace(s, kernel=None) if i in k_indices else s
+                for i, s in enumerate(self.sets)
+            ]
+
+    def release_stage1_kernels(self) -> None:
+        """Release parked and live Stage-1 ``sets[i].kernel`` buffers once Stage 1 finishes."""
+        from common.host_spill import safe_delete
+
+        if self._parked_kernels is not None:
+            k_set, _ = self._parked_kernels
+            self._parked_kernels = None
+            k_set.release()
+        if self.sets:
+            to_del = [s.kernel for s in self.sets if getattr(s, "kernel", None) is not None]
+            if to_del:
+                safe_delete(*to_del)
+            self.sets = [replace(s, kernel=None) if getattr(s, "kernel", None) is not None else s for s in self.sets]
+
     def park_host_bytes(self, mesh_xy) -> float:
-        """Exact per-local-device host bytes that :meth:`to_host` will park for Stage 2."""
+        """Exact per-local-device host bytes that :meth:`to_host` will park (or already parked) for Stage 2."""
         from common.collectives import is_host_spill
         from common.host_spill import spill_tree_host_bytes
 
@@ -361,7 +628,7 @@ class Crystal:
             if isinstance(self.hamiltonian, btm.Hamiltonian) else self.hamiltonian
         )
         atoms_tree = (
-            ((self.atoms.index, self.atoms.counts) if self._wyckoff_basis_reps is not None
+            ((self.atoms.index, self.atoms.counts) if (self._wyckoff_basis_reps is not None or self._parked_basis is not None)
              else (self.atoms.index, self.atoms.basis, self.atoms.counts))
             if isinstance(self.atoms, ShardedAtoms) else None
         )
@@ -386,38 +653,107 @@ class Crystal:
                 total += float(spill_tree_host_bytes(leaf, is_leaf=is_host_spill)) / float(n_loc)
             elif isinstance(leaf, np.ndarray):
                 total += float(leaf.nbytes) / float(n_loc)
+        if self._parked_stage2 is not None:
+            total += _parked_bundle_host_bytes(self._parked_stage2[0], mesh_xy)
+            ast_meta = self._parked_stage2[1]
+            if ast_meta is not None:
+                total += float(np.asarray(ast_meta[1]).nbytes) / float(n_loc)
+        if self._parked_basis is not None:
+            total += float(self._parked_basis.host_bytes)
+        if self._parked_atoms is not None:
+            total += _parked_bundle_host_bytes(self._parked_atoms[0], mesh_xy)
         if self._wyckoff_basis_reps is not None:
             total += float(np.asarray(self._wyckoff_basis_reps).nbytes) / float(n_loc)
         if self.atom_states is not None:
             total += float(np.asarray(self.atom_states.shift).nbytes) / float(n_loc)
         return total
 
-    def release(self) -> None:
-        """Delete all GPU arrays (and any spilled host buffers) without a D2H copy."""
+    def release_for_exact(self) -> None:
+        """Release Stage-2 heavy arrays (atoms, hamiltonian, atom_states, g_tables) before ``ExactProduct.finish``."""
         from common.collectives import is_host_spill
         from common.host_spill import release_spill_tree
 
+        self.release_stage1_kernels()
+        if self._parked_stage2 is not None:
+            _release_parked_bundle(self._parked_stage2[0])
+            self._parked_stage2 = None
+        if self._parked_basis is not None:
+            self._parked_basis.release()
+            self._parked_basis = None
+        if self._parked_atoms is not None:
+            _release_parked_bundle(self._parked_atoms[0])
+            self._parked_atoms = None
         ast_tree = None if self.atom_states is None else (
             self.atom_states.g, self.atom_states.fold, self.atom_states.c,
         )
         release_spill_tree((self.sets, self.hamiltonian, self.atoms, self.g_tables, ast_tree),
                            is_leaf=is_host_spill)
         self.sets = []
-        self.hamiltonian = self.atoms = self.atom_states = self.k_star = None
-        self.g_grid = self.g_tables = self._atom_positions_host = self._wyckoff_basis_reps = self._cart_host = None
+        self.hamiltonian = self.atoms = self.atom_states = self.g_tables = None
+        self._wyckoff_basis_reps = None
         if self.blocks is not None and hasattr(self.blocks, "release_device_cache"):
             self.blocks.release_device_cache()
 
-    def to_host(self) -> int:
-        """Free the devices for the W model via slim strip-chunked spill; return total host bytes."""
+    def release(self) -> None:
+        """Delete all GPU arrays (and any spilled host/disk buffers) without a D2H copy."""
+        self.release_for_exact()
+        self.k_star = self.g_grid = self._atom_positions_host = self._cart_host = None
+
+    def to_host(
+        self, *, mesh=None, scratch_dir: str | None = None,
+        live_host_bytes: float = 0.0, force_disk: bool | None = None,
+    ) -> int:
+        """Free the devices for the W model via slim strip-chunked/ParkedArraySet spill; return total host bytes."""
         from common.collectives import is_host_spill
         from common.host_spill import safe_delete, spill_tree_host_bytes, spill_tree_to_host
 
+        self.release_stage1_kernels()
         sets_to_free, self.sets = self.sets, []
         g_tables_to_free, self.g_tables = self.g_tables, None
         if self.blocks is not None and hasattr(self.blocks, "release_device_cache"):
             self.blocks.release_device_cache()
 
+        safe_delete(*jax.tree.leaves((sets_to_free, g_tables_to_free)))
+        n_loc = max(1, len(mesh.local_devices)) if mesh is not None else 1
+
+        if mesh is not None:
+            s2_b = self.park_stage2_only(
+                mesh, scratch_dir=scratch_dir, live_host_bytes=float(live_host_bytes), force_disk=force_disk,
+            )
+            at_b = 0.0
+            if isinstance(self.atoms, ShardedAtoms):
+                keep_basis = self.atoms.basis
+                if keep_basis is not None and (self._wyckoff_basis_reps is not None or self._parked_basis is not None):
+                    safe_delete(keep_basis)
+                    keep_basis = None
+                if keep_basis is not None:
+                    from common.q_sweep import ParkedArraySet
+                    self._parked_basis = ParkedArraySet.park(
+                        [keep_basis], mesh=mesh, live_host_bytes=float(live_host_bytes) + s2_b,
+                        tag="band_tail_basis", force_disk=force_disk, scratch_dir=scratch_dir, delete=True,
+                    )
+                bundle_at = _pack_tree_to_parked_set(
+                    (self.atoms.index, self.atoms.counts), mesh=mesh, tag="band_tail_atoms_meta",
+                    scratch_dir=scratch_dir,
+                    live_host_bytes=float(live_host_bytes) + s2_b + (0.0 if self._parked_basis is None else float(self._parked_basis.host_bytes)),
+                    force_disk=force_disk,
+                )
+                self._parked_atoms = (
+                    bundle_at, self.atoms.n_atoms, self.atoms.n_s, self.atoms.rank, self.atoms.grid,
+                )
+                self.atoms = None
+                at_b = _parked_bundle_host_bytes(bundle_at, mesh)
+            elif self._parked_atoms is not None:
+                at_b = _parked_bundle_host_bytes(self._parked_atoms[0], mesh)
+            bas_b = 0.0 if self._parked_basis is None else float(self._parked_basis.host_bytes)
+            parked = int(round((s2_b + at_b + bas_b) * float(n_loc)))
+            if self._wyckoff_basis_reps is not None:
+                parked += int(np.asarray(self._wyckoff_basis_reps).nbytes)
+            if self._parked_stage2 is not None and self._parked_stage2[1] is not None:
+                parked += int(np.asarray(self._parked_stage2[1][1]).nbytes)
+            return parked
+
+        # Legacy 0-arg fallback when called without mesh (preserves direct Crystal.to_host() unit tests).
         dropped_devs: list[jax.Array] = []
         ham_for_spill = self.hamiltonian
         if isinstance(self.hamiltonian, btm.Hamiltonian):
@@ -432,7 +768,7 @@ class Crystal:
         atoms_for_spill = self.atoms
         if isinstance(self.atoms, ShardedAtoms):
             keep_basis = self.atoms.basis
-            if self._wyckoff_basis_reps is not None and keep_basis is not None:
+            if keep_basis is not None and (self._wyckoff_basis_reps is not None or self._parked_basis is not None):
                 if isinstance(keep_basis, jax.Array):
                     dropped_devs.append(keep_basis)
                 keep_basis = None
@@ -448,45 +784,63 @@ class Crystal:
             self.atom_states = btm.AtomStates(
                 self.atom_states.own, *ast_sp, self.atom_states.shift, self.atom_states.n_r,
             )
-        safe_delete(*jax.tree.leaves((sets_to_free, g_tables_to_free)), *dropped_devs)
+        safe_delete(*dropped_devs)
 
         parked = spill_tree_host_bytes((self.hamiltonian, self.atoms, ast_sp), is_leaf=is_host_spill)
+        if self._parked_stage2 is not None:
+            parked += int(round(_parked_bundle_host_bytes(self._parked_stage2[0], None)))
+            if self._parked_stage2[1] is not None:
+                parked += int(np.asarray(self._parked_stage2[1][1]).nbytes)
+        if self._parked_basis is not None:
+            parked += int(round(float(self._parked_basis.host_bytes)))
         if self._wyckoff_basis_reps is not None:
             parked += int(np.asarray(self._wyckoff_basis_reps).nbytes)
         if self.atom_states is not None:
             parked += int(np.asarray(self.atom_states.shift).nbytes)
         return parked
 
-    def to_device(self, mesh) -> None:
-        """Restore ``hamiltonian``, ``atoms``, ``atom_states``, and rebuild ``g_cart``/``g_tables``."""
+    def to_device_for_pull(self, mesh) -> None:
+        """Stage 2 Phase 2a: restore ONLY ``atoms`` (incl. ``basis``) and ``g_tables``, keeping Stage-2 ham/atom_states parked."""
         from common.collectives import is_host_spill
         from common.host_spill import restore_tree_from_host
 
-        ast_sp = None if self.atom_states is None else (
-            self.atom_states.g, self.atom_states.fold, self.atom_states.c,
-        )
-        (ham, atoms), ast_d = restore_tree_from_host(
-            ((self.hamiltonian, self.atoms), ast_sp), consume=True, is_leaf=is_host_spill,
-        )
-        if isinstance(ham, btm.Hamiltonian) and ham.g_cart is None:
-            cart_np = (self._cart_host if self._cart_host is not None
-                       else np.asarray(here(ham.cart), dtype=np.float64))
-            ham = btm.Hamiltonian(btm.box_momenta_device(self.grid, cart_np), ham.cart, ham.v_scf, ham.projectors)
-        if (isinstance(atoms, ShardedAtoms) and atoms.basis is None
-                and self._wyckoff_basis_reps is not None and self.k_star is not None
-                and self.k_star.orbits is not None and self.k_star.sym_spheres is not None):
-            rebuilt_basis = _reconstruct_wyckoff_basis_sharded(
-                self._wyckoff_basis_reps, self.k_star.orbits, self.k_star.sym_spheres,
-                n_atoms=atoms.n_atoms, mesh=mesh,
-            )
-            atoms = replace(atoms, basis=rebuilt_basis)
-        self.hamiltonian, self.atoms = ham, atoms
-        if self.g_grid is not None:
+        if self._parked_atoms is not None:
+            bundle_at, n_atoms, n_s, rank, grid = self._parked_atoms
+            self._parked_atoms = None
+            idx_d, cnt_d = _restore_tree_from_parked_set(bundle_at, consume=True)
+            basis_d = None
+            if (self._wyckoff_basis_reps is not None and self.k_star is not None
+                    and self.k_star.orbits is not None and self.k_star.sym_spheres is not None):
+                basis_d = _reconstruct_wyckoff_basis_sharded(
+                    self._wyckoff_basis_reps, self.k_star.orbits, self.k_star.sym_spheres,
+                    n_atoms=n_atoms, mesh=mesh,
+                )
+            elif self._parked_basis is not None:
+                (basis_d,) = self._parked_basis.restore(consume=True)
+                self._parked_basis = None
+            self.atoms = ShardedAtoms(idx_d, basis_d, cnt_d, n_atoms, n_s, rank, grid)
+        elif self.atoms is not None:
+            atoms = restore_tree_from_host(self.atoms, consume=True, is_leaf=is_host_spill)
+            if isinstance(atoms, ShardedAtoms) and atoms.basis is None:
+                if (self._wyckoff_basis_reps is not None and self.k_star is not None
+                        and self.k_star.orbits is not None and self.k_star.sym_spheres is not None):
+                    rebuilt = _reconstruct_wyckoff_basis_sharded(
+                        self._wyckoff_basis_reps, self.k_star.orbits, self.k_star.sym_spheres,
+                        n_atoms=atoms.n_atoms, mesh=mesh,
+                    )
+                    atoms = replace(atoms, basis=rebuilt)
+                elif self._parked_basis is not None:
+                    (bas,) = self._parked_basis.restore(consume=True)
+                    self._parked_basis = None
+                    atoms = replace(atoms, basis=bas)
+            self.atoms = atoms
+        if self.g_grid is not None and self.g_tables is None:
             self.g_tables = self.g_grid.device_tables(mesh)
-        if self.atom_states is not None:
-            self.atom_states = btm.AtomStates(
-                self.atom_states.own, *ast_d, self.atom_states.shift, self.atom_states.n_r,
-            )
+
+    def to_device(self, mesh) -> None:
+        """Restore ``hamiltonian``, ``atoms``, ``atom_states``, and rebuild ``g_cart``/``g_tables``."""
+        self.to_device_for_pull(mesh)
+        self.restore_stage2_only(mesh)
 
 
 def here(a):
@@ -1577,3 +1931,241 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         g_tables=g_tables, _atom_positions_host=pos_host, _wyckoff_basis_reps=wyckoff_basis_reps,
         _cart_host=cart.copy(), atom_order=(None if share is None else share.order_array), five=five,
     )
+
+
+@dataclass(frozen=True)
+class RebuiltOwnAtoms:
+    """Per-rank nonlocal projector powers rebuilt from an existing :class:`Crystal`."""
+
+    projectors: object
+    own: btm.OwnAtoms
+    share: _Share
+    index_host: np.ndarray
+    pos_host: np.ndarray
+    counts_all: np.ndarray
+    k_star: BandTailKStar | None
+    alias_free: bool
+
+
+def rebuild_own_atoms_from_crystal(
+    crystal: Crystal,
+    wfn,
+    config,
+    *,
+    mesh_xy,
+    e_ref: float,
+    need_spatial_sym: bool = False,
+    k_star: BandTailKStar | None = None,
+    v_scf=None,
+    g_cart_dev=None,
+    receipt: dict | None = None,
+) -> RebuiltOwnAtoms:
+    """Rebuild per-rank ``OwnAtoms`` projector powers reusing ``crystal``'s DFT potential & projectors.
+
+    Shared by :func:`gw.band_tail._build_set1_crystal_from_handoff` and
+    :mod:`gw.forces.preparation` (``_build_carrier_reuse_atoms``).
+    """
+    from common.collectives import gather_to_host
+    from common.host_spill import safe_delete, safe_delete_owned
+    from psp.pseudos import load_pseudopotentials_agreed
+    from psp.species import extract_species
+    from psp.vnl_ops import build_vnl_setup
+
+    ham = crystal.hamiltonian
+    proj_base = ham.projectors
+    grid = tuple(int(v) for v in crystal.grid)
+    ns = int(wfn.nspinor)
+    cart = (
+        np.asarray(crystal._cart_host, dtype=np.float64)
+        if getattr(crystal, "_cart_host", None) is not None
+        else np.asarray(here(ham.cart), dtype=np.float64)
+    )
+    v_scf_use = ham.v_scf if v_scf is None else v_scf
+    owns_g_cart = g_cart_dev is None and ham.g_cart is None
+    g_cart_use = g_cart_dev if g_cart_dev is not None else (
+        ham.g_cart if ham.g_cart is not None else btm.box_momenta_device(grid, cart)
+    )
+    t_dev = None
+    try:
+        base_dir = getattr(config, "input_dir", None) or "."
+        pseudos, _ = load_pseudopotentials_agreed(
+            getattr(config, "_pseudo_dir", None) or base_dir, base_dir, mesh=mesh_xy,
+        )
+        species_list = extract_species(pseudos)
+        setup = build_vnl_setup(
+            wfn, pseudos=pseudos, nspinor=ns, derivatives=False, build_compact=False,
+            species_list=species_list, q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)),
+        )
+        share = _Share.of(
+            int(setup.atom_tau.shape[0]), mesh_xy,
+            order=(None if need_spatial_sym else getattr(crystal, "atom_order", None)),
+        )
+        k_star_out = k_star
+        if need_spatial_sym or not isinstance(proj_base, ShardedProjectors):
+            (proj_use, own, found, orbits, sym_spheres,
+             index_host, pos_host, counts_all) = _build_projectors(
+                wfn, pseudos, setup, share, v_scf_use - float(e_ref), grid=grid, cart=cart,
+                g_cart_dev=g_cart_use, mesh=mesh_xy, species_list=species_list, k_star=k_star,
+            )
+            if k_star_out is not None and orbits is not None:
+                k_star_out = replace(k_star_out, orbits=orbits, sym_spheres=sym_spheres)
+            if receipt is not None:
+                receipt.update(found)
+        else:
+            proj_use = proj_base
+            n_at = int(proj_base.n_atoms)
+            index_host = np.asarray(gather_to_host(proj_base.index), dtype=np.int32)[:n_at]
+            pos_cand = crystal.atom_positions_for_waves()
+            pos_host = (
+                np.asarray(gather_to_host(proj_base.position), dtype=np.float64)[:n_at]
+                if pos_cand is None else np.asarray(pos_cand, dtype=np.float64)[:n_at]
+            )
+            counts_all = np.asarray(gather_to_host(proj_base.counts), dtype=np.int32)[:n_at]
+            slot_arr = np.array([s if s < share.n_atoms else -1 for s in share.places], dtype=np.int32)
+            valid, safe = slot_arr >= 0, np.maximum(slot_arr, 0)
+            indices_own_arr = np.where(valid[:, None], index_host[safe], np.int32(0))
+            pos_own_arr = np.where(valid[:, None, None], pos_host[safe], 0.0)
+            counts_own_arr = np.where(valid, counts_all[safe], 0).astype(np.int32)
+            rows_p = _ProjectorRows.of(setup, grid, cart, 4.0 * float(wfn.ecutwfc))
+            cells = np.ravel_multi_index(tuple((rows_p.g % np.asarray(grid)).T), grid)
+            t_dev = jnp.sum(g_cart_use * g_cart_use, axis=0).reshape(grid)
+            b_own_dev, c_own_dev = own_projector_powers(
+                rows_p, share.own, v_scf_use - float(e_ref), cart=cart, cells=cells, t=t_dev,
+                indices=indices_own_arr, counts=counts_own_arr, mesh=mesh_xy,
+            )
+            own = btm.OwnAtoms(
+                tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev,
+                _kinds(share, getattr(setup, "atom_z", None)),
+            )
+    finally:
+        safe_delete(t_dev)
+        if owns_g_cart:
+            safe_delete_owned(g_cart_use, ham.g_cart)
+
+    alias_free = bool(is_alias_free_wfn_grid(
+        crystal.blocks.index, grid, sym=(k_star_out.sym if (need_spatial_sym and k_star_out is not None) else None),
+    ))
+    return RebuiltOwnAtoms(
+        projectors=proj_use,
+        own=own,
+        share=share,
+        index_host=index_host,
+        pos_host=pos_host,
+        counts_all=counts_all,
+        k_star=k_star_out,
+        alias_free=alias_free,
+    )
+
+
+def build_orbital_set_from_crystal(
+    *,
+    blocks: OrbitalBlocks,
+    weights_set: np.ndarray,
+    energy_use: np.ndarray,
+    ham: btm.Hamiltonian,
+    g_grid: S2ZetaGrid,
+    g_tables: S2ZetaDeviceTables,
+    grid: tuple[int, int, int],
+    long_waves: float,
+    e_ref: float,
+    edge_ry: float,
+    kernel_tol: float,
+    mesh_xy,
+    nk_norm: int,
+    alias_free: bool,
+    own=None,
+    share: _Share | None = None,
+    index_host=None,
+    pos_host=None,
+    counts_all=None,
+    k_star: BandTailKStar | None = None,
+    gather_wyckoff_reps: bool = True,
+    receipt: dict | None = None,
+) -> tuple[list, ShardedAtoms | None, btm.AtomStates | None, np.ndarray | None]:
+    """Build one :class:`OrbitalSetG` + optional sharded atoms & ``AtomStates`` from ``blocks`` and ``weights_set``.
+
+    Shared by :func:`gw.band_tail._build_set1_crystal_from_handoff` and
+    :mod:`gw.forces.preparation` (``update_carriers``).
+    """
+    from common.collectives import is_host_spill
+    from common.host_spill import release_spill_tree, safe_delete, safe_delete_owned
+
+    n_r = int(np.prod(grid))
+    ranks = process_world(mesh_xy)
+    k_chunk = blocks.k_chunk_size(blocks.n_bands)
+    n_padded = None if share is None else len(share.places) * ranks
+    need_spatial_sym = bool(k_star is not None and k_star.needs_spatial_sym)
+    orbital_tol = float(kernel_tol)
+
+    table = k_sh = u = atoms_sh = atom_states = wyckoff_basis_reps = None
+    try:
+        table, _, u = blocks.tables(
+            [weights_set], ham, n_at_padded=n_padded, return_diag=False,
+            nk_norm=int(nk_norm), g_grid=g_grid, g_tables=g_tables,
+            alias_free=bool(alias_free), k_chunk=k_chunk,
+        )
+        if need_spatial_sym:
+            from symmetry_maps import symmetrize_band_tail_theta_g
+            table_sym = symmetrize_band_tail_theta_g(
+                table, k_star.sym, grid, g_tables.g_int, g_tables.partner_loc,
+                valid=g_tables.valid, mesh=mesh_xy, n_2z_pad=g_grid.n_2z_pad,
+            )
+            if table_sym is not table:
+                safe_delete(table)
+            table = table_sym
+        if share is None or own is None:
+            if hasattr(blocks, "release_device_cache"):
+                blocks.release_device_cache()
+            if hasattr(u, "close"):
+                u.close()
+            release_spill_tree(u, is_leaf=is_host_spill)
+            u = None
+        else:
+            weights_use = blocks.per_slot(np.stack([weights_set])) / float(nk_norm)
+            if not by_orbits(k_star):
+                u = orbitals_by_few(
+                    u, own, blocks, weights_use, unit=float(edge_ry), tol=orbital_tol, mesh=mesh_xy,
+                )
+            orbitals = (blocks.k_crys, blocks.k_of, blocks.per_slot(energy_use), u)
+            atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps = shard_atoms_and_sphere_kernels(
+                orbitals=orbitals, own=own, share=share, n_r=n_r, e_ref=float(e_ref),
+                weights=weights_use,
+                unit=float(edge_ry), tol=float(kernel_tol), orbital_tol=orbital_tol,
+                band_of=blocks.band_of, index_host=index_host, pos_host=pos_host,
+                counts_all=counts_all, grid=grid,
+                mesh_xy=mesh_xy, k_star=k_star, gather_wyckoff_reps=bool(gather_wyckoff_reps),
+            )
+            del orbitals
+            u = None
+            if hasattr(blocks, "release_device_cache"):
+                blocks.release_device_cache()
+            if receipt is not None:
+                receipt.update(sphere_rank=int(atoms_sh.rank), orbital_weight_left_out=left_out)
+            check_orbitals(left_out, orbital_tol)
+
+        sets_out = build_orbital_sets_g(
+            table, k_sh, atoms_sh, g_grid, g_tables,
+            mesh=mesh_xy, long_waves=float(long_waves), alias_free=bool(alias_free),
+            theta_is_g=True, kernels_sharded=(atoms_sh is not None),
+        )
+        safe_delete(table, k_sh)
+        table = k_sh = None
+        if receipt is not None:
+            receipt.update(
+                theta_g_channels=(btf.THETA_COMPRESSED_42 if alias_free else btf.THETA_COMPRESSED_65),
+                theta_g_n_modes=int(g_grid.n_2z), theta_g_alias_free=bool(alias_free),
+            )
+        return sets_out, atoms_sh, atom_states, wyckoff_basis_reps
+    except BaseException:
+        safe_delete(table, k_sh)
+        if hasattr(u, "close"):
+            u.close()
+        release_spill_tree(u, is_leaf=is_host_spill)
+        if atoms_sh is not None:
+            release_spill_tree(atoms_sh, is_leaf=is_host_spill)
+        if atom_states is not None:
+            safe_delete(atom_states.g, atom_states.fold, getattr(atom_states, "local", None))
+            safe_delete_owned(atom_states.c, getattr(own, "c", None))
+        if hasattr(blocks, "release_device_cache"):
+            blocks.release_device_cache()
+        raise

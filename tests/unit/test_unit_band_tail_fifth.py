@@ -684,8 +684,12 @@ def test_outside_park_restore_hermitian_and_disk_spill(park_to_disk, real_mode, 
     tail = SimpleNamespace(
         _park_to_disk=park_to_disk,
         _herm_pack_shape=bt._hermitian_pack_shape(n, mesh),
-        _outside_store=None,
-        _outside_real_store=None,
+        _park_stores={},
+        _park_cursors={},
+        _park_caps={},
+        _scratch_dir=None,
+        _v_screen_store=None,
+        v_screen=None,
         groups=[],
     )
     g = SimpleNamespace(
@@ -695,25 +699,25 @@ def test_outside_park_restore_hermitian_and_disk_spill(park_to_disk, real_mode, 
 
     entry = bt._park_outside(tail, 0, dev, real_mode, mesh, n_q=1)
     g.outside.append(entry)
-    # Emulated single-process cpu_mesh_2x2 holds all 4 local shards in one process:
+    # Canonical PackedHermitianQStore packs on both host and disk tiers:
     # unpacked = 3 * n * n * itemsize, Hermitian-packed on B=4 = 3 * (n/2) * (n + 2) * itemsize = 0.625 * unpacked.
     unpacked_bytes = (8 if real_mode else 16) * 3 * n * n
-    host_b = bt._groups_host_bytes(tail.groups)
+    st = tail._park_stores[("outside", real_mode)]
+    assert getattr(st, "is_packed", False) is True
+    assert st.tier == ("disk" if park_to_disk else "host")
+    host_b = int(st.host_resident_bytes())
     if park_to_disk:
         assert host_b == 0
-        st = tail._outside_real_store if real_mode else tail._outside_store
-        assert st is not None
         st.flush(agree=True)
     else:
         assert 0 < host_b < unpacked_bytes, (host_b, unpacked_bytes)
+        assert bt._live_tail_parked_host_bytes(tail, mesh) == pytest.approx(host_b / len(mesh.local_devices))
 
     restored = bt._restore_outside(tail, entry, mesh)
     np.testing.assert_allclose(np.asarray(restored), raw, atol=1e-13, rtol=1e-13)
-    for attr in bt._PARK_STORE_ATTRS:
-        st = getattr(tail, attr, None)
-        if st is not None:
-            st.release()
-            setattr(tail, attr, None)
+    for store in tail._park_stores.values():
+        store.release()
+    tail._park_stores.clear()
 
 
 def test_exact_gates_cached_jits_spill_and_stream_dens(cpu_mesh_2x2):
@@ -764,16 +768,15 @@ def test_exact_gates_cached_jits_spill_and_stream_dens(cpu_mesh_2x2):
     with pytest.raises(ValueError, match="GATE band_tail_exact_kgrid"):
         ex_bad.finish(None, None)
 
-    # 4. Cached shard_map _ext_and_cast_psi_program + _ext_mu_and_cast_program parity on 2x2 mesh.
+    # 4. Cached shard_map _cast_psi_program (no replicated ext_c64, Lever L8) + _ext_mu_and_cast_program parity on 2x2 mesh.
     rng = np.random.default_rng(101)
     n_k, n_b, ns, n_g, n_ext, n_mu = 4, 4, 1, 8, 2, 4
     psi_np = (rng.standard_normal((n_k, n_b, ns, n_g)) + 1j * rng.standard_normal((n_k, n_b, ns, n_g))).astype(np.complex128)
     psi_sh = jax.device_put(jnp.asarray(psi_np), NamedSharding(mesh, P(None, ("x", "y"), None, None)))
-    psi_c64, ext_c64 = bte._ext_and_cast_psi_program(mesh, n_ext)(psi_sh)
-    assert psi_c64.dtype == jnp.complex64 and ext_c64.dtype == jnp.complex64
-    assert ext_c64.sharding.spec == P()
+    psi_c64 = bte._cast_psi_program(mesh)(psi_sh)
+    assert psi_c64.dtype == jnp.complex64
+    assert psi_c64.sharding.spec == P(None, ("x", "y"), None, None)
     np.testing.assert_allclose(np.asarray(psi_c64), psi_np.astype(np.complex64), atol=1e-6)
-    np.testing.assert_allclose(np.asarray(ext_c64), psi_np[:, :n_ext].astype(np.complex64), atol=1e-6)
 
     at_mu_np = (rng.standard_normal((n_k, n_b, ns, n_mu)) + 1j * rng.standard_normal((n_k, n_b, ns, n_mu))).astype(np.complex128)
     at_mu_sh = jax.device_put(jnp.asarray(at_mu_np), NamedSharding(mesh, P(None, ("x", "y"), None, None)))
@@ -783,8 +786,7 @@ def test_exact_gates_cached_jits_spill_and_stream_dens(cpu_mesh_2x2):
     np.testing.assert_allclose(np.asarray(at_c64), at_mu_np.astype(np.complex64), atol=1e-6)
     np.testing.assert_allclose(np.asarray(ext_mu_c64), at_mu_np[:, :n_ext], atol=1e-13)
 
-    # 5. ExactProduct.add across device, host-spill, and disk-spill tiers + release().
-    from common.collectives import is_host_spill, restore_from_host
+    # 5. ExactProduct.add across canonical single-QStore device, host, and disk tiers + release().
     sh_row = NamedSharding(mesh, btf._BY_ROW)
     field_np = rng.standard_normal((1, n_mu, n_g))
     dressed_np = rng.standard_normal((bte.N_MATRIX, n_mu, n_mu))
@@ -794,33 +796,20 @@ def test_exact_gates_cached_jits_spill_and_stream_dens(cpu_mesh_2x2):
         ex_t = bte.ExactProduct(tail_t, None, None, mesh, n_q=1)
         f_sh = jax.device_put(jnp.asarray(field_np), sh_row)
         d_sh = jax.device_put(jnp.asarray(dressed_np), NamedSharding(mesh, btf._FACE))
-        if tier == "device":
-            ex_t.add(f_sh, d_sh, paired=True)
-            assert ex_t.on_device and isinstance(ex_t.rows[0], jax.Array)
-            got_rows = np.asarray(ex_t.rows[0])
-        else:
-            # Force host or disk tier by calling add with small static cap via monkeypatch-free pre-state.
-            # Test both host_spill and disk QStore paths cleanly:
+        with pytest.MonkeyPatch.context() as mp:
             if tier == "host":
-                from common.collectives import spill_to_host
-                x = bte._rows_program(mesh, True)(f_sh, d_sh)
-                ex_t.on_device, ex_t._rows_to_disk = False, False
-                ex_t.rows.append(spill_to_host(x))
-                assert is_host_spill(ex_t.rows[0])
-                got_rows = np.asarray(restore_from_host(ex_t.rows[0], consume=False))
-            else:
-                x = bte._rows_program(mesh, True)(f_sh, d_sh)
-                ex_t.on_device, ex_t._rows_to_disk = False, True
-                st = ex_t._get_or_alloc_rows_disk_store(True, tuple(int(d) for d in x.shape))
-                st.put_device(0, x, delete=True)
-                st.flush(agree=True)
-                ex_t.rows.append(("real_disk", 0))
-                got_rows = np.asarray(st.get_device(0, bte.N_MATRIX, copy_if_resident=True))
+                mp.setenv("LORRAX_TIER_PIN", "host")
+            ex_t.add(f_sh, d_sh, paired=True)
+        st = ex_t.rows_store
+        assert st is not None and st.tier == tier
+        if not st.is_resident:
+            st.flush(agree=True)
+        got_rows = np.asarray(st.get_device(0, bte.N_MATRIX, mesh_xy=mesh, copy_if_resident=True, agree=(tier == "disk")))
         assert got_rows.shape == (bte.N_MATRIX, n_mu, n_g) and got_rows.dtype == np.float32
         ex_t.release()
-        assert ex_t.rows == [] and ex_t.stores == []
+        assert ex_t.rows_store is None and ex_t.stores == []
 
-    # 6. _pair_program stream_dens=False vs stream_dens=True parity (ns=1 and ns=2).
+    # 6. _pair_program batched ext_blk + stream_dens=False vs stream_dens=True parity (ns=1 and ns=2).
     from common.fft_helpers import SphereBoxPlan
     grid_e = (6, 6, 6)
     n_ge = 16
@@ -831,7 +820,6 @@ def test_exact_gates_cached_jits_spill_and_stream_dens(cpu_mesh_2x2):
         n_k_e, n_b_e, n_ext_e, n_q_e, b_e, n_loc_e = 4, 4, 2, 2, 1, 1
         n_w_e, n_mat_e = 2, 3
         psi_e = (rng.standard_normal((n_k_e, n_b_e, ns_e, n_ge)) + 1j * rng.standard_normal((n_k_e, n_b_e, ns_e, n_ge))).astype(np.complex64)
-        ext_e = psi_e[:, :n_ext_e].copy()
         at_e = (rng.standard_normal((n_k_e, n_b_e, ns_e, n_mu)) + 1j * rng.standard_normal((n_k_e, n_b_e, ns_e, n_mu))).astype(np.complex64)
         ext_mu_e = at_e[:, :n_ext_e].astype(np.complex128)
         w_e = rng.standard_normal((n_w_e, n_k_e, n_b_e)).astype(np.float32)
@@ -854,7 +842,6 @@ def test_exact_gates_cached_jits_spill_and_stream_dens(cpu_mesh_2x2):
             jax.device_put(jnp.asarray(at_e), sh_kb),
             jax.device_put(jnp.asarray(w_e), sh_w),
             jax.device_put(jnp.asarray(xi_e), sh_xi),
-            jax.device_put(jnp.asarray(ext_e), rep),
             jax.device_put(jnp.asarray(ext_mu_e), sh_emu),
             jax.device_put(jnp.int32(0), rep),
             jax.device_put(live_mu, rep),
@@ -867,10 +854,13 @@ def test_exact_gates_cached_jits_spill_and_stream_dens(cpu_mesh_2x2):
             jax.device_put(star, rep),
         )
         out_batch = np.asarray(
-            bte._pair_program(mesh, plan_e, plan_e, b_e, n_loc_e, ns_e, pairs_t, n_w_e, n_mat_e, False, stream_dens=False)(*args_pair))
+            bte._pair_program(mesh, plan_e, plan_e, b_e, n_loc_e, ns_e, pairs_t, n_w_e, n_mat_e, False, n_ext_e, 2, stream_dens=False)(*args_pair))
+        out_batched_ext1 = np.asarray(
+            bte._pair_program(mesh, plan_e, plan_e, b_e, n_loc_e, ns_e, pairs_t, n_w_e, n_mat_e, False, n_ext_e, 1, stream_dens=False)(*args_pair))
         out_stream = np.asarray(
-            bte._pair_program(mesh, plan_e, plan_e, b_e, n_loc_e, ns_e, pairs_t, n_w_e, n_mat_e, False, stream_dens=True)(*args_pair))
+            bte._pair_program(mesh, plan_e, plan_e, b_e, n_loc_e, ns_e, pairs_t, n_w_e, n_mat_e, False, n_ext_e, 1, stream_dens=True)(*args_pair))
         scale = max(float(np.abs(out_batch).max()), 1.0)
+        np.testing.assert_allclose(out_batched_ext1, out_batch, atol=1e-5 * scale, rtol=1e-5)
         np.testing.assert_allclose(out_stream, out_batch, atol=1e-5 * scale, rtol=1e-5)
 
 
@@ -961,8 +951,7 @@ def test_keep_long_small_ns_and_low_rank_no_nan_or_wipeout():
 
 
 def test_exact_polynomial_interactions_and_result_stores_hardening(cpu_mesh_2x2):
-    """Critic W2-A P0-1, P0-2, P1-3: replicated polynomial/interactions, _slice_1q_tile_program, and exact.stores waits=True."""
-    from common.collectives import device_put_process_local_cached
+    """Critic W2-A P0-1, P0-2, P1-3: replicated polynomial/interactions, canonical strip reads, and waits=True stores."""
     from gw import band_tail_algebra as alg
 
     mesh = cpu_mesh_2x2
@@ -1001,19 +990,26 @@ def test_exact_polynomial_interactions_and_result_stores_hardening(cpu_mesh_2x2)
     for a, b in zip(dressed, between):
         assert np.isfinite(np.asarray(a)).all() and np.isfinite(np.asarray(b)).all()
 
-    # 3. P0-2: _slice_1q_tile_program indexes mirror_all[iq_dev] inside shard_map with replicated cached scalars.
-    n_mu, n_g = 4, 8
-    rows_q = jax.device_put(jnp.asarray(rng.standard_normal((bte.N_MATRIX, n_mu, n_g)).astype(np.float32)),
-                            NamedSharding(mesh, btf._BY_ROW))
-    mirror_all = jax.device_put(jnp.broadcast_to(jnp.arange(n_g, dtype=jnp.int32)[None, :], (2, n_g)), rep)
-    at_dev = device_put_process_local_cached(np.int32(0), rep)
-    cnt_dev = device_put_process_local_cached(np.int32(0), rep)
-    iq_dev = device_put_process_local_cached(np.int32(1), rep)
-    sliced = bte._slice_1q_tile_program(mesh, 1, True)(rows_q, at_dev, cnt_dev, mirror_all, iq_dev)
-    assert sliced.shape == (bte.N_MATRIX, 4, n_g) and sliced.dtype == jnp.complex64
-    assert np.isfinite(np.asarray(sliced)).all()
+    # 3. P1-2: canonical QStore.get_row_strip_device + _strip_to_xi_program reshapes (n_q*N_MATRIX, b, n_G) -> (N_MATRIX, n_q, b, n_G).
+    from common.q_store import allocate_q_store
+    n_mu, n_g, n_q_s = 8, 8, 2
+    strip_st = allocate_q_store((n_q_s * bte.N_MATRIX, n_mu, n_g), np.float32, NamedSharding(mesh, btf._BY_ROW), tier="host")
+    try:
+        for iq_s in range(n_q_s):
+            rows_q = jax.device_put(
+                jnp.asarray(rng.standard_normal((bte.N_MATRIX, n_mu, n_g)).astype(np.float32)),
+                NamedSharding(mesh, btf._BY_ROW),
+            )
+            strip_st.put_device(iq_s * bte.N_MATRIX, rows_q, delete=True)
+        strip_st.flush(agree=True)
+        raw_strip = strip_st.get_row_strip_device(0, 0, 1, q1=n_q_s * bte.N_MATRIX, mesh_xy=mesh)
+        xi_tile = bte._strip_to_xi_program(mesh, n_q_s, bte.N_MATRIX, 1)(raw_strip, jax.device_put(jnp.int32(0), rep))
+        assert xi_tile.shape == (bte.N_MATRIX, n_q_s, int(mesh.size), n_g) and xi_tile.dtype == jnp.float32
+        assert np.isfinite(np.asarray(xi_tile)).all()
+    finally:
+        strip_st.release()
 
-    # 4. P1-3: _result_stores allocates exact_stores with waits=True (never GPU-resident even with huge device_bytes).
+    # 4. P1-3 + Lever L4-bt: _result_stores allocates residues, low, AND exact_stores with waits=True (never GPU-resident).
     residues, low, exact_st = [], [], []
     bt._result_stores(
         residues, low, n_q=2, n=8, mesh_xy=mesh, line=True,
@@ -1023,7 +1019,7 @@ def test_exact_polynomial_interactions_and_result_stores_hardening(cpu_mesh_2x2)
     try:
         assert len(residues) == 3 and len(low) == 4 and len(exact_st) == bte.N_MATRIX
         assert all(st.tier != "device" for st in residues)
-        assert all(st.tier == "device" for st in low)
+        assert all(st.tier != "device" for st in low)
         assert all(st.tier != "device" for st in exact_st)
     finally:
         for st in (*residues, *low, *exact_st):
