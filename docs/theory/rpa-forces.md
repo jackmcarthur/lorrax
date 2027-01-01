@@ -472,47 +472,60 @@ As everywhere in the pass, the slope is taken at fixed $F_\mu$. $E_c$ between th
 $\mathcal P$, their sum weakly; when the atoms move and $\mathcal P$ follows them, the two changes cancel in second order. The slope of either
 part alone is therefore not the derivative of that part by finite differences; the sum of both is that of the sum.
 
-**Measured.** Two-atom cells with displaced atoms, $2\times2\times2$ k points, 60 Ry for the orbitals and for the interaction, stored
-bands to 42 to 61 eV. The reference has no interpolation and all final states of a 120 Ry sphere around the occupied orbitals of the run,
-which is what the closure counts. $E_c$ minus the reference in meV, without and with the term, mean of two point sets (one at 200 in silicon):
+**Measured.** Two-atom cells with displaced atoms: four crystals with $2\times2\times2$ k points, an hBN sheet ($3\times3$ k points, truncated
+interaction) and a CO molecule in a box of 10 bohr (Γ); 60 Ry for the orbitals and for the interaction (CO: interaction to 30 Ry), stored
+bands to 35 to 61 eV. The reference has no interpolation and all final states of a 120 Ry sphere (CO: 90 Ry) around the occupied orbitals of
+the run, which is what the closure counts. $E_c$ minus the reference in meV, without and with the term, mean of two point sets (one at 200
+in Si, hBN and CO):
 
-| interpolation points per occupied band | Si, 47 bands | MgO, 32 | NaCl, Na 2s2p, 49 | GaAs, Ga 3d, 53 |
-|---|---|---|---|---|
-| 50 | 282 → 15 | 343 → 67 | 489 → 95 | 491 → 171 |
-| 100 | 124 → 6 | 136 → 65 | 384 → 92 | 337 → 180 |
-| 200 | 69 → 4 | 102 → 64 | 348 → 89 | 311 → 179 |
-| functions in $\mathcal P$ of the plane waves, at 100 | 400 of 2,111 | 400 of 978 | 470 of 2,363 | 599 of 2,399 |
+| interpolation points per occupied band | Si, 47 bands | MgO, 32 | NaCl, Na 2s2p, 49 | GaAs, Ga 3d, 53 | hBN sheet, 49 | CO, 61 |
+|---|---|---|---|---|---|---|
+| 50 | 282 → 15 | 343 → 67 | 489 → 95 | 491 → 171 | 501 → 72 | 498 → 147 |
+| 100 | 124 → 6 | 136 → 65 | 384 → 92 | 337 → 180 | 172 → 59 | 278 → 148 |
+| 200 | 69 → 4 | 102 → 64 | 348 → 89 | 311 → 179 | 131 → 57 | 257 → 147 |
+| functions in $\mathcal P$ of the plane waves, at 100 | 400 of 2,111 | 400 of 978 | 470 of 2,363 | 599 of 2,399 | 389 of 3,224 | 339 of 2,776 |
 
 With the term the energy hardly depends on the number of points any more: between 100 and 200 points per occupied band it changes by at most
-3 meV from five stored bands per occupied band on and by 9 meV below (all four crystals, 3 to 20 bands per occupied band), between 50 and 100
-by up to 26 meV. What is left is the same for every point
-set and falls with the stored bands (MgO 219, 144, 86, 65, 42, 29 meV with 11, 15, 24, 32, 49, 79 bands): the closure of the omitted bands
-itself, whose four moments give a lower bound of their response. Where $\mathcal P$ holds every plane wave of the interaction the term is
+5 meV from five stored bands per occupied band on and by 9 meV below (all six systems, 3 to 20 bands per occupied band, except CO with 150
+bands: 31 meV), between 50 and 100 by up to 26 meV as long as there are at least four points per stored band. What is left is the same for
+every point set and falls with the stored bands (MgO 219, 144, 86, 65, 42, 29 meV with 11, 15, 24, 32, 49, 79 bands): the closure of the
+omitted bands itself, whose four moments give a lower bound of their response. Where $\mathcal P$ holds every plane wave of the interaction the term is
 zero and no force changes in any printed digit (NaCl with the interaction cut at 8 Ry, $-8\cdot10^{-5}$ meV; Si, MgO and GaAs at 20 Ry).
 NaCl at 20 Ry with 400 points has 13.9 meV outside, and $E_c$ with them is 75.8 meV above the reference, against 75.1 meV with 800
 points, where 0.3 meV are outside.
 
-Error of the $E_c$ force along the relative coordinate of the two atoms, in per cent of the exact one (0.156, 0.028, 0.014, 0.080 eV/Å), 100
-points per occupied band, without → with the term; then the distance between the forces of two point sets on the atom with the hardest
-shell, eV/Å:
+Error of the $E_c$ force along the relative coordinate of the two atoms, in per cent of the exact one (Si 0.156, MgO 0.028, NaCl 0.014,
+GaAs 0.080, hBN 0.155, CO 5.69 eV/Å), 100 points per occupied band, without → with the term; then the distance between the forces of two
+point sets on the atom with the hardest shell, eV/Å:
 
-| | Si, 47 bands | Si, 80 | MgO, 32 | MgO, 79 | NaCl, 49 | NaCl, 65 | GaAs, 53 | GaAs, 108 |
-|---|---|---|---|---|---|---|---|---|
-| error, % | 1.4 → 1.2 | 0.4 → 0.1 | 6.5 → 0.9 | 4.3 → 1.5 | 24.6 → 3.5 | 29.0 → 4.1 | 1.1 → 0.8 | 0.8 → 0.3 |
-| two point sets | 0.0006 → 0.0000 | 0.0010 → 0.0004 | O: 0.0037 → 0.0001 | 0.0040 → 0.0015 | Na: 0.0099 → 0.0010 | 0.0112 → 0.0012 | Ga: 0.0025 → 0.0008 | 0.0017 → 0.0006 |
+| | Si, 47 bands | Si, 80 | MgO, 32 | MgO, 79 | NaCl, 49 | NaCl, 65 | GaAs, 53 | GaAs, 108 | hBN, 49 | hBN, 80 | CO, 61 | CO, 150 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| error, % | 1.4 → 1.2 | 0.4 → 0.1 | 6.5 → 0.9 | 4.3 → 1.5 | 24.6 → 3.5 | 29.0 → 4.1 | 1.1 → 0.8 | 0.8 → 0.3 | 1.4 → 1.5 | 0.6 → 0.5 | 1.3 → 0.5 | 1.0 → 0.2 |
+| two point sets | 0.0006 → 0.0000 | 0.0010 → 0.0004 | O: 0.0037 → 0.0001 | 0.0040 → 0.0015 | Na: 0.0099 → 0.0010 | 0.0112 → 0.0012 | Ga: 0.0025 → 0.0008 | 0.0017 → 0.0006 | N: 0.0033 → 0.0002 | 0.0028 → 0.0011 | O: 0.0021 → 0.0025 | 0.0173 → 0.0197 |
 
-The errors that stay are those of the bands: with fewer than about six stored bands per occupied band the force does not improve
-(MgO with 11 and 15 bands 13 to 30 % with and without the term), and MgO with 49 bands stays 5 to 6 % off (3.5 % with the interaction cut
-at 20 Ry, where nothing is outside).
-The sum of the $E_c$ forces over the atoms, which the fixed fields leave, falls as well (NaCl, 49 bands: 0.006 → 0.001 eV/Å), where the
-bands allow it.
+In CO the error falls from 0.076 to 0.027 eV/Å with 61 bands and from 0.058 to 0.012 with 150. In the hBN sheet it does not change at 100
+and 200 points per occupied band, where it is that of the bands (15, 7, 3.6, 1.5, 0.5 % with 16, 25, 32, 49, 80 bands), and falls at 50
+points (49 bands: 7.4 → 2.4 %).
+
+The errors that stay are those of the bands: MgO with 11 and 15 bands (13 to 30 % with and without the term), Si with 15 and 23 and the hBN
+sheet with 16 and 25 do not improve, and MgO with 49 bands stays 5 to 6 % off (3.5 % with the interaction cut at 20 Ry, where nothing is
+outside). With fewer than four points per stored band the fit of the stored products fails, and the term does not help either (CO with 150
+bands and 250 points: 0.8 → 1.9 %). The sum of the $E_c$ forces over the atoms, which the fixed fields leave, falls as well where the bands
+allow it (NaCl, 49 bands: 0.006 → 0.001 eV/Å).
 
 The slope was tested at fixed fields by the weights of the orbitals: the term's energy with the weight of one occupied band changed by
 $\pm1$ % in the orbital tables, against what the closure pass reads for that band from the term's table alone. In MgO (32 bands, 400
-points) the four bands agree to $1.4$ to $4.3\cdot10^{-8}$, in NaCl (49 bands, 800 points) the eight to $10^{-7}$ or better. Differences of the printed energies of displaced cells are no test of it, and
-none of the pass as a whole: with the same points in every cell the space $\mathcal P$ and the error of the fit move with the atoms. In that
-MgO cell $E_c$ over $\pm0.1$ bohr gives 10.69 meV/bohr along x where the slope is 12.10 and the exact derivative 12.17; with the term
-13.14 against 12.24.
+points) the four bands agree to $1.4$ to $4.3\cdot10^{-8}$, in NaCl (49 bands, 800 points) the eight to $10^{-7}$ or better, in the hBN
+sheet the four to $3\cdot10^{-8}$, in CO the five to $4\cdot10^{-7}$. Differences of the printed energies of displaced cells are no test
+of it, and none of the pass as a whole: with the same points in every cell the space $\mathcal P$ and the error of the fit move with the
+atoms. In that MgO cell $E_c$ over $\pm0.1$ bohr gives 10.69 meV/bohr along x where the slope is 12.10 and the exact derivative 12.17;
+with the term 13.14 against 12.24.
+
+Two-component orbitals take the same path: silicon written as spinors in random directions gives the term ($-34.8$ meV with the interaction
+up to 25 Ry, 388 functions of 572 plane waves) and all forces of the scalar run in every printed digit, and an MoS₂ sheet with spin–orbit
+coupling has $-0.40$ meV outside with the interaction cut at 20 Ry (860 functions of 1,326 plane waves), $-0.01$ meV at 12 Ry and
+$-0.004$ meV at 8 Ry, where the space is complete. On four GPUs the term and its part of the forces are those of one GPU to the printed
+$10^{-6}$ eV/Å (Si, MgO, NaCl, hBN, CO).
 
 The term costs 5 more products per field where the closure moments are made and one more pass of the fields in the closure: 2 s of 52 s
 in silicon with 3,000 points.
