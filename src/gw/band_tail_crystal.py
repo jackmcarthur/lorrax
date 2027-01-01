@@ -96,10 +96,26 @@ class Levels:
         return [self.occupation] + ([] if self.window is None else [self.window])
 
 
+def _onset(wfn, e_phys, n_stored: int) -> float:
+    """Energy at which the omitted bands count as beginning: mean over k of the first one, in Ry.
+
+    The second bound of :func:`gw.band_tail_algebra.upper_moments` has a node at the lower end of the omitted spectrum.
+    Hardly any weight lies at the lowest energy of the first omitted band, so that a node there, or at the lowest energy of the
+    highest stored band, makes this bound looser than the other one, and their mean is off by up to 10 meV with 2 to 4
+    bands per occupied band.  Where the file ends with the stored bands their highest one is taken.
+    """
+    file = getattr(wfn, "energies", None)
+    if file is not None and np.shape(file)[-1] > n_stored:
+        weights = np.asarray(wfn.kweights, float)
+        return float(weights @ np.asarray(file, float).reshape(-1, weights.size, np.shape(file)[-1])[..., n_stored].mean(0) / weights.sum())
+    return float(e_phys[:, n_stored - 1].mean())
+
+
 def read_levels(wfns, wfn, meta, *, n_external: int, five: bool = False) -> Levels:
     """The occupied levels, plus the first ``n_external`` bands when single states are needed.
 
-    ``five``: count ``first_ry`` from the lowest empty level instead of the highest state of the window.
+    ``five``: count ``first_ry`` from the lowest empty level instead of the highest state of the window, and both edges to
+    the mean energy of the first omitted band (:func:`_onset`).
     """
     from ._bank_quadrature import response_weights
     from .degen_average import TOL_DEGENERACY_RY, average_within_degenerate_sets
@@ -143,7 +159,8 @@ def read_levels(wfns, wfn, meta, *, n_external: int, five: bool = False) -> Leve
     kept_top = float(e_phys[occ_mask].max())
     # Bound edge against the highest kept occupied state (including smearing tails & MP1 lobes)
     # while keeping top_ry at the physical Fermi/VBM level (f > 1e-3).
-    edge = float(e_phys[:, count - 1].min()) - max(top, kept_top)
+    begin = (lambda n: _onset(wfn, e_phys, n)) if five else (lambda n: float(e_phys[:, n - 1].min()))
+    edge = begin(count) - max(top, kept_top)
     if n_occ >= count or not edge * RYD_TO_EV >= _EDGE_MIN_EV:
         raise ValueError(
             f"GATE w_band_tail_edge: got: {count} stored bands reaching {edge * RYD_TO_EV:.1f} eV "
@@ -164,7 +181,7 @@ def read_levels(wfns, wfn, meta, *, n_external: int, five: bool = False) -> Leve
             f"GATE {gate}: got: number_bands_sigma = {n_internal} outside {n_logical} logical WFN "
             f"bands; want: 1 <= number_bands_sigma <= {n_logical}; why: mesh-padded carrier bands "
             "are not physical states; fix: lower number_bands_sigma or raise WFN bands.")
-    sigma_edge_top = float(e_phys[:, n_internal - 1].min()) - top
+    sigma_edge_top = begin(n_internal) - top
     window, first = None, sigma_edge_top
     if n_external:
         if not sigma_edge_top * RYD_TO_EV >= _EDGE_MIN_EV:
@@ -179,6 +196,9 @@ def read_levels(wfns, wfn, meta, *, n_external: int, five: bool = False) -> Leve
         e, empty = e_phys[:, :n_external], f_phys[:, :n_external] < 0.5
         bottom = float(e[empty].min()) if empty.any() else top
         reach = TRIAL_WINDOW_EV / RYD_TO_EV
+        if five:                                                    # few bands: end the window well below the omitted ones
+            room = float(e_phys[:, n_internal - 1].min()) - bottom - 1.02 * _SIGMA_WINDOW_MIN_GAP_EV / RYD_TO_EV
+            reach = min(reach, max(room, 0.0))
         near = (e >= top - reach) & (e <= bottom + reach)
         near = average_within_degenerate_sets(near.astype(np.float64), e, TOL_DEGENERACY_RY) > 0.0
         if not bool(near.any()):
@@ -212,7 +232,7 @@ def read_levels(wfns, wfn, meta, *, n_external: int, five: bool = False) -> Leve
         if five:
             # Here it is the end of the support in the second bound.  Counted from the highest states of the window
             # it is too low for those near the gap, whose mean of the two bounds then comes out 2 to 5 meV too low.
-            first = float(e_phys[:, n_internal - 1].min()) - bottom
+            first = begin(n_internal) - bottom
     return Levels(np.asarray(e_phys, float), np.asarray(e_phys[:, :n], float),
                   np.asarray(f_phys[:, :n], float), np.pad(scf, ((0, 0), (0, n - scf.shape[1]))),
                   window, top, edge, count, n_internal, first)

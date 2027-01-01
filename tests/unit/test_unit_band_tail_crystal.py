@@ -1087,6 +1087,36 @@ def test_read_levels_mp1_negative_lobes_and_multiplet_closed_window(monkeypatch)
     assert lv8.window[0, 6] > 0.0 and lv8.window[0, 7] > 0.0
 
 
+def test_read_levels_five_moments_edge_is_the_mean_of_the_first_omitted_band(monkeypatch):
+    """Five moments: the omitted spectrum begins at the mean over k of the first omitted band, not at the lowest stored top."""
+    from common.units import RYD_TO_EV
+    from gw import _bank_quadrature
+    from gw.band_tail_crystal import read_levels
+
+    stored = np.array([[-0.5, 0.0, 0.2, 1.4], [-0.6, -0.1, 0.4, 2.0]])          # one filled band pair, two k points
+    file = np.concatenate([stored, [[2.4], [3.0]]], axis=1)
+    f = np.tile([1.0, 1.0, 0.0, 0.0], (2, 1))
+    slices = SimpleNamespace(slices=SimpleNamespace(b4_logical=4))
+    meta = SimpleNamespace(b_id_4_sigma_user=4)
+    monkeypatch.setattr(_bank_quadrature, "response_weights",
+                        lambda *_: (stored, f, 1.0 - f, 0.0, dict(band_start=0, band_stop=4)))
+
+    def levels(five, energies):
+        wfn = SimpleNamespace(nbands=energies.shape[1], energies=energies[None], kweights=np.array([0.25, 0.75]),
+                              physical_density_occupations=lambda k: np.ones((2, 2)))
+        return read_levels(slices, wfn, meta, n_external=3, five=five)
+
+    four, five = levels(False, file), levels(True, file)
+    assert four.edge_ry == pytest.approx(1.4)
+    assert five.edge_ry == pytest.approx(0.25 * 2.4 + 0.75 * 3.0)
+    assert five.first_ry == pytest.approx(five.edge_ry - 0.2)                      # from the lowest empty level
+    # The file ends with the stored bands: mean of the highest one.
+    assert levels(True, stored).edge_ry == pytest.approx(1.7)
+    # Few bands: the states whose average fixes the trial functions end 5 eV below the omitted ones.
+    top = five.energy[:, :3][five.window[:, :3] > 0.0].max()
+    assert 1.4 - top >= 5.0 / RYD_TO_EV
+
+
 def test_load_orbital_blocks_reuses_retained_psi_g_nondestructively(
     sodium, cpu_mesh_1x1, monkeypatch,
 ):
