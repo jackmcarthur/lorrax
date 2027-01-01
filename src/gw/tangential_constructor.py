@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from functools import lru_cache, partial
+from pathlib import Path
 import time
 import weakref
 
@@ -786,8 +787,17 @@ class _NotReal(Exception):
     """A round taken for real holds a complex sample or a line pair that is not conjugate."""
 
 
+def _round_conj_q_mask(ids, real, *, default_mask, by_sample, sid):
+    raw = by_sample.get(str(int(sid)), default_mask) if by_sample else default_mask
+    if raw is None:
+        return None
+    import numpy as np
+    return np.asarray([bool(raw[q]) and i < real for i, q in enumerate(ids)], dtype=bool)
+
+
 def _select_face_round(bank_rounds, ids, *, phase, real, real_trim, meta, header, recipe, mesh_xy,
-                       partition_spec, eigh_plan, column_extent, logical_n, conjugate_direction, conj_q_mask):
+                       partition_spec, eigh_plan, column_extent, logical_n, conjugate_direction, conj_q_mask,
+                       conj_q_mask_by_sample=None):
     """States, retained counts and roles of one even face round, one support at a time.
 
     Each support is read, reduced to its narrow panels and released before the next is read: the
@@ -815,10 +825,20 @@ def _select_face_round(bank_rounds, ids, *, phase, real, real_trim, meta, header
     def line_part(sid):
         with phase("sample_batch_read"), bank_rounds.phase() as io:
             panels, kept = read_line_panels(io, family="charge", sample=sid, **where)
+        _by_sample = (
+            conj_q_mask_by_sample
+            if conj_q_mask_by_sample is not None
+            else header["line_panels"].get("conj_q_mask_by_sample")
+        )
+        _sid_mask = (
+            _round_conj_q_mask(ids, real, default_mask=None, by_sample=_by_sample, sid=sid)
+            if (_by_sample and str(int(sid)) in _by_sample)
+            else conj_q_mask
+        )
         with phase("direction_selection"):
             pair, _, kept = line_panel_states(
                 panels, np.where(np.arange(slots) < real, kept, 0), recipe, sid=sid, ordered=False,
-                mesh_xy=mesh_xy, conjugate_direction=conjugate_direction, conj_q_mask=conj_q_mask)
+                mesh_xy=mesh_xy, conjugate_direction=conjugate_direction, conj_q_mask=_sid_mask)
             if real_trim:
                 if not certify_trim_line_pair(pair[0], pair[1], mesh_xy=mesh_xy)[0]:
                     raise _NotReal(f"line sample {sid}")
@@ -939,6 +959,7 @@ def _face_reduce_even_compact(
     real_paired: bool = False,
     cast_b_complex: bool = False,
     receipt: dict | None = None,
+    scratch_dir: str | None = None,
 ):
     """Decoupled TRS-even face reduction with post-``eigh_gram`` Ritz column compaction.
 
@@ -956,9 +977,11 @@ def _face_reduce_even_compact(
     from contextlib import nullcontext
     from functools import partial
     import distrib_la
+    from common import q_store
     from common.host_spill import (
-        release_spill_tree, restore_tree_from_host, safe_delete, spill_to_host, spill_tree_to_host,
+        release_spill_tree, restore_tree_from_host, safe_delete, spill_to_host,
     )
+    from common.q_sweep import allocate_q_spill_output
     from gw.tangential_execution import (
         SUBSPACE_ERROR, _even_stage_programs, _mesh_eigh, _run_stages, even_gram_action_program,
         face_even_members, face_even_project, face_kept_subspace, kept_by_iteration, kept_subspace_bytes,
@@ -1009,17 +1032,59 @@ def _face_reduce_even_compact(
     in_place = not iterate and gram_plan.solves_in_place(gram.shape, gram.dtype)
     parked = {}
 
+    def _park_array(arr, *, delete: bool, tag: str):
+        spec = getattr(getattr(arr, "sharding", None), "spec", None)
+        if not (isinstance(arr, jax.Array) and arr.ndim >= 2
+                and (spec is None or len(spec) == 0 or spec[0] is None)):
+            return spill_to_host(arr, delete=delete)
+        # Each completed put_device commits its host pages into Linux RAM before
+        # the next allocate_q_spill_output reads MemAvailable (no Class-4 double-sub).
+        store = allocate_q_spill_output(
+            arr.shape, arr.dtype, arr.sharding,
+            live_host_bytes=0.0,
+            scratch_dir=scratch_dir,
+            tag=tag,
+            as_q_store=True,
+        )
+        try:
+            store.put_device(0, arr, delete=delete)
+            if store.tier == "disk":
+                store.flush(agree=True)
+        except BaseException:
+            store.release()
+            raise
+        return store
+
+    def _restore_parked(obj, *, consume: bool = True):
+        if q_store.is_q_store(obj):
+            agree = (obj.tier == "disk")
+            try:
+                return obj.get_device(0, obj.n_q, mesh_xy=mesh, consume=consume, agree=agree)
+            finally:
+                if consume:
+                    obj.release()
+        return restore_tree_from_host(obj, consume=consume)
+
     def make_room(gram, stage, iterate, in_place):
-        """What waits on the host during the Gram step: G for the product after a solve in its tiles, and
+        """What waits off-device during the Gram step: G for the product after a solve in its tiles, and
         the wide panels where the step would not fit beside them (the infinity ones are the caller's)."""
-        if in_place:
-            parked["gram"] = spill_to_host(gram, delete=False)
+        if in_place and "gram" not in parked:
+            parked["gram"] = _park_array(gram, delete=False, tag="tan_park_gram")
         need_park = _over_live_room(mesh, lambda: (
             kept_subspace_bytes(mesh, side, kept, parents=nq, item=gram.dtype.itemsize) if iterate
             else distrib_la.eigh_stack_bytes(gram_plan, gram.shape, gram.dtype,
                                              phase="in_place" if in_place else "first")))
         if need_park and "panels" not in parked:
-            parked["panels"] = spill_tree_to_host({k: stage.pop(k) for k in ("output_eq", "g_inf", "q_f") if k in stage})
+            parked_panels = {}
+            parked["panels"] = parked_panels
+            for k in ("output_eq", "g_inf", "q_f"):
+                if k in stage:
+                    arr_k = stage.pop(k)
+                    try:
+                        parked_panels[k] = _park_array(arr_k, delete=True, tag=f"tan_park_{k}")
+                    except BaseException:
+                        safe_delete(arr_k)
+                        raise
     try:
         with timing.section("decoupled.park"):
             make_room(gram, stage, iterate, in_place)
@@ -1043,7 +1108,7 @@ def _face_reduce_even_compact(
             with timing.section("decoupled.eigh_gram"), priced(0, gram_plan, gram):
                 gamma, u = gram_plan.batched(
                     gram, cut=cut, **(dict(donate=True, last=base_width,
-                                           reload=partial(restore_tree_from_host, parked["gram"], consume=False))
+                                           reload=partial(_restore_parked, parked["gram"], consume=False))
                                       if in_place else {}))
 
         max_kept = _even_max_kept_upper_bound(gamma, cut=cut, keep_budget=kb)
@@ -1064,7 +1129,7 @@ def _face_reduce_even_compact(
         with timing.section("decoupled.keep"):
             if not iterate:
                 if in_place:
-                    gram = restore_tree_from_host(parked.pop("gram"))
+                    gram = _restore_parked(parked.pop("gram"), consume=True)
                 stage["gz0"] = run(even_gram_action_program(mesh, kb, r_keep), gram, gamma, u)
                 jax.block_until_ready(stage["gz0"])
                 safe_delete(gram)
@@ -1075,7 +1140,12 @@ def _face_reduce_even_compact(
             jax.block_until_ready(basis)
             safe_delete(u, *vectors.values())
             if "panels" in parked:
-                stage.update(restore_tree_from_host(parked.pop("panels")))
+                restored_panels = parked.pop("panels")
+                try:
+                    for k in list(restored_panels.keys()):
+                        stage[k] = _restore_parked(restored_panels.pop(k), consume=True)
+                finally:
+                    release_spill_tree(restored_panels)
             stage = run(partial(face_even_project, mesh=mesh), stage, basis)
             del basis, vectors
     finally:
@@ -1272,6 +1342,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         line_lo, line_hi = (int(v) for v in header["line_panels"]["sample_span"])
         line_conj_dir = str(header["line_panels"].get("conjugate_direction", "output"))
         line_conj_mask_hdr = header["line_panels"].get("conj_q_mask")
+        line_conj_mask_by_sample = header["line_panels"].get("conj_q_mask_by_sample")
         held_omitted = bool(header.get("held_samples_omitted", False))
         lean_checks = bool(
             held_omitted
@@ -1481,15 +1552,16 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     infinity = (qi, *(kernels.apply(exact[name], qi)
                                       for name in moment_fields))
                 del exact
-            conj_mask = (None if line_conj_mask_hdr is None else np.asarray(
-                [bool(line_conj_mask_hdr[q]) and i < real for i, q in enumerate(ids)], dtype=bool))
+            conj_mask = _round_conj_q_mask(
+                ids, real, default_mask=line_conj_mask_hdr, by_sample=None, sid=0,
+            )
             if execution == 'face' and not ordered:
                 budget.live(infinity)
                 select = partial(
                     _select_face_round, bank_rounds, ids, phase=phase, real=real, meta=meta, header=header,
                     recipe=recipe, mesh_xy=mesh_xy, partition_spec=read_spec, eigh_plan=eig,
                     column_extent=column_extent, logical_n=logical_n, conjugate_direction=line_conj_dir,
-                    conj_q_mask=conj_mask)
+                    conj_q_mask=conj_mask, conj_q_mask_by_sample=line_conj_mask_by_sample)
                 picked = None
                 try:
                     picked = select(real_trim=round_real_trim)
@@ -1523,7 +1595,9 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     line_states = {sid: line_panel_states(panels, np.where(np.arange(len(counts)) < real, counts, 0),
                                                           recipe, sid=sid, ordered=ordered, mesh_xy=mesh_xy,
                                                           conjugate_direction=line_conj_dir,
-                                                          conj_q_mask=conj_mask)
+                                                          conj_q_mask=_round_conj_q_mask(
+                                                              ids, real, default_mask=line_conj_mask_hdr,
+                                                              by_sample=line_conj_mask_by_sample, sid=sid))
                                    for sid, (panels, counts) in line.items()}
                     line.clear()          # every state has its own columns
                     round_states, round_counts, round_roles = select_round_states(
@@ -1823,6 +1897,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                 real_paired=round_real_trim,
                                 cast_b_complex=round_real_trim,
                                 receipt=reduction_receipt,
+                                scratch_dir=str(Path(output).parent) if output is not None else None,
                             )
                             if round_real_trim:
                                 from gw.band_tail_algebra import in_field

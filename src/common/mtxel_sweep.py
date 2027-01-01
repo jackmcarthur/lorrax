@@ -689,6 +689,7 @@ def _make_vnl_velocity_separable(geom: SweepGeometry, vnl_setup, *, scale=None):
     - Hermitian ``T + ppermute(T, transpose)†`` on square meshes (``px == py``),
       halving coupling and band-pair GEMMs.
     """
+    from lxkit import to_transpose_partner
     from psp import vnl_ops
 
     ns_e = vnl_ops.coupling_nspinor(vnl_setup)
@@ -696,10 +697,6 @@ def _make_vnl_velocity_separable(geom: SweepGeometry, vnl_setup, *, scale=None):
     px, py = int(geom.mesh.shape["x"]), int(geom.mesh.shape["y"])
     is_herm = isinstance(coupling, vnl_ops.CompactVNLCoupling) and coupling.is_hermitian
     use_herm = (px == py) and is_herm
-    transpose_perm = (
-        [(y * px + x, x * px + y) for x in range(px) for y in range(px)]
-        if (use_herm and px > 1) else None
-    )
 
     def coeffs(psi, gvec, gmask, kvec, *_unused_consts):
         del gmask, _unused_consts          # ψ arrives masked
@@ -711,8 +708,7 @@ def _make_vnl_velocity_separable(geom: SweepGeometry, vnl_setup, *, scale=None):
         if use_herm and int(bra[0].shape[-1]) == int(ket[0].shape[-1]):
             T = vnl_ops.vnl_velocity_half_block_from_stacked(
                 bra[0], ket[0], coupling)
-            T_other = (T if transpose_perm is None
-                       else jax.lax.ppermute(T, ("x", "y"), transpose_perm))
+            T_other = to_transpose_partner(T, px)
             out = T + jnp.conj(jnp.swapaxes(T_other, -1, -2))
         else:
             out = vnl_ops.vnl_velocity_block_from_stacked(
@@ -731,6 +727,7 @@ def vnl_and_velocity_separable(geom: SweepGeometry, vnl_setup) -> Operator:
     ZGEMM, and ONE collective reduction to produce both ``<m|V_NL|n>`` (slot 0)
     and ``<m|dV_NL/dK_cart|n>`` (slots 1..3) when ``nb_kin == nb_head``.
     """
+    from lxkit import to_transpose_partner
     from psp import vnl_ops
 
     ns_e = vnl_ops.coupling_nspinor(vnl_setup)
@@ -738,10 +735,6 @@ def vnl_and_velocity_separable(geom: SweepGeometry, vnl_setup) -> Operator:
     px, py = int(geom.mesh.shape["x"]), int(geom.mesh.shape["y"])
     is_herm = isinstance(coupling, vnl_ops.CompactVNLCoupling) and coupling.is_hermitian
     use_herm = (px == py) and is_herm
-    transpose_perm = (
-        [(y * px + x, x * px + y) for x in range(px) for y in range(px)]
-        if (use_herm and px > 1) else None
-    )
 
     def coeffs(psi, gvec, gmask, kvec):
         del gmask
@@ -754,8 +747,7 @@ def vnl_and_velocity_separable(geom: SweepGeometry, vnl_setup) -> Operator:
         if use_herm and int(bra[0].shape[-1]) == int(ket[0].shape[-1]):
             T = vnl_ops.vnl_velocity_half_block_from_stacked(
                 bra[0], ket[0], coupling)
-            T_other = (T if transpose_perm is None
-                       else jax.lax.ppermute(T, ("x", "y"), transpose_perm))
+            T_other = to_transpose_partner(T, px)
             vel_3 = T + jnp.conj(jnp.swapaxes(T_other, -1, -2))
         else:
             vel_3 = vnl_ops.vnl_velocity_block_from_stacked(
@@ -1540,10 +1532,7 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
             return jax.lax.map(lambda xs: fn(*xs, *consts), args)
         return _call
 
-    square_transpose_perm = (
-        [(y * px + x, x * px + y) for x in range(px) for y in range(px)]
-        if (px == py and px > 1) else None
-    )
+    use_square_transpose = (px == py and px > 1)
 
     def my_slab(a):
         """(K, ngkmax, …) replicated table → this rank's (K, g_slab, …)."""
@@ -1637,7 +1626,7 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
             # When unsharded raw_co exceeds max(256 MiB, 0.15 * room) (e.g.
             # 96 GB at N_b = 50,000, R = 15,000), tile projection + scatter
             # over nb chunks so peak transient stays bounded by coeff_cap.
-            from lxkit import ordered_psum, ordered_psum_scatter
+            from lxkit import ordered_psum, ordered_psum_scatter, to_transpose_partner
             coeff_cap = (
                 int(_COEFFS_CAP_FLOOR_BYTES)
                 if coeffs_cap_bytes is None else max(1, int(coeffs_cap_bytes))
@@ -1681,7 +1670,7 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
                         out_pk.append(pk)
                     return out_pk
 
-                if nr_pad == nb and square_transpose_perm is not None:
+                if nr_pad == nb and use_square_transpose:
                     sub_x = max(1, min(nbx, int(coeff_cap // max(1, per_band_bytes * px))))
                     if sub_x >= py:
                         sub_x = (sub_x // py) * py
@@ -1710,7 +1699,7 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
                                 b_sub = (ordered_psum_scatter(
                                     b_y, "x", scatter_dimension=1, tiled=True)
                                     if px > 1 else b_y)
-                            k_sub = jax.lax.ppermute(b_sub, axes, square_transpose_perm)
+                            k_sub = to_transpose_partner(b_sub, px)
                             bra_next.append(jax.lax.dynamic_update_slice_in_dim(
                                 bra_accs[g_i], b_sub, s0, axis=1))
                             ket_next.append(jax.lax.dynamic_update_slice_in_dim(
@@ -1810,12 +1799,11 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
                                 [leaves[i].reshape(sz, nb_ax)
                                  for i, sz in zip(idxs, sizes)], axis=0))
                         if nr_pad == nb:
-                            if square_transpose_perm is not None:
+                            if use_square_transpose:
                                 vc = ordered_psum_scatter(
                                     packed, axes, scatter_dimension=1, tiled=True)
                                 b_pk = jax.lax.all_gather(vc, "y", axis=1, tiled=True)
-                                k_pk = jax.lax.ppermute(
-                                    b_pk, axes, square_transpose_perm)
+                                k_pk = to_transpose_partner(b_pk, px)
                             else:
                                 co = ordered_psum(packed, axes)
                                 b_pk = jax.lax.dynamic_slice_in_dim(
@@ -1829,12 +1817,11 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
                             b_pk = (ordered_psum_scatter(
                                 b_y, "x", scatter_dimension=1, tiled=True)
                                 if px > 1 else b_y)
-                            if square_transpose_perm is not None:
+                            if use_square_transpose:
                                 vc = ordered_psum_scatter(
                                     packed, axes, scatter_dimension=1, tiled=True)
-                                k_pk = jax.lax.ppermute(
-                                    jax.lax.all_gather(vc, "y", axis=1, tiled=True),
-                                    axes, square_transpose_perm)
+                                k_pk = to_transpose_partner(
+                                    jax.lax.all_gather(vc, "y", axis=1, tiled=True), px)
                             else:
                                 k_y = (ordered_psum_scatter(
                                     packed, "y", scatter_dimension=1, tiled=True)

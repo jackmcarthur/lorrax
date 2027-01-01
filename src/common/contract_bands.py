@@ -624,7 +624,10 @@ def _face_project_kernel(mesh_xy: Mesh, face_shape, axes, *,
                               mu_right=mu_r, p=p, channels=nch)
     n_chunks = b_loc // w
     both = (ax_x, ax_y)
-    transpose = [(i * p + j, j * p + i) for i in range(p) for j in range(p)]
+    if both != ("x", "y"):
+        raise ValueError(
+            f"contract_bands_block_reshard(layout='face'): expected axes=('x', 'y'), got {both!r}"
+        )
     left_spec, o_spec, right_spec = (
         P(None, ax_x, None, ax_y), P(None, None, ax_x, None, ax_y),
         P(None, None, ax_x, ax_y))
@@ -632,8 +635,8 @@ def _face_project_kernel(mesh_xy: Mesh, face_shape, axes, *,
         P(None, None, None, both), P(None, None, ax_y, ax_x), P(None, both))
 
     def prepare_body(psi_l, psi_r):
-        lt = jax.lax.ppermute(psi_l, both, transpose)     # (m_y, s, μ_x)
-        rt = jax.lax.ppermute(psi_r, both, transpose)     # (s', ν_y, n_x)
+        lt = lxkit.to_transpose_partner(psi_l, p)         # (m_y, s, μ_x)
+        rt = lxkit.to_transpose_partner(psi_r, p)         # (s', ν_y, n_x)
         lt = jnp.pad(lt, ((0, 0), (0, 0), (0, 0), (0, slab_pad)))
         slab = jnp.conj(lxkit.all_to_all(
             lt, ax_y, split_axis=3, concat_axis=1, tiled=True))

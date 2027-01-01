@@ -798,4 +798,372 @@ def test_p1_2_response_bank_reconciles_certified_conj_q_mask():
     assert 'all("conj_q_mask" in p for _, p in span_panels)' in src
     assert '_lp_hdr["conj_q_mask"] = [bool(v) for v in _actual_mask]' in src
     assert "GATE response_line_panel" in src
+    assert "_symmetrize_trim_batch_program" in src
+
+
+def _mesh_for_kind(mesh_kind: str) -> Mesh:
+    devs = jax.devices()
+    if mesh_kind == "1x1":
+        return Mesh(np.array(devs[:1]).reshape(1, 1), ("x", "y"))
+    assert len(devs) >= 4, f"Need 4 JAX host devices, got {len(devs)}"
+    return Mesh(np.array(devs[:4]).reshape(2, 2), ("x", "y"))
+
+
+@pytest.mark.parametrize("mesh_kind", ["1x1", "2x2"])
+def test_s6_1_symmetrize_trim_batch_parity_with_face(mesh_kind: str):
+    """Section 6.1 Layer A: _symmetrize_trim_batch_program matches face program bit-for-bit."""
+    from gw import response_bank as rb
+
+    jax.config.update("jax_enable_x64", True)
+    mesh = _mesh_for_kind(mesh_kind)
+    n = 16
+    rng = np.random.default_rng(20270101)
+    base = rng.standard_normal((4, n, n)) + 1j * rng.standard_normal((4, n, n))
+    sym = 0.5 * (base + np.swapaxes(base, -1, -2))
+    anti = 0.5 * (base - np.swapaxes(base, -1, -2))
+    scale0 = float(np.max(np.abs(sym[0])))
+    scale1 = float(np.max(np.abs(sym[1])))
+
+    w = sym.copy()
+    # Row 0: tiny LU transpose noise (5e-9 <= tol=1e-7) -> MUST symmetrize exactly.
+    w[0] = sym[0] + (5.0e-9 * scale0 / max(float(np.max(np.abs(anti[0]))), 1e-30)) * anti[0]
+    # Row 1: genuine asymmetry (1e-3 > tol=1e-7) -> MUST remain untouched.
+    w[1] = sym[1] + (1.0e-3 * scale1 / max(float(np.max(np.abs(anti[1]))), 1e-30)) * anti[1]
+    # Row 2: exact zeros -> stays zero.
+    w[2] = 0.0
+    # Row 3: NaN entry -> stays NaN untouched.
+    w[3, 0, 1] = np.nan
+
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    batch_sh = NamedSharding(mesh, P(("x", "y"), None, None))
+    face_fn = rb._symmetrize_trim_face_program(mesh)
+    batch_fn = rb._symmetrize_trim_batch_program(mesh)
+
+    w_face_in = jax.device_put(jnp.asarray(w, jnp.complex128), face_sh)
+    w_batch_in = jax.device_put(jnp.asarray(w, jnp.complex128), batch_sh)
+    out_face = np.asarray(jax.device_get(face_fn(w_face_in)))
+    out_batch = np.asarray(jax.device_get(batch_fn(w_batch_in)))
+
+    np.testing.assert_allclose(out_batch, out_face, rtol=0.0, atol=1e-15, equal_nan=True)
+    # Row 0 is strictly transpose-symmetric and equals 0.5 * (w[0] + w[0].T).
+    np.testing.assert_allclose(out_batch[0], out_batch[0].T, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(out_batch[0], 0.5 * (w[0] + w[0].T), rtol=0.0, atol=1e-15)
+    # Row 1 is genuinely asymmetric -> untouched.
+    np.testing.assert_array_equal(out_batch[1], w[1])
+    # Row 2 stays zero; row 3 preserves NaN.
+    np.testing.assert_array_equal(out_batch[2], 0.0)
+    assert np.isnan(out_batch[3, 0, 1])
+
+    if mesh_kind == "2x2":
+        # Batch symmetrization is purely rank-local: zero cross-rank collectives in HLO.
+        w_probe = jax.device_put(jnp.asarray(sym, jnp.complex128), batch_sh)
+        hlo = batch_fn.lower(w_probe).compile().as_text()
+        assert "all-gather" not in hlo and "all-to-all" not in hlo
+
+
+def test_s6_1_line_panel_reconcile_gates_and_rank_consensus(monkeypatch):
+    """Verify promotion refusal, malformed resume refusal, and rank-agreed pmin reduction."""
+    from common import collectives
+    from gw import response_bank as rb
+
+    # Rank-consensus pmin: rank 0 sees [True, True], rank 1 sees [True, False] -> [True, False].
+    monkeypatch.setattr(collectives, "process_count", lambda: 2)
+    monkeypatch.setattr(
+        collectives,
+        "all_gather_processes",
+        lambda arr, **_kw: np.asarray([[1, 1], [1, 0]], dtype=np.uint8),
+    )
+    agreed = rb._agree_bool_mask(np.array([True, True]))
+    np.testing.assert_array_equal(agreed, np.array([True, False]))
+    monkeypatch.setattr(collectives, "process_count", lambda: 1)
+
+    # Impossible False -> True promotion MUST raise GATE response_line_panel.
+    hdr = {
+        "line_panels": {"conjugate_direction": "output", "conj_q_mask": [True, False]},
+        "line_written": [[True, False], [True, False]],
+    }
+    with pytest.raises(ValueError, match="GATE response_line_panel"):
+        rb._reconcile_line_panel_mask(
+            hdr, 3, np.array([True, True]), np.array([True, False]), p0=2, p1=4,
+        )
+
+    # Malformed resume headers MUST raise GATE response_line_panel.
+    for bad_lp in (
+        {"conjugate_direction": "invalid"},
+        {"conjugate_direction": "output", "conj_q_mask": [True]},
+        {"conjugate_direction": "output", "conj_q_mask": ["bad", "val"]},
+        {"conjugate_direction": "output", "conj_q_mask_by_sample": "not-a-dict"},
+        {"conjugate_direction": "output", "conj_q_mask_by_sample": {"2": [True]}},
+    ):
+        with pytest.raises(ValueError, match="GATE response_line_panel"):
+            rb._parse_line_panel_mask(bad_lp, 2)
+
+
+@pytest.mark.parametrize("mesh_kind", ["1x1", "2x2"])
+@pytest.mark.parametrize("execution", ["face", "local"])
+def test_s6_1_line_panel_downgrade_sticky_and_exact_loewner(
+    mesh_kind: str, execution: str, monkeypatch, tmp_path, caplog,
+):
+    """Section 6.1 Layer B: True->False downgrade across samples stays sticky and reconstructs exact Loewner poles."""
+    import logging
+    from types import SimpleNamespace as NS
+    from common import collectives, gpu_utils
+    from common.centroid_basis import PackedCentroidBasis
+    from common.grouped_layout import build_square_grouped_shard_layout
+    from file_io import tangential_store as ts
+    from gw import response_bank as rb
+    from gw import tangential_constructor as tc
+    from gw import tangential_directions as td
+    from gw import tangential_execution as te
+    from gw import tangential_recipe as tr
+    from gw import w_isdf
+    from lxkit import memory as lx_mem
+    from symmetry_maps import QirrTables
+
+    jax.config.update("jax_enable_x64", True)
+    mesh = _mesh_for_kind(mesh_kind)
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    face4_sh = NamedSharding(mesh, P(None, None, "x", "y"))
+    monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda: 16e9)
+    monkeypatch.setattr(lx_mem, "room", lambda bucketed=False: int(14e9))
+    monkeypatch.setitem(lx_mem._RUN, "budget", float(16 << 30))
+
+    rng = np.random.default_rng(20270102)
+    nq, n, k_true = 2, 16, 4
+    poles_true = np.geomspace(0.45, 4.5, k_true)
+    b_true = rng.standard_normal((nq, n, k_true)) / np.sqrt(n)
+    b_true = b_true * (0.35 / max(float(np.max(np.linalg.norm(b_true, axis=(1, 2)))), 1e-12))
+
+    def _eval_w_dw(z_val):
+        s_val = complex(z_val) ** 2
+        inv1 = 1.0 / (s_val - poles_true)
+        inv2 = -inv1 * inv1
+        w = np.einsum("bik,k,bjk->bij", b_true, inv1, b_true)
+        dw = np.einsum("bik,k,bjk->bij", b_true, inv2, b_true)
+        return w.astype(np.complex128), dw.astype(np.complex128)
+
+    m1_np = (0.5 * np.einsum("bik,bjk->bij", b_true, b_true)).astype(np.complex128)
+    m3_np = (0.5 * np.einsum("bik,k,bjk->bij", b_true, poles_true, b_true)).astype(np.complex128)
+
+    gates = tr.shared_real_pole_gates_v1_r3b
+    # 3 line samples at ids 2, 3, 4; 2 dense imaginary samples at 0, 1; 1 held at 5.
+    z_pts = np.asarray(
+        [0.5j, 1.4j, 0.85 + 0.35j, 0.65 + 0.50j, 0.45 + 0.65j, 2.0j],
+        dtype=np.complex128,
+    )
+    recipe = dict(
+        recipe_version="shared_real_pole_v1_r5",
+        recipe_hash="s6_1_downgrade_roundtrip",
+        gate_hash=tr.table_hash(gates),
+        role_codes=dict(tr.ROLE_CODES),
+        z_ry=z_pts,
+        role=np.asarray(
+            [
+                tr.ROLE_CODES["imaginary"],
+                tr.ROLE_CODES["imaginary"],
+                tr.ROLE_CODES["line"],
+                tr.ROLE_CODES["line"],
+                tr.ROLE_CODES["line"],
+                tr.ROLE_CODES["held_imaginary"],
+            ],
+            dtype=np.int8,
+        ),
+        distinct_id=np.arange(6, dtype=np.int64),
+        held=np.asarray([False, False, False, False, False, True], dtype=np.bool_),
+        support_pair=np.zeros((6, 2), dtype=np.int64),
+        fit_ids=np.asarray([0, 1, 2, 3, 4], dtype=np.int64),
+        held_ids=np.asarray([5], dtype=np.int64),
+        census=dict(trs_allowed=True),
+        imaginary_width=4,
+        infinity_width=4,
+        line_direction_cap=4,
+        direction_cutoff=1e-3,
+        pole_budget=12,
+        eta_ev=0.5,
+        multiplet_relative_tolerance=1e-6,
+        density_gram=False,
+    )
+    grid_shape = (int(mesh.shape["x"]), int(mesh.shape["y"]))
+    groups = np.repeat(np.arange(2, dtype=np.int32), n // 2)
+    idx_c = np.zeros((n, 3), dtype=np.int32)
+    idx_c[:, 0] = np.arange(n)
+    basis = PackedCentroidBasis(
+        mesh, build_square_grouped_shard_layout(groups, grid_shape), idx_c, n, (16, 4, 4),
+    )
+    meta = NS(
+        nkx=2, nky=1, nkz=1, nk_tot=nq, nspinor=1, nspinor_wfnfile=1, nspin=1,
+        n_rmu=n, n_rmu_padded=basis.n_packed, mu_basis=basis,
+        fft_grid=(16, 4, 4), cell_volume=64.0, tangential_recipe=recipe,
+    )
+    ledger = tr.CapacityLedger(meta, mesh_xy=mesh, device_budget_bytes=16 << 30)
+    ledger.live_stages = ()
+    meta.tangential_capacity = ledger
+    qirr = QirrTables(
+        irr_idx_q=np.arange(nq, dtype=np.int32),
+        sym_idx_q=np.zeros(nq, dtype=np.int32),
+        q_irr_frac=np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64),
+        sym_perm=np.arange(n, dtype=np.int32)[None, :],
+        L_table=np.zeros((1, n, 3), dtype=np.int32),
+        n_sym_spatial=1,
+    )
+    sym = NS(
+        trs_allowed=True,
+        q_irr_full_idx=np.arange(nq, dtype=np.int64),
+        active_symmetry_rows=np.array([0], dtype=np.int32),
+        operation_typing_source="test",
+        operation_rows=lambda rows: (
+            np.eye(3, dtype=np.int32)[None, ...],
+            np.zeros((1, 3), dtype=np.float64),
+            np.zeros((1,), dtype=np.int8),
+        ),
+        spinor_action=lambda rows, nspinor=1: np.ones((1, 1, 1), dtype=np.complex128),
+    )
+    tables = dict(qirr=qirr, q_irr_full_idx=sym.q_irr_full_idx, sym=sym)
+    ident = {k: f"s61_{mesh_kind}_{execution}_{k}" for k in ts._IDENTITY_KEYS}
+
+    sel = td.charge_line_selection(
+        meta, mesh_xy=mesh, ordered=False, execution="face", nq=nq,
+        eigh_backend="auto", room=4 << 30,
+    )
+    assert sel.symmetric_complex is True
+
+    # Antisymmetric perturbation just above pair_sym_ok's 1e-10 floor (keeps W accurate to ~5e-10).
+    raw_asym = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
+    raw_asym = 0.5 * (raw_asym - raw_asym.T)
+    raw_asym /= max(float(np.max(np.abs(raw_asym))), 1e-30)
+
+    dense_ids = (0, 1, 5)
+    wc_dense = np.stack([_eval_w_dw(z_pts[i])[0] for i in dense_ids], axis=1)
+    dwc_dense = np.stack([_eval_w_dw(z_pts[i])[1] for i in dense_ids], axis=1)
+    bank_payload = ts.ResidentBankPayload(
+        mesh, carrier=basis.n_packed, label=f"s61_{mesh_kind}_{execution}",
+        memory_kind="host", root=tmp_path,
+    )
+    try:
+        ts.initialize_tangential_bank(
+            bank_payload, meta=meta, tables=tables, recipe=recipe, identity=ident, mesh_xy=mesh,
+        )
+        with caplog.at_level(logging.WARNING), ts.tangential_bank_writer(
+            bank_payload, meta=meta, expected_identity=ident, mesh_xy=mesh,
+            line_conjugate_direction="conj_q",
+        ) as (_, hdr_w, write):
+            write(
+                q_span=(0, nq), sample_span=(0, 2),
+                Wc=collectives.device_put_process_local(wc_dense[:, :2], face4_sh),
+                dWc_ds=collectives.device_put_process_local(dwc_dense[:, :2], face4_sh),
+                M1=collectives.device_put_process_local(m1_np, face_sh),
+                M3=collectives.device_put_process_local(m3_np, face_sh),
+            )
+            write(
+                q_span=(0, nq), sample_span=(5, 6),
+                Wc=collectives.device_put_process_local(wc_dense[:, 2:3], face4_sh),
+                dWc_ds=collectives.device_put_process_local(dwc_dense[:, 2:3], face4_sh),
+            )
+            p0, p1 = 2, 5
+            for sid in (2, 3, 4):
+                had_prior = bool(np.asarray(hdr_w["line_written"], bool).any())
+                prev_mask = rb._parse_line_panel_mask(hdr_w["line_panels"], nq) if had_prior else None
+                w_np, dw_np = _eval_w_dw(z_pts[sid])
+                if sid == 3:
+                    # Flicker q=1 past pair_sym_ok's 1e-10 tolerance on sample 3 only!
+                    w_np[1] = w_np[1] + (5.0e-10 * float(np.max(np.abs(w_np[1])))) * raw_asym
+                w_dev = collectives.device_put_process_local(w_np, face_sh)
+                dw_dev = collectives.device_put_process_local(dw_np, face_sh)
+                lines = sel.select(
+                    sid, [w_dev, dw_dev],
+                    symmetric_complex=(prev_mask if prev_mask is not None else None),
+                )
+                payload = sel.panels(sid, lines)
+                actual_mask, prev_mask, write_sticky = rb._reconcile_line_panel_mask(
+                    hdr_w, sid, payload["conj_q_mask"], prev_mask, p0=p0, p1=p1,
+                )
+                if write_sticky:
+                    lp_hdr = hdr_w["line_panels"]
+                    if bool(actual_mask.all()):
+                        lp_hdr["conjugate_direction"] = "conj_q"
+                        lp_hdr.pop("conj_q_mask", None)
+                    elif not bool(actual_mask.any()):
+                        lp_hdr["conjugate_direction"] = "output"
+                        lp_hdr.pop("conj_q_mask", None)
+                    else:
+                        lp_hdr["conjugate_direction"] = "output"
+                        lp_hdr["conj_q_mask"] = [bool(v) for v in actual_mask]
+                write(q_span=(0, nq), line=payload)
+            header = hdr_w
+
+        # Verify downgrade record, sticky sample 4, and warning log!
+        assert header["complete"] is True
+        lp = header["line_panels"]
+        assert lp["conjugate_direction"] == "output"
+        assert lp["conj_q_mask"] == [True, False]
+        assert lp["conj_q_mask_by_sample"] == {
+            "2": [True, True],
+            "3": [True, False],
+            "4": [True, False],
+        }
+        assert any("downgraded conj_q_mask" in rec.message and "q=[1]" in rec.message for rec in caplog.records)
+
+        # Full construct_tangential_poles on both execution='face' and execution='local'!
+        captured_model: dict[str, np.ndarray] = {}
+
+        def _capture_write(target, b_arr, poles_arr, counts_arr, **_kw):
+            captured_model["b"] = np.asarray(jax.device_get(b_arr))
+            captured_model["poles"] = np.asarray(jax.device_get(poles_arr))
+            captured_model["counts"] = np.asarray(counts_arr)
+            return dict(q_span=(0, nq), width=int(b_arr.shape[-1]))
+
+        orig_route = tc.constructor_route
+
+        def _force_route(*args, **kwargs):
+            _, rec, col_ext, faces, mfields = orig_route(*args, **kwargs)
+            return execution, rec, col_ext, faces, mfields
+
+        bank_desc = dict(
+            path=bank_payload, identity=ident, tables=tables,
+            coulomb=dict(operator="test_coulomb"),
+        )
+        config = NS(
+            backend=NS(),
+            debug=NS(sigma_freq_debug_output=False),
+            sigma=NS(w_model="tangential", w_accuracy="compact"),
+        )
+        monkeypatch.setattr(tc, "constructor_route", _force_route)
+        monkeypatch.setattr(ts, "write_tangential_model", _capture_write)
+        monkeypatch.setattr(
+            w_isdf, "response_coulomb_powers",
+            lambda _m, _c, *, mesh_xy, bank_io, q_span, need_sqrt=False: (
+                None,
+                collectives.device_put_process_local(
+                    np.broadcast_to(np.eye(n, dtype=np.complex128)[None], (q_span[1] - q_span[0], n, n)).copy(),
+                    face_sh,
+                ),
+                dict(coulomb_identity=dict(sha256="s61_coul"), support_ranks=[n] * (q_span[1] - q_span[0])),
+            ),
+        )
+        orig_fbw = te.staged_face_batch_width
+        monkeypatch.setattr(
+            te, "staged_face_batch_width",
+            lambda *a, **kw: (nq, orig_fbw(*a, **kw)[1]),
+        )
+
+        res = tc.construct_tangential_poles(
+            bank_desc, bank_desc, meta, config, mesh_xy=mesh,
+            output=str(tmp_path / f"model_s61_{mesh_kind}_{execution}.h5"),
+            residence=lambda _nq, _w: (None, dict(residence="file")),
+        )
+        assert res["status"] == "CONSTRUCTED"
+        s_probe = 1.15 + 0.35j
+        w_exact, _ = _eval_w_dw(np.sqrt(s_probe))
+        b_out = captured_model["b"]
+        p_out = captured_model["poles"]
+        cnt_out = captured_model["counts"]
+        for qi in range(nq):
+            k_q = int(cnt_out[qi])
+            assert k_q == k_true, (mesh_kind, execution, qi, k_q, k_true)
+            b_q = b_out[qi, :, 0, :k_q] if b_out.ndim == 4 else b_out[qi, :, :k_q]
+            p_q = p_out[qi, :k_q]
+            w_rec = (b_q * (1.0 / (s_probe - p_q))[None, :]) @ b_q.conj().T
+            np.testing.assert_allclose(w_rec, w_exact[qi], rtol=1e-8, atol=1e-8)
+    finally:
+        bank_payload.release()
 

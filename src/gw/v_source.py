@@ -337,7 +337,7 @@ class VSource:
         q_i = int(q)
         self._backing_index(q_i)
         mesh = self._infer_mesh(mesh_xy) if self.is_resident else (mesh_xy if mesh_xy is not None else self.mesh_xy)
-        return self._store.get_device(q_i, q_i + 1, mesh_xy=mesh)
+        return self._store.get_device(q_i, q_i + 1, mesh_xy=mesh, agree=(self._tier == "disk"))
 
     def read_1q_3d(self, q: int, sharding_3d=None) -> jax.Array:
         """Read single logical row ``q`` as an owned ``(1, mu, nu)`` sharded array."""
@@ -348,7 +348,9 @@ class VSource:
             mesh = self._infer_mesh(mesh)
         else:
             mesh = mesh if mesh is not None else self.mesh_xy
-        return self._store.get_device(q_i, q_i + 1, mesh_xy=mesh, copy_if_resident=True)
+        return self._store.get_device(
+            q_i, q_i + 1, mesh_xy=mesh, copy_if_resident=True, agree=(self._tier == "disk"),
+        )
 
     def read_subtile_3d(self, rs: int, S_mu: int, cs: int, S_nu: int, sharding_3d) -> jax.Array:
         """Read 2D local sub-tile ``[:, rs:rs+S_mu, cs:cs+S_nu]`` as a 3D device array."""
@@ -366,8 +368,8 @@ class VSource:
         mesh = self._infer_mesh(mesh_xy)
         if self._tier == "disk" and not self._store.writable and self._in_session == 0:
             with self.open_session(q_order=range(q0_i, q1_i)):
-                return self._store.get_device(q0_i, q1_i, mesh_xy=mesh)
-        return self._store.get_device(q0_i, q1_i, mesh_xy=mesh)
+                return self._store.get_device(q0_i, q1_i, mesh_xy=mesh, agree=True)
+        return self._store.get_device(q0_i, q1_i, mesh_xy=mesh, agree=(self._tier == "disk"))
 
     def gamma_row(self, q0_idx: int, mesh_xy=None) -> jax.Array:
         """Read the 2D ``(mu, nu)`` Gamma matrix at parent index ``q0_idx`` on ``P('x', 'y')``."""

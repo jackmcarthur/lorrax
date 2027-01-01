@@ -5,7 +5,7 @@ and tested internal symbol is re-exported by :mod:`gw.response_bank`.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from functools import lru_cache, partial
 import sys
 import time
@@ -871,10 +871,12 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
     def _run_streamed_bank(seg_list, tile_shape, common, tail, pass_builder, *, finish,
                            extra=None, scratch_bytes=None):
         eff_scratch = scratch if scratch_bytes is None else int(scratch_bytes)
-        from common.collectives import disk_q_spill_policy
+        from common.collectives import disk_q_spill_policy, tier_pin_policy
         nbytes = n_batch * n_out * 16 * int(width) * sum(r * c for r, c, _ in seg_list)
-        force_disk = (disk_q_spill_policy() == "on")
-        host_cap = max(0, int(host_bytes_per_process()) // 2 - max(0, int(host_reserved)))
+        disk_pol = disk_q_spill_policy()
+        tpin = tier_pin_policy()
+        hr = max(0, int(host_reserved))
+        host_cap = max(0, (int(host_bytes_per_process()) - hr) // 2)
         if jax.default_backend() == "cpu":
             try:
                 cpu_room = (
@@ -882,12 +884,18 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
                     if (stage_plan is not None and getattr(stage_plan, "entry_room_bytes", None) is not None)
                     else int(memory.room())
                 )
-                host_cap = min(host_cap, max(0, cpu_room // 2))
+                host_cap = min(host_cap, max(0, (cpu_room - hr) // 2))
             except KeyError:
                 pass
+        if disk_pol == "on":
+            bank_kind = "file"
+        elif tpin in ("gpu", "host") or disk_pol == "off":
+            bank_kind = "host"
+        else:
+            bank_kind = "file" if nbytes > host_cap else "host"
         bank = StreamedBank(
             mesh_xy, root=root, label="moments",
-            kind="file" if (force_disk or nbytes > host_cap) else "host",
+            kind=bank_kind,
             n_out=n_batch * n_out, q=int(width), segments=seg_list, tile=tile_shape)
         if not bank.fits:
             return None
@@ -1128,7 +1136,7 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
             [(j * n_total, (j + 1) * n_total) for j in range(len(receipt["q_batches"]))],
             run=partial(_run_priced, label="moment correlations")))
         q_batches = receipt["q_batches"]
-        with timing.section("bank.moment_batches"):
+        with (closing(runs) if runs is not None else nullcontext()), timing.section("bank.moment_batches"):
             moment_prog = None
             if q_batches:
                 moment_prog = LoopProgress(
