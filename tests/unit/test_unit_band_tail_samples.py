@@ -1,0 +1,224 @@
+"""W from samples on the imaginary axis (``gw.band_tail_samples``) against closed forms and dense sums."""
+from types import SimpleNamespace
+
+import jax
+import numpy as np
+import pytest
+
+jax.config.update("jax_enable_x64", True)
+
+from common.units import RYD_TO_EV                               # noqa: E402
+from gw import band_tail_algebra as algebra                      # noqa: E402
+from gw import band_tail_samples as bts                          # noqa: E402
+from solvers.moment_tail import local_ops                        # noqa: E402
+
+EV = 1.0 / RYD_TO_EV
+
+
+def test_frequencies_and_energies_are_the_fixed_ones():
+    """80 Ry: zero and a geometric series from 4 eV to 0.4 cutoffs; energies from 5 eV to 1.08 cutoffs."""
+    rule = bts.sample_rule(80.0)
+    assert np.allclose(rule.nodes / EV, [0.0, 4.0, 8.74, 19.10, 41.73, 91.19, 199.25, 435.38], atol=0.01)
+    assert np.allclose(rule.energies / EV, [5.21, 7.05, 11.82, 22.53, 46.51, 102.36, 246.33, 743.49], atol=0.02)
+    assert rule.n_energy == 5 and rule.ceiling is None and np.isclose(rule.window / EV, 2.7)
+    wide = bts.sample_rule(80.0, 5.0, poles=True)
+    assert wide.n_energy == 7 and np.isclose(wide.ceiling / EV, 7.5) and wide.energies[0] > wide.ceiling
+    # The weights invert the values of the energies at the frequencies.
+    value = rule.energies[None] ** 2 / (rule.energies[None] ** 2 + rule.nodes[:, None] ** 2)
+    assert np.allclose(rule.weights @ value, np.eye(len(rule.nodes)), atol=1.0e-9)
+    with pytest.raises(ValueError, match="GATE w_imaginary_samples_cutoff"):
+        bts.sample_rule(1.0)
+
+
+def _line(rule, w, distance):
+    """``sum_p D_p g_p / (2 (g_p + X))`` of one excitation ``w`` sampled at the frequencies."""
+    d = rule.weights @ (w * w / (w * w + rule.nodes**2))
+    return float(np.sum(d * rule.energies / (2.0 * (rule.energies + distance))))
+
+
+@pytest.mark.parametrize("w_ev", [5.3, 8.0, 20.0, 60.0, 200.0, 700.0, 1000.0])
+def test_an_excitation_inside_the_range_is_interpolated(w_ev):
+    """Its line ``w / (2 (w + X))`` comes out to 1 % for every distance of the window, exactly at X = 0."""
+    rule, w = bts.sample_rule(80.0), w_ev * EV
+    assert abs(_line(rule, w, 0.0) / 0.5 - 1.0) < 1.0e-11        # the frequency zero is a sample
+    for x_ev in (-2.5, -1.0, 1.0, 2.5, 10.0, 40.0):
+        exact = w / (2.0 * (w + x_ev * EV))
+        assert abs(_line(rule, w, x_ev * EV) / exact - 1.0) < 1.0e-2, (w_ev, x_ev)
+
+
+def test_an_excitation_below_the_lowest_energy_is_not():
+    """3.5 eV seen from a state 2.5 eV inside its band: the fixed energies miss it by more than 10 %."""
+    rule, w, x = bts.sample_rule(80.0), 3.5 * EV, -2.5 * EV
+    assert abs(_line(rule, w, x) / (w / (2.0 * (w + x))) - 1.0) > 0.1
+
+
+def test_line_weights_are_those_of_broadened_poles():
+    rule, eta = bts.sample_rule(80.0), 0.25 * EV
+    x = np.linspace(-2.5, 30.0, 27) * EV
+    for w_ev in (6.0, 15.0, 90.0, 400.0):
+        w = w_ev * EV
+        samples = w * w / (w * w + rule.nodes**2)
+        for filled in (False, True):
+            got = bts.line_weights(rule, x, np.full(x.shape, filled), eta).T @ samples
+            # An empty internal state: (w/2) Re 1/(E - e - w + i eta); a filled one: (w/2) Re 1/(E - e + w - i eta).
+            exact = (0.5 * w / (x + w - 1.0j * eta)).real if filled else (0.5 * w / (x - w + 1.0j * eta)).real
+            inside = x < 2.5 * EV if not filled else x > -2.5 * EV                # the off-resonant side and the window
+            assert np.abs(got / exact - 1.0)[inside].max() < 1.5e-2, (w_ev, filled)
+
+
+def test_exponentials_give_the_response_of_every_transition():
+    rule = bts.sample_rule(80.0)
+    lowest, highest = 0.6 * EV, 45.0 * EV
+    tau, c, error = bts.exponential_rule(rule.nodes, lowest, highest)
+    assert tau[0] == 0.0 and np.all(np.diff(tau) > 0.0) and error < 2.0e-6
+    x = lowest * (highest / lowest) ** np.random.default_rng(3).random(500)
+    got = np.exp(-x[:, None] * tau[None]) @ c.T
+    exact = x[:, None] / (x[:, None] ** 2 + rule.nodes[None] ** 2)
+    assert np.abs(got / exact - 1.0).max() < 3.0e-6
+    # A frequency off by 10 % is seen: the same sums against the response at the shifted frequency.
+    shifted = rule.nodes * np.where(np.arange(len(rule.nodes)) == 3, 1.1, 1.0)
+    wrong = x[:, None] / (x[:, None] ** 2 + shifted[None] ** 2)
+    assert np.abs(got / wrong - 1.0)[:, 3].max() > 1.0e-2
+
+
+def test_window_fit_returns_value_and_slope_and_ends_flat():
+    grid = 1.0 + 0.5 * np.cos(np.pi * (np.arange(5) + 0.5) / 5)
+    f = lambda e: 0.3 - 0.7 * e + 0.2 * e**2 - 0.05 * e**3 + 0.01 * e**4
+    energy = np.array([[0.62, 1.0, 1.37], [1.509, 1.6, 0.2]])
+    value, slope = bts.window_fit(energy, f(grid)[:, None, None] * np.ones((1, 2, 3)), grid, 1.0)
+    inside = np.abs(energy - 1.0) <= 0.51
+    d = -0.7 + 0.4 * energy - 0.15 * energy**2 + 0.04 * energy**3
+    assert np.allclose(value[inside], f(energy)[inside], atol=1.0e-12)
+    assert np.allclose(slope[inside], d[inside], atol=1.0e-11)
+    assert np.allclose(value[~inside], [f(1.51), f(0.49)], atol=1.0e-12) and np.all(slope[~inside] == 0.0)
+
+
+def _model(seed=0, n=6, n_low=0):
+    """Fields ``h``, stored response ``X(i u)`` between centroids and exact tail response in the frame."""
+    rng = np.random.default_rng(seed)
+    rule = bts.sample_rule(80.0, poles=n_low > 0)
+    a = rng.standard_normal((n, n)) + 1.0j * rng.standard_normal((n, n))
+    v = a @ a.conj().T + n * np.eye(n)
+    h = np.linalg.cholesky(v)
+    def pairs(count, low, high):
+        b = 0.25 * (rng.standard_normal((count, n)) + 1.0j * rng.standard_normal((count, n)))
+        return b, low * (high / low) ** rng.random(count)
+    stored, tail = pairs(30, 0.3, 3.0), pairs(40, 3.5, 60.0)
+    def response(bx, u):
+        b, x = bx
+        return np.einsum("im,i,in->mn", b.conj(), x / (x**2 + u**2), b)
+    return rule, h, v, stored, tail, response
+
+
+def test_samples_stage_inverts_the_sum_of_both_responses(monkeypatch):
+    """With the exact response of the omitted bands in the place of the closure: S = (1 + K)^-1 K, and V~."""
+    rule, h, v, stored, tail, response = _model()
+    n, g_s, edge = h.shape[0], 2.0, 3.5
+    factor, nodes = 2.0 * g_s / edge, tuple(float(u) / edge for u in rule.nodes)
+    k_stored = [2.0 * g_s * response(stored, u) for u in rule.nodes]
+    k_tail = [2.0 * g_s * response(tail, u) for u in rule.nodes]
+    monkeypatch.setattr(algebra, "omitted_moments", lambda ops, c, s, h_sub, unit, **kw: ([None] * 4, None, None, None))
+    monkeypatch.setattr(algebra, "fourth_moment", lambda *a, **k: None)
+    # The stage multiplies what the closure returns by 2 g_s / edge.
+    monkeypatch.setattr(algebra, "response_mean", lambda ops, m, regular, *, nodes: [
+        jax.numpy.asarray(k[None] / factor) for k in k_tail])
+    # K_stored = 2 g_s h^+ X h, so X between centroids is h^-+ K_stored h^-1 / (2 g_s).
+    h_inv = np.linalg.inv(h)
+    between = [h_inv.conj().T @ k @ h_inv / (2.0 * g_s) for k in k_stored]
+    operands = [*([None] * 8), jax.numpy.asarray(h[None]), jax.numpy.asarray(v[None]), None, None,
+                *(jax.numpy.asarray(x[None]) for x in between)]
+    out = bts.samples_stage(local_ops(), operands, n_sets=1, g_s=g_s, edge=edge, first=1.0, nodes=nodes,
+                            with_v=True)
+    for a in range(len(nodes)):
+        k = k_stored[a] + k_tail[a]
+        exact = np.linalg.solve(np.eye(n) + k, k)
+        got = np.asarray(([out["weak"]] + out["change"])[a][0])
+        assert np.abs(got - exact).max() < 1.0e-10 * np.abs(exact).max(), a
+    v_screen = v - h @ np.linalg.solve(np.eye(n) + k_tail[0], k_tail[0]) @ h.conj().T
+    assert np.abs(np.asarray(out["v_screen"][0]) - v_screen).max() < 1.0e-10 * np.abs(v).max()
+    assert out["tail"].shape == (1,) and float(out["tail"][0]) > 0.0
+    # The stored bands count with 2 g_s: with half of it the first sample differs.
+    k_wrong = 0.5 * k_stored[0] + k_tail[0]
+    assert np.abs(np.asarray(out["weak"][0]) - np.linalg.solve(np.eye(n) + k_wrong, k_wrong)).max() > 1.0e-3
+
+
+@pytest.mark.parametrize("n_low", [0, 3])
+def test_linear_stage_against_the_sum_over_excitations(n_low):
+    """Residues are the samples between centroids; the closure of the omitted internal states is 1 % of the exact sum."""
+    rng = np.random.default_rng(5)
+    rule = bts.sample_rule(80.0, poles=n_low > 0)
+    n, edge, first = 6, 2.5, 1.2
+    a = rng.standard_normal((n, n)) + 1.0j * rng.standard_normal((n, n))
+    h = np.linalg.cholesky(a @ a.conj().T + n * np.eye(n))
+    # Excitations of W between 6 and 600 eV with vectors y, and a few below the ceiling of 5 eV.
+    y = 0.2 * (rng.standard_normal((25, n)) + 1.0j * rng.standard_normal((25, n)))
+    w = 6.0 * EV * 100.0 ** rng.random(25)
+    y_low = 0.2 * (rng.standard_normal((n_low, n)) + 1.0j * rng.standard_normal((n_low, n)))
+    w_low = np.array([1.5, 2.5, 4.0])[:n_low] * EV
+    def sample(u, vectors, energies):
+        return np.einsum("jm,j,jn->mn", vectors, energies**2 / (energies**2 + u**2), vectors.conj())
+    samples = [sample(u, y, w) + sample(u, y_low, w_low) for u in rule.nodes]
+    # Omitted internal states: 40 charges c with energies from the lowest one up, and their moments over the edge.
+    c = rng.standard_normal((40, n)) + 1.0j * rng.standard_normal((40, n))
+    x = first * edge * (1.0 + 2.0 * rng.random(40))
+    window = [np.einsum("im,i,in->mn", c, (x / edge) ** l, c.conj()) for l in range(5)]
+    poles = tuple(float(g) / edge for g in rule.energies)
+    weights = tuple(tuple(float(t) for t in row) for row in rule.weights)
+    operands = [jax.numpy.asarray(h[None])]
+    tables, more = (), {}
+    if n_low:
+        # The W model: two more columns above the ceiling, which must stay in the samples, and an empty one.
+        b = np.concatenate([y_low, y[:2], np.zeros((1, n))]).T * np.concatenate([w_low, w[:2], [1.0]])[None]
+        operands += [jax.numpy.asarray(np.eye(n)[None] + 0.0j), jax.numpy.asarray(b[None])]
+        tables = (jax.numpy.asarray(np.concatenate([w_low, w[:2], [0.0]])[None] ** 2),)
+        more = dict(nodes=tuple(float(u) / edge for u in rule.nodes), ceiling=float(rule.ceiling))
+    operands += [jax.numpy.asarray(s[None]) for s in samples] + [jax.numpy.asarray(m[None]) for m in window]
+    out = bts.linear_stage(local_ops(), operands, *tables, edge=edge, first=first, poles=poles, weights=weights, **more)
+    for i, u in enumerate(rule.nodes):
+        exact = h @ sample(u, y, w) @ h.conj().T
+        assert np.abs(np.asarray(out["residues"][i][0]) - exact).max() < 1.0e-9 * np.abs(exact).max(), i
+    if n_low:
+        assert float(out["n_low"][0]) == n_low
+    # sum_l Tr[S_l M_l] against sum_i c_i^+ B(x_i) c_i, B(x) = sum_j y_j y_j^+ w_j / (2 (x + w_j)).
+    moments = [np.einsum("im,i,in->mn", c, x**l, c.conj()) for l in range(5)]
+    got = sum(np.trace(np.asarray(s[0]) @ m).real for s, m in zip(out["pull"], moments))
+    every, energies = np.concatenate([y, y_low]), np.concatenate([w, w_low])
+    exact = np.einsum("im,jm,j,ij,jn,in->", c.conj(), every, 0.5 * energies, 1.0 / (x[:, None] + energies[None]),
+                      every.conj(), c).real
+    assert abs(got / exact - 1.0) < 1.0e-2, (got, exact)
+    for s, low in zip(out["pull"], out["low"]):
+        assert np.abs(np.asarray(low[0]) - h @ np.asarray(s[0]) @ h.conj().T).max() < 1.0e-9 * np.abs(np.asarray(low[0])).max()
+
+
+def test_keys_refuse_without_the_band_tail():
+    from gw.gw_config import refuse_unsupported_band_tail
+    config = SimpleNamespace(screening=SimpleNamespace(w_band_tail=False, w_imaginary_samples=True))
+    with pytest.raises(ValueError, match="GATE w_imaginary_samples_tail"):
+        refuse_unsupported_band_tail(config)
+    refuse_unsupported_band_tail(SimpleNamespace(screening=SimpleNamespace(w_band_tail=False, w_imaginary_samples=False)))
+    with pytest.raises(ValueError, match="GATE w_imaginary_samples_tail"):
+        bts.rule_for_run(None, None, None, None, five=False)
+
+
+def test_metals_and_windows(monkeypatch):
+    """A window wider than the lowest transition asks for single poles below its half width plus 2.5 eV; metals refuse."""
+    import gw._bank_quadrature as quadrature
+    energy = np.array([[-0.2, 0.0, 0.1, 0.9], [-0.3, -0.05, 0.12, 1.1]])
+    def table(f):
+        return lambda wfns, meta: (energy, f, np.where(np.arange(4) < 4, 1.0 - f, 0.0), 0.0, {})
+    config = SimpleNamespace(sigma=SimpleNamespace(w_qp_window_ev=(-2.5, 2.5), w_qp_window_given=False),
+                             screening=SimpleNamespace(w_samples_without_poles=False))
+    wfn = SimpleNamespace(ecutwfc=80.0)
+    monkeypatch.setattr(quadrature, "response_weights", table(np.array([[1.0, 1.0, 0.0, 0.0]] * 2)))
+    e, f, u, lowest, highest = bts.transitions(None, None)
+    assert np.isclose(lowest, 0.1) and np.isclose(highest, 1.4) and e[0, 1] < 0.0 < e[0, 2]
+    rule = bts.rule_for_run(None, wfn, None, config, five=True)                   # gap 1.36 eV, window 2.5 eV
+    assert np.isclose(rule.ceiling * RYD_TO_EV, 5.0)
+    config.screening.w_samples_without_poles = True
+    assert bts.rule_for_run(None, wfn, None, config, five=True).ceiling is None
+    config.screening.w_samples_without_poles = False
+    config.sigma = SimpleNamespace(w_qp_window_ev=(-1.0, 1.2), w_qp_window_given=True)
+    assert bts.rule_for_run(None, wfn, None, config, five=True).ceiling is None  # inside the gap: no poles
+    monkeypatch.setattr(quadrature, "response_weights", table(np.array([[1.0, 0.6, 0.4, 0.0]] * 2)))
+    with pytest.raises(ValueError, match="GATE w_imaginary_samples_gap"):
+        bts.rule_for_run(None, wfn, None, config, five=True)
