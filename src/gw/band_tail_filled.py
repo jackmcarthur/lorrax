@@ -34,6 +34,7 @@ while the stored moments stay as they are: they also make the regular part of th
 """
 from __future__ import annotations
 
+import time
 from functools import lru_cache
 from math import comb
 
@@ -219,7 +220,8 @@ class FilledPairs:
         from .band_tail_exact import _values_program
         from .band_tail_orbitals import load_orbital_blocks
 
-        self.mesh, self.fields, self.seconds = mesh, fields, 0.0
+        started = time.monotonic()
+        self.mesh, self.fields = mesh, fields
         self._kept, self._rows_room = {}, None                           # rows of q that were made ahead
         self.places = tuple(k for k in (MOMENTS if moments is None else moments) if k < int(n_moments))
         self.terms, self.n_w = pair_terms(self.places), max(self.places) + 1
@@ -298,6 +300,8 @@ class FilledPairs:
                 blocks.release_device_cache()
         self.weights, self.index_k = put(weights), put(compact(self.plan, g, live))
         self.n_loc = int(basis.n_packed) // int(mesh.size)
+        jax.block_until_ready((self.psi, self.at))
+        self.seconds = time.monotonic() - started                       # orbitals, and every call of subtract
 
     def release(self) -> None:
         """Idempotently free what waits on the devices."""
@@ -390,10 +394,9 @@ class FilledPairs:
 
     def subtract(self, iq: int, f, waves, moments, h):
         """The closure moments ``(set kappa, nu, mu)`` of one q without the first order of the fitted filled pairs."""
-        import time
         started = time.monotonic()
         d = self.first_order(iq, f, waves, h)
-        out = _subtract_program(self.mesh, self.places)(moments, d)
+        out = jax.block_until_ready(_subtract_program(self.mesh, self.places)(moments, d))
         safe_delete(d)
         self.seconds += time.monotonic() - started
         return out

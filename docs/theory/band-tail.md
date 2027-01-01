@@ -105,7 +105,8 @@ $M_\kappa=M^{\rm all}_\kappa-H X_\kappa H$ with
 $X_\kappa=\frac1{N_k}\sum_i f_i\sum_{a\le P}(\varepsilon_a-\varepsilon_i)^\kappa\,\rho_{ai}\rho_{ai}^\dagger$.
 The occupied bands are among the $a$: (BT 2) has no Pauli factor. This is the
 exact-moment kernel of the [response bank](tangential-w-model.md#3-high-frequency-moments)
-with weight 1 on every stored band.
+with weight 1 on every stored band. The fit error of the pairs of two occupied bands stays in
+$M_0$ in first order; `band_tail_exact` removes it ([5c](#filled)).
 
 **Weak directions** {#regular}. In a long wave the stored pairs weigh hundreds of times more
 than the omitted ones, and the difference is mostly error. Solving with it gives arbitrary
@@ -457,6 +458,43 @@ grid in each direction. $K$ is $-V$ for exchange; for $\Sigma_c$ the energy depe
 by a parabola in $\varepsilon_j-E_n$, separately for filled and empty $j$, which is accurate enough for the small
 difference between the two products. The mixed products are formed in single precision: their rounding errors
 have random signs and add up to about $10^{-6}$ eV.
+
+**Pairs of two filled bands in the closure of W** {#filled}. The [subtraction](#moments) of section 2 takes the stored bands out of
+$M^{\rm all}_\kappa$ with fitted charges as well, $\tilde c_{ia}=h^\dagger\rho_{ia}$ in place of $c_{ia,\nu}=\langle F_\nu\vert\psi_i^*\psi_a\rangle$.
+A pair of a filled and an empty stored band comes back with the same fitted weight in the response of the stored bands, so
+its fit error $\delta=c-\tilde c$ only moves weight from one energy to others. A pair of two filled bands comes back nowhere,
+and its fit error stays in the moments of the omitted bands in first order,
+
+$$
+\delta M_\kappa=-\frac1{N_k}\sum_{i,a}f_if_a\,(\varepsilon_a-\varepsilon_i)^\kappa\,
+\big(\tilde c\,\delta^\dagger+\delta\,\tilde c^\dagger\big)_{ia} .
+\tag{BT 17}
+$$
+
+The fit is orthogonal to its error only in the sum over all pairs of its two windows. For odd $\kappa$ the pairs $(i,a)$ and
+$(a,i)$ cancel. For $\kappa=0$ and $q=0$ the pairs $i=a$ are the densities of the bands, whose weight between two fields is of
+order one per band, while the weight of the omitted bands vanishes for long waves: the error can exceed what is left. It
+changes with the set of interpolation points and does not fall with their number. With one exact charge it enters squared:
+
+$$
+M^{\rm all}_\kappa\;\to\;M^{\rm all}_\kappa-\big(Y_\kappa h+h^\dagger Y_\kappa^\dagger-2\,h^\dagger X^{ff}_\kappa h\big),\qquad
+Y_{\kappa,\nu\mu}=\sum_GF^*_\nu(G)\,\Pi_{\kappa,\mu}(G),
+\tag{BT 18}
+$$
+
+$$
+\Pi_{\kappa,\mu}(r)=\frac1{N_k}\sum_k\sum_{i,a}f_if_a\,(\varepsilon_a-\varepsilon_i)^\kappa\,\rho_{ia}(r)\,\rho^*_{ia}(r_\mu)
+=\frac1{N_k}\sum_k\sum_m\binom\kappa m(-1)^{\kappa-m}\,D^{k\,*}_{\kappa-m,\mu}(r)\,D^{k+q}_{m,\mu}(r),\qquad
+D^k_{m,\mu}(r)=\sum_if_i\varepsilon_i^m\,\psi_i^*(r_\mu)\,\psi_i(r),
+$$
+
+and $X^{ff}_{\kappa,\mu'\mu}=\Pi_{\kappa,\mu}(r_{\mu'})$ is the part of $X_\kappa$ from filled final states. $\Pi$ is a right-hand side of
+the ISDF fit whose two windows are the filled bands: one density matrix per point and k, one product and one transform per
+point and q, and one more overlap with the fields (`gw.band_tail_filled`). No sum runs over pairs of bands, and the density
+matrices of a tile of points serve all q. The stored moments $hX_\kappa h$ are left as they are, because one per cent of them is
+also the [regular part](#regular) of the omitted measure.
+
+FILLED_PAIRS_MEASURED
 
 ### 5d Settings for errors of about 1 meV {#settings}
 
