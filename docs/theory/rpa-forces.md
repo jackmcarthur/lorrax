@@ -569,14 +569,16 @@ $2\times2\times2$ k points or a similar grid:
 
 | cell | $E_c$ | $E_x-E_{xc}$ | sum of the $E_c$ force over the atoms |
 |---|---|---|---|
-| Si | 0.04 % | 0.17 % | 0.00 meV/bohr |
-| GaAs with Ga 3d | 1.78 % | 0.33 % | 0.14 meV/bohr |
+| Si | 0.07 % | 0.17 % | 0.00 meV/bohr |
+| GaAs with Ga 3d | 0.64 % | 0.33 % | 0.14 meV/bohr |
 | hBN sheet, truncated Coulomb interaction | 1.85 % | 0.76 % | 0.18 meV/bohr |
 | MoS₂ sheet, spin–orbit coupling, 240 bands | 0.45 % | 0.3 % | 0.3 meV/bohr |
 | the same with 400 bands | 0.43 % | 0.4 % | 0.2 meV/bohr |
 
-These are shares of each part. Without the cell around Γ the two parts nearly cancel in Si and GaAs: 3.7 and 7.2 meV/bohr are left, against
-DFT forces of 335 and 202, and the errors of 0.1 and 1.8 meV/bohr are 3 and 25 % of that. In hBN the sum is 205 meV/bohr, 2.4 off.
+The references of $E_c$ are converged in the frequency rule (64 points in GaAs, where 32 points are 1.0 meV/bohr off, and 48 in Si).
+
+These are shares of each part. Without the cell around Γ the two parts nearly cancel in Si and GaAs: 3.7 and 6.4 meV/bohr are left, against
+DFT forces of 335 and 202, and the errors of 0.1 and 0.9 meV/bohr are 4 and 13 % of that. In hBN the sum is 205 meV/bohr, 2.4 off.
 
 The reference for MoS₂ is a separate program with all 10,444 states per k point and plane waves in place of the interpolation vectors: 50 Ry, fully
 relativistic pseudopotentials, $3\times3$ k points, all atoms displaced, slopes along four coordinates. Take such references, not differences of LorraX's own
@@ -584,7 +586,7 @@ energies. The error of the interpolation moves with the atoms: with 1145 points 
 force by 0.1. Silicon orbitals written as pairs of spinors in random directions give the forces of the scalar run in every printed digit.
 
 With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 150 per occupied band) the $E_c$ force is
-1.20 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. In an MoS₂ sheet, 61 points per occupied band instead of 121 change
+0.17 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. In an MoS₂ sheet, 61 points per occupied band instead of 121 change
 the $E_c$ force by 1.6 % and that of $E_x-E_{xc}$ by 0.15 %. [Carriers](exciton-forces.md#accuracy) are 0.5 % off in the median.
 
 **Localized atoms need many points and bands.** The crystals above have 100 to 300 interpolation points per occupied band and stored bands up to 42 to 87 eV. Large cells
@@ -663,8 +665,8 @@ repairs. The forces do not get closer to the exact ones with it:
 
 | error against exact forces | trial vectors fixed | with their change |
 |---|---|---|
-| $E_c$, Si | 0.04 % | 0.05 % |
-| $E_c$, GaAs | 1.78 % | 1.82 % |
+| $E_c$, Si | 0.07 % | 0.08 % |
+| $E_c$, GaAs | 0.64 % | 0.68 % |
 | $E_c$, hBN | 1.85 % | 1.95 % |
 | $E_c$, MoS₂ with spin-orbit coupling, rms of four components of 279 meV/bohr | 1.31 meV/bohr | 1.43 meV/bohr |
 | exciton of CO (60 bands), 9.34 eV/Å | +0.27 % | +0.20 % |
@@ -674,7 +676,7 @@ S atoms by 0.025, and the step takes 8 % longer. Between a regular part of 1 and
 on S it is 0.03 and 0.16. The force of an exciton in a cell of the same size moves by 0.0004 eV/Å (rms) and at most 0.006.
 
 The forces sum to zero if the energy does not change when all atoms shift together and if its derivative is complete. Rank 0 prints the net sum $\vert\sum_A F_A\vert$, its per-atom value, and the per-atom RMS error $\sqrt{\frac{1}{3N_{\rm at}}\sum_\alpha(\sum_A F_{A\alpha})^2 / N_{\rm at}}$ as a fraction of the RMS force (`driver.check_net_force`, warning above 5 %), and the code does not remove it. In a
-two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 86 and 83 meV/bohr. Cells folded from the small ones and with their atoms in another order
+two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 87 and 83 meV/bohr. Cells folded from the small ones and with their atoms in another order
 give the $E_c$ force of the small cell on every atom to 0.06 % (Si, 16 atoms), 0.6 % (GaAs, 16 atoms) and 0.13 % (MoS₂, 108 atoms at $\Gamma$ against 3 atoms with
 $6\times6\times1$ k points and 12 symmetry operations), that of $E_x-E_{xc}$ to 0.02 % or better. The two larger numbers are from a time when all bands within 1 Ry of the
 [border](#border), which are not the same in both cells, were left out of its solve. One and four GPUs agree to all printed digits, and in hBN with $3\times3\times1$ k points the wedge

@@ -24,7 +24,7 @@ write_zeta           = true    # keeps tmp/zeta.h5, which a restart with the ban
 
 1. **Stored bands up to 55 eV above the valence edge**, no more. Their number follows from the volume of the cell alone, about one orbital per 5 bohr³
    in a solid and per 6 to 7 in a sheet with its vacuum, and twice that for spinors. Let the NSCF run make a few more, then count them in the WFN.
-   With bands to 35 to 41 eV the $E_c$ force was 1.7 % off in CO, 2.3 % in GaAs and 2.2 % in hBN.
+   With bands to 35 to 41 eV the $E_c$ force was 1.7 % off in CO, 1.1 % in GaAs and 2.2 % in hBN.
 2. **Interpolation points by tolerance, for exactly these bands:** `lorrax interp-points` with `p_tolerance = 5.0` (meV) and the `number_bands` of the run. Never raise
    `number_bands` with old points: with 1 to 2 points per band the $E_c$ force of silicon was 1 to 11 % off, although more bands were stored.
    Oxygen needs this more than other atoms. In 184 atoms of an aluminosilicate, with 12,800 of the 21,890 points that `interp-points` predicts and bands up to 32 eV, twice the points change
@@ -46,9 +46,9 @@ spin–orbit coupling):
 | error of | Si | GaAs | hBN sheet | MoS₂ sheet |
 |---|---|---|---|---|
 | $E_x-E_{xc}$ | 0.1 % | 1.0 % | 1.1 % | 0.4 % |
-| $E_c$ | 0.04 % | 1.6 % | 2.2 % | 0.2 % |
+| $E_c$ | 0.06 % | 0.5 % | 2.2 % | 0.2 % |
 | electrons and holes | 1.9 % (3.1 and 2.5 eV deep), 2.4 % (2.8 eV) | | 0.3, 0.1, 1.9 % (2.6, 3.7, 5.3 eV) | gap at K: 3 of 88 meV/bohr |
-| for comparison, bands to 30 eV, 10 points per band: $E_c$ | 0.2 % | 1.7 % | 4.6 % | 0.1 % |
+| for comparison, bands to 30 eV, 10 points per band: $E_c$ | 0.2 % | 0.6 % | 4.6 % | 0.1 % |
 | bands to 45 eV, 5 points per band: $E_x-E_{xc}$ | 4.4 % | 7.4 % | 0.8 % | 1.9 % |
 
 ## Ground state {#ground}
