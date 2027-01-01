@@ -757,6 +757,15 @@ and both forms lose accuracy alike: MgO with 14 bands 16.1 (35.7) meV in this fo
 model, silicon with 26 bands 6.2 (9.6) and 5.9 (9.4), NaCl with 27 bands 6.8 (14.3) and 5.5 (14.5). Five moments are
 the setting to use.
 
+**Pairs of two filled bands.** The samples are made of the closure moments of section 2 after the correction of
+[5c](#filled) (`band_tail_exact`), which the first stage applies before it chooses between the two forms of $W$, so
+this form holds the correction without a change of its own. Measured on the mean of the filled levels within 2.5 eV
+of the gap: in a hBN sheet (60 Ry, 3×3 k points, 23 bands, Coulomb cutoff 25 Ry) the correction moves them by
++6.06 meV (points at a tolerance of 5 meV) and +1.66 meV (800 points) in this form and by +6.05 and +1.66 meV in the
+pole model; in MgO with 14 bands by −0.57 meV in both. Against a reference with all final states the filled levels of
+the sheet are then +1.56 and +1.66 meV off in this form and +0.95 and +1.13 meV with the pole model: the samples put
+them 0.5 to 0.6 meV above the pole model, with and without the correction (0.75 meV in MgO with 14 bands).
+
 **Limits.**
 
 - *Band diagonal only.* (BT 21) is formed for $\langle\tilde c_{nj}\vert\cdot\vert\tilde c_{nj}\rangle$, not between two
@@ -779,7 +788,8 @@ the setting to use.
 - *Imaginary part.* ${\rm Im}\,\Sigma_c$ holds the single poles only; the tail that $\eta$ gives to excitations which
   a state cannot reach (0.02 eV in MgO at $\eta=0.25$ eV) is absent.
 - *Refused.* A metal, `head_correction` other than `off`, `write_restart_tensors = true` (no static $W$ is written, so a
-  BSE cannot follow), forces and the files they are made for, each when the deck or the WFN is read.
+  BSE cannot follow), `band_tail_indicators` (the second stage does not form the two estimates of [5e](#indicators)
+  apart), forces and the files they are made for, each when the deck or the WFN is read.
 - *Time.* Where single poles are needed the complete pole model is still fitted, and the time of that run does not go
   down (MgO at the default window: 4.50 eV lies below 5.0 eV). $\Sigma_c$ of the stored internal states costs 80
   exchange sums (10 energies, 8 matrices; 112 for $X$ up to 5 eV). Measured on one GPU, second run of each: silicon
