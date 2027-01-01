@@ -86,17 +86,17 @@ def _everywhere_program(mesh, n: int):
 
 @lru_cache(maxsize=8)
 def _rows_program(mesh, plan, plan_z, b: int, n_loc: int, ns: int, terms: tuple, n_w: int, n_out: int,
-                  real: bool, stream: bool):
-    """``Pi`` of one q for ``b`` points of every rank from ``first`` on: ``(n_out, b, n_G)``, not yet over ``N_k``.
+                  n_q: int, stream: bool):
+    """``Pi`` of ``n_q`` q for ``b`` points of every rank from ``first`` on: ``n_q`` times ``(n_out, b, n_G)``, not yet over ``N_k``.
 
     ``psi`` ``(k, i, s, n_g)`` and ``at`` ``(k, i, s, mu)`` are the filled orbitals on their spheres and at all
-    points, ``weights`` ``(n_w, k, i)`` the occupations times powers of the energies; ``target`` and ``shift`` say
-    where ``k + q`` lies.  ``real``: the real rows of ``Re Pi`` (q = -q), as the fields themselves come.
-    ``stream``: the density matrices of two k at a time instead of those of all k.
+    points, ``weights`` ``(n_w, k, i)`` the occupations times powers of the energies; ``target`` ``(q, k)`` and
+    ``shift`` ``(q, k, 3)`` say where ``k + q`` lies.  The density matrices of a tile are made once for all q;
+    ``stream``: two k at a time for every q instead, where those of all k do not fit.
     """
     p_y, grid = int(mesh.shape["y"]), plan.fft_grid
 
-    def local(psi, at, weights, first, index_k, index_q, partner, target, shift):
+    def local(psi, at, weights, first, index_k, index_q, target, shift):
         n_k, n_g = int(psi.shape[0]), int(psi.shape[-1])
         mine = (lax.axis_index("x") * p_y + lax.axis_index("y")) * n_loc + first + jnp.arange(b)
 
@@ -108,16 +108,26 @@ def _rows_program(mesh, plan, plan_z, b: int, n_loc: int, ns: int, terms: tuple,
             return plan.compact_to_rbox(box, norm="forward").reshape(n_w, b, ns, ns, *grid)
         dens = None if stream else lax.map(density, jnp.arange(n_k))
 
-        def add(total, k):
-            left, right = (density(j) if stream else dens[j] for j in (k, target[k]))
-            new = [sum(c * jnp.sum(jnp.conj(left[wl]) * right[wr], axis=(1, 2)) for o, wl, wr, c in terms if o == out)
-                   for out in range(n_out)]
-            return total + jnp.stack(new) * _phase(-shift[k], grid), None
-        total, _ = lax.scan(add, jnp.zeros((n_out, b, *grid), jnp.complex128), jnp.arange(n_k))
-        z = plan_z.gather_from_compact(plan_z.rbox_to_compact(total.reshape(-1, *grid), norm="forward"),
-                                       index_q, compact_index=True).reshape(n_out, b, -1)
-        return real_part_rows(z, partner) if real else z
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=(P(),) * 9, out_specs=_BY_ROW, check_vma=False))
+        def one_q(of_q):
+            index, to, by = of_q
+
+            def add(total, k):
+                left, right = (density(j) if stream else dens[j] for j in (k, to[k]))
+                new = [sum(c * jnp.sum(jnp.conj(left[wl]) * right[wr], axis=(1, 2)) for o, wl, wr, c in terms if o == out)
+                       for out in range(n_out)]
+                return total + jnp.stack(new) * _phase(-by[k], grid), None
+            total, _ = lax.scan(add, jnp.zeros((n_out, b, *grid), jnp.complex128), jnp.arange(n_k))
+            return plan_z.gather_from_compact(plan_z.rbox_to_compact(total.reshape(-1, *grid), norm="forward"),
+                                              index, compact_index=True).reshape(n_out, b, -1)
+        out = lax.map(one_q, (index_q, target, shift))
+        return tuple(out[i] for i in range(n_q))
+    return jax.jit(shard_map(local, mesh=mesh, in_specs=(P(),) * 8, out_specs=(_BY_ROW,) * n_q, check_vma=False))
+
+
+@lru_cache(maxsize=4)
+def _real_rows_program(mesh):
+    """The real rows of ``Re Pi`` where q = -q, as the fields themselves come; ``partner``: the place of ``-G - 2q``."""
+    return jax.jit(shard_map(real_part_rows, mesh=mesh, in_specs=(_BY_ROW, P()), out_specs=_BY_ROW, check_vma=False))
 
 
 @lru_cache(maxsize=4)
@@ -210,6 +220,7 @@ class FilledPairs:
         from .band_tail_orbitals import load_orbital_blocks
 
         self.mesh, self.fields, self.seconds = mesh, fields, 0.0
+        self._kept, self._rows_room = {}, None                           # rows of q that were made ahead
         self.places = tuple(k for k in (MOMENTS if moments is None else moments) if k < int(n_moments))
         self.terms, self.n_w = pair_terms(self.places), max(self.places) + 1
         rep = NamedSharding(mesh, P())
@@ -295,41 +306,67 @@ class FilledPairs:
             if x is not None:
                 safe_delete(x)
                 setattr(self, name, None)
+        safe_delete(*self._kept.values())
+        self._kept.clear()
 
-    def _tile(self, real: bool) -> tuple:
-        """``(points per rank and step, whether the density matrices come two k at a time)``."""
+    def _tile(self) -> tuple:
+        """``(points per rank and step, whether the density matrices come two k at a time, q per pass)``."""
+        from runtime.tiles import static_cap_bytes
         n_grid, n_out = float(np.prod(self.grid)), len(self.places)
         every = 16.0 * n_grid * self.ns * self.ns * self.n_w
         stream = every * self.n_k > 0.5 * self._room
         size = every * (2 if stream else self.n_k) + 16.0 * n_grid * (3 * n_out + 2 * self.ns * self.ns)
         b = max(1, min(self.n_loc, int(self._room // size)))
-        return -(-self.n_loc // -(-self.n_loc // b)), bool(stream)
+        rows_of_q = 16.0 * n_out * self.n_loc * float(self._index_q.shape[-1])
+        room = self._rows_room if self._rows_room is not None else static_cap_bytes(1.0 / 6.0, floor=1 << 30, ceil=16 << 30)
+        n_q = max(1, min(int(self._index_q.shape[0]), int(room // max(rows_of_q, 1.0))))
+        return -(-self.n_loc // -(-self.n_loc // b)), bool(stream), n_q
 
-    def rows(self, iq: int, real: bool, partner=None):
-        """``Pi`` of one q at all points, ``(moment, mu, n_G)`` split over the ranks by rows; not yet over ``N_k``."""
+    def _make(self, iq: int) -> None:
+        """``Pi`` of the q from ``iq`` on, as many as find room, from the same density matrices: ``(moment, mu, n_G)`` each."""
         put = self._put
-        b, stream = self._tile(real)
+        b, stream, n_q = self._tile()
+        n_all, n_g = int(self._index_q.shape[0]), int(self._index_q.shape[-1])
+        qs = [min(iq + j, n_all - 1) for j in range(n_q)]              # the last pass repeats its last q
         run = _rows_program(self.mesh, self.plan, self.plan_z, b, self.n_loc, self.ns, self.terms, self.n_w,
-                            len(self.places), bool(real), stream)
-        n_g = int(self._index_q.shape[-1])
-        fixed = (put(self._index_q[iq]), put(np.zeros(n_g, np.int32)) if partner is None else partner,
-                 put(self._target[:, iq]), put(self._shift[:, iq]))
-        out = None
+                            len(self.places), n_q, stream)
+        fixed = (put(self._index_q[qs]), put(np.ascontiguousarray(self._target[:, qs].T)),
+                 put(np.ascontiguousarray(np.moveaxis(self._shift[:, qs], 1, 0))))
+        out = [None] * n_q
         try:
             for done in range(0, self.n_loc, b):
                 first = put(np.int32(min(done, self.n_loc - b)))       # the last tile overlaps: the same rows again
-                tile = run(self.psi, self.at, self.weights, first, self.index_k, *fixed)
-                if b == self.n_loc:
-                    out = tile
-                    continue
-                if out is None:
-                    out = jnp.zeros((tile.shape[0], self.n_loc * int(self.mesh.size), n_g), tile.dtype,
-                                    device=NamedSharding(self.mesh, _BY_ROW))
-                out = _put_program(self.mesh)(out, tile, first)
-                safe_delete(tile)
+                tiles = run(self.psi, self.at, self.weights, first, self.index_k, *fixed)
+                for j, tile in enumerate(tiles):
+                    if b == self.n_loc:
+                        out[j] = tile
+                        continue
+                    if out[j] is None:
+                        out[j] = jnp.zeros((tile.shape[0], self.n_loc * int(self.mesh.size), n_g), tile.dtype,
+                                           device=NamedSharding(self.mesh, _BY_ROW))
+                    out[j] = _put_program(self.mesh)(out[j], tile, first)
+                    safe_delete(tile)
         finally:
-            safe_delete(*(x for x in fixed if x is not partner))
-        return out
+            safe_delete(*fixed)
+        for j, q in enumerate(qs):
+            if q in self._kept or qs.index(q) != j:
+                safe_delete(out[j])
+            else:
+                self._kept[q] = out[j]
+
+    def rows(self, iq: int, real: bool, partner=None):
+        """``Pi`` of one q at all points, ``(moment, mu, n_G)`` split over the ranks by rows; not yet over ``N_k``.
+
+        ``real``: the real rows of ``Re Pi`` (q = -q); ``partner``: the place of ``-G - 2q`` among the plane waves.
+        """
+        if iq not in self._kept:
+            self._make(iq)
+        out = self._kept.pop(iq)
+        if not real:
+            return out
+        halved = _real_rows_program(self.mesh)(out, partner)
+        safe_delete(out)
+        return halved
 
     def first_order(self, iq: int, f, waves, h):
         """``X + X^+ - 2 M~`` of one q ``(moment, nu, nu)`` in ``Ry^kappa``; ``f`` its fields, ``h`` ``(1, nu, mu)``."""

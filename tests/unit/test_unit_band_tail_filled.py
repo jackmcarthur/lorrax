@@ -63,7 +63,13 @@ def _toy(ns: int, q: int, seed: int = 0):
                 rows=rows, points=points, pairs=pairs)
 
 
-def _run_rows(mesh, toy, ns, b, real, stream):
+def _partner(toy):
+    g_z = toy["g_z"]
+    return np.array([int(np.flatnonzero((g_z == -g - np.array([toy["q"], 0, 0])).all(axis=1))[0]) for g in g_z]).astype(np.int32)
+
+
+def _run_rows(mesh, toy, ns, b, stream):
+    """The program for two q, the second one the first again: both must give the rows of the toy."""
     rep = NamedSharding(mesh, P())
 
     def put(x):
@@ -71,16 +77,15 @@ def _run_rows(mesh, toy, ns, b, real, stream):
     plan = SphereBoxPlan.from_gvecs(*toy["g_psi"].T, GRID)
     plan_z = SphereBoxPlan.from_gvecs(*toy["g_z"].T, GRID)
     n_loc, g_z = N_MU // int(mesh.size), toy["g_z"]
-    partner = np.array([int(np.flatnonzero((g_z == -g - np.array([toy["q"], 0, 0])).all(axis=1))[0]) for g in g_z])
-    run = btf._rows_program(mesh, plan, plan_z, b, n_loc, ns, toy["terms"], max(MOMENTS) + 1, len(MOMENTS), real, stream)
-    out = jnp.zeros((len(MOMENTS), N_MU, len(g_z)), jnp.float64 if real else jnp.complex128,
-                    device=NamedSharding(mesh, btf._BY_ROW))
+    run = btf._rows_program(mesh, plan, plan_z, b, n_loc, ns, toy["terms"], max(MOMENTS) + 1, len(MOMENTS), 2, stream)
+    out = [jnp.zeros((len(MOMENTS), N_MU, len(g_z)), jnp.complex128, device=NamedSharding(mesh, btf._BY_ROW)) for _ in range(2)]
     for done in range(0, n_loc, b):
         first = put(np.int32(min(done, n_loc - b)))
-        tile = run(put(toy["psi"]), put(toy["at"]), put(toy["weights"]), first, put(np.stack([_compact(plan, toy["g_psi"])] * N_K)),
-                   put(_compact(plan_z, g_z)), put(partner.astype(np.int32)), put(toy["target"].astype(np.int32)), put(toy["shift"]))
-        out = btf._put_program(mesh)(out, tile, first)
-    return np.asarray(out), partner
+        tiles = run(put(toy["psi"]), put(toy["at"]), put(toy["weights"]), first, put(np.stack([_compact(plan, toy["g_psi"])] * N_K)),
+                    put(np.stack([_compact(plan_z, g_z)] * 2)), put(np.stack([toy["target"]] * 2).astype(np.int32)),
+                    put(np.stack([toy["shift"]] * 2)))
+        out = [btf._put_program(mesh)(x, tile, first) for x, tile in zip(out, tiles)]
+    return [np.asarray(x) for x in out]
 
 
 @pytest.mark.parametrize("mesh_name", ["1x1", "cpu_mesh_2x2"])
@@ -91,12 +96,14 @@ def test_rows_and_points_equal_the_sums_over_pairs(request, mesh_name, ns, q):
     toy = dict(_toy(ns, q), q=q)
     n_loc, scale = N_MU // int(mesh.size), np.abs(toy["rows"]).max(axis=(1, 2), keepdims=True)
     for b, stream in ((n_loc, False), (n_loc, True), (max(1, n_loc - 1), False)):
-        got, partner = _run_rows(mesh, toy, ns, b, False, stream)
-        np.testing.assert_allclose(got / scale, toy["rows"] / scale, atol=1e-12)
-    real, _ = _run_rows(mesh, toy, ns, n_loc, True, False)
-    np.testing.assert_allclose(real / scale, np.asarray(real_part_rows(jnp.asarray(toy["rows"]), jnp.asarray(partner))) / scale,
-                               atol=1e-12)
+        for got in _run_rows(mesh, toy, ns, b, stream):
+            np.testing.assert_allclose(got / scale, toy["rows"] / scale, atol=1e-12)
     rep = NamedSharding(mesh, P())
+    partner = _partner(toy)
+    real = btf._real_rows_program(mesh)(jax.device_put(jnp.asarray(toy["rows"]), NamedSharding(mesh, btf._BY_ROW)),
+                                        jax.device_put(jnp.asarray(partner), rep))
+    assert real.dtype == jnp.float64
+    np.testing.assert_allclose(np.asarray(real), np.asarray(real_part_rows(jnp.asarray(toy["rows"]), jnp.asarray(partner))), atol=1e-12)
     got = np.asarray(btf._points_program(mesh, ns, toy["terms"], max(MOMENTS) + 1, len(MOMENTS))(
         *(jax.device_put(jnp.asarray(x), rep) for x in (toy["at"], toy["weights"], toy["target"].astype(np.int32)))))
     scale = np.abs(toy["points"]).max(axis=(1, 2), keepdims=True)
@@ -104,9 +111,9 @@ def test_rows_and_points_equal_the_sums_over_pairs(request, mesh_name, ns, q):
 
 
 @pytest.mark.parametrize("mesh_name", ["1x1", "cpu_mesh_2x2"])
-@pytest.mark.parametrize("room", [1.0e12, 1.0])
-def test_rows_of_all_points_from_tiles(request, mesh_name, room):
-    """:meth:`FilledPairs.rows` gives the same rows from one tile and from tiles of one point (no room)."""
+@pytest.mark.parametrize("room, rows_room", [(1.0e12, 1.0e12), (1.0, 1.0e12), (1.0e12, 1.0)])
+def test_rows_of_all_points_from_tiles(request, mesh_name, room, rows_room):
+    """:meth:`FilledPairs.rows` gives the same rows from one tile and from tiles of one point (no room), for all q at once and q by q."""
     mesh = _mesh() if mesh_name == "1x1" else request.getfixturevalue(mesh_name)
     toy, rep = dict(_toy(1, 1), q=1), NamedSharding(mesh, P())
 
@@ -116,14 +123,22 @@ def test_rows_of_all_points_from_tiles(request, mesh_name, room):
     pairs = object.__new__(btf.FilledPairs)
     pairs.__dict__.update(
         mesh=mesh, plan=plan, plan_z=plan_z, grid=GRID, ns=1, n_k=N_K, n_loc=N_MU // int(mesh.size), places=MOMENTS,
-        terms=toy["terms"], n_w=max(MOMENTS) + 1, _room=room, _put=put, psi=put(toy["psi"]), at=put(toy["at"]),
+        terms=toy["terms"], n_w=max(MOMENTS) + 1, _room=room, _rows_room=rows_room, _kept={}, _put=put, psi=put(toy["psi"]), at=put(toy["at"]),
         weights=put(toy["weights"]), index_k=put(np.stack([_compact(plan, toy["g_psi"])] * N_K)),
         _index_q=np.stack([_compact(plan_z, toy["g_z"])] * 2), _target=np.stack([toy["target"]] * 2, axis=1).astype(np.int32),
         _shift=np.stack([toy["shift"]] * 2, axis=1))
-    assert pairs._tile(False)[0] == (pairs.n_loc if room > 1.0 else 1)
-    got = np.asarray(pairs.rows(1, False))
+    b, stream, n_q = pairs._tile()
+    assert (b, stream, n_q) == ((pairs.n_loc, False, 2) if room > 1.0 and rows_room > 1.0 else (1, True, 2) if rows_room > 1.0
+                                else (pairs.n_loc, False, 1))
     scale = np.abs(toy["rows"]).max(axis=(1, 2), keepdims=True)
-    np.testing.assert_allclose(got / scale, toy["rows"] / scale, atol=1e-12)
+    for iq in (0, 1):                                                   # the second q was made with the first, or is made now
+        np.testing.assert_allclose(np.asarray(pairs.rows(iq, False)) / scale, toy["rows"] / scale, atol=1e-12)
+    assert not pairs._kept
+    partner = _partner(toy)
+    real = pairs.rows(1, True, put(partner))
+    np.testing.assert_allclose(np.asarray(real), np.asarray(real_part_rows(jnp.asarray(toy["rows"]), jnp.asarray(partner))), atol=1e-12 * scale.max())
+    pairs.release()
+    assert pairs.psi is None and not pairs._kept
 
 
 @pytest.mark.parametrize("mesh_name", ["1x1", "cpu_mesh_2x2"])
