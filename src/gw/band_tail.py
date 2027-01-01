@@ -1110,7 +1110,8 @@ def _finish_first_stage_group(
                     *(([v_op() if (whole and not defer_set1) else v_op]) if with_v else []), *fourth_stage, *between]
         between.clear()
         stage = samples_stage
-        more = dict(nodes=tuple(float(u) / tail.edge_ry for u in tail.samples.nodes), with_v=with_v)
+        more = dict(nodes=tuple(float(u) / tail.edge_ry for u in tail.samples.nodes), with_v=with_v,
+                    weights=tuple(tuple(float(x) for x in row) for row in tail.samples.weights))
     closure_stage.clear()
     stored_ops.clear()
     out = algebra.run_stage(
@@ -1851,7 +1852,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 )
                 want_outside = bool(line and getattr(getattr(config, "sigma", None), "band_tail_outside", False))
                 n_nodes = 4 if _five(crystal) else 3          # weak and change; one more in window
-                n_herm = ((n_nodes if samples is None else len(samples.nodes))
+                n_herm = ((n_nodes if samples is None else len(samples.energies))
                           + (n_nodes + 1 if line else 0) + (3 if want_outside else 0))
                 proposed_park_bytes = (
                     park_elem * float(n_q) * (
@@ -1996,11 +1997,13 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         f"weakened to >= {receipt['weakest']:.3f}; (H - e) psi beyond the cutoff "
         f"{receipt['orbital_remainder_ry']:.2f} Ry; {receipt['seconds']['total before W']:.1f} s")
     if samples is not None:
+        from .band_tail_samples import condition
         ev = RYD_TO_EV
         log.info(
             f"  W from {len(samples.nodes)} samples on the imaginary axis: frequencies "
             + " ".join(f"{u * ev:.2f}" for u in samples.nodes) + " eV; energies "
-            + " ".join(f"{g * ev:.2f}" for g in samples.energies) + f" eV; window {samples.window * ev:.2f} eV, "
+            + " ".join(f"{g * ev:.2f}" for g in samples.energies)
+            + f" eV (condition number {condition(samples):.1e}); window {samples.window * ev:.2f} eV, "
             f"{samples.n_energy} energies on each side; stored bands from {receipt['sample_times']} times "
             f"(error {receipt['sample_time_error']:.1e}); "
             + ("no single poles" if samples.ceiling is None else
@@ -2138,8 +2141,9 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                             out = algebra.run_stage(
                                 linear_stage, mesh_xy, operands, *((poles2,) if model else ()),
                                 whole=_group_whole(tail, group, n, mesh_xy), edge=tail.edge_ry,
-                                first=float(tail.first), poles=tail.poles, weights=mixing,
-                                **(dict(nodes=over_edge, ceiling=float(tail.samples.ceiling)) if model else {}),
+                                first=float(tail.first), poles=tail.poles,
+                                **(dict(weights=mixing, nodes=over_edge, ceiling=float(tail.samples.ceiling))
+                                   if model else {}),
                                 **({} if exact is None else dict(reach=exact.reach)))
                             if model:                               # how many single poles the stored states read
                                 tail.receipt["low_poles"] = tail.receipt.get("low_poles", 0) + int(round(float(
@@ -2265,6 +2269,13 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                     tail.electrons = dataclasses.replace(
                         el, value=el.value + value - slope * (own - el.energy), slope=el.slope + slope)
                     lap("Sigma_c")
+                r = tail.receipt
+                log.info(
+                    "  Sigma_c from the samples of W: an error of one sample counts "
+                    f"{r['sample_amplification'][0]:.1f} times for the nearest internal state "
+                    f"({r['sample_distance_ev'][0]:+.2f} eV from the external energy; negative: it can be reached) "
+                    f"and {r['sample_amplification'][1]:.1f} times for the farthest ({r['sample_distance_ev'][1]:+.2f} eV)"
+                    + (f"; {r['low_poles']} single poles" if model else ""))
     except BaseException as exc:
         _finish_zeta(exc)
         if acc is not None:

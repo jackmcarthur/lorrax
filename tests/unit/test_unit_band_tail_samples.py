@@ -27,6 +27,7 @@ def test_frequencies_and_energies_are_the_fixed_ones():
     assert rule.n_energy == 5 and rule.ceiling is None and np.isclose(rule.window / EV, 2.7)
     wide = bts.sample_rule(80.0, 5.0, poles=True)
     assert wide.n_energy == 7 and np.isclose(wide.ceiling / EV, 7.5) and wide.energies[0] > wide.ceiling
+    assert 5.0e2 < bts.condition(rule) < 8.0e2
     # The weights invert the values of the energies at the frequencies.
     value = rule.energies[None] ** 2 / (rule.energies[None] ** 2 + rule.nodes[:, None] ** 2)
     assert np.allclose(rule.weights @ value, np.eye(len(rule.nodes)), atol=1.0e-9)
@@ -48,6 +49,37 @@ def test_an_excitation_inside_the_range_is_interpolated(w_ev):
     for x_ev in (-2.5, -1.0, 1.0, 2.5, 10.0, 40.0):
         exact = w / (2.0 * (w + x_ev * EV))
         assert abs(_line(rule, w, x_ev * EV) / exact - 1.0) < 1.0e-2, (w_ev, x_ev)
+
+
+@pytest.mark.parametrize("n", [10, 12, 16])
+def test_more_samples_are_fitted_and_change_little(n):
+    """The energies stay the eight of the range; the fit neither grows in norm nor loses the excitations of the range."""
+    base, rule = bts.sample_rule(80.0), bts.sample_rule(80.0, n=n)
+    assert len(rule.nodes) == n and rule.weights.shape == (8, n) and np.array_equal(rule.energies, base.energies)
+    # The square inverse of as many energies as samples grows fast with their number; the fit does not.
+    assert np.abs(rule.weights).sum(axis=1).max() < 1.5 * np.abs(base.weights).sum(axis=1).max()
+    square = np.linalg.inv(bts.markov_energies(rule.nodes, 5.0 * EV, 1.08 * 80.0)[None] ** 2 / (
+        bts.markov_energies(rule.nodes, 5.0 * EV, 1.08 * 80.0)[None] ** 2 + rule.nodes[:, None] ** 2))
+    assert np.abs(square).sum(axis=1).max() > 3.0 * np.abs(rule.weights).sum(axis=1).max()
+    eta, x = 0.25 * EV, np.array([-2.7, -1.0, 0.0, 2.7, 30.0]) * EV
+    grown = bts.amplification(rule, -x, np.zeros(len(x), bool), eta) / bts.amplification(base, -x, np.zeros(len(x), bool), eta)
+    assert grown.max() < 1.3, grown
+    for w_ev in (5.3, 8.0, 20.0, 60.0, 200.0, 700.0):
+        w = w_ev * EV
+        for x_ev in (-2.5, -1.0, 0.0, 1.0, 2.5, 10.0, 40.0):
+            exact = w / (2.0 * (w + x_ev * EV))
+            assert abs(_line(rule, w, x_ev * EV) / exact - 1.0) < 1.5e-2, (n, w_ev, x_ev)
+            assert abs(_line(rule, w, x_ev * EV) / exact - 1.0) < (1.0e-4 if x_ev == 0.0 else 1.0)
+
+
+def test_amplification_of_sample_errors():
+    """One for internal states that cannot be reached, below 20 at the end of the window (2.7 eV inside)."""
+    rule, eta = bts.sample_rule(80.0), 0.25 * EV
+    x = np.array([2.7, 2.0, 1.0, 0.0, -1.0, -10.0, -100.0]) * EV          # E - e_m of an empty internal state
+    a = bts.amplification(rule, x, np.zeros(len(x), bool), eta)
+    assert np.all(a[3:] < 1.05) and 15.0 < a[0] < 20.0 and 6.0 < a[1] < 10.0 and 2.0 < a[2] < 3.5, a
+    # A filled internal state at the mirrored energy reads the samples with the same weights up to the sign.
+    assert np.allclose(bts.line_weights(rule, -x, np.ones(len(x), bool), eta), -bts.line_weights(rule, x, np.zeros(len(x), bool), eta))
 
 
 def test_an_excitation_below_the_lowest_energy_is_not():
@@ -131,8 +163,10 @@ def test_samples_stage_inverts_the_sum_of_both_responses(monkeypatch):
     between = [h_inv.conj().T @ k @ h_inv / (2.0 * g_s) for k in k_stored]
     operands = [*([None] * 8), jax.numpy.asarray(h[None]), jax.numpy.asarray(v[None]), None, None,
                 *(jax.numpy.asarray(x[None]) for x in between)]
+    one = tuple(tuple(float(x) for x in row) for row in np.eye(len(nodes)))
+    kept = list(operands)
     out = bts.samples_stage(local_ops(), operands, n_sets=1, g_s=g_s, edge=edge, first=1.0, nodes=nodes,
-                            with_v=True)
+                            weights=one, with_v=True)
     for a in range(len(nodes)):
         k = k_stored[a] + k_tail[a]
         exact = np.linalg.solve(np.eye(n) + k, k)
@@ -144,6 +178,13 @@ def test_samples_stage_inverts_the_sum_of_both_responses(monkeypatch):
     # The stored bands count with 2 g_s: with half of it the first sample differs.
     k_wrong = 0.5 * k_stored[0] + k_tail[0]
     assert np.abs(np.asarray(out["weak"][0]) - np.linalg.solve(np.eye(n) + k_wrong, k_wrong)).max() > 1.0e-3
+    # With the weights of the rule the stage returns D_p = sum_a C_pa S(i u_a).
+    samples = np.stack([np.asarray(x[0]) for x in [out["weak"]] + out["change"]])
+    fitted = bts.samples_stage(local_ops(), kept, n_sets=1, g_s=g_s, edge=edge, first=1.0, nodes=nodes,
+                               weights=tuple(tuple(float(x) for x in row) for row in rule.weights), with_v=True)
+    parts = np.stack([np.asarray(x[0]) for x in [fitted["weak"]] + fitted["change"]])
+    exact = np.einsum("pa,amn->pmn", rule.weights, samples)
+    assert parts.shape == exact.shape and np.abs(parts - exact).max() < 1.0e-10 * np.abs(exact).max()
 
 
 @pytest.mark.parametrize("n_low,n_moments", [(0, 5), (3, 5), (0, 4)])
@@ -163,13 +204,13 @@ def test_linear_stage_against_the_sum_over_excitations(n_low, n_moments):
     w_low = np.array([1.5, 2.5, 4.0])[:n_low] * EV
     def sample(u, vectors, energies):
         return np.einsum("jm,j,jn->mn", vectors, energies**2 / (energies**2 + u**2), vectors.conj())
-    samples = [sample(u, y, w) + sample(u, y_low, w_low) for u in rule.nodes]
+    samples = np.stack([sample(u, y, w) + sample(u, y_low, w_low) for u in rule.nodes])
+    parts = np.einsum("pa,amn->pmn", rule.weights, samples)
     # Omitted internal states: 40 charges c with energies from the lowest one up, and their moments over the edge.
     c = rng.standard_normal((40, n)) + 1.0j * rng.standard_normal((40, n))
     x = first * edge * (1.0 + 2.0 * rng.random(40))
     window = [np.einsum("im,i,in->mn", c, (x / edge) ** l, c.conj()) for l in range(n_moments)]
     poles = tuple(float(g) / edge for g in rule.energies)
-    weights = tuple(tuple(float(t) for t in row) for row in rule.weights)
     operands = [jax.numpy.asarray(h[None])]
     tables, more = (), {}
     if n_low:
@@ -177,12 +218,15 @@ def test_linear_stage_against_the_sum_over_excitations(n_low, n_moments):
         b = np.concatenate([y_low, y[:2], np.zeros((1, n))]).T * np.concatenate([w_low, w[:2], [1.0]])[None]
         operands += [jax.numpy.asarray(np.eye(n)[None] + 0.0j), jax.numpy.asarray(b[None])]
         tables = (jax.numpy.asarray(np.concatenate([w_low, w[:2], [0.0]])[None] ** 2),)
-        more = dict(nodes=tuple(float(u) / edge for u in rule.nodes), ceiling=float(rule.ceiling))
-    operands += [jax.numpy.asarray(s[None]) for s in samples] + [jax.numpy.asarray(m[None]) for m in window]
-    out = bts.linear_stage(local_ops(), operands, *tables, edge=edge, first=first, poles=poles, weights=weights, **more)
-    for i, u in enumerate(rule.nodes):
-        exact = h @ sample(u, y, w) @ h.conj().T
-        assert np.abs(np.asarray(out["residues"][i][0]) - exact).max() < 1.0e-9 * np.abs(exact).max(), i
+        more = dict(nodes=tuple(float(u) / edge for u in rule.nodes), ceiling=float(rule.ceiling),
+                    weights=tuple(tuple(float(t) for t in row) for row in rule.weights))
+    operands += [jax.numpy.asarray(d[None]) for d in parts] + [jax.numpy.asarray(m[None]) for m in window]
+    out = bts.linear_stage(local_ops(), operands, *tables, edge=edge, first=first, poles=poles, **more)
+    # What is left of the D_p are those of the excitations above the ceiling alone.
+    above = np.einsum("pa,amn->pmn", rule.weights, np.stack([sample(u, y, w) for u in rule.nodes]))
+    for i in range(len(poles)):
+        exact = h @ above[i] @ h.conj().T
+        assert np.abs(np.asarray(out["residues"][i][0]) - exact).max() < 1.0e-9 * np.abs(above).max(), i
     if n_low:
         assert float(out["n_low"][0]) == n_low
     # sum_l Tr[S_l M_l] against sum_i c_i^+ B(x_i) c_i, B(x) = sum_j y_j y_j^+ w_j / (2 (x + w_j)).
