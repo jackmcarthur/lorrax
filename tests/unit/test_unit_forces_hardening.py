@@ -1869,8 +1869,11 @@ def test_m4_envelope_handoff_gate_release_and_swap_local(cpu_mesh_2x2, monkeypat
     assert not env_exact.is_deleted(), "P=1 Closure.release() must not free aliased prep.envelope"
     assert clos_p1.envelope is None
 
-    # Negative controls: value mismatch and shape mismatch fire GATE forces_closure_envelope.
+    # Negative controls: value mismatch, NaN entry, and shape mismatch fire GATE forces_closure_envelope.
     clos_p1.prep = NS(mesh=p1_mesh, envelope=env_exact + 1.0e-5)
+    with pytest.raises(ValueError, match="GATE forces_closure_envelope"):
+        clos_p1._resolve_envelope(b_sample)
+    clos_p1.prep = NS(mesh=p1_mesh, envelope=env_exact.at[0, 0].set(jnp.nan))
     with pytest.raises(ValueError, match="GATE forces_closure_envelope"):
         clos_p1._resolve_envelope(b_sample)
     clos_p1.prep = NS(mesh=p1_mesh, envelope=jnp.ones((2, 2), dtype=jnp.float64))
@@ -2021,15 +2024,10 @@ def test_m4_tail_moments_gate_picks_and_early_release(cpu_mesh_2x2, monkeypatch,
     assert all(x.is_deleted() for x in owned_t0)
 
 
-def test_m4_convolution_and_band_tail_samples_compile_hygiene(cpu_mesh_2x2):
-    """M4 Task 3.5: _convolution_program weight changes and band_tail_samples traced tables reuse compiles."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from gw import band_tail_algebra as algebra, band_tail_samples as bts
-    from solvers.moment_tail import local_ops
-
+def test_m4_convolution_program_compile_hygiene(cpu_mesh_2x2):
+    """M4 Task 3.5: _convolution_program weight/sign changes share one compiled cache entry."""
     mesh = cpu_mesh_2x2
     rng = np.random.default_rng(404)
-    # 1. _convolution_program shares ONE cache entry across distinct float weights/signs.
     k = np.array([[0.0, 0.0, 0.0]])
     g = np.array([[i, j, 0] for i in (-1, 0, 1) for j in (-1, 0, 1)])[None]
     live = np.ones((1, 9), bool)
@@ -2045,93 +2043,3 @@ def test_m4_convolution_and_band_tail_samples_compile_hygiene(cpu_mesh_2x2):
     assert hits1.misses == hits0.misses and hits1.hits == hits0.hits + 1
     np.testing.assert_allclose(np.asarray(t2[0]), -2.5 * np.asarray(t1[0]), rtol=1e-13, atol=1e-13)
     np.testing.assert_allclose(np.asarray(y2[0]), -2.5 * np.asarray(y1[0]), rtol=1e-13, atol=1e-13)
-
-    # 2. band_tail_samples: traced tables match legacy tuples & avoid _local_program recompiles on cutoff/window shifts.
-    face = NamedSharding(mesh, P(None, "x", "y"))
-    rep = NamedSharding(mesh, P())
-    b, n_mat = 2, 8
-    edge = 2.5
-    draw = lambda *sh: rng.standard_normal(sh) + 1j * rng.standard_normal(sh)
-    dag = lambda x: np.conj(np.swapaxes(x, 1, 2))
-    a_m = draw(b, n_mat, 2 * n_mat)
-    h = np.linalg.cholesky(a_m @ dag(a_m) / n_mat)
-    x_e, low_m = 1.0 + rng.gamma(2.0, 0.5, 100), draw(b, n_mat, 20)
-    f_m = draw(b, n_mat, 100) * np.exp(-0.3 * x_e) / 8.0
-    closure = [((f_m * (edge * x_e) ** p) @ dag(f_m) + dag(h) @ (low_m @ dag(low_m)) * 0.02**p @ h) for p in range(5)]
-    stored = [(low_m @ dag(low_m)) * 0.02**p for p in range(5)]
-    v_mat = h @ dag(h)
-
-    rule1, rule2 = bts.sample_rule(60.0, 2.5), bts.sample_rule(90.0, 3.5)
-    for five in (False, True):
-        algebra._local_program.cache_clear()
-        nodes1 = tuple(float(u) / edge for u in rule1.nodes)
-        nodes2 = tuple(float(u) / edge for u in rule2.nodes)
-        between = [(low_m / (0.02 + 0.5 * u**2)) @ dag(low_m) * 0.01 for u in nodes1]
-        ops_raw = [*closure[:4], *stored[:4], h, v_mat, *((closure[4], stored[4]) if five else ()), *between]
-        ops_dev = [jax.device_put(jnp.asarray(x), face) for x in ops_raw]
-        want = bts.samples_stage(
-            local_ops(), [jnp.asarray(x) for x in ops_raw], n_sets=1, g_s=2.0, edge=edge, first=0.8,
-            nodes=nodes1, weights=tuple(tuple(float(c) for c in r) for r in rule1.weights), with_v=True,
-        )
-        t1 = bts.samples_tables(nodes1, rule1.weights, b, mesh)
-        got1 = algebra.run_stage(
-            bts.samples_stage, mesh, list(ops_dev), *t1,
-            whole=True, n_sets=1, g_s=2.0, edge=edge, first=0.8, with_v=True,
-        )
-        for x, y in zip(jax.tree.leaves(want), jax.tree.leaves(got1)):
-            np.testing.assert_allclose(np.asarray(y), np.asarray(x), atol=1e-9 * max(np.abs(np.asarray(x)).max(), 1e-30))
-        ci1 = algebra._local_program.cache_info()
-        t2 = bts.samples_tables(nodes2, rule2.weights, b, mesh)
-        algebra.run_stage(
-            bts.samples_stage, mesh, list(ops_dev), *t2,
-            whole=True, n_sets=1, g_s=2.0, edge=edge + 0.4, first=0.9, with_v=True,
-        )
-        ci2 = algebra._local_program.cache_info()
-        assert ci2.misses == ci1.misses and ci2.hits == ci1.hits + 1
-
-    # 3. linear_stage with poles2 (n_low=2) & 5 moments: traced tables match legacy tuples with 0 extra compiles.
-    algebra._local_program.cache_clear()
-    y_hi = 0.2 * draw(15, n_mat)
-    w_hi = (6.0 / 13.605693) * 50.0 ** rng.random(15)
-    y_lo = 0.2 * draw(2, n_mat)
-    w_lo = np.array([1.5, 3.0]) / 13.605693
-
-    def _samp(rule, u):
-        return (np.einsum("jm,j,jn->mn", y_hi, w_hi**2 / (w_hi**2 + u**2), y_hi.conj())
-                + np.einsum("jm,j,jn->mn", y_lo, w_lo**2 / (w_lo**2 + u**2), y_lo.conj()))
-
-    parts1 = np.einsum("pa,amn->pmn", rule1.weights, np.stack([_samp(rule1, u) for u in rule1.nodes]))
-    c_win = draw(30, n_mat)
-    x_win = 1.2 * edge * (1.0 + 2.0 * rng.random(30))
-    win_m = [np.einsum("im,i,in->mn", c_win, (x_win / edge) ** p, c_win.conj()) for p in range(5)]
-    b_mod = np.concatenate([y_lo, y_hi[:2]]).T * np.concatenate([w_lo, w_hi[:2]])[None]
-    p2_arr = np.broadcast_to((np.concatenate([w_lo, w_hi[:2]]) ** 2)[None], (b, 4))
-    lin_ops = [h, np.broadcast_to(np.eye(n_mat, dtype=np.complex128)[None], (b, n_mat, n_mat)),
-               np.broadcast_to(b_mod[None], (b, n_mat, 4)),
-               *(np.broadcast_to(d[None], (b, n_mat, n_mat)) for d in parts1),
-               *(np.broadcast_to(m[None], (b, n_mat, n_mat)) for m in win_m)]
-    poles1 = tuple(float(g_p) / edge for g_p in rule1.energies)
-    poles2_t = tuple(float(g_p) / (edge + 0.3) for g_p in rule2.energies)
-    nodes1 = tuple(float(u) / edge for u in rule1.nodes)
-    nodes2 = tuple(float(u) / (edge + 0.3) for u in rule2.nodes)
-    ceil1 = 5.0 / 13.605693
-    want_lin = bts.linear_stage(
-        local_ops(), [jnp.asarray(x) for x in lin_ops], jnp.asarray(p2_arr),
-        edge=edge, first=1.2, poles=poles1,
-        weights=tuple(tuple(float(c) for c in r) for r in rule1.weights), nodes=nodes1, ceiling=ceil1,
-    )
-    lin_dev = [jax.device_put(jnp.asarray(x), face) for x in lin_ops]
-    p2_dev = jax.device_put(jnp.asarray(p2_arr), rep)
-    lt1 = bts.linear_tables(poles1, poles2=p2_dev, weights=rule1.weights, nodes=nodes1, n_q=b, mesh=mesh)
-    got_lin1 = algebra.run_stage(
-        bts.linear_stage, mesh, list(lin_dev), *lt1, whole=True, edge=edge, first=1.2, ceiling=ceil1,
-    )
-    for x, y in zip(jax.tree.leaves(want_lin), jax.tree.leaves(got_lin1)):
-        np.testing.assert_allclose(np.asarray(y), np.asarray(x), atol=1e-8 * max(np.abs(np.asarray(x)).max(), 1e-30))
-    lci1 = algebra._local_program.cache_info()
-    lt2 = bts.linear_tables(poles2_t, poles2=p2_dev, weights=rule2.weights, nodes=nodes2, n_q=b, mesh=mesh)
-    algebra.run_stage(
-        bts.linear_stage, mesh, list(lin_dev), *lt2, whole=True, edge=edge + 0.3, first=1.3, ceiling=ceil1 + 0.05,
-    )
-    lci2 = algebra._local_program.cache_info()
-    assert lci2.misses == lci1.misses and lci2.hits == lci1.hits + 1

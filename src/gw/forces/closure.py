@@ -174,8 +174,9 @@ class Closure:
                 f"!= Closure envelope shape {env_force.shape}; want: matching (n_own, n_s); "
                 "why: forward sphere_kernels and Closure must share the exact same projector envelope; "
                 "fix: rebuild Preparation and Closure from the same crystal and projectors.")
-        diff = jnp.max(jnp.abs(env_fwd_arr - env_force)) if env_force.size else jnp.asarray(0.0)
-        scale = jnp.max(jnp.abs(env_fwd_arr)) if env_force.size else jnp.asarray(0.0)
+        d_raw, s_raw = jnp.abs(env_fwd_arr - env_force), jnp.abs(env_fwd_arr)
+        diff = jnp.max(jnp.where(jnp.isfinite(d_raw), d_raw, jnp.inf)) if env_force.size else jnp.asarray(0.0)
+        scale = jnp.max(jnp.where(jnp.isfinite(s_raw), s_raw, jnp.inf)) if env_force.size else jnp.asarray(0.0)
         err, ref = (float(v) for v in btm._process_reduce_device(jnp.stack([diff, scale]), self.prep.mesh, "max"))
         if not (np.isfinite(err) and np.isfinite(ref) and err <= 1.0e-10 * max(1.0, ref)):
             raise ValueError(
@@ -306,13 +307,14 @@ class Closure:
                         continue
                     on_atoms = partial(bte.closure_on_atoms, mesh, *operands, e_ref, put(first), few, spheres, n_mix, **how)
                     rho = on_atoms()
-                    if use_env:
-                        x, b_part, c_part, v_part = bte.atom_matrices_program(mesh, n_r, few, with_envelope=True)(
-                            put(first), put(at), half, constant, atoms.index, atoms.basis,
-                            self.b, self.c, self.local, rho, env_dev)
-                    else:
-                        x, b_part, c_part, v_part = bte.atom_matrices_program(mesh, n_r, few)(
-                            put(first), put(at), half, constant, atoms.index, atoms.basis, self.b, self.c, self.local, rho)
+                    prog = (
+                        bte.atom_matrices_program(mesh, n_r, few, with_envelope=True)
+                        if use_env else bte.atom_matrices_program(mesh, n_r, few)
+                    )
+                    x, b_part, c_part, v_part = prog(
+                        put(first), put(at), half, constant, atoms.index, atoms.basis,
+                        self.b, self.c, self.local, rho, *((env_dev,) if use_env else ()),
+                    )
                     safe_delete(rho)
                     if skip:
                         x = x * jnp.tile((jnp.arange(few) >= skip) * 1.0, int(mesh.size)).reshape(-1, *(1,) * (x.ndim - 1))

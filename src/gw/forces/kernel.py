@@ -115,24 +115,25 @@ class Kernel:
             if half_c is not half:
                 safe_delete(half)
                 half = half_c
-        real = bool(getattr(stored, "opposite", None) is not None and not jnp.iscomplexobj(half))
         n_ex = len(excitons)
-        if n_ex > 0:
-            spins = int(getattr(getattr(stored, "spheres", None), "spins", 1))
-            ranks = max(1, int(mesh.size))
-            pts_bytes = 2.0 * float(orbitals.points.nbytes) / ranks
-            row_bytes = (
-                4.0 * float(8 if real else 16) * float(orbitals.rows.shape[0])
-                * float(spins) * float(orbitals.rows.shape[2]) / ranks
-            )
-            per_ex_bytes = max(1.0, pts_bytes + row_bytes)
-            budget = getattr(prep, "device_budget", None)
-            if budget is None or float(budget) <= 0.0:
-                batch = min(4, n_ex)
-            else:
-                batch = max(1, min(4, n_ex, int(0.10 * float(budget) / per_ex_bytes)))
+        if n_ex == 0:
+            safe_delete(half)
+            prep.lap("exchange and attraction", total)
+            return total
+        real = bool(getattr(stored, "opposite", None) is not None and not jnp.iscomplexobj(half))
+        spins = int(getattr(getattr(stored, "spheres", None), "spins", 1))
+        ranks = max(1, int(mesh.size))
+        pts_bytes = 2.0 * float(orbitals.points.nbytes) / ranks
+        row_bytes = (
+            4.0 * float(8 if real else 16) * float(orbitals.rows.shape[0])
+            * float(spins) * float(orbitals.rows.shape[2]) / ranks
+        )
+        per_ex_bytes = max(1.0, pts_bytes + row_bytes)
+        budget = getattr(prep, "device_budget", None)
+        if budget is None or float(budget) <= 0.0:
+            batch = min(4, n_ex)
         else:
-            batch = 1
+            batch = max(1, min(4, n_ex, int(0.10 * float(budget) / per_ex_bytes)))
         own_fields_cache = False
         mir_orb = None
         try:
@@ -167,21 +168,21 @@ class Kernel:
                                     re = field.density(orbitals, partner * only[0])
                                     u = self.exchange_weight * _potential_at_zero(
                                         prep.potentials, (0.5 * re).reshape(field.grid))
-                                    if float(np.max(np.abs(u.imag))) <= 1.0e-12 * max(float(np.max(np.abs(u.real))), 1.0e-30):
-                                        ex = field.on(np.real(u), partner_orb)
-                                        ex_term = float(share) * (ex * only_both)
-                                        safe_delete(ex)
-                                    else:
-                                        ex_e = field.on(u, partner_orb)
-                                        ex_h = field.on(np.conj(u), partner_orb)
-                                        ex_term = float(share) * (ex_e * only[0] + ex_h * only[1])
-                                        safe_delete(ex_e, ex_h)
+                                    real_u = (
+                                        float(np.max(np.abs(u.imag)))
+                                        <= 1.0e-12 * max(float(np.max(np.abs(u.real))), 1.0e-30)
+                                    )
                                 else:
                                     re, im = (field.density(orbitals, z * partner * only[0]) for z in (1.0, -1.0j))
                                     u = self.exchange_weight * _potential_at_zero(
                                         prep.potentials, 0.5 * (re - 1.0j * im).reshape(field.grid))
-                                    ex_e = field.on(u, partner_orb)
-                                    ex_h = field.on(np.conj(u), partner_orb)
+                                    real_u = False
+                                if real_u:
+                                    ex = field.on(np.real(u), partner_orb)
+                                    ex_term = float(share) * (ex * only_both)
+                                    safe_delete(ex)
+                                else:
+                                    ex_e, ex_h = field.on(u, partner_orb), field.on(np.conj(u), partner_orb)
                                     ex_term = float(share) * (ex_e * only[0] + ex_h * only[1])
                                     safe_delete(ex_e, ex_h)
                                 total = _add_into_program()(total, ex_term)

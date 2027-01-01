@@ -470,6 +470,16 @@ def read_exciton_gradient(path: str, *, k_crys=None, mesh=None) -> ExcitonGradie
     if found is None:
         return None
     numbers, by_k, amp_shape, amps = found
+    at = None
+    if k_crys is not None:
+        try:
+            at, _ = match_kpoints_periodic(k_crys, by_k["kpts"], sign=-1, tol=1.0e-6, require_bijection=True)
+        except ValueError as exc:
+            raise ValueError(
+                f"GATE exciton_gradient_kpts: {exc} for {path}; want exact bijection (< 1e-6); "
+                "fix: match WFN k-grid to the BSE run that produced exciton_gradient.h5."
+            ) from exc
+        by_k = {k: x[at] for k, x in by_k.items()}
     if mesh is not None:
         from file_io.slab_io import SlabIO
         n_s, n_c, n_v, n_k = amp_shape
@@ -489,16 +499,6 @@ def read_exciton_gradient(path: str, *, k_crys=None, mesh=None) -> ExcitonGradie
                         partition_spec=P(),
                         as_numpy=True,
                     )
-    at = None
-    if k_crys is not None:
-        try:
-            at, _ = match_kpoints_periodic(k_crys, by_k["kpts"], sign=-1, tol=1.0e-6, require_bijection=True)
-        except ValueError as exc:
-            raise ValueError(
-                f"GATE exciton_gradient_kpts: {exc} for {path}; want exact bijection (< 1e-6); "
-                "fix: match WFN k-grid to the BSE run that produced exciton_gradient.h5."
-            ) from exc
-        by_k = {k: x[at] for k, x in by_k.items()}
     amps_k = np.moveaxis(amps, 3, 1)
     by_k["amplitudes"] = np.ascontiguousarray(amps_k[:, at] if at is not None else amps_k)
     return ExcitonGradient(path=path, **numbers, **by_k)

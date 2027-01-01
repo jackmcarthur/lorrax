@@ -573,6 +573,15 @@ class StoredBands:
             gauge=(getattr(self, "gauge", None) if use_gauge else None),
         )
 
+    def _chunk_schedule(self, n_terms: int, n_halves: int, real: bool) -> tuple[int, int]:
+        """Balanced ``(chunk, wide)`` per-rank point counts for :meth:`act` and :meth:`act_excitons`."""
+        per_rank, room = self.prep.n_mu // self.mesh.size, 2 if real else 1
+        raw_chunk = max(1, min(per_rank, room * 5 * self.chunk // max(n_terms, 5)))
+        n_chunks = -(-per_rank // raw_chunk)
+        chunk = -(-per_rank // n_chunks)
+        raw_wmult = max(1, min(n_chunks, room * self.wide // (n_halves * chunk)))
+        return chunk, chunk * (-(-n_chunks // -(-n_chunks // raw_wmult)))
+
     def act(
         self, halves, outer: Outer, f, g, table, *, trs_spinor_ok: bool = False,
         mirrored_bands=None, mirrored_outer=None, need_t: bool = True,
@@ -604,17 +613,10 @@ class StoredBands:
             and _weights_are_real((*f, *g))
         )
         # Points at a time: real rows take half the room, and of five functions per point one is a potential.
-        # Floor n_ref at 5 so single-term need_t=False calls (exchange_minus_xc, n=3) reuse response_terms chunk shapes;
-        # balance chunk & wide counts to eliminate uneven remainder chunks and halve chunk-loop compiles.
-        room = 2 if real else 1
-        n = len(halves) + (2 * len(f) if need_t else 0) + 2 * len(g)
-        n_ref = max(n, 5)
-        raw_chunk = max(1, min(per_rank, room * 5 * self.chunk // n_ref))
-        n_chunks = -(-per_rank // raw_chunk)
-        chunk = -(-per_rank // n_chunks)
-        raw_wmult = max(1, min(n_chunks, room * self.wide // (len(halves) * chunk)))
-        n_wide = -(-n_chunks // raw_wmult)
-        wide = chunk * (-(-n_chunks // n_wide))
+        # Floor n_terms at 5 so single-term need_t=False calls (exchange_minus_xc, n=3) reuse response_terms chunk shapes.
+        chunk, wide = self._chunk_schedule(
+            len(halves) + (2 * len(f) if need_t else 0) + 2 * len(g), len(halves), real,
+        )
 
         bands_rg = bool(getattr(bands, "real_gamma", False))
         occ_rg = bool(getattr(self.occupied, "real_gamma", False))
@@ -761,12 +763,15 @@ class StoredBands:
                     table,
                     **conv_kw,
                 )
-                # In place and one result after the other: with several weights they are several times as large as all stored
-                # bands, and issued ahead of the devices the arrays of many parts would be there at once.
+                # In place and one result after the other: with several weights they are several times as large as all stored bands.
                 spreads = [(where.points, x, rg) for x in t for where, rg in t_targets]
                 for i, what in enumerate([*spreads, *((outer.orbitals.points, x, outer_rg) for x in y)]):
                     found = spread(*what)
-                    total[i] = found if start == 0 else _add_into_program()(total[i], found)
+                    if start == 0:
+                        total[i] = found
+                    else:
+                        total[i] = _add_into_program()(total[i], found)
+                        safe_delete(found)
                 inner = final = final_g = f_sums = g_sums = out_grp = t = y = spreads = what = found = None
         finally:
             if owned_slices:
@@ -827,14 +832,7 @@ class StoredBands:
         mesh, per_rank, spins = self.mesh, self.prep.n_mu // self.mesh.size, self.spheres.spins
         real = bool(self.opposite is not None and not jnp.iscomplexobj(half))
         orb_rg = bool(getattr(orbitals, "real_gamma", False))
-        room = 2 if real else 1
-        n_ref = max(1 + 2 * n_kinds * n_ex, 5)
-        raw_chunk = max(1, min(per_rank, room * 5 * self.chunk // n_ref))
-        n_chunks = -(-per_rank // raw_chunk)
-        chunk = -(-per_rank // n_chunks)
-        raw_wmult = max(1, min(n_chunks, room * self.wide // chunk))
-        n_wide = -(-n_chunks // raw_wmult)
-        wide = chunk * (-(-n_chunks // n_wide))
+        chunk, wide = self._chunk_schedule(1 + 2 * n_kinds * n_ex, 1, real)
         padded_kinds = [orbitals.pad(k) for k in kinds]
         g_weights = [everywhere((np.real(w) if real else w)[:, None], mesh) for w in padded_kinds]
         row_weights = [
@@ -845,7 +843,8 @@ class StoredBands:
         orb_rows = orbitals.split if real else orbitals.rows
         mir_use = (
             mirrored_orbitals
-            if (mirrored_orbitals is not None and (not real or not jnp.iscomplexobj(mirrored_orbitals)))
+            if (mirrored_orbitals is not None
+                and jnp.iscomplexobj(mirrored_orbitals) == jnp.iscomplexobj(orb_rows))
             else None
         )
         by_points = [collectives.transpose_xy(p, mesh) for p in partner_points]
@@ -869,20 +868,20 @@ class StoredBands:
                         if h_sl is not half:
                             safe_delete(h_sl)
                 mats = []
-                for bp in by_points:
-                    bp_sl = cut(bp, 1)
-                    try:
-                        for gw in g_weights:
-                            m = bp_sl * gw
-                            if real and not orb_rg:
-                                mp = parts(m, 2, mesh)
-                                safe_delete(m)
-                                m = mp
-                            mats.append(m)
-                    finally:
-                        if bp_sl is not bp:
-                            safe_delete(bp_sl)
                 try:
+                    for bp in by_points:
+                        bp_sl = cut(bp, 1)
+                        try:
+                            for gw in g_weights:
+                                m = bp_sl * gw
+                                if real and not orb_rg:
+                                    mp = parts(m, 2, mesh)
+                                    safe_delete(m)
+                                    m = mp
+                                mats.append(m)
+                        finally:
+                            if bp_sl is not bp:
+                                safe_delete(bp_sl)
                     g_sums = combine_all(mats, orb_rows, mesh, conj=not real, mirrored_rows=mir_use)
                 finally:
                     safe_delete(*mats)

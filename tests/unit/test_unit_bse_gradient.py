@@ -463,7 +463,13 @@ def test_read_exciton_gradient_slab_io_chunked_and_gate(cpu_mesh_2x2, tmp_path, 
     assert [c[2][0] for c in slab_calls] == [0, 2, 4]
     np.testing.assert_array_equal(got2.amplitudes, ref.amplitudes)
 
-    # 3. GATE exciton_gradient_amplitudes raises identically on cpu_mesh_2x2 and mesh=None
+    # 3. Invalid k_crys fails fast with GATE exciton_gradient_kpts BEFORE any SlabIO.read_slab call
+    slab_calls.clear()
+    with pytest.raises(ValueError, match="GATE exciton_gradient_kpts"):
+        bse_gradient.read_exciton_gradient(path, k_crys=k_shuf + 0.123, mesh=cpu_mesh_2x2)
+    assert slab_calls == []
+
+    # 4. GATE exciton_gradient_amplitudes raises identically on cpu_mesh_2x2 and mesh=None
     old_path = str(tmp_path / "no_amps.h5")
     with h5py.File(old_path, "w") as f:
         f["pair_distribution"] = np.zeros((N_K, N_MU, N_MU))

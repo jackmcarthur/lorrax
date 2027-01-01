@@ -331,233 +331,24 @@ def screened(ops: DenseOps, k):
     return ops.herm(s)
 
 
-def _table_1d(arr):
-    return arr[0] if (isinstance(arr, (jax.Array, np.ndarray)) and arr.ndim == 2) else arr
-
-
-def _weight_at(weights, p: int, a: int):
-    if isinstance(weights, (jax.Array, np.ndarray)):
-        return weights[:, p, a] if weights.ndim == 3 else weights[p, a]
-    return float(weights[p][a])
-
-
-@lru_cache(maxsize=2)
-def _axis_shift_constants(a: float):
-    """Precomputed real-shift nodes and Chebyshev/Lagrange constants for :func:`_axis_table_traced`."""
-    from numpy.polynomial import chebyshev, polynomial
-    from .band_tail_algebra import _N_SHIFT, _NEAREST, _SPAN
-    b = _SPAN
-    disk = lambda z: ((np.sqrt(z + a + 0j) - np.sqrt(z + b + 0j)) / (np.sqrt(z + a + 0j) + np.sqrt(z + b + 0j)),
-                      1.0 / (np.sqrt(z + a + 0j) * np.sqrt(z + b + 0j)))
-    line = np.array([-(a + b), 2.0]) / (b - a)
-    p2 = polynomial.polymul(line, line)
-    pw = [np.array([1.0]), line, p2, polynomial.polymul(p2, line)]
-    cheb = np.stack([sum(c * np.pad(pw[i], (0, 3 - i)) for i, c in enumerate(
-        chebyshev.cheb2poly(np.eye(4)[k])[:k + 1])) for k in range(4)])
-    at = _NEAREST + (1.0 - _NEAREST) * 0.5 * (1.0 + np.cos(np.pi * np.arange(_N_SHIFT) / (_N_SHIFT - 1)))
-    r = -np.tanh(np.arctanh(-disk(0.0)[0].real) * at)
-    z = 0.5 * ((b - a) * (-0.5 * (r + 1.0 / r)) - (a + b))
-    z[0] = 0.0
-    eta_z = np.array([disk(zi)[1] for zi in z])
-    head_z = np.stack([disk(zi)[1] * (np.array([1.0, 2.0 * ri, 2.0 * ri**2, 2.0 * ri**3]) @ cheb)
-                       for ri, zi in zip(r, z)]).real
-    ym = r[None, :] - r[:, None]
-    np.fill_diagonal(ym, 1.0)
-    const_i = (np.prod(1.0 - r[:, None] * r[None, :], axis=0) / np.prod(ym, axis=0) / eta_z).real
-    return tuple(float(zi) for zi in z), r, const_i, cheb, head_z
-
-
-def _axis_table_traced(a: float, nodes):
-    """JAX-traceable ``(shifts, table, rest)`` matching :func:`gw.band_tail_algebra._axis_table`."""
-    from .band_tail_algebra import _SPAN
-    shifts, r_np, const_np, cheb_np, head_z_np = _axis_shift_constants(a)
-    r_j, const_j = jnp.asarray(r_np, jnp.float64), jnp.asarray(const_np, jnp.float64)
-    nu = jnp.asarray(nodes, jnp.float64)
-    u, w = jnp.sqrt(a + 1j * nu), jnp.sqrt(_SPAN + 1j * nu)
-    x, eta = (u - w) / (u + w), 1.0 / (u * w)
-    diff_xr, mask = x[:, None] - r_j[None, :], ~np.eye(len(shifts), dtype=bool)
-    num_excl = jnp.stack([jnp.prod(diff_xr[:, mask[i]], axis=1) for i in range(len(shifts))], axis=1)
-    den_x = jnp.prod(1.0 - x[:, None] * r_j[None, :], axis=1, keepdims=True)
-    table = (eta[:, None] * (x[:, None] / r_j[None, :]) ** 4 * (num_excl / den_x) * const_j[None, :]).real
-    head_x = (eta[:, None] * (jnp.stack([jnp.ones_like(x), 2.0 * x, 2.0 * x**2, 2.0 * x**3], axis=1)
-                              @ jnp.asarray(cheb_np, jnp.float64))).real
-    return shifts, table, head_x - table @ jnp.asarray(head_z_np, jnp.float64)
-
-
-def _response_lower_traced(ops: DenseOps, moments, regular, k0, static_total, factor, nodes) -> list:
-    from solvers.moment_tail import dynamic_value_and_vectors
-    from .band_tail_algebra import _REG_INV_SUM, _REG_S0, _REG_S1, _REGULAR
-    delta0 = ops.lin((_REG_INV_SUM, regular), (-1.0, ops.lin((1.0, static_total), (-1.0 / factor, k0))))
-    out = [ops.lin((1.0 / factor, k0))]
-    for idx in range(1, int(nodes.shape[0])):
-        nu = nodes[idx]
-        nu2 = nu * nu
-        a_nu, (t0, t1) = dynamic_value_and_vectors(ops, moments, static_total, nu, assume_hermitian=True)
-        a0, a1, a2 = (sum(c * (x**p) * (x + nu2 / x) for x, c in _REGULAR) for p in range(3))
-        rt0, rt1 = ops.mm(regular, t0), ops.mm(regular, t1)
-        j_nu = ops.herm(ops.mm(t1, rt1, ta="C", alpha=-a2, c=ops.mm(
-            t0, ops.lin((-a0, rt0), (-2.0 * a1, rt1), (nu2, ops.mm(delta0, t0))),
-            ta="C", c=ops.lin((2.0 * _REG_S0, rt0), (2.0 * _REG_S1, rt1)))))
-        out.append(ops.lin((1.0, a_nu), (-1.0, j_nu)))
-    return out
-
-
-def _response_mean_traced(ops: DenseOps, m, regular, nodes) -> list:
-    from solvers.moment_tail import ritz_value_and_vectors
-    from .band_tail_algebra import _LOWEST, _REG_S0, _REGULAR, _RESPONSE_TRIES, _regular_at, moments_above
-    shifts, table, rest = _axis_table_traced(_LOWEST[0][0], nodes)
-    reg_pow = jnp.asarray([sum(sh * (x**p) for x, sh in _REGULAR) for p in range(4)], jnp.float64)
-
-    def mean(choice):
-        a = choice[0]
-        m_cur = [ops.lift(m[0], choice[1]), *m[1:]]
-        shifted, parts = moments_above(ops, m_cur, a), [(x, c * (x - a)) for x, c in _REGULAR]
-        out = [ops.lin(*((rest[s, p], m_cur[p]) for p in range(4)), (-(rest[s] @ reg_pow), regular))
-               for s in range(int(nodes.shape[0]))]
-        for i, z in enumerate(shifts):
-            lr, tl = ritz_value_and_vectors(ops, m_cur[:4], z, assume_hermitian=True)
-            hr, th = ritz_value_and_vectors(ops, shifted, z, assume_hermitian=True)
-            low = ops.lin((1.0, lr), (-1.0, _regular_at(ops, regular, tl, _REGULAR, z)))
-            high = ops.lin((1.0, hr), (-1.0, _regular_at(ops, regular, th, parts, z)))
-            w = 0.5 / (a + z)
-            half = ops.lin((w, m_cur[0]), (-w * _REG_S0, regular), (-w, high), (0.5, low))
-            out = [ops.lin((1.0, x), (table[s, i], half)) for s, x in enumerate(out)]
-        return tuple(ops.herm(x) for x in out)
-    return list(ops.first_sound(mean, _RESPONSE_TRIES))
-
-
-def _ritz_vectors_traced(ops: DenseOps, moments, shift):
-    from solvers.moment_tail import _schur_cholesky
-    m0, m1, m2, m3 = moments
-    return _schur_cholesky(
-        ops, [ops.lin((1.0, m1), (shift, m0)), ops.lin((1.0, m2), (shift, m1)), ops.lin((1.0, m3), (shift, m2))],
-        m0, m1, need_value=False, need_vectors=True, assume_hermitian=True,
-    )[1]
-
-
-def _stationary_moments_traced(ops: DenseOps, trials, poles_seq, *, vectors, energies, residues, vector_trials):
-    from solvers.moment_tail import pull
-    out = None
-    if vectors is not None:
-        live = energies > 0.0
-        w = jnp.where(live, energies, 1.0)
-        weight = jnp.where(live, 0.5 / w, 0.0)
-        few = (1 + len(poles_seq)) if vector_trials is None else min(int(vector_trials), 1 + len(poles_seq))
-        u, un = w / (1.0 + w), [jnp.asarray(0.0, jnp.float64)] + [g / (1.0 + g) for g in poles_seq[:few - 1]]
-        lag = jnp.stack([jnp.prod(jnp.stack([
-            (u - b) / jnp.where(jnp.abs(a - b) > 0.0, a - b, 1.0) for j, b in enumerate(un) if j != i
-        ]), axis=0) for i, a in enumerate(un)])
-        u0 = u1 = None
-        for k, (t0, t1) in enumerate(trials[:few]):
-            v = ops.col_scale(vectors, lag[k])
-            u0, u1 = ops.mm(t0, v, c=u0), ops.mm(t1, v, c=u1)
-        u0w, wu0, u1w = ops.col_scale(u0, weight), ops.col_scale(u0, w), ops.col_scale(u1, weight)
-        out = [ops.lin((2.0, x)) for x in (
-            ops.mm(u0w, ops.lin((1.0, vectors), (-0.5, wu0)), tb="C"),
-            ops.mm(u1w, ops.lin((1.0, vectors), (-1.0, wu0)), tb="C", c=ops.mm(u0w, u0, tb="C", alpha=-0.5)),
-            ops.mm(u1w, ops.lin((1.0, u0), (0.5, ops.col_scale(u1, w))), tb="C", alpha=-1.0),
-            ops.mm(u1w, u1, tb="C", alpha=-0.5),
-        )]
-    for (t0, t1), g, d in zip(trials[1:], poles_seq, residues):
-        dp = pull(ops, d, (t0, t1), shift=g, symmetrize=False)
-        out = ([ops.lin((0.5 * g, x)) for x in dp] if out is None
-               else [ops.lin((1.0, x), (0.5 * g, y)) for x, y in zip(out, dp)])
-    return [ops.herm(x) for x in out]
-
-
-def _upper_moments_traced(ops: DenseOps, window, v, energies, residues, *, first, poles_seq, vector_trials) -> list:
-    from .band_tail_algebra import _LOWEST, moments_above
-    if v is not None:
-        live = energies > 0.0
-        w = jnp.where(live, energies, 1.0)
-        inv_2w = jnp.where(live, 0.5 / w, 0.0)
-
-    def bound(choice):
-        a = choice[0] * first
-        shifted = moments_above(ops, window, a)
-        pairs = [_ritz_vectors_traced(ops, shifted, g) for g in (0.0, *poles_seq)]
-        vectors = None if v is None else ops.col_scale(
-            v, jnp.where(live & (a + w > 0.0), 1.0 / jnp.sqrt(jnp.where(a + w > 0.0, a + w, 1.0)), 0.0))
-        parts = [ops.lin((jnp.where(a + g > 0.0, 1.0 / jnp.where(a + g > 0.0, a + g, 1.0), 0.0), d))
-                 for g, d in zip(poles_seq, residues)]
-        s = _stationary_moments_traced(ops, pairs, poles_seq, vectors=vectors, energies=energies,
-                                       residues=parts, vector_trials=vector_trials)
-        st_res = tuple((0.5 * g, d) for g, d in zip(poles_seq, parts))
-        static = (ops.lin(*st_res) if v is None else
-                  ops.lin((1.0, ops.herm(ops.mm(ops.col_scale(vectors, inv_2w), vectors, tb="C"))), *st_res))
-        return (ops.lin((1.0, static), (a, s[0])),
-                *(ops.lin((-1.0, s[l - 1]), (a, s[l])) for l in (1, 2, 3)), ops.lin((-1.0, s[3])))
-    return list(ops.first_sound(bound, _LOWEST))
-
-
-def _interactions_traced(ops, h, v, energies, residues, poles_seq, pull, *, edge, filled: float, empty: float) -> tuple:
-    from .band_tail_exact import N_POWER, polynomial
-    if v is not None:
-        live = energies > 0.0
-        w = jnp.where(live, energies, 1.0)
-    out, dressed = [ops.mm(h, h, tb="C", alpha=-1.0)], [ops.lin((-1.0, h))]
-    for reach, sign in ((filled, 1.0), (empty, -1.0)):
-        a = None if v is None else polynomial(w, reach)
-        g = [polynomial(x, reach) for x in poles_seq]
-        for t in range(N_POWER):
-            common = tuple((0.5 * x * g[i][t], d) for i, (x, d) in enumerate(zip(poles_seq, residues)))
-            k = (ops.lin(*common) if v is None else
-                 ops.lin((1.0, ops.herm(ops.mm(ops.col_scale(v, jnp.where(live, 0.5 / w * a[t], 0.0)), v, tb="C"))), *common))
-            hk = ops.mm(h, ops.lin((sign * (-1.0) ** (t if sign > 0 else 0) * edge**-t, k), (1.0, pull[t])))
-            dressed.append(hk)
-            out.append(ops.herm(ops.mm(hk, h, tb="C")))
-    return [jnp.conj(x) for x in dressed], out
-
-
-def samples_tables(nodes, weights, n_q: int, mesh) -> tuple:
-    """Pack ``(nodes, weights)`` as replicated ``(n_q, ...)`` traced ``tables`` for :func:`samples_stage`."""
-    from common.collectives import device_put_process_local
-    rep, w_np = NamedSharding(mesh, P()), np.asarray(weights, np.float64)
-    return (
-        device_put_process_local(np.ascontiguousarray(np.broadcast_to(np.asarray(nodes, np.float64)[None], (int(n_q), len(nodes)))), rep),
-        device_put_process_local(np.ascontiguousarray(np.broadcast_to(w_np[None], (int(n_q), *w_np.shape))), rep),
-    )
-
-
-def linear_tables(poles, *, poles2=None, weights=None, nodes=None, n_q: int, mesh) -> tuple:
-    """Pack ``poles`` (and optional ``poles2, weights, nodes``) as traced ``tables`` for :func:`linear_stage`."""
-    from common.collectives import device_put_process_local
-    p_dev = device_put_process_local(
-        np.ascontiguousarray(np.broadcast_to(np.asarray(poles, np.float64)[None], (int(n_q), len(poles)))),
-        NamedSharding(mesh, P()),
-    )
-    if poles2 is None:
-        return (p_dev,)
-    if weights is None or nodes is None:
-        return (poles2, p_dev)
-    n_dev, w_dev = samples_tables(nodes, weights, n_q, mesh)
-    return (poles2, p_dev, w_dev, n_dev)
-
-
-def samples_stage(ops: DenseOps, operands, *tables, n_sets: int = 1, g_s: float, edge: float, first: float,
-                  nodes: tuple | None = None, weights: tuple | None = None,
-                  with_v: bool = False, return_trials: bool = True) -> dict:
+def samples_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: float, first: float,
+                  nodes: tuple, weights: tuple, with_v: bool = False, return_trials: bool = True) -> dict:
     """The samples ``S(i u_a)`` of a group of q and their ``D_p``, in the place of :func:`gw.band_tail_algebra.static_stage`.
 
     ``operands``: closure moments and stored moments (set by set) and ``h_sub`` as there, with ``with_v`` the
     Coulomb matrix ``V`` or a function that returns it, with five moments the fifth ones of the closure and of
     the stored bands (set by set), then the stored bands' ``X(i u_a)`` between centroids, or functions that
-    return them (on faces each is then read when its sample is formed, not held beside the closure).  ``nodes``
-    and ``weights`` may be passed either as traced ``tables = (nodes_tbl, weights_tbl)`` (zero float-tuple
-    compile keys in :func:`gw.band_tail_algebra.run_stage`) or as keyword tuples for legacy callers.
+    return them (on faces each is then read when its sample is formed, not held beside the closure).  ``nodes``:
+    the frequencies over the edge; ``weights[p][a]``: ``C_pa``.  ``weak`` is ``D_1``, ``change`` the other
+    ``D_p = sum_a C_pa S(i u_a)`` (they take the places of the static stage's matrices between the stages, and
+    the samples themselves are not kept); ``tail`` the size of the static response of the omitted
+    bands of every q; ``v_screen`` (with ``with_v``) the Coulomb matrix
+    ``V~ = V - h_sub K_t(0) [1 + K_t(0)]^-1 h_sub^+`` a W model for the single poles is built with, as in the
+    static stage.  The response of the omitted bands is the mean of the two bounds with five moments and the
+    lower bound with four.
     """
     from .band_tail_algebra import fourth_moment, omitted_moments, response_lower, response_mean, trial_stage
-    if tables:
-        if len(tables) != 2:
-            raise ValueError(f"samples_stage: expected 0 or 2 traced tables (nodes, weights), got {len(tables)}")
-        nodes_in, weights_in = tables
-    else:
-        nodes_in, weights_in = nodes, weights
-    nodes_1d = _table_1d(nodes_in)
-    n = int(nodes_1d.shape[0]) if isinstance(nodes_1d, (jax.Array, np.ndarray)) else len(nodes_1d)
-    n_p = int(weights_in.shape[-2]) if isinstance(weights_in, (jax.Array, np.ndarray)) else len(weights_in)
-    traced_nodes = isinstance(nodes_1d, jax.core.Tracer)
-    at = 8 * n_sets + (2 if with_v else 1)
+    n, at = len(nodes), 8 * n_sets + (2 if with_v else 1)
     between = list(operands[len(operands) - n:])
     more = list(operands[at:len(operands) - n])
     if len(more) not in (0, 2 * n_sets):
@@ -572,19 +363,11 @@ def samples_stage(ops: DenseOps, operands, *tables, n_sets: int = 1, g_s: float,
     moments, regular, k0, static = omitted_moments(
         ops, closure[0], stored[0], h_sub, edge, factor=factor, return_static=True)
     if fourth[0] is None:
-        if traced_nodes:
-            values = _response_lower_traced(ops, moments, regular, k0, static, factor, nodes_1d)
-        else:
-            nodes_t = tuple(float(u) for u in (np.asarray(nodes_1d) if isinstance(nodes_1d, (jax.Array, np.ndarray)) else nodes_1d))
-            values = response_lower(ops, moments, regular, k0, static, factor, nodes_t)
+        values = response_lower(ops, moments, regular, k0, static, factor, tuple(nodes))
     else:
         m4 = fourth_moment(ops, moments, regular, h_sub, *fourth[0], edge)
         fourth[0] = None
-        if traced_nodes:
-            values = _response_mean_traced(ops, [*moments, m4], regular, nodes_1d)
-        else:
-            nodes_t = tuple(float(u) for u in (np.asarray(nodes_1d) if isinstance(nodes_1d, (jax.Array, np.ndarray)) else nodes_1d))
-            values = response_mean(ops, [*moments, m4], regular, nodes=nodes_t)
+        values = response_mean(ops, [*moments, m4], regular, nodes=tuple(nodes))
         del m4
     del moments, regular, k0, static
     # The response of the omitted bands: positive, and falling along the imaginary axis.
@@ -610,12 +393,11 @@ def samples_stage(ops: DenseOps, operands, *tables, n_sets: int = 1, g_s: float,
         sample = screened(ops, k)
         del k
         # D_p = sum_a C_pa S(i u_a) sample by sample: the D_p and one sample are held, not all samples beside them.
-        for p in range(n_p):
-            w_pa = _weight_at(weights_in, p, a)
+        for p, row in enumerate(weights):
             if a == 0:
-                parts.append(ops.lin((w_pa, sample)))
+                parts.append(ops.lin((float(row[a]), sample)))
             else:
-                parts[p] = ops.lin((1.0, parts[p]), (w_pa, sample))
+                parts[p] = ops.lin((1.0, parts[p]), (float(row[a]), sample))
         del sample
     del h_dag
     out = dict(weak=parts[0], change=parts[1:], tail=tail, window=[], trials=[], check=[])
@@ -628,31 +410,24 @@ def samples_stage(ops: DenseOps, operands, *tables, n_sets: int = 1, g_s: float,
     return out
 
 
-def linear_stage(ops: DenseOps, operands, *tables, edge: float, first: float, poles: tuple | None = None,
+def linear_stage(ops: DenseOps, operands, poles2=None, *, edge: float, first: float, poles: tuple,
                  weights: tuple = (), nodes: tuple = (), ceiling: float = 0.0, reach: tuple | None = None) -> dict:
     """What Sigma_c reads of the ``D_p``, in the place of :func:`gw.band_tail_algebra.pole_stage`.
 
-    ``poles`` (and with ``poles2``, ``weights`` and ``nodes``) may be passed either as traced ``tables``
-    (``(poles_tbl,)`` without ``poles2`` or ``(poles2, poles_tbl, weights_tbl, nodes_tbl)`` with ``poles2``)
-    so window/cutoff changes reuse one compiled executable, or as keyword tuples for legacy callers.
+    ``operands``: ``h_sub``, the ``D_p`` of :func:`samples_stage`, and the matrices of the window: five (then the
+    omitted internal states get the mean of the two bounds) or four (their lower bound).  ``poles``: the
+    energies ``g_p`` over the edge.  ``residues[p]`` is ``h D_p h^+`` between centroids, for the stored internal
+    states; ``pull`` and ``low`` are the matrices of the omitted internal states, and ``dressed``, ``between``
+    the interactions of :mod:`gw.band_tail_exact` (with ``reach``), all with ``D_p`` at ``g_p``.
+
+    With ``poles2`` ``(q, m)`` (Ry^2) of a W model, ``h_inv`` and its vectors ``b`` ``(q, n, m)`` follow
+    ``h_sub``: the poles below ``ceiling`` (Ry) are taken out of the samples, that is their values at ``nodes``
+    (over the edge) times ``weights[p][a] = C_pa`` out of ``D_p``, and enter the omitted internal states and the
+    exact product as single poles; the stored internal states read them from the model itself.  ``n_low`` is
+    their number for every q.
     """
     from .band_tail_algebra import upper_moments
-    poles2 = None
-    poles_in, weights_in, nodes_in = poles, weights, nodes
-    if len(tables) == 1:
-        if poles_in is None:
-            poles_in = tables[0]
-        else:
-            poles2 = tables[0]
-    elif len(tables) == 2:
-        poles2, poles_in = tables
-    elif len(tables) == 4:
-        poles2, poles_in, weights_in, nodes_in = tables
-    elif len(tables) != 0:
-        raise ValueError(f"linear_stage: expected 0, 1, 2, or 4 tables, got {len(tables)}")
-    poles_1d = _table_1d(poles_in)
-    n = int(poles_1d.shape[0]) if isinstance(poles_1d, (jax.Array, np.ndarray)) else len(poles_1d)
-    traced_poles = isinstance(poles_1d, jax.core.Tracer)
+    n = len(poles)
     h = operands[0]
     vectors = energies = n_low = None
     if poles2 is not None:
@@ -666,16 +441,8 @@ def linear_stage(ops: DenseOps, operands, *tables, edge: float, first: float, po
         raise ValueError(f"linear_stage: expected the 4 or 5 matrices of the window, got {len(window)}")
     operands.clear()
     if poles2 is not None:
-        nodes_1d = _table_1d(nodes_in)
-        n_nodes = int(nodes_1d.shape[0]) if isinstance(nodes_1d, (jax.Array, np.ndarray)) else len(nodes_1d)
-        nodes_is_2d = isinstance(nodes_in, (jax.Array, np.ndarray)) and nodes_in.ndim == 2
         for p in range(n):
-            share = 0.0
-            for a in range(n_nodes):
-                c_pa = _weight_at(weights_in, p, a)
-                c_q = c_pa[:, None] if jnp.ndim(c_pa) == 1 else c_pa
-                nu_q = nodes_in[:, a:a + 1] if nodes_is_2d else nodes_1d[a]
-                share = share + c_q / (safe + (nu_q * edge) ** 2)
+            share = sum(float(c) / (safe + (nu * edge) ** 2) for c, nu in zip(weights[p], nodes))
             part = ops.mm(ops.col_scale(v, jnp.where(low, share, 0.0)), v, tb="C")
             parts[p] = ops.lin((1.0, parts[p]), (-1.0, ops.herm(part)))
             del part
@@ -688,29 +455,16 @@ def linear_stage(ops: DenseOps, operands, *tables, edge: float, first: float, po
         return ops.herm(ops.mm(hd, h, tb="C"))
 
     residues = [between_centroids(d) for d in parts]
-    if traced_poles:
-        poles_seq = tuple(poles_1d[i] for i in range(n))
-        pairs = [_ritz_vectors_traced(ops, window[:4], g) for g in (0.0, *poles_seq)]
-        s = _stationary_moments_traced(
-            ops, pairs, poles_seq, vectors=vectors, energies=energies, residues=parts, vector_trials=_POLE_TRIALS)
-        del pairs
-        if len(window) == 5:
-            upper = _upper_moments_traced(
-                ops, window, vectors, energies, parts, first=first, poles_seq=poles_seq, vector_trials=_POLE_TRIALS)
-            s = [ops.lin((0.5, x), (0.5, y)) for x, y in zip(s, upper)] + [ops.lin((0.5, upper[4]))]
-            del upper
-    else:
-        poles_t = tuple(float(g) for g in (np.asarray(poles_1d) if isinstance(poles_1d, (jax.Array, np.ndarray)) else poles_1d))
-        trial_nodes = (0.0, *poles_t)
-        pairs = [ritz_vectors(ops, window[:4], g, assume_hermitian=True) for g in trial_nodes]
-        s = stationary_moments(ops, pairs, trial_nodes, vectors=vectors, energies=energies, residues=parts,
-                               residue_nodes=poles_t, vector_trials=_POLE_TRIALS)
-        del pairs
-        if len(window) == 5:
-            upper = upper_moments(ops, window, vectors, energies, parts, first=first, poles=poles_t,
-                                  vector_trials=_POLE_TRIALS)
-            s = [ops.lin((0.5, x), (0.5, y)) for x, y in zip(s, upper)] + [ops.lin((0.5, upper[4]))]
-            del upper
+    trial_nodes = (0.0, *poles)
+    pairs = [ritz_vectors(ops, window[:4], g, assume_hermitian=True) for g in trial_nodes]
+    s = stationary_moments(ops, pairs, trial_nodes, vectors=vectors, energies=energies, residues=parts,
+                           residue_nodes=poles, vector_trials=_POLE_TRIALS)
+    del pairs
+    if len(window) == 5:
+        upper = upper_moments(ops, window, vectors, energies, parts, first=first, poles=poles,
+                              vector_trials=_POLE_TRIALS)
+        s = [ops.lin((0.5, x), (0.5, y)) for x, y in zip(s, upper)] + [ops.lin((0.5, upper[4]))]
+        del upper
     del window
     pull = [x if power == 0 else ops.lin((edge ** -power, x)) for power, x in enumerate(s)]
     del s
@@ -718,13 +472,9 @@ def linear_stage(ops: DenseOps, operands, *tables, edge: float, first: float, po
     if n_low is not None:
         out["n_low"] = n_low
     if reach is not None:
-        if traced_poles:
-            out["dressed"], out["between"] = _interactions_traced(
-                ops, h, vectors, energies, parts, poles_seq, pull, edge=edge, filled=reach[0], empty=reach[1])
-        else:
-            from .band_tail_exact import interactions
-            out["dressed"], out["between"] = interactions(
-                ops, h, vectors, energies, parts, poles_t, pull, edge=edge, filled=reach[0], empty=reach[1])
+        from .band_tail_exact import interactions
+        out["dressed"], out["between"] = interactions(
+            ops, h, vectors, energies, parts, poles, pull, edge=edge, filled=reach[0], empty=reach[1])
     return out
 
 
