@@ -667,7 +667,7 @@ of states (upper 10 eV of the valence bands, S$_2$ level, cage state, lowest 8 e
   stored bands subtracted as eigenstates of the DFT Hamiltonian; not implemented. IBZ k-star and
   Wyckoff symmetry reduction are automatic on symmetry-closed unshifted k grids and fall back
   transparently to full-BZ otherwise.
-- Artifact provenance binds `BAND_TAIL_SCHEME` (currently scheme 4, after the Rayleigh spectral-scale
+- Artifact provenance binds `BAND_TAIL_SCHEME` (currently scheme 5: the closure [without choices](#consistent), and with five moments the omitted bands counted from the mean energy of the first one; scheme 4 came with the Rayleigh spectral-scale
   gauge fix) together with `w_band_tail` and `sigma_band_tail`, so cached models and checkpoints
   never mix across incompatible numerical schemes.
 - The Stage-1 orbital-sweep accumulator holds an unsharded real-space carry of 42 or 65 float64

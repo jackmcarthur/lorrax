@@ -2195,7 +2195,9 @@ def _band_tail_extrapolation(params) -> tuple:
 #: Version of the band tail's numerical scheme (:mod:`gw.band_tail`).  Raise it when the same
 #: deck gives other numbers: it is part of every identity below, so nothing crosses schemes.
 #: Scheme 4: unitarily- and pad-invariant Rayleigh spectral scale Tr(A^2)/Tr(A) (a575fedd9).
-BAND_TAIL_SCHEME = 4
+#: Scheme 5: the closure without discrete choices (551056837), and with five moments the omitted bands counted from the mean
+#: energy of the first one (ab1f1c699).
+BAND_TAIL_SCHEME = 5
 
 
 def _band_tail_keys(config) -> tuple:

@@ -528,7 +528,7 @@ def test_identities_change_with_the_keys_and_only_then(tmp_path, monkeypatch):
         "compute_mode", "screening_diagrams", "w_series", "n_poles", "eta_ev", "recipe_hash",
         "w0_lr_n_z"}
 
-    assert BAND_TAIL_SCHEME == 4
+    assert BAND_TAIL_SCHEME == 5
     # Sigma sweep checkpoint binds BOTH w_band_tail, sigma_band_tail, and number_bands_sigma.
     keys = dict(band_tail_scheme=BAND_TAIL_SCHEME, w_band_tail=True, sigma_band_tail=True)
     assert {k: ids["both"]["sweep"][k] for k in keys} == keys
