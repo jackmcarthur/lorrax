@@ -1058,7 +1058,7 @@ _RECIPE = dict(w_band_tail=True, sigma_band_tail=True, band_tail_outside=True, b
 
 
 @pytest.mark.parametrize("form", ["toml", "ini"])
-def test_band_tail_switch_sets_what_the_deck_does_not_name(tmp_path, caplog, form):
+def test_band_tail_switch_sets_what_the_deck_does_not_name(tmp_path, form):
     """``band_tail = true`` equals the seven keys spelled out; a named key wins; forces get what their pass accepts."""
     from dataclasses import fields
     expert = {"sigma_w_accuracy", "sigma_w_qp_window_ev"}
@@ -1083,10 +1083,10 @@ def test_band_tail_switch_sets_what_the_deck_does_not_name(tmp_path, caplog, for
 
     plain, cfg_plain = read()
     assert all(plain[k] != v for k, v in _RECIPE.items())           # the switch would change every key
-    with caplog.at_level("INFO"):
-        got, cfg = read(band_tail=True)
+    got, cfg = read(band_tail=True)
     assert got == _RECIPE
-    assert any(all(f"{k} = " in r.getMessage() for k in _RECIPE) for r in caplog.records)
+    assert all(f"{k} = {str(v).lower() if isinstance(v, bool) else v}" in cfg._band_tail_note for k, v in _RECIPE.items())
+    assert cfg_plain._band_tail_note == ""
     spelled, cfg_spelled = read(**_RECIPE)
     assert spelled == got
     for group in ("sigma", "screening"):

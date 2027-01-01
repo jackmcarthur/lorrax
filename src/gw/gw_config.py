@@ -2520,8 +2520,8 @@ def _resolve_band_tail_recipe(params) -> None:
         params[key] = made[key] = value
     params[_DECK_NAMED_KEYS] = frozenset(named) | frozenset(made)
     shown = ", ".join(f"{k} = {str(v).lower() if isinstance(v, bool) else v}" for k, v in made.items())
-    _print_deck_report(f"  band_tail = true sets {shown or 'nothing: the deck names every key itself'}"
-                       + ("; for forces: four moments, band_tail_outside and band_tail_exact stay off" if forces else ""))
+    params["_band_tail_note"] = f"band_tail = true sets {shown or 'nothing: the deck names every key itself'}" + (
+        "; for forces: four moments, band_tail_outside and band_tail_exact stay off" if forces else "")
 
 
 def _resolve_tangential_inputs(params):
@@ -3108,6 +3108,7 @@ def _assemble_input_config(
         _toml_nval_auto=bool(params.get("_toml_nval_auto", False)),
         _pseudo_dir=params.get("_pseudo_dir"),
         _expert_keys=frozenset(params.get("_expert_keys", ())),
+        _band_tail_note=str(params.get("_band_tail_note", "")),
         restart_mode=_restart_mode,
         do_preprocessing=_do_preproc,
         nband=int(_bands.isdf),
@@ -5285,6 +5286,7 @@ class LorraxConfig:
     _toml_nval_auto: bool = False
     _pseudo_dir: str | None = None
     _expert_keys: frozenset = frozenset()
+    _band_tail_note: str = ""           # what band_tail = true set, for the log
     #: Structured restart policy (``OFF | ON | AUTO | DO_PREPROCESSING``).
     restart_mode: RestartMode = RestartMode.OFF
     #: Run missing preprocessing in-process before Stage 1 (from ``do_preprocessing = true`` or ``restart = do_preprocessing``).

@@ -2439,6 +2439,8 @@ class GWProductionReport(ProductionReport):
                 out_lines.extend(w_extra[1:])
             self.emit_lines(out_lines)
         self.parameters(parameter_rows(config, compact=not verbose))
+        if getattr(config, "_band_tail_note", ""):
+            log.info(config._band_tail_note)
         log.info(linalg_memory_line(config, n_mu=n_mu, n_q_irr=n_q_irr, processes=processes),
                  extra=block("memory", label="dense linalg"))
         for line in resolved:
