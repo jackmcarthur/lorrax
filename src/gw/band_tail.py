@@ -1885,8 +1885,9 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     if prebuilt is None:
                         tail.groups.append(_first_stage(
                             rows_g, tail, fields, coulomb, stored, levels,
-                            meta, sym, lap, whole=whole_g, left_out_all=left_out_all, filled=filled,
-                            **({} if stored4 is None else dict(stored4=stored4)), **last_g))
+                            meta, sym, lap, whole=whole_g, left_out_all=left_out_all,
+                            **({} if stored4 is None else dict(stored4=stored4)),
+                            **({} if filled is None else dict(filled=filled)), **last_g))
                     else:
                         tail.groups.append(_first_stage_prebuilt(
                             rows_g, tail, prebuilt, fields, coulomb, stored, levels,

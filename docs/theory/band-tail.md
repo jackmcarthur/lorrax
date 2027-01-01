@@ -555,6 +555,7 @@ all states they agree within 4 meV, in 8 min. With 450 bands (3.3 per occupied b
 | tables and atom matrices of the occupied (and external) orbitals | $N_{\rm occ}N_G\log N_G$ per k; per atom | once |
 | 27 FFTs per interpolation vector, 66 with the internal electrons, 108 with five moments, 12 more for (BT 12) | $N_\mu N_G\log N_G$ | per q |
 | four overlaps (BT 2), 12 with the internal electrons | $N_\mu^2N_G$ | per q |
+| filled pairs (BT 18): one density matrix per interpolation vector and k, one transform per vector and q, one overlap | $N_kN_\mu(N_{\rm occ}N_G+N_r\log N_r)$, $N_\mu^2N_G$ | once; per q |
 | stored bands | $N_\mu^2P$ per k, then k-FFT | $N_k\log N_k$ |
 | frame, (BT 4)–(BT 7) | $N_\mu^3$ | per q |
 | common poles in Σ_c | a few time nodes of the existing sweep | $N_k\log N_k$ |
