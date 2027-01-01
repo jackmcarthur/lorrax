@@ -1984,19 +1984,76 @@ def compute_sigma_c_cd_omega_grid(
     q_unfold = False
     n_q_spatial = 0
     if hasattr(V_q, "unfold"):
-        v_irr = V_q.values
         if not np.array_equal(np.asarray(V_q.full_rows), q_irr):
             raise ValueError(f"GATE cd_vq_wedge: V_q.full_rows {np.asarray(V_q.full_rows).tolist()} differ from "
                              f"sym.q_irr_full_idx {q_irr.tolist()}")
         q_unfold = not V_q.is_whole_zone()
     else:
-        v_irr = V_q
         if nq_irr != nk:
             raise ValueError("GATE cd_vq_wedge: V_q carries no unfold but the q wedge is reduced")
     if not q_unfold and not np.array_equal(q_irr, np.arange(nk)):
         raise ValueError("GATE cd_vq_wedge: whole-zone V_q but sym.q_irr_full_idx is not 0..nk-1")
-    if int(v_irr.shape[-1]) != n:
-        v_irr = meta.mu_basis.pack_operator(v_irr, spec=P(None, "x", "y"))
+
+    def _materialize_cd_coulomb(v_obj):
+        from common import collectives as _cd_coll
+        from common.q_sweep import concat_face_q
+        from gw.v_source import VSource
+
+        v_src = VSource.of(v_obj, mesh_xy=mesh_xy)
+        nq_v = int(v_src.shape[0])
+        need_pack = (int(v_src.shape[-1]) != n)
+        if v_src.is_resident and v_src._row_indices is None:
+            arr = v_src.source
+            if need_pack:
+                packed = meta.mu_basis.pack_operator(arr, spec=P(None, "x", "y"))
+                return packed, (packed is not arr)
+            return arr, False
+        if need_pack and nq_v > 1:
+            parts: list = []
+            try:
+                with v_src.open_session(q_order=range(nq_v)):
+                    v_src.prefetch(0)
+                    for qi in range(nq_v):
+                        if qi + 1 < nq_v:
+                            v_src.prefetch(qi + 1)
+                        row = v_src.read_1q(qi, mesh_xy)
+                        row_owned = (not v_src.is_resident) or (row is not v_src.source)
+                        packed = None
+                        try:
+                            packed = meta.mu_basis.pack_operator(
+                                row, spec=P(None, "x", "y"), consume=row_owned,
+                            )
+                        finally:
+                            if row_owned and packed is not row:
+                                _cd_coll.release_host_spill(row)
+                        parts.append(packed)
+                _rel_parts = all((not v_src.is_resident) or (p is not v_src.source) for p in parts)
+                return concat_face_q(parts, mesh_xy, release_parts=_rel_parts), True
+            except BaseException:
+                for part in parts:
+                    if (not v_src.is_resident) or (part is not v_src.source):
+                        _cd_coll.release_host_spill(part)
+                raise
+        arr = v_src.read_q_span(0, nq_v, mesh_xy)
+        arr_owned = (not v_src.is_resident) or (arr is not v_src.source)
+        if need_pack:
+            packed = None
+            try:
+                packed = meta.mu_basis.pack_operator(
+                    arr, spec=P(None, "x", "y"), consume=arr_owned,
+                )
+            finally:
+                if arr_owned and packed is not arr:
+                    _cd_coll.release_host_spill(arr)
+            return packed, (arr_owned or (packed is not arr))
+        return arr, arr_owned
+
+    _use_fast_sx = (
+        m0 == 0 and hasattr(wfns, "layout")
+        and (wfns.green_parent is not None or hasattr(wfns, "psi_mun"))
+        and all(hasattr(meta, a) for a in ("nb_sigma", "nelec", "nspinor", "n_rmu"))
+        and m1 <= int(meta.nb_sigma)
+    )
 
     if q_unfold:
         q_irr_idx_arr = np.asarray(V_q.irr_idx, dtype=np.int32)
@@ -2086,145 +2143,168 @@ def compute_sigma_c_cd_omega_grid(
         dyson_backend = "distributed" if use_face_dyson else "auto"
 
     V_q_scr = cd_handle.get("V_q_scr", V_q)
-    if V_q_scr is V_q:
-        v_scr_irr = v_irr
-    else:
-        v_scr_raw = V_q_scr.values if hasattr(V_q_scr, "unfold") else V_q_scr
-        from common import collectives as _cd_coll
-        if _cd_coll.is_host_spill(v_scr_raw):
-            v_scr_raw = _cd_coll.restore_any_host_spill(v_scr_raw, consume=False)
-        v_scr_irr = (
-            meta.mu_basis.pack_operator(v_scr_raw, spec=P(None, "x", "y"))
-            if int(v_scr_raw.shape[-1]) != n else v_scr_raw
-        )
+    v_irr = None
+    v_irr_owned = False
+    try:
+        if not (_use_fast_sx and V_q_scr is not V_q):
+            v_irr, v_irr_owned = _materialize_cd_coulomb(V_q)
+        if V_q_scr is V_q:
+            v_scr_irr, v_scr_owned = v_irr, False
+        else:
+            v_scr_irr, v_scr_owned = _materialize_cd_coulomb(V_q_scr)
 
-    sqrt_v = rb._coulomb_algebra(mesh_xy, n, int(meta.mu_basis.n_logical), cd_layout)
-    h_irr, _, negative, support = sqrt_v(v_scr_irr)
-    if bool(np.any(host(negative))):
-        raise ValueError("GATE cd_coulomb_psd: negative eigenvalue in V_q_scr")
-    QZ = qz_flat_programs(mesh_xy, nq_irr=nq_irr, n=n)
-    slot_idx_dev = _rep(slot_to_pirr)
-    face3_spec = P(None, "x", "y")
-    wedge_from_face3 = _cd_jit(_fn_wedge_from_face3, mesh_xy, P(("x", "y"), None, None), static_argnums=2)
+        try:
+            sqrt_v = rb._coulomb_algebra(mesh_xy, n, int(meta.mu_basis.n_logical), cd_layout)
+            h_irr, _, negative, support = sqrt_v(v_scr_irr)
+        finally:
+            if v_scr_owned and v_scr_irr is not v_irr:
+                from common import collectives as _cd_coll_rel
+                _cd_coll_rel.release_host_spill(v_scr_irr)
+                v_scr_irr = None
+            if _use_fast_sx and v_irr_owned and v_irr is not None:
+                from common import collectives as _cd_coll_rel
+                _cd_coll_rel.release_host_spill(v_irr)
+                v_irr = None
+                v_irr_owned = False
+        if bool(np.any(host(negative))):
+            raise ValueError("GATE cd_coulomb_psd: negative eigenvalue in V_q_scr")
+        QZ = qz_flat_programs(mesh_xy, nq_irr=nq_irr, n=n)
+        slot_idx_dev = _rep(slot_to_pirr)
+        face3_spec = P(None, "x", "y")
+        wedge_from_face3 = _cd_jit(_fn_wedge_from_face3, mesh_xy, P(("x", "y"), None, None), static_argnums=2)
 
-    if use_face_dyson:
-        dyson_pair, dyson_value = build_dyson_kernels_face(
-            mesh_xy, n=n, pref=pref, backend=dyson_backend, batched_route=dyson_route)
-        _to_face3 = _cd_jit(_fn_to_qz_face, mesh_xy, face3_spec, static_argnums=(1, 2))
-        _roots_face3 = _cd_jit(_fn_roots_qz_face, mesh_xy, face3_spec, static_argnums=(1, 2, 3))
-        _wedge_from_face4 = _cd_jit(_fn_wedge_from_face4, mesh_xy, qpar4_spec, static_argnums=(2, 3, 4, 5))
-        to_qz = lambda chi4: _to_face3(chi4, nq_irr, n)
-        roots_qz = lambda h, nz_: _roots_face3(h, nz_, nq_irr, n)
+        if use_face_dyson:
+            dyson_pair, dyson_value = build_dyson_kernels_face(
+                mesh_xy, n=n, pref=pref, backend=dyson_backend, batched_route=dyson_route)
+            _to_face3 = _cd_jit(_fn_to_qz_face, mesh_xy, face3_spec, static_argnums=(1, 2))
+            _roots_face3 = _cd_jit(_fn_roots_qz_face, mesh_xy, face3_spec, static_argnums=(1, 2, 3))
+            _wedge_from_face4 = _cd_jit(_fn_wedge_from_face4, mesh_xy, qpar4_spec, static_argnums=(2, 3, 4, 5))
+            to_qz = lambda chi4: _to_face3(chi4, nq_irr, n)
+            roots_qz = lambda h, nz_: _roots_face3(h, nz_, nq_irr, n)
 
-        def to_wedge(flat, nz_):
-            """[(q_irr, z) face] -> [nz, nq_irr_pad, n, n] wedge-parallel without replicating N_mu^2."""
-            return _wedge_from_face4(flat, slot_idx_dev, nz_, nq_irr, n, mesh_xy)
-    else:
-        # The roots stay on the face; roots_qz lays them on the (q, z) flat rows as chi is laid (no replicated copy).
-        dyson_pair, dyson_value = build_dyson_kernels(mesh_xy, n=n, pref=pref)
-        to_qz, roots_qz = QZ.to_qz, QZ.roots_qz
-        wedge_from_flat = _cd_jit(_fn_wedge_from_flat, mesh_xy, qpar4_spec, static_argnums=(2, 3, 4))
+            def to_wedge(flat, nz_):
+                """[(q_irr, z) face] -> [nz, nq_irr_pad, n, n] wedge-parallel without replicating N_mu^2."""
+                return _wedge_from_face4(flat, slot_idx_dev, nz_, nq_irr, n, mesh_xy)
+        else:
+            # The roots stay on the face; roots_qz lays them on the (q, z) flat rows as chi is laid (no replicated copy).
+            dyson_pair, dyson_value = build_dyson_kernels(mesh_xy, n=n, pref=pref)
+            to_qz, roots_qz = QZ.to_qz, QZ.roots_qz
+            wedge_from_flat = _cd_jit(_fn_wedge_from_flat, mesh_xy, qpar4_spec, static_argnums=(2, 3, 4))
 
-        def to_wedge(flat, nz_):
-            """[(q_irr, z) flat] -> [nz, nq_irr_pad, n, n] wedge-parallel (zero per-frequency full-zone unfold)."""
-            return wedge_from_flat(flat, slot_idx_dev, nz_, nq_irr, n)
+            def to_wedge(flat, nz_):
+                """[(q_irr, z) flat] -> [nz, nq_irr_pad, n, n] wedge-parallel (zero per-frequency full-zone unfold)."""
+                return wedge_from_flat(flat, slot_idx_dev, nz_, nq_irr, n)
 
-    slope_fn = _cd_jit(_fn_fd9_slope, mesh_xy, face4_spec)
-    slice_f4 = _cd_jit(_fn_slice_bounds, mesh_xy, face4_spec, static_argnums=(1, 2, 3))
-    core_fn = lambda a: slice_f4(a, 0, GH, -GH)
-    tail_fn = lambda a: slice_f4(a, 0, -2 * GH, None)
-    join_fn = _cd_jit(_fn_concat0, mesh_xy, face4_spec)
-    h_ry_dev = _rep(np.float64(h_ry))
-    z_rep = _cd_jit(_fn_zeros, mesh_xy, P(), static_argnums=(0, 1))
-    z_face4 = _cd_jit(_fn_zeros, mesh_xy, face4_spec, static_argnums=(0, 1))
-    z_face3 = _cd_jit(_fn_zeros, mesh_xy, face3_spec, static_argnums=(0, 1))
+        slope_fn = _cd_jit(_fn_fd9_slope, mesh_xy, face4_spec)
+        slice_f4 = _cd_jit(_fn_slice_bounds, mesh_xy, face4_spec, static_argnums=(1, 2, 3))
+        core_fn = lambda a: slice_f4(a, 0, GH, -GH)
+        tail_fn = lambda a: slice_f4(a, 0, -2 * GH, None)
+        join_fn = _cd_jit(_fn_concat0, mesh_xy, face4_spec)
+        h_ry_dev = _rep(np.float64(h_ry))
+        z_rep = _cd_jit(_fn_zeros, mesh_xy, P(), static_argnums=(0, 1))
+        z_face4 = _cd_jit(_fn_zeros, mesh_xy, face4_spec, static_argnums=(0, 1))
+        z_face3 = _cd_jit(_fn_zeros, mesh_xy, face3_spec, static_argnums=(0, 1))
 
-    def zeros(*shape):
-        return z_rep(shape, jnp.complex128)
-    acc_shape, own_shape = (nE, n_rows, nbc, nbc), (n_rows, nb_o)
-    acc_imag, own_imag = z_face4(acc_shape, jnp.complex128), zeros(*own_shape)
-    acc_real, own_real = z_face4(acc_shape, jnp.complex128), zeros(*own_shape)
-    acc_anc, own_anc = z_face4(acc_shape, jnp.complex128), zeros(*own_shape)
-    # dSigma/domega at the pair-table frequency of each row, sharded on P(None, 'x', 'y').
-    d_keys = () if d_idx is None else ("dacc_imag", "dacc_real", "dacc_anc")
-    d_accs = {key: z_face3((n_rows, nbc, nbc), jnp.complex128) for key in d_keys}
-    acc_shard_specs = dict(acc_imag=face4_spec, acc_real=face4_spec, acc_anc=face4_spec,
-                           **{k: face3_spec for k in d_keys})
-    timings = {}
+        def zeros(*shape):
+            return z_rep(shape, jnp.complex128)
+        acc_shape, own_shape = (nE, n_rows, nbc, nbc), (n_rows, nb_o)
+        acc_imag, own_imag = z_face4(acc_shape, jnp.complex128), zeros(*own_shape)
+        acc_real, own_real = z_face4(acc_shape, jnp.complex128), zeros(*own_shape)
+        acc_anc, own_anc = z_face4(acc_shape, jnp.complex128), zeros(*own_shape)
+        # dSigma/domega at the pair-table frequency of each row, sharded on P(None, 'x', 'y').
+        d_keys = () if d_idx is None else ("dacc_imag", "dacc_real", "dacc_anc")
+        d_accs = {key: z_face3((n_rows, nbc, nbc), jnp.complex128) for key in d_keys}
+        acc_shard_specs = dict(acc_imag=face4_spec, acc_real=face4_spec, acc_anc=face4_spec,
+                               **{k: face3_spec for k in d_keys})
+        timings = {}
 
-    def clock(name, t0):
-        timings[name] = timings.get(name, 0.0) + time.monotonic() - t0
+        def clock(name, t0):
+            timings[name] = timings.get(name, 0.0) + time.monotonic() - t0
 
-    def partial_dump(name, **arrays):
-        out = {k: host(v)[:nk_red] for k, v in arrays.items()}       # collective on every rank; wedge rows
-        if run_dir is not None:
-            from common.collectives import rank0_transaction
-            dump_path = os.path.join(run_dir, f"cd_partial_{name}.npz")
-            rank0_transaction(
-                dump_path, stage=f"cd.partial_dump.{name}",
-                write=lambda: np.savez(
-                    dump_path, kw_rows=kw_rows, bands0=np.arange(m0 + o0, m1),
-                    elapsed_s=time.monotonic() - started, **out),
-            )
+        def partial_dump(name, **arrays):
+            out = {k: host(v)[:nk_red] for k, v in arrays.items()}       # collective on every rank; wedge rows
+            if run_dir is not None:
+                from common.collectives import rank0_transaction
+                dump_path = os.path.join(run_dir, f"cd_partial_{name}.npz")
+                rank0_transaction(
+                    dump_path, stage=f"cd.partial_dump.{name}",
+                    write=lambda: np.savez(
+                        dump_path, kw_rows=kw_rows, bands0=np.arange(m0 + o0, m1),
+                        elapsed_s=time.monotonic() - started, **out),
+                )
 
-    # LORRAX_CD_STOP_AFTER (instrument): parsed before the rules, which it may load partially.
-    stop_after = parse_stop_after(os.environ.get("LORRAX_CD_STOP_AFTER", ""))
-    instrument = any(v is not None for v in stop_after.values())
+        # LORRAX_CD_STOP_AFTER (instrument): parsed before the rules, which it may load partially.
+        stop_after = parse_stop_after(os.environ.get("LORRAX_CD_STOP_AFTER", ""))
+        instrument = any(v is not None for v in stop_after.values())
 
-    # chi0 at every CD point from the bank response rules, one request per CD memory window
-    # (gw.cd.chi0_rules); each chunk below evaluates exactly its window's points.
-    t0 = time.monotonic()
-    imag_pts, real_pts = cd_rules.cd_windows(u_ry, h_ry, eta, J_pad, chunk_i, chunk_r, GH)
-    points_cd, windows_cd = cd_rules.window_members(imag_pts, real_pts)
-    rules_file = str(cd_handle.get("chi0_rules_file") or "")
-    if rules_file and run_dir is not None and not os.path.isabs(rules_file):
-        rules_file = os.path.join(run_dir, rules_file)
-    trs = bool(getattr(sym, "trs_allowed", False))
-    band_on = str(cd_handle.get("chi0_band_windows") or "off") == "auto"
-    margin_ev = float(cd_handle.get("chi0_remote_margin_ev") or cd_rules.CD_REMOTE_MARGIN_EV)
-    _say(print_fn, started, "chi0 rule geometry (precompute: python -m gw.cd.chi0_rules ... --out FILE; deck "
-         f"cd_chi0_rules_file = FILE): --knots {J} --ndev {ndev} --nq-irr {nq_irr} --nk {nk} --n-packed {n} "
-         f"--knot-chunk {override} --imaginary-nodes {n_imag} --eta-ev {eta * EV:.10g} --knot-step-ev "
-         f"{h_ry * EV:.10g} --nb-chi {int(meta.b_id_4_chi_user)} --b4-logical {int(slices.b4_logical)} --mu-ev "
-         f"{mu * EV:.12g}" + (" --time-reversal" if trs else "")
-         + (f" --band-windows auto --remote-margin-ev {margin_ev:.10g}" if band_on else "")
-         + f"; {points_cd.size} points in {len(windows_cd)} windows")
-    bank_chi, chi_rule = bank_chi0(
-        wfns, meta, mesh_xy, points_cd, q_ids=q_irr, mu_ry=mu,
-        rule_tolerance=float(cd_handle.get("chi0_rule_tolerance", CD_CHI0_RULE_TOLERANCE)),
-        slots=max(chunk_i, chunk_r + 2 * GH), windows=windows_cd,
-        rule_capacity=int(cd_handle.get("chi0_rule_capacity") or cd_rules.CD_RULE_CAPACITY),
-        rules_file=rules_file or None, time_reversal=trs,
-        save_path=None if (rules_file or run_dir is None) else os.path.join(run_dir, "cd_chi0_rules.pkl"),
-        allow_partial=instrument, band_windows=band_on, remote_margin_ry=margin_ev / EV, print_fn=print_fn)
-    clock("chi0_rule", t0)
-    _say(print_fn, started, f"chi0 rule ({chi_rule['source']}): {chi_rule['points']} points, "
-         f"{len(chi_rule['rule_groups'])} groups in {chi_rule['windows']} windows, {chi_rule['rule_nodes']} nodes, "
-         f"tolerance {chi_rule['rule_tolerance']:.1e}, max sampled error "
-         f"{max(g['sampled_error'] for g in chi_rule['rule_groups']):.2e}"
-         + ("" if chi_rule["band_windows"] is None else
-            f"; band windows (margin {chi_rule['band_windows']['margin_ev']:g} eV): "
-            + ", ".join(f"{k} {v} nodes" for k, v in chi_rule["band_windows"]["nodes"].items())))
+        # chi0 at every CD point from the bank response rules, one request per CD memory window
+        # (gw.cd.chi0_rules); each chunk below evaluates exactly its window's points.
+        t0 = time.monotonic()
+        imag_pts, real_pts = cd_rules.cd_windows(u_ry, h_ry, eta, J_pad, chunk_i, chunk_r, GH)
+        points_cd, windows_cd = cd_rules.window_members(imag_pts, real_pts)
+        rules_file = str(cd_handle.get("chi0_rules_file") or "")
+        if rules_file and run_dir is not None and not os.path.isabs(rules_file):
+            rules_file = os.path.join(run_dir, rules_file)
+        trs = bool(getattr(sym, "trs_allowed", False))
+        band_on = str(cd_handle.get("chi0_band_windows") or "off") == "auto"
+        margin_ev = float(cd_handle.get("chi0_remote_margin_ev") or cd_rules.CD_REMOTE_MARGIN_EV)
+        _say(print_fn, started, "chi0 rule geometry (precompute: python -m gw.cd.chi0_rules ... --out FILE; deck "
+             f"cd_chi0_rules_file = FILE): --knots {J} --ndev {ndev} --nq-irr {nq_irr} --nk {nk} --n-packed {n} "
+             f"--knot-chunk {override} --imaginary-nodes {n_imag} --eta-ev {eta * EV:.10g} --knot-step-ev "
+             f"{h_ry * EV:.10g} --nb-chi {int(meta.b_id_4_chi_user)} --b4-logical {int(slices.b4_logical)} --mu-ev "
+             f"{mu * EV:.12g}" + (" --time-reversal" if trs else "")
+             + (f" --band-windows auto --remote-margin-ev {margin_ev:.10g}" if band_on else "")
+             + f"; {points_cd.size} points in {len(windows_cd)} windows")
+        bank_chi, chi_rule = bank_chi0(
+            wfns, meta, mesh_xy, points_cd, q_ids=q_irr, mu_ry=mu,
+            rule_tolerance=float(cd_handle.get("chi0_rule_tolerance", CD_CHI0_RULE_TOLERANCE)),
+            slots=max(chunk_i, chunk_r + 2 * GH), windows=windows_cd,
+            rule_capacity=int(cd_handle.get("chi0_rule_capacity") or cd_rules.CD_RULE_CAPACITY),
+            rules_file=rules_file or None, time_reversal=trs,
+            save_path=None if (rules_file or run_dir is None) else os.path.join(run_dir, "cd_chi0_rules.pkl"),
+            allow_partial=instrument, band_windows=band_on, remote_margin_ry=margin_ev / EV, print_fn=print_fn)
+        clock("chi0_rule", t0)
+        _say(print_fn, started, f"chi0 rule ({chi_rule['source']}): {chi_rule['points']} points, "
+             f"{len(chi_rule['rule_groups'])} groups in {chi_rule['windows']} windows, {chi_rule['rule_nodes']} nodes, "
+             f"tolerance {chi_rule['rule_tolerance']:.1e}, max sampled error "
+             f"{max(g['sampled_error'] for g in chi_rule['rule_groups']):.2e}"
+             + ("" if chi_rule["band_windows"] is None else
+                f"; band windows (margin {chi_rule['band_windows']['margin_ev']:g} eV): "
+                + ", ".join(f"{k} {v} nodes" for k, v in chi_rule["band_windows"]["nodes"].items())))
 
-    # ---- Sigma_x: delegate to O(N^3 log N) cohsex_sigma.compute_sigma_x when full bundle present -------
-    t0 = time.monotonic()
-    _use_fast_sx = (
-        m0 == 0 and hasattr(wfns, "layout")
-        and (wfns.green_parent is not None or hasattr(wfns, "psi_mun"))
-        and all(hasattr(meta, a) for a in ("nb_sigma", "nelec", "nspinor", "n_rmu"))
-        and m1 <= int(meta.nb_sigma)
-    )
-    if _use_fast_sx:
-        from gw.cohsex_sigma import compute_sigma_x
-        sx_full = compute_sigma_x(wfns, V_q, meta, mesh_xy, occupation_state=occupation_state)
-        sx_cd_h = np.asarray(host(sx_full))[kw_rows][:, m0:m1, m0:m1]
-        del sx_full
-    else:
-        v_wedge = wedge_from_face3(v_irr, slot_idx_dev, mesh_xy)
-        sx_cd = K.sigma_x(v_wedge, zeros(n_rows, nb_s, nb_s), tabs)
-        sx_cd = sx_cd[:nk_red] if cert else sx_cd
-        del v_wedge
-        sx_cd_h = host(sx_cd)
+        # ---- Sigma_x: delegate to O(N^3 log N) cohsex_sigma.compute_sigma_x when full bundle present -------
+        t0 = time.monotonic()
+        if _use_fast_sx:
+            from common import q_store as _cd_qs
+            from gw.cohsex_sigma import compute_sigma_x
+            from gw.v_source import VSource as _cd_VSource
+            _vq_raw_sx = V_q.values if hasattr(V_q, "values") else V_q
+            if _cd_qs.is_q_store(_vq_raw_sx):
+                if _vq_raw_sx.tier == "device" and not isinstance(_vq_raw_sx, _cd_qs.QStoreRowView):
+                    _vq_norm_sx = _vq_raw_sx.raw
+                else:
+                    _vq_norm_sx = _cd_VSource.of(_vq_raw_sx, mesh_xy=mesh_xy)
+                _vq_for_sx = V_q.with_values(_vq_norm_sx) if hasattr(V_q, "with_values") else _vq_norm_sx
+            elif isinstance(_vq_raw_sx, _cd_VSource) and _vq_raw_sx.is_resident and _vq_raw_sx._row_indices is None:
+                _vq_norm_sx = _vq_raw_sx.source
+                _vq_for_sx = V_q.with_values(_vq_norm_sx) if hasattr(V_q, "with_values") else _vq_norm_sx
+            else:
+                _vq_for_sx = V_q
+            sx_full = compute_sigma_x(wfns, _vq_for_sx, meta, mesh_xy, occupation_state=occupation_state)
+            sx_cd_h = np.asarray(host(sx_full))[kw_rows][:, m0:m1, m0:m1]
+            del sx_full
+        else:
+            v_wedge = wedge_from_face3(v_irr, slot_idx_dev, mesh_xy)
+            sx_cd = K.sigma_x(v_wedge, zeros(n_rows, nb_s, nb_s), tabs)
+            sx_cd = sx_cd[:nk_red] if cert else sx_cd
+            del v_wedge
+            sx_cd_h = host(sx_cd)
+    finally:
+        if v_irr_owned and v_irr is not None:
+            from common import collectives as _cd_coll_rel
+            _cd_coll_rel.release_host_spill(v_irr)
+            v_irr = None
+            v_irr_owned = False
     clock("sigma_x", t0)
     sx_note = "sig_x not comparable (shape)"
     if sig_x is not None:

@@ -1026,10 +1026,15 @@ def _coulomb_roots_staged_1q(
     spill_mult = float(int(bool(need_sqrt)) + int(bool(need_inv)))
     v_host_bytes = float(int(v_src.shape[0]) * face_bytes) if v_src.tier == "host" else 0.0
     eff_live_host = max(0.0, float(live_host_bytes)) + v_host_bytes
-    use_disk = collectives.should_use_disk_q_spill(
+    use_disk = bool(collectives.should_use_disk_q_spill(
         qm_bytes=spill_mult * float(qm_bytes), host_budget_bytes=host_cap,
         live_host_bytes=eff_live_host, is_cpu=is_cpu, force=force_disk,
-    )
+    ))
+    if collectives.process_count() > 1:
+        gathered = np.asarray(
+            collectives.all_gather_processes(np.asarray(int(use_disk), dtype=np.int8))
+        )
+        use_disk = bool(np.any(gathered))
     out_tier: _stage_plan_mod.Tier = "disk" if use_disk else "host"
     scratch_dir = bank_io.get("root") if isinstance(bank_io, dict) else None
     _alloc_root = lambda tag: q_store.allocate_q_store(
@@ -1815,6 +1820,7 @@ class _CoulombRootHolder:
         self._span_aliases_face: set[tuple[int, int, int]] = set()
         self._multi_span: bool = False
         self.roots_staged = False
+        self._predicted_staged_tier: str | None = None
         # Pin the bank's registered bare-V operator for the active bank scope so
         # asynchronous 1-rank cyclic GC cannot drop a weakref entry mid-digest/rooting.
         _coul_res = bank_io.get("coulomb") if isinstance(bank_io, dict) else None
@@ -1833,6 +1839,69 @@ class _CoulombRootHolder:
             self.roots_staged = bool(
                 predict_fn(meta, config, bank_io, mesh_xy, (0, self.n_q), wfns=wfns)
             )
+            if self.roots_staged:
+                from common import collectives as _coll
+                from distrib_la import mesh_platform as _mp_coul
+                pol = _coll.disk_q_spill_policy()
+                tpin = _coll.tier_pin_policy()
+                if pol == "on":
+                    self._predicted_staged_tier = "disk"
+                elif pol == "off" or tpin in ("gpu", "host"):
+                    self._predicted_staged_tier = "host"
+                else:
+                    is_cpu_c = str(_mp_coul(mesh_xy)).upper() == "CPU"
+                    if is_cpu_c:
+                        self._predicted_staged_tier = "host"
+                    elif stage_plan is not None and getattr(stage_plan, "host_budget_bytes", 0) > 0:
+                        ranks_c = max(1, int(mesh_xy.size))
+                        qm_c = 2.0 * float(self.n_q) * float(16 * self.n * self.n // ranks_c)
+                        hcap_c = float(_stage_plan_mod.resolve_host_budget(
+                            "response_bank.coulomb_roots_host",
+                            stage_plan=stage_plan,
+                            host_fraction=0.50,
+                        ))
+                        self._predicted_staged_tier = (
+                            "disk" if _coll.should_use_disk_q_spill(
+                                qm_bytes=qm_c, host_budget_bytes=hcap_c, is_cpu=False,
+                            ) else "host"
+                        )
+                    else:
+                        self._predicted_staged_tier = "host"
+
+    @property
+    def tier(self) -> str:
+        """Residency tier of the Coulomb roots (``'device'``, ``'host'``, or ``'disk'``)."""
+        if self._photon_v is not None:
+            return "device"
+        if self.roots_staged:
+            if self._staged_source is not None:
+                src_tier = getattr(self._staged_source, "tier", None)
+                if src_tier in ("device", "host", "disk"):
+                    return str(src_tier)
+            ck = self._cache_key()
+            if ck is not None:
+                cent = self._coulomb_roots_cache().get(ck)
+                if cent is not None:
+                    cand = cent[0] if cent[0] is not None else cent[1]
+                    if cand is not None:
+                        c_tier = getattr(cand, "tier", None)
+                        if c_tier in ("device", "host", "disk"):
+                            return str(c_tier)
+                        from common import collectives as _coll
+                        if _coll.is_disk_spill(cand):
+                            return "disk"
+                        if _coll.is_host_spill(cand):
+                            return "host"
+            if self._predicted_staged_tier in ("host", "disk"):
+                return str(self._predicted_staged_tier)
+            from common import collectives as _coll
+            return "disk" if _coll.disk_q_spill_policy() == "on" else "host"
+        if self._is_live_array(self._face_gpu):
+            return "device"
+        if self._is_live_spill(self._face_spill):
+            from common import collectives as _coll
+            return "disk" if _coll.is_disk_spill(self._face_spill) else "host"
+        return "device"
 
     @property
     def roots(self):

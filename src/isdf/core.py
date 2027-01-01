@@ -1713,16 +1713,36 @@ def _identity_pad_block_diagonal(
                 raise
         else:
             target_store.flush(agree=True)
-        for dev, (xi, yi) in dev_coords.items():
-            lo = max(int(n_rmu_logical), xi * ml, yi * nl)
-            hi = min((xi + 1) * ml, (yi + 1) * nl)
-            if lo >= hi:
-                continue
-            g_idx = np.arange(lo, hi, dtype=np.int64)
-            r_idx = g_idx - xi * ml
-            c_idx = g_idx - yi * nl
-            for q in range(int(nq)):
-                target_store.raw.add_diag_elements(q, dev, r_idx, c_idx, one)
+        diag_err: BaseException | None = None
+        try:
+            for dev, (xi, yi) in dev_coords.items():
+                lo = max(int(n_rmu_logical), xi * ml, yi * nl)
+                hi = min((xi + 1) * ml, (yi + 1) * nl)
+                if lo >= hi:
+                    continue
+                g_idx = np.arange(lo, hi, dtype=np.int64)
+                r_idx = g_idx - xi * ml
+                c_idx = g_idx - yi * nl
+                for q in range(int(nq)):
+                    target_store.raw.add_diag_elements(q, dev, r_idx, c_idx, one)
+        except Exception as exc:
+            if not disk_mode:
+                if not donate:
+                    target_store.release()
+                raise
+            diag_err = exc
+        except BaseException:
+            if not donate:
+                target_store.release()
+            raise
+        if disk_mode:
+            try:
+                target_store.raw.agree_io("isdf.identity_pad_diag", extra_error=diag_err)
+                target_store.flush(agree=True)
+            except BaseException:
+                if not donate:
+                    target_store.release()
+                raise
         return target_store if is_q_store(M) else target_store.raw
     sharding = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     if n_rmu_logical == n_rmu:
