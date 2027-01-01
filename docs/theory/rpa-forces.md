@@ -569,6 +569,18 @@ it is from converged:
 | 12,800 → 25,600 points, 1,814 bands (up to 32 eV) | 0.037 | 0.033 | 0.028 | 0.005 |
 | 1,814 → 3,628 bands (up to 58 eV), 12,800 points | 0.052 | 0.035 | 0.031 | 0.007 |
 | the same with 25,600 points | 0.036 | 0.012 | 0.009 | 0.002 |
+
+In the cell with 46 atoms (135 occupied bands, 600 stored ones up to 38 eV, $2\times2\times1$ k points, 60 Ry, atoms displaced) two sets with 100 points per occupied band serve as the reference. Differences of the $E_c$ force from their mean, rms in eV/Å:
+
+| points per occupied band | share of the plane waves of an orbital | functions kept | O | S | Al, Si | Na |
+|---|---|---|---|---|---|---|
+| 25 | 0.09 | 3,375 of 3,375 | 0.055 | 0.066 | 0.004, 0.008 | 0.08 |
+| 50, two sets | 0.18 | 5,773 and 5,826 of 6,750 | 0.013 | 0.012 | 0.003, 0.004 | 0.03 |
+| 100, two sets against each other | 0.36 | 7,730 and 7,749 of 13,500 | 0.008 | 0.003 | 0.001, 0.001 | 0.03 |
+| size of the force | | | 1.09 | 0.43 | 0.14, 0.19 | 0.09 |
+
+With 50 points per occupied band the force on O is 1.2 % off. On Na, with its 2s and 2p electrons, two sets differ by 0.03 eV/Å whatever their number. $E_x-E_{xc}$ changes by at most 0.005 eV/Å from 50 to 100.
+
 Points and bands have to grow together. The interpolation is fitted to pairs with all stored bands, and with twice the bands on the same 12,800 points $E_x$ is off by 10 eV instead of 0.4.
 With 25,600 points the step takes 293 s on 16 A100, with 12,800 it takes 240 s on 4. One node with 256 GB of memory does not hold 25,600.
 
@@ -595,7 +607,7 @@ energy. Changes of the total energy, in meV:
 | 35 eV (60 bands) | 12.2 | 2.2 | 4.2 | 2.5 | 1.1 | 12.1 |
 
 Largest and last are counted from the first step, the rms from the mean. The last three columns are the largest contributions, not all at the same time: what the integrator does with exact forces, and the energy of each part against the work of its own force. The points are
-chosen anew at every step, and two sets for the same geometry give values of $E_c$ that differ by 2 meV. That scatter, once 6 meV from one step to the next, is most of what is left. With a time step of 1 fs the integrator alone would change the energy by 10 meV, with 2 fs by 31.
+chosen anew at every step, and two sets for the same geometry give values of $E_c$ that differ by 2 meV, because the fit keeps another number of functions for each of them (476 to 507 above `zeta_rcond`): at equal numbers 0.4 meV are left. That scatter, once 6 meV from one step to the next, is most of what remains. With a time step of 1 fs the integrator alone would change the energy by 10 meV, with 2 fs by 31.
 
 **What the trial vectors of the omitted bands leave open** is smaller. They are made from moments with a [regular part](band-tail.md#regular) of 1 %, and the slope keeps
 them fixed (section 4), also where the band tail [repairs](band-tail.md#consistent) $M_3$. So the force misses terms of first order in both. With them the slope of a small model agrees

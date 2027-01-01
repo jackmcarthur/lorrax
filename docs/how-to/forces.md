@@ -29,6 +29,7 @@ write_zeta           = true    # keeps tmp/zeta.h5, which a restart with the ban
    `number_bands` with old points: with 1 to 2 points per band the $E_c$ force of silicon was 1 to 11 % off, although more bands were stored.
    Oxygen needs this more than other atoms. In 184 atoms of an aluminosilicate, with 12,800 of the 21,890 points that `interp-points` predicts and bands up to 32 eV, twice the points change
    the $E_c$ force on O by 6 % (0.04 eV/Å, rms), and so do twice the bands with these points ([numbers](../theory/rpa-forces.md#accuracy)).
+   In 46 atoms of the same material the $E_c$ force on O was 5 % off with 25 points per occupied band, 1.2 % with 50 and about 0.5 % with 100.
 3. **Everything else stays at its default.** Frequencies and times follow from the gap.
 4. **Look at what the run says about itself:** the edge of the stored bands, and the sum of each force over the atoms, which should vanish. The run warns below
    45 eV and above 5 % of the mean force. Symmetry can make the sum zero, and a small sum does not prove the $E_c$ part.
