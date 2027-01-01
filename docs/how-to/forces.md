@@ -192,7 +192,7 @@ A trajectory is a loop over complete runs: SCF, NSCF, points, and for an exciton
 
 1. **The total energy** is that of `pw.x`, plus what the header of `rpa_forces.dat` tells to add, plus the energy of the exciton (`eigenvalues.dat`), plus the kinetic energy of the atoms.
 2. **The same numbers of points and stored bands and the same `force_frequencies` at every step**, all given by hand. Choose the points anew at every step, for the bands of the run. Bands up to 35 eV conserved the energy of CO
-    as well as bands up to 62 eV. Where the highest stored band and the next one come closer than 1 meV, GW stops (`BandWindowDegeneracyError`). Take one band more for this step.
+    about as well as bands up to 62 eV ([numbers](../theory/rpa-forces.md#accuracy)). Where the highest stored band and the next one come closer than 1 meV, GW stops (`BandWindowDegeneracyError`). Take one band more for this step.
 3. **Take the common force of all atoms out,** with the masses as weights. The code prints it and leaves it in.
 4. **Follow an exciton by its character, not by its number.** Excitons of other symmetry cross it. The next one is that with the largest
 
