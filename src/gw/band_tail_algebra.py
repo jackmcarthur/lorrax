@@ -1100,13 +1100,15 @@ def common_pole_samples(ops: DenseOps, weak, kernel_change, stored) -> list:
 
 
 def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | None = None,
-               reach: tuple | None = None) -> dict:
+               reach: tuple | None = None, spread: bool = False) -> dict:
     """``operands`` = ``h_sub, h_inv, weak, change (2 or 3), b`` and optional ``window`` (4 or 5) or ``trials`` (8, 6).
 
     With ``first``, the lowest energy of the omitted electrons over the edge, ``change`` has 3 matrices, the
     window 5, and the electrons get the mean of the lower and the upper bound (:func:`upper_moments`);
     ``residues`` then belong to :data:`WIDE_POLES`, and ``pull`` and ``low`` have five matrices.  With ``reach``
-    the interactions of :mod:`gw.band_tail_exact` follow, ``dressed`` and ``between``.
+    the interactions of :mod:`gw.band_tail_exact` follow, ``dressed`` and ``between``.  With ``spread`` (and
+    ``first``) half the difference of the two bounds follows in the form of ``pull`` and ``low``, ``spread_pull``
+    and ``spread_low``: ``pull +- spread_pull`` are the matrices of the upper and of the lower bound alone.
 
     ``b`` ``(q, n, m)`` with ``poles2`` ``(q, m)`` (Ry^2) is the W model.  ``residues[k]`` belongs
     to ``W ~ 2 B g / (z^2 - g^2)``, ``pull[l]`` to the closure moments between orthonormal
@@ -1142,7 +1144,7 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | N
         del hd
         return res if isinstance(scale, float) and scale == 1.0 else ops.lin((scale, res))
 
-    pull, low, kept = [], [], None
+    pull, low, kept, half = [], [], None, []
     window = list(tail_ops) if first is not None and len(tail_ops) == 5 else None
     tail_ops = tail_ops[:4] if window is not None else tail_ops
     energies = jnp.sqrt(jnp.maximum(poles2, 0.0)) / edge
@@ -1171,8 +1173,12 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | N
                 s_old = s[idx_b]
                 s[idx_b] = None
                 blended.append(ops.lin((0.5, s_old), (0.5, upper[idx_b])))
+                if spread:                                          # (upper - lower) / 2, an output only
+                    half.append(ops.lin((0.5, upper[idx_b]), (-0.5, s_old)))
                 _free_device(s_old)
             blended.append(ops.lin((0.5, upper[4])))
+            if spread:
+                half.append(ops.lin((0.5, upper[4])))
             s = blended
             _free_device(*upper)
             del upper, window
@@ -1198,6 +1204,9 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | N
         del s
         low = [between_centroids(x, 1.0) for x in pull]
     out = dict(residues=residues, pull=pull, low=low)
+    if half:
+        out["spread_pull"] = [x if power == 0 else ops.lin((edge**-power, x)) for power, x in enumerate(half)]
+        out["spread_low"] = [between_centroids(x, 1.0) for x in out["spread_pull"]]
     if reach is not None:
         if kept is None:
             raise ValueError("pole_stage: reach requires trailing window/trials operands")

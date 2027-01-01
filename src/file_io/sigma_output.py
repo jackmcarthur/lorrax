@@ -555,6 +555,46 @@ def write_sigma_to_file(
 				f.write(line + "\n")
 
 
+def write_band_tail_indicators(filename, kpoints_crys, energies_dft_ev, closure_ev, spread_ev, outside_ev):
+	"""Write the two error indicators of the band tail per state (eV), in the blocks of ``sigma_diag.dat``.
+
+	``closure_ev``: Sigma_c of the omitted internal states, the mean of its two estimates; ``spread_ev``: half
+	their difference (five moments only); ``outside_ev``: the term for pairs of omitted states outside of the
+	interpolation space (``band_tail_outside`` only).  A column whose array is ``None`` is left out.
+	"""
+	closure = np.asarray(closure_ev, dtype=np.float64)
+	nk, nbands = closure.shape
+	kpts, abs_path = _prepare_text_kpoints_and_path(
+		kpoints_crys, nk, filename, "band-tail k-rows")
+	columns = [("Eo", np.asarray(energies_dft_ev, dtype=np.float64)), ("sigC_omitted", closure)]
+	if spread_ev is not None:
+		columns.append(("half_distance", np.asarray(spread_ev, dtype=np.float64)))
+	if outside_ev is not None:
+		columns.append(("outside", np.asarray(outside_ev, dtype=np.float64)))
+	for name, values in columns:
+		if values.shape != (nk, nbands):
+			raise ValueError(
+				f"write_band_tail_indicators: {name} has shape {values.shape}, expected ({nk}, {nbands}).")
+	with open(abs_path, "w") as f:
+		f.write(provenance_header())
+		f.write("# Band tail: indicators of the two settings of a run, per state of the Sigma table (all in eV)\n")
+		f.write("# sigC_omitted  = Sigma_c of the internal states above number_bands (closure), the mean of two "
+		        "estimates; part of sigC in sigma_diag.dat\n")
+		if spread_ev is not None:
+			f.write("# half_distance = half the difference of these two estimates, (five moments - four moments) / 2: "
+			        "the estimates are sigC_omitted -+ half_distance; follows the number of stored bands\n")
+		if outside_ev is not None:
+			f.write("# outside       = model term for pairs of omitted states outside of the interpolation space; "
+			        "part of sigC in sigma_diag.dat; follows the interpolation points\n")
+		f.write("# Neither number is a bound of the error.\n")
+		f.write(f"# k-basis: irreducible wedge, {nk} k-points, as in sigma_diag.dat\n")
+		for k in range(nk):
+			_write_kpoint_block_header(f, k, kpts, rule_width=100)
+			for n in range(nbands):
+				f.write(f"n={n:<3}" + "".join(
+					f"  {name}={float(values[k, n]):>13.7f}" for name, values in columns) + "\n")
+
+
 def write_eqp_g0w0(
 	eqp_path,
 	energies_dft_ev,
