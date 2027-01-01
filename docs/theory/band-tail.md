@@ -595,7 +595,11 @@ $$
 The stored internal states read these poles from the model, by the time integration of the existing sweep restricted
 to them (the poles of a q are stored in rising order; `pole_ceiling_ry`); the omitted internal states and the exact
 product keep them as single poles in $B$. All other excitations stay in the samples. `w_samples_without_poles = true`
-leaves this step out, for comparisons.
+leaves this step out, for comparisons. In (BT 10) the trial functions of these poles are interpolated between
+$\omega=0$ and the lowest three energies $g_1,g_2,g_3$ only, between which they lie. A polynomial in
+$\omega/(\omega+\Delta)$ through all eight energies, which crowd at 1 in this variable, has weights that add up to
+300 for a pole at 1.5 eV and an edge $\Delta$ of 11 eV (to $10^5$ with twelve energies), and errors of the trial
+functions at high energies would then decide; between the lowest three they add up to 6.
 
 **What was measured.** Silicon, MgO, NaCl and GaAs at 80 Ry on 2×2×2 k points, points at a tolerance of 5 meV,
 options of sections 5a to 5c, $\eta=0.25$ eV, no $q+G=0$ term; $\Sigma_x+{\rm Re}\,\Sigma_c$ at the DFT energy against
@@ -620,9 +624,10 @@ alone ($K_t=0$, no closure of the internal states) $\Sigma_c$ differs from the e
 of the stored bands agree to $10^{-5}$ to $10^{-4}$ of their norm in silicon.
 
 **Limits.** One-shot energies of the states in the window only: a level outside of it is wrong by tens of meV and more
-(silicon 2.9 eV below the valence edge with $X=2.5$ eV: 32 meV). A metal refuses, and so do `head_correction = full`,
-forces and `write_restart_tensors = true` (no static $W$ is written, so a BSE cannot follow). Where single
-poles are needed the complete pole model is still fitted, and the time of that run does not go down. Where the lowest
+(silicon 2.9 eV below the valence edge with $X=2.5$ eV: 32 meV), its $Z$ is 1, and a warning of the run names these
+states (`w_imaginary_samples_outside`). The imaginary part of $\Sigma_c$ is not formed. A metal refuses, and so do
+`head_correction = full`, forces and `write_restart_tensors = true` (no static $W$ is written, so a BSE cannot follow).
+Where single poles are needed the complete pole model is still fitted, and the time of that run does not go down. Where the lowest
 transition energy lies between $X$ and $X+2.5$ eV no pole is taken, and excitations below the lowest $g_p$ are
 interpolated from above it: an excitation at 3.5 eV read with $g_1=5.2$ eV is off by 1 % of its contribution far from
 resonance and by 25 % for a state 2.5 eV inside its band. Levels, self-consistency, magnets and the $q\to0$ head
