@@ -1636,6 +1636,9 @@ _DEFAULTS = {
     "band_tail_moments": 4,
     # One exact product for the stored bands in Sigma_x and Sigma_c (gw.band_tail_exact).
     "band_tail_exact": False,
+    # Output only: per state, half the distance of the two estimates of five moments and the outside term alone
+    # (band_tail_indicators.dat; gw.band_tail_electrons.closure_indicators).  Costs two more pulls of the closure.
+    "band_tail_indicators": False,
     # Forces from one backward pass (gw.forces); both need w_band_tail.
     "rpa_forces": False,
     # Weights of excited bands (HDF5 dataset 'density'), or an eigenvectors.h5 and its exciton, from 1.
@@ -2863,6 +2866,7 @@ def _input_response(
         band_tail_outside=bool(params["band_tail_outside"]) and bool(params["sigma_band_tail"]),
         band_tail_moments=_band_tail_moments(params),
         band_tail_exact=bool(params["band_tail_exact"]) and bool(params["sigma_band_tail"]),
+        band_tail_indicators=bool(params["band_tail_indicators"]) and bool(params["sigma_band_tail"]),
         **dict(zip(
             ("band_extrapolation", "band_extrapolation_explicit"),
             resolve_band_extrapolation(
@@ -4480,6 +4484,8 @@ class DynamicSigmaConfig:
     band_tail_moments: int = 4
     #: One exact product for the stored bands (``band_tail_exact``).
     band_tail_exact: bool = False
+    #: Write ``band_tail_indicators.dat`` (``band_tail_indicators``): an output, no result reads it.
+    band_tail_indicators: bool = False
     #: Did a deck NAME either spelling?  Selects between auto-disabling and
     #: refusing on a non-PPM mode; see :func:`resolve_band_extrapolation`.
     band_extrapolation_explicit: bool = False

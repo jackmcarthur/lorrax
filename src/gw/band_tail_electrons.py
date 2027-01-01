@@ -289,8 +289,11 @@ def _symmetrize_atom_pull_program():
     return jax.jit(_run)
 
 
-def _closure_part(tail, acc, irr_idx, mesh_xy):
-    """``(1/N_k) sum_q sum_l Tr[S_l <F psi_n|(H-E)^l|F psi_n>]`` and its derivative in X."""
+def _closure_part(tail, acc, irr_idx, mesh_xy, *, outside: bool = True):
+    """``(1/N_k) sum_q sum_l Tr[S_l <F psi_n|(H-E)^l|F psi_n>]`` and its derivative in X.
+
+    ``outside``: with the full trace of :mod:`gw.band_tail_outside`, if the tail has that term.
+    """
     from common.collectives import process_count, psum_replicate
     crystal = tail.crystal
     blocks, ham = crystal.blocks, crystal.hamiltonian
@@ -302,7 +305,7 @@ def _closure_part(tail, acc, irr_idx, mesh_xy):
     val_kw = {"n_bands": n_ext} if "n_bands" in val_params else {}
 
     table_rep, kernel_rep, *fourth = _finish_and_fold_pull(acc, crystal, mesh_xy)
-    if getattr(tail, "outside", None) is not None:
+    if outside and getattr(tail, "outside", None) is not None:
         from .band_tail_outside import add_to_table
         with_outside = add_to_table(table_rep, tail.outside.grids, g_grid, g_tables, mesh_xy)
         safe_delete(table_rep)
@@ -1022,3 +1025,35 @@ def internal_electron_sigma(tail, acc, low, wfns, meta, mesh_xy, *, sym, lap,
     tail.receipt.update(electron_term_mev=[round(float(term.min())), round(float(term.max()))],
                         electron_closure_ev=round(RYD_TO_EV * float(np.mean(full[0][near])), 3))
     return ElectronTail(value, slope, energy)
+
+
+def closure_indicators(tail, acc_spread, low_spread, acc_outside, wfns, meta, mesh_xy, *, sym, lap,
+                       room_bytes: int | None = None) -> dict:
+    """Two numbers per external state that a run can judge itself by, ``(n_k, n_band)`` in Ry.  Output only.
+
+    ``spread``: half the difference of the two estimates of :func:`internal_electron_sigma` with five moments,
+    ``(Sigma[upper bound] - Sigma[lower bound]) / 2``.  Their mean is what the run uses, so the two estimates are
+    the closure term plus and minus this number.  It is the same pair of traces with the matrices
+    ``(S_upper - S_lower) / 2`` (``acc_spread``, ``low_spread`` of :func:`gw.band_tail_algebra.pole_stage`
+    ``spread``), evaluated with fitted products of the stored bands.
+
+    ``outside``: the term of :mod:`gw.band_tail_outside` alone, which the run adds to the closure
+    (``acc_outside``: the pull of its part inside the space, without the matrices of the closure).
+
+    Either is left out if its accumulator is ``None``.
+    """
+    irr_idx = np.asarray(sym.irr_idx_k)
+    levels = tail.crystal.levels
+    energy = levels.energy[:, : tail.n_external]
+    out = {}
+    with timing.section("band_tail.indicators", announce=True, label="band tail: indicators"):
+        if acc_spread is not None:
+            full = _closure_part(tail, acc_spread, irr_idx, mesh_xy, outside=False)
+            stored = (_stored_part(tail, low_spread, wfns, meta, mesh_xy) if room_bytes is None
+                      else _stored_part(tail, low_spread, wfns, meta, mesh_xy, room_bytes=room_bytes))
+            out["spread"] = symmetrized(stored, energy, irr_idx)[0] - full[0]
+        if acc_outside is not None:
+            out["outside"] = -_closure_part(tail, acc_outside, irr_idx, mesh_xy)[0]
+        lap("indicators")
+    return out
+

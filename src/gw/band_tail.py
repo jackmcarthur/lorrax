@@ -254,6 +254,7 @@ class BandTail:
     crystal: Crystal | None = None      # kept, with ``potentials``, for the internal electrons
     potentials: object = None
     electrons: object = None            # their Sigma_c (band_tail_electrons.ElectronTail)
+    indicators: dict | None = None      # per state: half the distance of the two bounds, the outside term (Ry)
     outside: object = None              # products outside of the space (gw.band_tail_outside.OutsideTerm)
     first: float = 1.0                  # lowest energy of the omitted electrons over the edge
     poles: tuple = COMMON_POLES         # energies of ``residues`` over the edge
@@ -1970,6 +1971,58 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
     return tail
 
 
+#: File with the two indicators of :func:`gw.band_tail_electrons.closure_indicators`, beside ``sigma_diag.dat``.
+INDICATOR_FILE = "band_tail_indicators.dat"
+
+
+def _indicator_path(config) -> str | None:
+    """``band_tail_indicators.dat`` in the folder of ``sigma_diag_file``; ``None`` without that key."""
+    name = getattr(getattr(config, "paths", None), "sigma_diag_file", None)
+    return os.path.join(os.path.dirname(os.path.abspath(str(name))), INDICATOR_FILE) if name else None
+
+
+def _report_indicators(tail: BandTail, found: dict, closed, sym, path: str | None) -> dict:
+    """The indicators on the k points of ``sigma_diag.dat`` (eV), their file and the receipt of the two band edges.
+
+    ``closed``: the band-diagonal term of the run before the exact product, closure plus outside term (Ry).
+    ``closure`` in the result is the mean of the two estimates alone, so that they are ``closure -+ spread``.
+    """
+    from file_io.sigma_output import write_band_tail_indicators
+    from symmetry_maps import reduce_full_bz_to_file_wedge
+    levels, n = tail.crystal.levels, int(tail.n_external)
+    wfn = getattr(tail.crystal.blocks, "wfn", None)
+    file_sym = wfn.symmetry() if callable(getattr(wfn, "symmetry", None)) else sym
+
+    def wedge(a):
+        return np.asarray(reduce_full_bz_to_file_wedge(file_sym, np.asarray(a, dtype=np.float64)))
+    zero = np.zeros_like(np.asarray(closed, dtype=np.float64))
+    spread, outside = found.get("spread"), found.get("outside")
+    closure = np.asarray(closed, dtype=np.float64) - (zero if outside is None else outside)
+    energy_ev = RYD_TO_EV * wedge(levels.energy[:, :n])
+    filled = wedge(levels.occupation[:, :n]) > 0.5
+    out = dict(
+        kpoints=wedge(np.asarray(sym.unfolded_kpts, dtype=np.float64)), energy_ev=energy_ev, filled=filled,
+        closure_ev=RYD_TO_EV * wedge(closure),
+        spread_ev=None if spread is None else RYD_TO_EV * wedge(spread),
+        outside_ev=None if outside is None else RYD_TO_EV * wedge(outside))
+    edges = {}
+    for name, mask, pick in (("valence edge", filled, np.argmax), ("conduction edge", ~filled, np.argmin)):
+        if not mask.any():
+            continue
+        at = np.unravel_index(pick(np.where(mask, energy_ev, -np.inf if pick is np.argmax else np.inf)), mask.shape)
+        edges[name] = dict(
+            k=int(at[0]), band=int(at[1]) + 1, closure_mev=round(1000.0 * float(out["closure_ev"][at]), 3),
+            **({} if spread is None else dict(spread_mev=round(1000.0 * float(out["spread_ev"][at]), 3))),
+            **({} if outside is None else dict(outside_mev=round(1000.0 * float(out["outside_ev"][at]), 3))))
+    tail.receipt["indicators"] = edges
+    if path is not None:
+        collectives.rank0_transaction(
+            path, stage="band_tail.indicators",
+            write=lambda: write_band_tail_indicators(
+                path, out["kpoints"], out["energy_ev"], out["closure_ev"], out["spread_ev"], out["outside_ev"]))
+    return out
+
+
 def _result_stores(residues: list, low: list, n_q: int, n: int, mesh_xy, *, line: bool, host_bytes: float,
                    device_bytes: float, n_poles: int = len(COMMON_POLES), n_low: int = 4,
                    exact_stores: list | None = None, n_exact: int = 0) -> None:
@@ -2006,11 +2059,17 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
     from file_io.tangential_store import (
         open_tangential_model, read_tangential_matrix, validate_tangential_model)
     from .v_source import VSource
+    indicator_file = _indicator_path(config)
+    indicators = bool(getattr(getattr(config, "sigma", None), "band_tail_indicators", False))
     del config
     lap = Laps(tail.receipt["seconds"])
     n_q, n = int(tail.wedge.n_wedge), int(meta.mu_basis.n_packed)
     line = tail.crystal is not None
     acc, weights = None, tail.wedge.star_sizes()
+    # Output only (gw.band_tail_electrons.closure_indicators): the same traces with half the difference of the
+    # two bounds in place of their mean, and with the part of the outside term alone.
+    acc_spread = acc_outside = None
+    spread_low: list = []
     # W ~ 2 B_k g_k / (z^2 - g_k^2), and the matrices that wait for the stored bands' part.
     tail.residues, low = [], []
     exact = None
@@ -2035,11 +2094,15 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
         crystal_on_device = False
 
         def _ensure_pull_crystal() -> None:
-            nonlocal acc, crystal_on_device
+            nonlocal acc, acc_spread, acc_outside, crystal_on_device
             if not line or crystal_on_device:
                 return
             tail.crystal.to_device(mesh_xy)
             acc = tail.potentials.empty_pull(**({} if tail.outside is None else dict(with_local=True)))
+            if indicators and _five(tail.crystal):
+                acc_spread = tail.potentials.empty_pull(**({} if tail.outside is None else dict(with_local=True)))
+            if indicators and tail.outside is not None:
+                acc_outside = tail.potentials.empty_pull(with_local=True)
             crystal_on_device = True
 
         acc_bytes = (
@@ -2090,6 +2153,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                             algebra.pole_stage, mesh_xy, operands, poles2,
                             whole=_group_whole(tail, group, n, mesh_xy), edge=tail.edge_ry,
                             **(dict(first=float(tail.first)) if five else {}),
+                            **(dict(spread=True) if five and indicators else {}),
                             **({} if exact is None else dict(reach=exact.reach)))
                         operands.clear()
                         _refuse_unsound(mesh_xy, out)
@@ -2097,6 +2161,8 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                         _res_out, _low_out = list(out.pop("residues")), list(out.pop("low"))
                         _more_out = [] if exact is None else list(out.pop("between"))
                         dressed = () if exact is None else tuple(out.pop("dressed"))
+                        _spread_out = list(out.pop("spread_low", ()))
+                        spread_parts = tuple(out.pop("spread_pull", ()))
                         if not tail.residues:                       # now: they would lie beside the peak of the algebra
                             _result_stores(
                                 tail.residues, low, n_q, n, mesh_xy, line=line,
@@ -2114,6 +2180,18 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                             store.put_device(q0, c_x, delete=True)
                         del _res_out, _low_out, _more_out
                         lap("to the host")
+                        if _spread_out:
+                            if not spread_low:
+                                _result_stores([], spread_low, n_q, n, mesh_xy, line=True, host_bytes=cum_host,
+                                               device_bytes=avail_finish, n_poles=0, n_low=len(_spread_out))
+                            for store, x in zip(spread_low, _spread_out):
+                                c_x = _to_complex_sym(x, mesh_xy, real=group.real, tail=tail,
+                                                      span=group.span, meta=meta, sym=sym)
+                                if c_x is not x:
+                                    safe_delete(x)
+                                store.put_device(q0, c_x, delete=True)
+                        del _spread_out
+                        lap("indicators")
                         pull_parts = tuple(out.pop("pull"))
                         del out
                         if group.fields:
@@ -2124,8 +2202,22 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                                 collectives.device_put_process_local_cached(np.int32(i), rep),
                                 collectives.device_put_process_local_cached(np.float64(weights[iq]), rep),
                             )
+                            s_spread = s_outside = None
+                            if spread_parts and acc_spread is not None:
+                                s_spread = _weighted_program(mesh_xy, paired, len(spread_parts))(
+                                    spread_parts,
+                                    collectives.device_put_process_local_cached(np.int32(i), rep),
+                                    collectives.device_put_process_local_cached(np.float64(weights[iq]), rep),
+                                )
+                            if acc_outside is not None:             # zeros in the form of s: the closure has no part
+                                s_outside = _weighted_program(mesh_xy, paired, len(pull_parts))(
+                                    pull_parts,
+                                    collectives.device_put_process_local_cached(np.int32(i), rep),
+                                    collectives.device_put_process_local_cached(np.float64(0.0), rep),
+                                )
                             if i + 1 == len(group.rows):
                                 release_spill_tree(pull_parts)
+                                release_spill_tree(spread_parts)
                             f_dev, waves_iq = _restore_field(tail, iq, i, f_ref, paired, h_inv_for_fields, mesh_xy)
                             if exact is not None:
                                 dr_iq = _weighted_program(mesh_xy, paired, len(dressed))(
@@ -2140,15 +2232,32 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                                 c_out = _restore_outside(tail, group.outside.pop(0), mesh_xy)
                                 try:
                                     s_joined = tail.outside.join(s, c_out, weights[iq])
+                                    if s_spread is not None:        # the local tables read the same matrices
+                                        joined = tail.outside.join(s_spread, c_out, 0.0)
+                                        safe_delete(s_spread)
+                                        s_spread = joined
+                                    if s_outside is not None:
+                                        joined = tail.outside.join(s_outside, c_out, weights[iq])
+                                        safe_delete(s_outside)
+                                        s_outside = joined
                                 finally:
                                     safe_delete(c_out)
                                 if s_joined is not s:
                                     safe_delete(s)
                                 s = s_joined
                             acc = tail.potentials.pull(acc, iq, f_dev, s, paired, waves=waves_iq)
+                            if s_spread is not None or s_outside is not None:
+                                lap("electron closure", acc)
+                                if s_spread is not None:
+                                    acc_spread = tail.potentials.pull(acc_spread, iq, f_dev, s_spread, paired, waves=waves_iq)
+                                    safe_delete(s_spread)
+                                if s_outside is not None:
+                                    acc_outside = tail.potentials.pull(acc_outside, iq, f_dev, s_outside, paired, waves=waves_iq)
+                                    safe_delete(s_outside)
+                                lap("indicators", acc_spread, acc_outside)
                             safe_delete(f_dev, s, *(jax.tree.leaves(waves_iq) if waves_iq is not None else ()))
                         group.fields = []
-                        release_spill_tree((pull_parts, dressed))
+                        release_spill_tree((pull_parts, dressed, spread_parts))
                         dressed = ()
                         lap("electron closure", acc)
                     finally:
@@ -2157,7 +2266,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                         safe_delete(h_inv_for_fields)
         _ensure_pull_crystal()
         _finish_zeta()
-        for st in (*tail.residues, *low, *(() if exact is None else exact.stores)):
+        for st in (*tail.residues, *low, *(() if exact is None else exact.stores), *spread_low):
             if not st.is_resident:
                 st.flush(agree=True)
         if line:
@@ -2173,6 +2282,8 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                 tail, acc, low, wfns, meta, mesh_xy, sym=sym, lap=lap, room_bytes=el_room,
             )
             acc, low = None, []
+            # Closure and outside term, before the exact product; read only where the indicators follow.
+            closed = tail.electrons.value if (acc_spread is not None or acc_outside is not None) else None
             if exact is not None:
                 exact_room = (
                     int(_remaining_hbm(mesh_xy, wfns, tail.crystal, tail.residues, outside_grids,
@@ -2194,14 +2305,25 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                        for name in ("exchange", "correlation")},
                     "mixed over fitted": round(float(np.mean((x["mixed_x"] / x["fitted_x"])[near])), 6),
                     "grid": x["grid"], "tile": x["tile"]}
+            if acc_spread is not None or acc_outside is not None:
+                # After every result: nothing that a level is made of reads these.
+                from .band_tail_electrons import closure_indicators
+                a_spread, a_outside, l_spread = acc_spread, acc_outside, spread_low
+                acc_spread, acc_outside, spread_low = None, None, []
+                found = closure_indicators(
+                    tail, a_spread, l_spread, a_outside, wfns, meta, mesh_xy, sym=sym, lap=lap, room_bytes=el_room)
+                tail.indicators = _report_indicators(tail, found, closed, sym, indicator_file)
     except BaseException as exc:
         _finish_zeta(exc)
         if acc is not None:
             release_spill_tree(acc)
         if exact is not None:
             exact.release()
-        for st in low:
+        for st in (*low, *spread_low):
             st.release()
+        for extra in (acc_spread, acc_outside):
+            if extra is not None:
+                release_spill_tree(extra)
         tail.release_all()
         raise
     tail.release_work()
@@ -2311,6 +2433,14 @@ def add_band_tail_sigma(body, tail: BandTail, wfns, meta, mesh_xy, *, config, op
             f"{o['rank']:.0f} of {o['charges']:.0f} fields, pairs from {o['low_ha']:.2f} (space ends at "
             f"{o['nominal_ha']:.2f}) to {o['high_ha']:.2f} Ha, width {o['width_ha']:.2f} Ha, next order "
             f"{100.0 * o['next_order']:.1f} %, c = " + " ".join(f"{x:.4e}" for x in o["coefficients"]))))
+    edges = r.get("indicators", {})
+    if edges:                                                       # one line per band edge; the file has all states
+        keys = [k for k in ("closure_mev", "spread_mev", "outside_mev") if k in next(iter(edges.values()))]
+        names = dict(closure_mev="closure", spread_mev="half distance", outside_mev="outside")
+        details.append(("indicators", ", ".join(names[k] for k in keys) + " (meV)"))
+        for name, e in edges.items():
+            details.append((name, f"k {e['k']} band {e['band']}: " + ", ".join(
+                f"{e[k]:+.1f}" if k == "closure_mev" else f"{e[k]:+.2f}" for k in keys)))
     emit_milestone(
         "Completed band-tail Sigma_c",
         elapsed_s=r.get("seconds", {}).get("Sigma_c"),
