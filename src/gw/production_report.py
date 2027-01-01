@@ -343,6 +343,7 @@ _VERBOSE_ONLY_PARAM_NAMES = frozenset({
     "Sigma quad eps",
     "degeneracy avg",
     "zeta_rcond",
+    "zeta_rank",
     "artifact store",
 })
 
@@ -520,7 +521,8 @@ def parameter_rows(config, *, compact: bool = False) -> list[ParameterRow]:
     if backend is not None:
         rcond = getattr(backend, "zeta_rcond", None)
         if rcond is not None:
-            rows.append(ParameterRow("zeta_rcond", f"{float(rcond):.0e}", src("zeta_rcond")))
+            rows.append(ParameterRow("zeta_rcond", f"{float(rcond):.0e}", src("zeta_rcond")) if rcond < 1.0
+                        else ParameterRow("zeta_rank", f"{int(rcond)}", src("zeta_rank")))
 
     rst_q = getattr(config, "restart_q_storage_raw", None)
     rot_k = getattr(config, "qp_rotations_k_storage", None)

@@ -607,7 +607,17 @@ energy. Changes of the total energy, in meV:
 | 35 eV (60 bands) | 12.2 | 2.2 | 4.2 | 2.5 | 1.1 | 12.1 |
 
 Largest and last are counted from the first step, the rms from the mean. The last three columns are the largest contributions, not all at the same time: what the integrator does with exact forces, and the energy of each part against the work of its own force. The points are
-chosen anew at every step, and two sets for the same geometry give values of $E_c$ that differ by 2 meV, because the fit keeps another number of functions for each of them (476 to 507 above `zeta_rcond`): at equal numbers 0.4 meV are left. That scatter, once 6 meV from one step to the next, is most of what remains. With a time step of 1 fs the integrator alone would change the energy by 10 meV, with 2 fs by 31.
+chosen anew at every step, and two sets for the same geometry give values of $E_c$ that differ by 2 meV. That scatter, once 6 meV from one step to the next, is most of what remains. With a time step of 1 fs the integrator alone would change the energy by 10 meV, with 2 fs by 31.
+
+**The same number of functions in every fit** (`zeta_rank`) removes most of the scatter. The cutoff `zeta_rcond` keeps another number $N$ for every set of points, and each function more lowers $E_c$ by about $A/N^2$, $A=0.613\ {\rm eV}\,N_{el}^2$ with $N_{el}$ electrons
+([total energies](#total)). At the geometries of the two trajectories, with the same points:
+
+| stored bands up to | functions kept | rms of $E_c$ about a smooth curve, meV | largest change of the total energy, meV |
+|---|---|---|---|
+| 62 eV (150 bands) | 831 to 902, then always 820 | 1.05, then 0.61 | 4.8, then 2.6 |
+| 35 eV (60 bands) | 476 to 507, then always 470 | 1.49, then 0.46 | 12.2, then 3.0 |
+
+In the cell with 46 atoms two sets of 50 points per occupied band differ by 136 meV in $E_c$, and by 8 meV if both keep 5,700 functions. The forces do not notice: on O they change by 0.001 eV/Å, and those on Na scatter as before.
 
 **What the trial vectors of the omitted bands leave open** is smaller. They are made from moments with a [regular part](band-tail.md#regular) of 1 %, and the slope keeps
 them fixed (section 4), also where the band tail [repairs](band-tail.md#consistent) $M_3$. So the force misses terms of first order in both. With them the slope of a small model agrees

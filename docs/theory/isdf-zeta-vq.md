@@ -88,6 +88,10 @@ C_q^{+}=BB^\dagger,\qquad
 \kappa_{\mathrm{eff}}\le 1/\epsilon_\zeta .
 $$
 
+`zeta_rank` fixes the number of eigenvalues kept instead, the largest ones. Then runs with other
+points or geometries work in spaces of the same dimension, which RPA energies need to be
+[comparable](rpa-forces.md#accuracy).
+
 The cut is never placed inside a degenerate multiplet: it moves down to
 drop the whole block. \(C_q\) commutes with the point group when the centroid
 set is orbit-closed, so a cut between blocks keeps the retained span
