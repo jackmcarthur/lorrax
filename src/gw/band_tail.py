@@ -1853,9 +1853,11 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     tail.outside = OutsideTerm(
                         fields, crystal, tail.wedge.star_sizes(), volume=float(meta.cell_volume), spin=g_s)
                 if prebuilt is None and bool(getattr(getattr(config, "sigma", None), "band_tail_exact", False)):
-                    from .band_tail_filled import FilledPairs
-                    filled = FilledPairs(fields, wfn, meta, levels, mesh_xy, n_moments=5 if _five(crystal) else 4)
-                    lap("filled pairs", filled.psi, filled.at)
+                    from . import band_tail_filled
+                    if band_tail_filled.MOMENTS:
+                        filled = band_tail_filled.FilledPairs(
+                            fields, wfn, meta, levels, mesh_xy, n_moments=5 if _five(crystal) else 4)
+                        lap("filled pairs", filled.psi, filled.at)
                 left_out_all: list[int] = []
                 tables: list[int] = []                              # host bytes of the orbital tables, once they are there
 
