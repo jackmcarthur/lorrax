@@ -670,10 +670,11 @@ def test_p0_6_response_bank_reset_group_and_closing_reader_source_and_behavior(m
     from contextlib import ExitStack, closing
     from gw import response_bank as rb
 
-    # Verify structural wiring in _produce_sample_bank_impl:
+    # Verify structural wiring in _produce_sample_bank_impl and StreamedBank.reset_group:
+    from file_io._slab_io_rank import StreamedBank
     src = inspect.getsource(rb._produce_sample_bank_impl)
-    assert "reset_group" in src
-    assert "written[:] = False" in src
+    assert "stream_bank.reset_group()" in src
+    assert "written[:] = False" in inspect.getsource(StreamedBank.reset_group)
     assert "closing(stream_bank.reader(_reader_schedule))" in src
 
     # Behavioral check on closing() + reset_group() semantics with a real generator + StreamedBank-like mock.
