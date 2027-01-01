@@ -24,6 +24,7 @@ write_zeta           = true    # keeps tmp/zeta.h5, which a restart with the ban
 
 1. **Stored bands up to 55 eV above the valence edge**, no more. Their number follows from the volume of the cell alone, about one orbital per 5 bohr³
    in a solid and per 6 to 7 in a sheet with its vacuum, and twice that for spinors. Let the NSCF run make a few more, then count them in the WFN.
+   With bands to 35 to 41 eV the $E_c$ force was 1.7 % off in CO, 2.3 % in GaAs and 2.2 % in hBN.
 2. **Interpolation points by tolerance, for exactly these bands:** `lorrax interp-points` with `p_tolerance = 5.0` (meV) and the `number_bands` of the run. Never raise
    `number_bands` with old points: with 1 to 2 points per band the $E_c$ force of silicon was 1 to 11 % off, although more bands were stored.
    Oxygen needs this more than other atoms. In 184 atoms of an aluminosilicate, with 12,800 of the 21,890 points that `interp-points` predicts and bands up to 32 eV, twice the points change
@@ -190,8 +191,8 @@ A trajectory is a loop over complete runs: SCF, NSCF, points, and for an exciton
 ([ground state](../theory/rpa-forces.md#accuracy), [exciton](../theory/exciton-forces.md#accuracy)):
 
 1. **The total energy** is that of `pw.x`, plus what the header of `rpa_forces.dat` tells to add, plus the energy of the exciton (`eigenvalues.dat`), plus the kinetic energy of the atoms.
-2. **The same numbers of points and stored bands and the same `force_frequencies` at every step**, all given by hand. Choose the points anew at every step, for the bands of the run. Store bands up to 60 eV.
-    With 35 eV the force of the exciton is as good, but the energy of the ground state drifts by 4 to 8 % of the kinetic energy and can jump.
+2. **The same numbers of points and stored bands and the same `force_frequencies` at every step**, all given by hand. Choose the points anew at every step, for the bands of the run. Bands up to 35 eV conserved the energy of CO
+    as well as bands up to 62 eV. Where the highest stored band and the next one come closer than 1 meV, GW stops (`BandWindowDegeneracyError`). Take one band more for this step.
 3. **Take the common force of all atoms out,** with the masses as weights. The code prints it and leaves it in.
 4. **Follow an exciton by its character, not by its number.** Excitons of other symmetry cross it. The next one is that with the largest
 

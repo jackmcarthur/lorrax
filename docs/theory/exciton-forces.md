@@ -364,11 +364,12 @@ parts against the work of their own forces, in meV:
 
 | stored bands up to | total energy | time step | $E_x-E_{xc}$ | $E_c$ | exciton |
 |---|---|---|---|---|---|
-| 62 eV (150 bands) | 10.9 | 3.2 | 2.7 | 5.7 | 10.3 |
-| 35 eV (60 bands) | 71.4 | 3.1 | 1.5 | 81.1 | 12.9 |
+| 62 eV (150 bands) | 9.0 | 3.2 | 2.9 | 4.0 | 8.9 |
+| 35 eV (60 bands) | 6.1 | 3.2 | 2.1 | 8.3 | 13.7 |
 
-With 150 bands the change belongs to the bond length, not to the time: at the same length it is the same on the way out and back to 1 or 2 meV. The part of the exciton is 0.3 % of its force of 8.1 to 9.8 eV/Å. The forces of the exciton on C and O agree to 0.07 eV/Å at every step,
-also where band 2, with 6 % of the hole, comes to lie deeper than $0.75\,E_{\rm gap}$. With 60 bands the exciton does as well, but $E_c$ of the ground state does not: its force along the bond is 1 to 3 % too small, and it [jumps](rpa-forces.md#accuracy) by 45 meV at 1.39 Å.
+The change belongs to the bond length more than to the time: at the same length it is the same on the way out and back to 1 to 4 meV. The part of the exciton is 0.3 to 0.4 % of the work of its force, 3.3 eV on the way out. With 60 bands $E_c$ has the
+opposite sign and takes half of it away. The forces of the exciton on C and O, 8 to 9.8 eV/Å, balance to 0.09 eV/Å at every step, also where band 2, with 6 % of the hole, comes to lie deeper than $0.75\,E_{\rm gap}$. One of the steps with 60 bands,
+at 1.37 Å, was made with 61, because bands 60 and 61 cross there within 1 meV.
 
 **Weights alone.** All 23 states of the displaced silicon cell within 3.2 eV of the band edges, 17 holes and 6 electrons, one at a time against exact slopes
 with all bands and no interpolation:

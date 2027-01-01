@@ -591,24 +591,24 @@ energy. Changes of the total energy, in meV:
 
 | stored bands up to | largest | rms | after one period | of the largest: time step | $E_x-E_{xc}$ | $E_c$ |
 |---|---|---|---|---|---|---|
-| 62 eV (150 bands) | 5.1 | 1.8 | 0.4 | 2.5 | 1.5 | 3.9 |
-| 35 eV (60 bands) | 21.5 | 6.3 | 5.9 | 2.5 | 1.2 | 21.4 |
+| 62 eV (150 bands) | 4.8 | 1.8 | 2.2 | 2.5 | 2.3 | 3.9 |
+| 35 eV (60 bands) | 12.2 | 2.2 | 4.2 | 2.5 | 1.1 | 12.1 |
 
-The last three columns are the largest contributions, not all at the same time: what the integrator does with exact forces, and the energy of each part against the work of its own force. The points are chosen anew at every step, which
-makes the energies scatter by 1 to 2 meV. With a time step of 1 fs the integrator alone would change the energy by 10 meV, with 2 fs by 31.
+Largest and last are counted from the first step, the rms from the mean. The last three columns are the largest contributions, not all at the same time: what the integrator does with exact forces, and the energy of each part against the work of its own force. The points are
+chosen anew at every step, and two sets for the same geometry give values of $E_c$ that differ by 2 meV. That scatter, once 6 meV from one step to the next, is most of what is left. With a time step of 1 fs the integrator alone would change the energy by 10 meV, with 2 fs by 31.
 
 **What the trial vectors of the omitted bands leave open** is smaller. They are made from moments with a [regular part](band-tail.md#regular) of 1 %, and the slope keeps
 them fixed (section 4), also where the band tail [repairs](band-tail.md#consistent) $M_3$. So the force misses terms of first order in both. With them the slope of a small model agrees
 with differences of its energy to $10^{-5}$, but the crystals stay as far from their exact forces as before (Si 0.13 instead of 0.11 %, GaAs 1.80 instead of 1.77, hBN 1.49 instead
-of 1.62). In the 184 atoms they change the force on O by 0.005 eV/Å
+of 1.62), and CO with 60 bands conserves its energy no better. In the 184 atoms they change the force on O by 0.005 eV/Å
 (rms) and that on the two S atoms by 0.025, and the step takes 8 % longer. They are left out. Between a regular part of 1 and 0.3 % $E_c$ changes by 0.45 eV there and the force on O by 0.012 eV/Å (rms),
 with the complete slope by 0.015; on S it is 0.03 and 0.16. The force of an exciton in a cell of the same size moves by 0.0004 eV/Å (rms) and at most 0.006.
 
 The forces sum to zero if the energy does not change when all atoms shift together and if its derivative is complete. Rank 0 prints the sum, and the code does not remove it. In a
 two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 86 and 83 meV/bohr. Cells folded from the small ones and with their atoms in another order
-give the $E_c$ force of the small cell on every atom to 0.02 % (Si, 16 atoms), 0.6 % (GaAs, 16 atoms) and 0.13 % (MoS₂, 108 atoms at $\Gamma$ against 3 atoms with
-$6\times6\times1$ k points and 12 symmetry operations), that of $E_x-E_{xc}$ to 0.02 % or better. The difference comes from the bands within 1 Ry of the
-[border](#border), which are not the same in both cells. One and four GPUs agree to all printed digits, and in hBN with $3\times3\times1$ k points the wedge
+give the $E_c$ force of the small cell on every atom to 0.06 % (Si, 16 atoms), 0.6 % (GaAs, 16 atoms) and 0.13 % (MoS₂, 108 atoms at $\Gamma$ against 3 atoms with
+$6\times6\times1$ k points and 12 symmetry operations), that of $E_x-E_{xc}$ to 0.02 % or better. The two larger numbers are from a time when all bands within 1 Ry of the
+[border](#border), which are not the same in both cells, were left out of its solve. One and four GPUs agree to all printed digits, and in hBN with $3\times3\times1$ k points the wedge
 of 5 q gives the forces of all 9 to 0.001 meV/bohr.
 
 ### Total energies {#total}
