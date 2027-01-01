@@ -1548,6 +1548,13 @@ def _c_real_part_program():
     return jax.jit(lambda c_all: c_all.real)
 
 
+@lru_cache(maxsize=2)
+def _envelope_weights_program():
+    """Fused masked projector envelope ``(n_own, n_s)`` float64 (0.0 on padded rows)."""
+    return jax.jit(lambda b_all, live_mask: jnp.where(
+        live_mask[:, None], jnp.asarray(_envelope_weights(b_all), dtype=jnp.float64), jnp.float64(0.0)))
+
+
 @lru_cache(maxsize=4)
 def _atom_orbitals_program(pad_s: int):
     """``(1, 2, len(slots), ns, n_s)`` of atom ``at`` of a group, zeros for slots behind the last one."""
@@ -2349,11 +2356,7 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
     agree = largest_of_ranks(ctx.mesh) if use_mesh_reduce else lambda x: type(x)(reduce_fn(x, "max"))
 
     tilde, g, left_out = ctx.u if isinstance(ctx.u, LocalOrbitals) else ctx.local_orbitals(agree)
-    env_dev = jnp.where(
-        jnp.asarray(live, dtype=bool)[:, None],
-        jnp.asarray(_envelope_weights(ctx.b_all_dev), dtype=jnp.float64),
-        jnp.float64(0.0),
-    )
+    env_dev = _envelope_weights_program()(ctx.b_all_dev, jnp.asarray(live, dtype=bool))
     n_kernels = int(ctx.c_all_dev.shape[1])
     keep_long = bool(getattr(ctx, "keep_long", False))
     position = jnp.asarray(ctx.pos_padded_np, jnp.float64) if keep_long else None

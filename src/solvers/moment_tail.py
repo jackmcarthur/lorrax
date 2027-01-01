@@ -1680,7 +1680,8 @@ def stationary_moments(ops: DenseOps, trials, nodes, *, vectors, energies, resid
     few = len(nodes) if vector_trials is None else min(int(vector_trials), len(nodes))
     lag = _interpolation(tuple(nodes)[:few], w)
     t0_0 = trials[0][0]
-    sample = vectors if (not isinstance(vectors, jax.core.Tracer) and vectors.nbytes > t0_0.nbytes) else t0_0
+    sample = (vectors if (not isinstance(vectors, jax.core.Tracer) and not isinstance(t0_0, jax.core.Tracer)
+                          and vectors.nbytes > t0_0.nbytes) else t0_0)
     can_pack = (
         int(vectors.shape[2]) > 0
         and _can_pack_mm(ops, sample, pack_mm=pack_mm, need_vcat=True)

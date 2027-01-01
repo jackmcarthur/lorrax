@@ -390,9 +390,6 @@ def face_ops(mesh) -> DenseOps:
                 break
         if done is not None and not np.all(done):
             poison_w = np.where(done, 1.0, np.nan)
-            k_counts: dict[int, int] = {}
-            for a in jax.tree.leaves(kept):
-                k_counts[id(a)] = k_counts.get(id(a), 0) + 1
 
             def _poison(a):
                 if not np.issubdtype(a.dtype, np.inexact):
@@ -400,7 +397,7 @@ def face_ops(mesh) -> DenseOps:
                 if a.ndim == 1:
                     vals = np.where(done, np.asarray(a), np.nan).astype(a.dtype, copy=False)
                     return vals if isinstance(a, np.ndarray) else device_put_process_local(vals, rep)
-                return lin((poison_w, a), donate_first=(k_counts.get(id(a), 0) == 1))
+                return lin((poison_w, a))
 
             kept = jax.tree.map(_poison, kept)
         return (kept, picked) if return_index else kept
@@ -1471,8 +1468,9 @@ def trial_stats_program(mesh):
 
 def all_finite_dev(arrays, mesh):
     """Device finiteness flags for ``arrays`` on ``_FACE`` via the fixed 1-array checker."""
-    leaves = [t for t in arrays if getattr(t, "ndim", 0) == 3 and np.issubdtype(t.dtype, np.inexact)]
-    other = [t for t in arrays if getattr(t, "ndim", 0) != 3 and np.issubdtype(getattr(t, "dtype", np.int32), np.inexact)]
+    items = list(arrays)
+    leaves = [t for t in items if getattr(t, "ndim", 0) == 3 and np.issubdtype(t.dtype, np.inexact)]
+    other = [t for t in items if getattr(t, "ndim", 0) != 3 and np.issubdtype(getattr(t, "dtype", np.int32), np.inexact)]
     if any(not bool(np.all(np.isfinite(np.asarray(t)))) for t in other):
         return False
     if not leaves:
