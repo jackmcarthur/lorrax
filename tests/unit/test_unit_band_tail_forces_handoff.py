@@ -561,7 +561,8 @@ def test_build_and_finish_band_tail_prebuilt_handoff_exact_parity_and_zero_dupli
                     if isinstance(hc[key], list):
                         assert len(hc[key]) == len(hw[key])
                         for a, b_arr in zip(hc[key], hw[key], strict=True):
-                            np.testing.assert_allclose(b_arr, a, rtol=1e-13, atol=1e-13)
+                            # The repair of M_3 and the bounds of M_0 invert metrics lifted by 1e-6: rounding grows that much.
+                            np.testing.assert_allclose(b_arr, a, rtol=1e-13, atol=1e-11)
                     else:
                         np.testing.assert_allclose(hw[key], hc[key], rtol=1e-13, atol=1e-13)
 
