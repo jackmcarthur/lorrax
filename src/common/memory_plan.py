@@ -2350,10 +2350,13 @@ def build_gw_memory_plan(
     band_tail_moments: int = 4,
     band_tail_outside: bool = False,
     band_tail_exact: bool = False,
+    band_tail_indicators: bool = False,
     forces_rpa: bool = False,
     forces_carriers: bool = False,
     forces_only: bool = False,
+    forces_outside: bool = False,
     force_frequencies: int = 0,
+    n_occ: int | None = None,
 ) -> MemoryPlan:
     """Build the universal GWJAX :class:`MemoryPlan`."""
     from gw import stage_inventory as inv
@@ -2421,8 +2424,11 @@ def build_gw_memory_plan(
         band_tail_moments=int(band_tail_moments),
         band_tail_outside=bool(band_tail_outside),
         band_tail_exact=bool(band_tail_exact),
+        band_tail_indicators=bool(band_tail_indicators),
         forces_rpa=bool(forces_rpa), forces_carriers=bool(forces_carriers),
-        forces_only=bool(forces_only), force_frequencies=int(force_frequencies or 0),
+        forces_only=bool(forces_only), forces_outside=bool(forces_outside),
+        force_frequencies=int(force_frequencies or 0),
+        n_occ=(int(n_occ) if (n_occ is not None and int(n_occ) > 0) else None),
     )
     eval_kw = dict(
         deck=deck, budget_bytes=budget_bytes, linalg=linalg, backend=backend,

@@ -1239,3 +1239,95 @@ def test_pole_fit_mu_monotonicity_no_4096_cliff():
     assert s4_4096 / s4_4095 < 1.05
 
 
+def test_band_tail_filled_indicators_and_forces_outside_pricing_and_monotonicity():
+    """Exact HBM/Host deltas and 1/P strong-scaling monotonicity for band_tail_filled
+    (band_tail_exact + n_occ), band_tail_indicators (spread + outside), and forces_outside."""
+    from common.memory_plan import build_gw_memory_plan
+    from gw.production_report import memory_budget_table_lines
+    from gw.stage_inventory import BAND_TAIL_ACC_FIELDS, Deck, band_tail_plan, forces_plan
+
+    base = dict(
+        nk=8, n_parent=4, nq=4, ns=1, nb=128, nb_qp=32, ng=12000, ng_zeta=12000,
+        fft=(48, 48, 48), nmu=2048, kgrid=(2, 2, 2),
+        compute_mode="tangential", band_tail_sets=2, band_tail_moments=5,
+        band_tail_outside=True, n_occ=16,
+    )
+    # 1. band_tail_filled: N_q == 1 fused zero-rows vs N_q > 1 3-tier rows/S stores.
+    d_q1 = Deck(**{**base, "nk": 1, "n_parent": 1, "nq": 1, "kgrid": (1, 1, 1), "band_tail_exact": False})
+    d_q1_ex = Deck(**{**d_q1.__dict__, "band_tail_exact": True})
+    p_q1 = band_tail_plan(d_q1, 4, budget_bytes=63.4e9, host_budget_bytes=60.0e9)
+    p_q1_ex = band_tail_plan(d_q1_ex, 4, budget_bytes=63.4e9, host_budget_bytes=60.0e9)
+    assert p_q1_ex["s1_hbm_bytes"] > p_q1["s1_hbm_bytes"]
+    # N_q == 1 fused zero-rows adds 0 to Stage-1 host/disk stores; N_q > 1 adds rows+S stores.
+    d_qm = Deck(**{**base, "band_tail_exact": False})
+    d_qm_ex = Deck(**{**base, "band_tail_exact": True})
+    p_qm = band_tail_plan(d_qm, 4, budget_bytes=63.4e9, host_budget_bytes=60.0e9)
+    p_qm_ex = band_tail_plan(d_qm_ex, 4, budget_bytes=63.4e9, host_budget_bytes=60.0e9)
+    assert p_qm_ex["s1_hbm_bytes"] > p_qm["s1_hbm_bytes"]
+    assert p_qm_ex["s2_host_bytes"] > p_qm["s2_host_bytes"]
+
+    # 2. band_tail_indicators: spread (5-moment) + outside acc_G, spread_low stores, s2_dense & n_pull_faces.
+    d_ind = Deck(**{**base, "band_tail_indicators": True})
+    p_no_ind = band_tail_plan(d_qm, 4, budget_bytes=63.4e9, host_budget_bytes=60.0e9)
+    p_ind = band_tail_plan(d_ind, 4, budget_bytes=63.4e9, host_budget_bytes=60.0e9)
+    qm_full = 16.0 * 4 * 2048 * 2048 / 4.0
+    assert p_ind["s2_hbm_bytes"] > p_no_ind["s2_hbm_bytes"]
+    assert (p_ind["low_dev_bytes"] + p_ind["s2_host_bytes"]) - (p_no_ind["low_dev_bytes"] + p_no_ind["s2_host_bytes"]) == pytest.approx(5.0 * qm_full)
+
+    # 3. forces_outside + n_occ preference in forces_plan.
+    d_f0 = Deck(**{**base, "band_tail_sets": 1, "band_tail_moments": 4, "band_tail_outside": False,
+                   "forces_rpa": True, "forces_only": True, "forces_outside": False, "n_occ": 16})
+    d_fo = Deck(**{**d_f0.__dict__, "forces_outside": True})
+    d_f_occ32 = Deck(**{**d_f0.__dict__, "n_occ": 32})
+    fp0 = forces_plan(d_f0, 4, budget_bytes=32.0e9, host_budget_bytes=60.0e9, for_min_p=True)
+    fpo = forces_plan(d_fo, 4, budget_bytes=32.0e9, host_budget_bytes=60.0e9, for_min_p=True)
+    fp32 = forces_plan(d_f_occ32, 4, budget_bytes=32.0e9, host_budget_bytes=60.0e9, for_min_p=True)
+    n_r = float(48 * 48 * 48)
+    n_2z = min(n_r, 8.0 * 12000.0)
+    m_eff = 8.0 * 2048 * 2048 / 4.0
+    qm_eff = 4.0 * m_eff
+    assert fpo["moments_host_bytes"] - fp0["moments_host_bytes"] == pytest.approx(2.0 * 0.5 * qm_eff)
+    assert fpo["orbitals_hbm_bytes"] > fp0["orbitals_hbm_bytes"] + 479.0 * n_r
+    assert fpo["closure_hbm_bytes"] - fp0["closure_hbm_bytes"] == pytest.approx(
+        64.0 * n_r + float(BAND_TAIL_ACC_FIELDS) * 8.0 * n_2z / 4.0 + 4.0 * m_eff
+    )
+    assert fp32["orbitals_dev_bytes"] > fp0["orbitals_dev_bytes"]
+
+    # 4. Strong-scaling monotonicity (P = 4 -> 16 -> 64) for all 3 flags & build_gw_memory_plan wiring.
+    d_all_bt = Deck(**{**base, "band_tail_exact": True, "band_tail_indicators": True})
+    for label, fn in (
+        ("band_tail", lambda p: band_tail_plan(d_all_bt, p, budget_bytes=63.4e9, host_budget_bytes=60.0e9)["hbm_bytes"]),
+        ("forces_out", lambda p: forces_plan(d_fo, p, budget_bytes=63.4e9, host_budget_bytes=60.0e9, for_min_p=True)["hbm_bytes"]),
+    ):
+        prev = float("inf")
+        for p_r in (4, 16, 64):
+            cur = fn(p_r)
+            assert cur <= prev + 1e-6, (label, p_r, cur, prev)
+            prev = cur
+
+    prev_mp = float("inf")
+    for p_r in (4, 16, 64):
+        side = int(math.isqrt(p_r))
+        mp = build_gw_memory_plan(
+            nk=8, n_parent=4, nq_irr=4, nb_sigma=32, nb_chi=128, n_mu=2048, nspinor=1,
+            mesh_shape=(side, side), budget_bytes=63.4e9, limit_bytes=72.0e9, total_bytes=80.0e9,
+            backend="CUDA", ngkmax=12000, ng_zeta=12000, fft_grid=(48, 48, 48), kgrid=(2, 2, 2),
+            compute_mode="tangential", n_pole=8, band_tail_sets=2, band_tail_moments=5,
+            band_tail_outside=True, band_tail_exact=True, band_tail_indicators=True,
+            forces_rpa=True, forces_outside=True, n_occ=16,
+        )
+        assert mp.peak_bytes <= prev_mp + 4.0e9 or mp.peak_bytes <= 63.4e9
+        prev_mp = mp.peak_bytes
+
+    lines, _ = memory_budget_table_lines(
+        nk=8, nq_irr=4, nb_sigma=32, nb_chi=128, n_mu=2048, nspinor=1,
+        mesh_shape=(2, 2), budget_bytes=63.4e9, platform="CUDA",
+        ngkmax=12000, ng_zeta=12000, n_parent=4, fft_grid=(48, 48, 48), kgrid=(2, 2, 2),
+        compute_mode="tangential", n_pole=8, band_tail_sets=2, band_tail_moments=5,
+        band_tail_outside=True, band_tail_exact=True, band_tail_indicators=True,
+        forces_rpa=True, forces_outside=True, n_occ=16,
+    )
+    assert any("Band tail" in ln for ln in lines) and any("Forces" in ln for ln in lines)
+
+
+

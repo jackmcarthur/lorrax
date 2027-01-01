@@ -1463,6 +1463,7 @@ class AtomStates:
     shift: np.ndarray                   # (i,): e_ref - eps
     n_r: int
     local: object = None                # (n_own, a, n_s): the functions behind ``g``, orthonormal, of orbitals times the envelope
+    envelope: object = None             # (n_own, n_s) float64: projector envelope weights (0 on padding slots)
 
 
 @lru_cache(maxsize=4)
@@ -2092,7 +2093,7 @@ def _sphere_kernels_wyckoff(ctx, sym_spheres, orbits):
     return (jnp.asarray(basis_all) if ctx.gather_device is not None else basis_all,
             jnp.asarray(kernels_all) if ctx.gather_device is not None else kernels_all,
             idx_g, pos_g, fold_own_loc if r == max_rank else fold_own_loc[:, :, :, :r],
-            g_own_loc, g_owner, c_real_loc if c_is_real else ctx.c_all_dev, left_out, None)
+            g_own_loc, g_owner, c_real_loc if c_is_real else ctx.c_all_dev, left_out, None, None)
 
 
 #: Random sums of the orbitals on a sphere: more than the functions that the orbitals need there.
@@ -2246,10 +2247,11 @@ def _atom_kernels_program(n_columns: int, n_kernels: int = 3, keep_long: bool = 
     from distrib_la import eigh_local
     from runtime.tiles import tile_units
 
-    def one(tilde, g, b, c, w, shift, n_r, position=None):
+    def one(tilde, g, b, c, w, shift, n_r, position=None, w_env=None):
         n_l, n_s, n_x, n_sets = int(tilde.shape[0]), int(tilde.shape[1]), int(b.shape[0]), int(w.shape[0])
         density_km, factors = _density_and_factors(
-            tilde[None], g[None], w, shift, b[None], w_env=_envelope_weights(b)[None],
+            tilde[None], g[None], w, shift, b[None],
+            w_env=(_envelope_weights(b) if w_env is None else w_env)[None],
             n_kernels=n_kernels, joined=False)
         (phi, b_x), n_ops = factors, n_kernels * n_sets
         some = tile_units(8.0 * n_l * n_s, n_x, cap_bytes=1 << 30, balanced=True)       # projectors at a time
@@ -2315,8 +2317,10 @@ def _atom_kernels_program(n_columns: int, n_kernels: int = 3, keep_long: bool = 
             error=jnp.sqrt(jnp.max(jnp.where(norm > 0.0, jnp.sum(lost ** 2, axis=(1, 2)) / jnp.where(norm > 0.0, norm, 1.0), 0.0))))
 
     # Written in place: results that stay between the work space of one atom and the next leave the memory in pieces.
-    def into(held, place, i, tilde, g, b, c, w, shift, n_r, position=None):
-        made = one(tilde[i], g[i], b[i], c[i], w, shift, n_r, None if position is None else position[i])
+    def into(held, place, i, tilde, g, b, c, w, shift, n_r, position=None, w_env=None):
+        made = one(tilde[i], g[i], b[i], c[i], w, shift, n_r,
+                   None if position is None else position[i],
+                   None if w_env is None else w_env[i])
         return made if held is None else jax.tree.map(lambda a, x: a.at[place].set(x), held, made)
     return jax.jit(into, donate_argnums=(0,))
 
@@ -2345,6 +2349,11 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
     agree = largest_of_ranks(ctx.mesh) if use_mesh_reduce else lambda x: type(x)(reduce_fn(x, "max"))
 
     tilde, g, left_out = ctx.u if isinstance(ctx.u, LocalOrbitals) else ctx.local_orbitals(agree)
+    env_dev = jnp.where(
+        jnp.asarray(live, dtype=bool)[:, None],
+        jnp.asarray(_envelope_weights(ctx.b_all_dev), dtype=jnp.float64),
+        jnp.float64(0.0),
+    )
     n_kernels = int(ctx.c_all_dev.shape[1])
     keep_long = bool(getattr(ctx, "keep_long", False))
     position = jnp.asarray(ctx.pos_padded_np, jnp.float64) if keep_long else None
@@ -2357,9 +2366,9 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
         operands = (tilde, g, ctx.b_all_dev, ctx.c_all_dev, *kernel_args,
                     *(() if position is None else (position,)))
         made = jax.tree.map(lambda a: jnp.zeros((len(atoms), *a.shape), a.dtype, device=tilde.sharding),
-                            jax.eval_shape(program, None, 0, 0, *operands))
+                            jax.eval_shape(program, None, 0, 0, *operands, w_env=env_dev))
         for place, i in enumerate(atoms):
-            made = program(made, jnp.int32(place), jnp.int32(i), *operands)
+            made = program(made, jnp.int32(place), jnp.int32(i), *operands, w_env=env_dev)
         weight, error = (np.asarray(made[k])[live[atoms]] for k in ("weight", "error"))
         if agree(float(not (np.isfinite(weight).all() and np.isfinite(error).all()))) > 0.5:
             _raise_nonfinite_kernel()
@@ -2397,7 +2406,7 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
         c_im, c_re = (agree(float(x)) for x in _c_real_bounds_program()(ctx.c_all_dev, jnp.asarray(live)))
         if np.isfinite(c_im) and c_im <= 1.0e-12 * c_re:
             c_states_dev = _c_real_part_program()(ctx.c_all_dev)
-    return basis_out, kernels_out, idx_g, pos_g, fold_dev, g, g, c_states_dev, left_out, tilde
+    return basis_out, kernels_out, idx_g, pos_g, fold_dev, g, g, c_states_dev, left_out, tilde, env_dev
 
 
 def sphere_kernels(orbitals, atoms: OwnAtoms, *, n_atoms: int, n_r: int, e_ref: float, weights,
@@ -2503,7 +2512,7 @@ def sphere_kernels(orbitals, atoms: OwnAtoms, *, n_atoms: int, n_r: int, e_ref: 
         raise ValueError("sphere_kernels: keep_long works atom by atom, without symmetry orbits")
     ctx.room = memory.room_or_none(bucketed=True)
     try:
-        basis_out, kernels_out, idx_g, pos_g, fold_dev, g_loc, g_owner, c_states_dev, left_out, local_dev = (
+        basis_out, kernels_out, idx_g, pos_g, fold_dev, g_loc, g_owner, c_states_dev, left_out, local_dev, env_dev = (
             _sphere_kernels_wyckoff(ctx, sym_spheres, orbits) if use_wyckoff else
             _sphere_kernels_per_atom(ctx, use_mesh_reduce=use_mesh_reduce, reduce_fn=reduce_fn, gather=gather)
         )
@@ -2519,7 +2528,8 @@ def sphere_kernels(orbitals, atoms: OwnAtoms, *, n_atoms: int, n_r: int, e_ref: 
     else:
         g_out_states, shift_states = g_loc, shift
     return (SphereBasis(idx_g, pos_g, basis_out), kernels_out,
-            AtomStates(tuple(numbers), g_out_states, fold_dev, c_states_dev, shift_states, n_r, local_dev), left_out)
+            AtomStates(tuple(numbers), g_out_states, fold_dev, c_states_dev, shift_states, n_r, local_dev, env_dev),
+            left_out)
 
 
 # ---------------------------------------------------------------------------

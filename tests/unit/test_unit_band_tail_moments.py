@@ -2488,4 +2488,71 @@ def test_batched_projector_f_of_f_back_overlapping_pairs_and_scan_ffts_parity(mo
         np.testing.assert_allclose(got_r, ref_r, rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(ref_r).max())))
 
 
+def test_atom_states_envelope_provider_padding_zeros_and_mesh_parity(cpu_mesh_1x1, cpu_mesh_2x2):
+    """``AtomStates.envelope`` carries exact ``_envelope_weights(b)`` on live atoms and exact ``0.0``
+    on padding rows across P=1 and P=4, while preserving backwards-compatible ``envelope=None`` defaults."""
+    toy = _toy(1)
+    ham, points = _hamiltonian(toy, 3.3, True)
+    u_parts = [
+        np.asarray(jnp.stack([g[0], btm.remainder(g)])[..., ham.projectors.index])
+        for g in _functions(toy, ham)
+    ]
+    u_live = np.moveaxis(np.concatenate(u_parts, axis=1), 3, 0)
+    atoms = []
+    for a, (idx, pos) in enumerate(points):
+        b, c = btm.nonlocal_powers(_beta_g(np.zeros(3), a).reshape(4, -1), np.arange(N**3),
+                                   toy.e[a], jnp.asarray(toy.v - E_REF), cart=CART, index=idx)
+        atoms.append((a, idx, pos, b, c))
+        u_live[a, ..., len(idx):] = 0.0
+    n_s = int(u_live.shape[-1])
+    own_raw = _own_atoms(atoms, n_s)
+    n_b, n_k = len(toy.f), len(toy.kpts)
+    k_crys = np.array(toy.kpts)
+    k_of = np.repeat(np.arange(n_k, dtype=np.int32), n_b)
+    eps = np.concatenate([st[4] for st in toy.states])
+    weights = np.ones((1, n_k * n_b), dtype=np.float64) / float(len(toy.states))
+
+    # Pad 2 live atoms into 4 slots: (0, None, 1, None) with non-zero garbage on padded b rows!
+    rng = np.random.default_rng(777)
+    idx_pad = np.zeros((4, n_s), dtype=np.int32)
+    pos_pad = np.zeros((4, n_s, 3), dtype=np.float64)
+    b_pad = rng.standard_normal((4, int(own_raw.b.shape[1]), n_s))
+    c_pad = np.zeros((4, *own_raw.c.shape[1:]), dtype=np.complex128)
+    u_pad = np.zeros((4, *u_live.shape[1:]), dtype=u_live.dtype)
+    for dst, src in ((0, 0), (2, 1)):
+        idx_pad[dst] = own_raw.index[src]
+        pos_pad[dst] = own_raw.position[src]
+        b_pad[dst] = np.asarray(own_raw.b[src]).real
+        c_pad[dst] = np.asarray(own_raw.c[src])
+        u_pad[dst] = u_live[src]
+    own_pad = btm.OwnAtoms((0, None, 1, None), idx_pad, pos_pad, jnp.asarray(b_pad), jnp.asarray(c_pad))
+    want_env = np.asarray(btm._envelope_weights(jnp.asarray(b_pad)), dtype=np.float64).copy()
+    want_env[[1, 3], :] = 0.0
+
+    results = []
+    for mesh in (cpu_mesh_1x1, cpu_mesh_2x2):
+        bas, ker, st, _ = btm.sphere_kernels(
+            (k_crys, k_of, eps, jnp.asarray(u_pad)), own_pad,
+            n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
+            weights=weights, tol=1.0e-5, mesh=mesh,
+        )
+        assert st.envelope is not None and st.envelope.dtype == jnp.float64
+        env_np = np.asarray(st.envelope)
+        assert env_np.shape == (4, n_s)
+        np.testing.assert_allclose(env_np, want_env, rtol=1e-14, atol=1e-14)
+        assert np.array_equal(env_np[1], np.zeros(n_s, dtype=np.float64))
+        assert np.array_equal(env_np[3], np.zeros(n_s, dtype=np.float64))
+        results.append((np.asarray(bas.basis), np.asarray(ker), env_np))
+
+    np.testing.assert_allclose(results[0][2], results[1][2], rtol=0.0, atol=0.0)
+    bk0 = np.einsum("asr,pkarq,atq->apkst", results[0][0], results[0][1], results[0][0])
+    bk1 = np.einsum("asr,pkarq,atq->apkst", results[1][0], results[1][1], results[1][0])
+    np.testing.assert_allclose(bk0, bk1, rtol=1e-13, atol=1e-13)
+
+    # Backwards-compatible 6- and 7-arg AtomStates construction defaults envelope=None.
+    st_legacy = btm.AtomStates((0,), None, None, None, np.zeros(1), 8)
+    assert st_legacy.local is None and st_legacy.envelope is None
+
+
+
 

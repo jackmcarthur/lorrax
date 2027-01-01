@@ -177,25 +177,39 @@ def _local_lift(a, x):
     return a + x * _local_top(a)[:, None, None] * jnp.eye(a.shape[-1], dtype=a.dtype)
 
 
-def _local_first_sound(f, values, like=None, x=1.0):
-    table, most = jnp.asarray(values), jnp.inf if like is None else x * _local_top(like)
+def _local_first_sound(f, values, like=None, x=1.0, *, return_index: bool = False):
+    table = jnp.asarray(values)
+    most = None if like is None else x * _local_top(like)
 
     def step(state):
-        i, done, kept = state
+        i, done, kept, picked = state
         out = f(table[i])
         leaves = jax.tree.leaves(out)
         sound = jnp.all(jnp.stack([
             jnp.all(jnp.isfinite(a), axis=tuple(range(1, a.ndim))) for a in leaves
         ]), axis=0)
+        sound_ok = sound if most is None else (sound & (_local_top(leaves[0]) <= most))
         kept = jax.tree.map(
             lambda new, old: jnp.where(done.reshape((-1,) + (1,) * (new.ndim - 1)), old, new),
             out, kept,
         )
-        return i + 1, done | (sound & (_local_top(leaves[0]) <= most)), kept
+        picked = jnp.where((~done) & sound_ok, i, picked)
+        return i + 1, done | sound_ok, kept, picked
+
     empty = jax.tree.map(lambda a: jnp.zeros(a.shape, a.dtype), jax.eval_shape(f, table[0]))
-    done = jnp.zeros(jax.tree.leaves(empty)[0].shape[0], bool)
-    return lax.while_loop(lambda s: ~jnp.all(s[1]) & (s[0] < len(values)), step,
-                          (jnp.zeros((), jnp.int32), done, empty))[2]
+    n_q = int(jax.tree.leaves(empty)[0].shape[0])
+    done = jnp.zeros(n_q, bool)
+    picked0 = jnp.full((n_q,), -1, dtype=jnp.int32)
+    _, done, kept, picked = lax.while_loop(
+        lambda s: ~jnp.all(s[1]) & (s[0] < len(values)), step,
+        (jnp.zeros((), jnp.int32), done, empty, picked0),
+    )
+    kept = jax.tree.map(
+        lambda a: (jnp.where(done.reshape((-1,) + (1,) * (a.ndim - 1)), a, jnp.asarray(jnp.nan, dtype=a.dtype))
+                   if jnp.issubdtype(a.dtype, jnp.inexact) else a),
+        kept,
+    )
+    return (kept, picked) if return_index else kept
 
 
 def _local_hcat(a, b):
@@ -1456,11 +1470,10 @@ def _not_below(ops: DenseOps, a, metric, least: float):
     return _bypass_if_hpd(ops, a, (lambda: ops.lift(ops.lin((1.0, a), (-least, metric)), FLOOR),), raised)
 
 
-#: ``(room above U in units of M_1, lower support edge e_0)`` tried in turn by
-#: :func:`confine_zeroth`.  Exact measures on ``x >= 1`` succeed on ``(0.0, 1.0)``; noisy
-#: moments where ``U < L`` or smearing tails slightly below edge 1 fall through cleanly
-#: to the relaxed edge bounds without producing an unconditional NaN.
-_CLIP_ROOMS = ((0.0, 1.0), (0.02, 1.0), (0.10, 0.9), (0.50, 0.5))
+#: ``(room above U in units of M_1, lower support edge e_0)`` tried by :func:`confine_zeroth`.
+#: Strict exact-support confinement on ``x >= 1``: refuse via NaN when ``U < L`` or
+#: ``top(M_0) > 2 * top(M_1)`` rather than silently relaxing the support edge.
+_CLIP_ROOMS = ((0.0, 1.0),)
 
 
 def _clip_unit(ops: DenseOps, e):
@@ -1470,7 +1483,7 @@ def _clip_unit(ops: DenseOps, e):
     return _qdwh_clip_interval(ops, e, lo_ok=False, hi_ok=False, lo_bound=-1.0)
 
 
-def confine_zeroth(ops: DenseOps, moments):
+def confine_zeroth(ops: DenseOps, moments, *, return_index: bool = False):
     """``M_0`` moved into the interval ``L <= M_0 <= U`` that ``M_1..M_3`` and the edge allow.
 
     Truncated Stieltjes problem in matrix form for support ``x >= e_0``::
@@ -1561,7 +1574,10 @@ def confine_zeroth(ops: DenseOps, moments):
         )
 
     try:
-        return ops.first_sound(confined, _CLIP_ROOMS, m1, 2.0)
+        return (
+            ops.first_sound(confined, _CLIP_ROOMS, m1, 2.0, return_index=True)
+            if return_index else ops.first_sound(confined, _CLIP_ROOMS, m1, 2.0)
+        )
     finally:
         if last_top:
             _free_device(last_top.pop()[1])
@@ -1624,7 +1640,8 @@ def _lin_acc(ops: DenseOps, *terms):
 
 
 def stationary_moments(ops: DenseOps, trials, nodes, *, vectors, energies, residues,
-                       residue_nodes=None, vector_trials: int | None = None):
+                       residue_nodes=None, vector_trials: int | None = None,
+                       pack_mm: bool | None = None):
     """Four matrices ``S_l`` that evaluate a pole interaction on ANY measure from its moments.
 
     For a positive measure ``dnu(x)`` with moments ``N_0..N_3`` (energies over the edge)
@@ -1662,11 +1679,32 @@ def stationary_moments(ops: DenseOps, trials, nodes, *, vectors, energies, resid
     weight = jnp.where(live, 0.5 / w, 0.0)
     few = len(nodes) if vector_trials is None else min(int(vector_trials), len(nodes))
     lag = _interpolation(tuple(nodes)[:few], w)
-    u0 = u1 = None
-    for k, (t0, t1) in enumerate(trials[:few]):
-        v = ops.col_scale(vectors, lag[k])
-        u0, u1 = ops.mm(t0, v, c=u0), ops.mm(t1, v, c=u1)
-        del v
+    t0_0 = trials[0][0]
+    sample = vectors if (not isinstance(vectors, jax.core.Tracer) and vectors.nbytes > t0_0.nbytes) else t0_0
+    can_pack = (
+        int(vectors.shape[2]) > 0
+        and _can_pack_mm(ops, sample, pack_mm=pack_mm, need_vcat=True)
+        and all(t0.shape == t1.shape == t0_0.shape and t0.dtype == t1.dtype == vectors.dtype
+                for t0, t1 in trials[:few])
+    )
+    if can_pack:
+        u01 = None
+        for k, (t0, t1) in enumerate(trials[:few]):
+            v = ops.col_scale(vectors, lag[k])
+            t01 = ops.vcat(t0, t1)
+            u01_next = ops.mm(t01, v, c=u01)
+            _free_device(t01, v)
+            if u01 is not None:
+                _free_if_distinct(u01_next, u01)
+            u01 = u01_next
+        u0, u1 = ops.vsplit(u01)
+        _free_device(u01)
+    else:
+        u0 = u1 = None
+        for k, (t0, t1) in enumerate(trials[:few]):
+            v = ops.col_scale(vectors, lag[k])
+            u0, u1 = ops.mm(t0, v, c=u0), ops.mm(t1, v, c=u1)
+            del v
     u0w = ops.col_scale(u0, weight)
     wu0 = ops.col_scale(u0, w)
     # Half of every S_l; the Hermitian conjugate is added at the end.

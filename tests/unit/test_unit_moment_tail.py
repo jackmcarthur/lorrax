@@ -287,13 +287,13 @@ def test_confine_zeroth_non_contamination_monotonicity_and_below_edge():
     assert np.diff(vals).min() >= -1e-11, vals
     assert vals[-1] >= up - 1e-6
 
-    # Below-edge smearing tail where M_3 - M_2 < 0 (support at x = 0.75, 0.95): no NaN.
+    # Below-edge smearing tail where M_3 - M_2 < 0 (support at x = 0.75, 0.95): strict (0.0, 1.0) refusal.
     x_sm = np.array([0.75, 0.95])
     w_sm = np.array([0.6, 0.4])
     m_sm = [jnp.full((1, 1, 1), float(np.sum(w_sm * x_sm**k))) for k in range(4)]
     assert float(m_sm[3][0, 0, 0] - m_sm[2][0, 0, 0]) < 0.0
-    fixed_sm = np.asarray(confine_zeroth(ops, m_sm))[0, 0, 0]
-    assert np.isfinite(fixed_sm) and abs(fixed_sm - float(m_sm[0][0, 0, 0])) < 0.05
+    fixed_sm, picked_sm = confine_zeroth(ops, m_sm, return_index=True)
+    assert np.isnan(np.asarray(fixed_sm)).all() and int(np.asarray(picked_sm)[0]) == -1
 
 
 def test_stationary_moments_trial_nodes_accurate_at_low_pole():
@@ -971,4 +971,169 @@ def test_shifted_pull_matches_finite_difference_and_stationary_moments():
         fd = (eval_at(eps) - eval_at(-eps)) / (2.0 * eps)
         analytic = float(jnp.sum(jnp.conj(grads[idx]) * d).real)
         np.testing.assert_allclose(analytic, fd, rtol=1e-8, atol=1e-9)
+
+
+def test_first_sound_strict_clip_nan_poisoning_and_picked_indices(cpu_mesh_2x2):
+    """Strict ``_CLIP_ROOMS == ((0.0, 1.0),)`` refuses ``U < L`` and ``top(m0) > 2*top(m1)`` via NaN
+    with ``picked == -1``, and multi-candidate ``first_sound`` returns exact per-row ``picked`` indices
+    identically on ``local_ops`` and ``face_ops(cpu_mesh_2x2)``."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw import band_tail_algebra as algebra
+    from solvers.moment_tail import _CLIP_ROOMS
+
+    assert _CLIP_ROOMS == ((0.0, 1.0),)
+    lops, fops = local_ops(), algebra.face_ops(cpu_mesh_2x2)
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+
+    # Batch of 3 rows (size 24x24, divisible by 2x2):
+    # row 0: valid measure on x >= 1 -> finite, picked = 0
+    # row 1: below-edge U < L (M_3 < M_2) -> NaN-poisoned, picked = -1
+    # row 2: valid L <= M_0 <= U, but top(M_0) > 2 * top(M_1) (1 heavy x=1.05 mode + 23 light x=100 modes) -> NaN, -1
+    n = 24
+    x0 = np.array([1.3, 3.5])
+    w0 = np.array([0.6, 0.4])
+    m_ok = [np.eye(n) * float(np.sum(w0 * x0**k)) for k in range(4)]
+
+    x_bad = np.array([0.75, 0.95])
+    m_ul = [np.eye(n) * float(np.sum(w0 * x_bad**k)) for k in range(4)]
+
+    # Row 2: mode 0 has w=10, x=1.05 (m0=10, m1=10.5); modes 1..23 have w=0.01, x=100 (m0=0.01, m1=1.0)
+    # Tr(M1)=33.5, Tr(M1^2)=133.25 -> top(M1)=3.98; Tr(M0)=10.23, Tr(M0^2)=100.002 -> top(M0)=9.78 > 2*3.98!
+    w_row2 = np.array([10.0] + [0.01] * (n - 1))
+    x_row2 = np.array([1.05] + [100.0] * (n - 1))
+    m_top = [np.diag(w_row2 * x_row2**k) for k in range(4)]
+
+    m_batch = [np.stack([m_ok[k], m_ul[k], m_top[k]], axis=0) for k in range(4)]
+    for ops, to_dev in ((lops, jnp.asarray), (fops, lambda a: jax.device_put(jnp.asarray(a), face))):
+        out, picked = confine_zeroth(ops, [to_dev(a) for a in m_batch], return_index=True)
+        out_np, p_np = np.asarray(out), np.asarray(picked)
+        assert p_np.dtype == np.int32
+        np.testing.assert_array_equal(p_np, [0, -1, -1])
+        assert np.isfinite(out_np[0]).all()
+        assert np.isnan(out_np[1]).all() and np.isnan(out_np[2]).all()
+
+        # Multi-candidate first_sound: row 0 succeeds on idx 0, row 1 on idx 1, row 2 fails all -> NaN, -1.
+        base = to_dev(np.broadcast_to(np.eye(n, dtype=np.float64)[None], (3, n, n)).copy())
+        like = base
+
+        def _cand(c):
+            v = c[0]
+            scales = jnp.stack([1.0, jnp.where(v > 0.5, 1.0, jnp.nan), 5.0])
+            return (ops.lin((scales, base)),)
+
+        res_t, idx_mc = ops.first_sound(_cand, ((0.0,), (1.0,)), like=like, x=2.0, return_index=True)
+        res_np = np.asarray(res_t[0])
+        np.testing.assert_array_equal(np.asarray(idx_mc), [0, 1, -1])
+        assert np.isfinite(res_np[0]).all() and np.isfinite(res_np[1]).all()
+        assert np.isnan(res_np[2]).all()
+
+
+def test_stationary_moments_vcat_pack_and_stage_picks_parity(cpu_mesh_2x2):
+    """Packed ``[t0; t1] @ v`` in ``stationary_moments`` matches unpacked to <1e-13;
+    ``return_picks=True`` on ``static_stage``, ``trial_stage``, ``pole_stage`` returns canonical int32 picks
+    identically across ``local_ops``, ``face_ops``, and ``run_stage(whole=True)``; unified ``_lin_program``
+    shares one cache entry across ``one=0.0`` and ``one!=0.0``."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw import band_tail_algebra as algebra
+    from solvers.moment_tail import WIDE_POLES
+
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    rep = NamedSharding(cpu_mesh_2x2, P())
+    lops, fops = local_ops(), algebra.face_ops(cpu_mesh_2x2)
+
+    # 1. stationary_moments pack_mm=True vs pack_mm=False parity on local_ops and face_ops (real & complex).
+    rng = np.random.default_rng(313)
+    b, n, m = 2, 12, 8
+    for is_cplx in (False, True):
+        draw = lambda *sh: (rng.standard_normal(sh) + 1j * rng.standard_normal(sh)) if is_cplx else rng.standard_normal(sh)
+        x_m = 1.0 + rng.gamma(2.0, 0.5, 80)
+        f_m = draw(b, n, 80) * np.exp(-0.25 * x_m) / 6.0
+        moms = [jnp.asarray((f_m * x_m**k) @ np.conj(np.swapaxes(f_m, 1, 2))) for k in range(4)]
+        trials_l = [ritz_vectors(lops, moms, g) for g in TRIAL_NODES]
+        vec_np = draw(b, n, m) * 0.3
+        en_np = rng.uniform(0.5, 4.0, (b, m))
+        res_np = [0.5 * (a + np.conj(np.swapaxes(a, 1, 2))) for a in (draw(b, n, n) * 0.05 for _ in range(3))]
+
+        ref = stationary_moments(lops, trials_l, TRIAL_NODES, vectors=jnp.asarray(vec_np),
+                                 energies=jnp.asarray(en_np), residues=[jnp.asarray(r) for r in res_np],
+                                 residue_nodes=COMMON_POLES, pack_mm=False)
+        got_l = stationary_moments(lops, trials_l, TRIAL_NODES, vectors=jnp.asarray(vec_np),
+                                   energies=jnp.asarray(en_np), residues=[jnp.asarray(r) for r in res_np],
+                                   residue_nodes=COMMON_POLES, pack_mm=True)
+        trials_f = [(jax.device_put(t0, face), jax.device_put(t1, face)) for t0, t1 in trials_l]
+        got_f = stationary_moments(fops, trials_f, TRIAL_NODES,
+                                   vectors=jax.device_put(jnp.asarray(vec_np), face),
+                                   energies=jax.device_put(jnp.asarray(en_np), rep),
+                                   residues=[jax.device_put(jnp.asarray(r), face) for r in res_np],
+                                   residue_nodes=COMMON_POLES, pack_mm=True)
+        for r_m, gl_m, gf_m in zip(ref, got_l, got_f, strict=True):
+            np.testing.assert_allclose(np.asarray(gl_m), np.asarray(r_m), rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(np.asarray(gf_m), np.asarray(r_m), rtol=1e-12, atol=1e-12)
+
+    # 2. Unified _lin_program cache: one=0.0 and one=0.25 share 1 cache entry!
+    algebra._lin_program.cache_clear()
+    a_f = jax.device_put(jnp.asarray(rng.standard_normal((b, n, n))), face)
+    b_f = jax.device_put(jnp.asarray(rng.standard_normal((b, n, n))), face)
+    r0 = np.asarray(fops.lin((1.5, a_f), (-0.5, b_f)))
+    r1 = np.asarray(fops.lin((1.5, a_f), (-0.5, b_f), one=0.25))
+    assert algebra._lin_program.cache_info().currsize == 1
+    np.testing.assert_allclose(r1 - r0, np.broadcast_to(0.25 * np.eye(n)[None], (b, n, n)), atol=1e-14)
+
+    # 3. 5-moment static_stage / trial_stage / pole_stage return_picks=True parity across local, face, whole=True.
+    edge = 4.7
+    dag = lambda a: np.conj(np.swapaxes(a, 1, 2))
+    raw_v = rng.standard_normal((b, n, 2 * n)) + 1j * rng.standard_normal((b, n, 2 * n))
+    v_mat = (raw_v @ dag(raw_v)) / n
+    h_mat = np.linalg.cholesky(v_mat)
+    cl, st, cl4, st4 = [], [], [], []
+    for _ in range(2):
+        xm = 1.0 + rng.gamma(2.0, 0.5, 120)
+        low_b = rng.standard_normal((b, n, 20)) + 1j * rng.standard_normal((b, n, 20))
+        fm = (rng.standard_normal((b, n, 120)) + 1j * rng.standard_normal((b, n, 120))) * np.exp(-0.3 * xm) / 8.0
+        cl += [((fm * (edge * xm)**k) @ dag(fm) + dag(h_mat) @ (low_b @ dag(low_b)) * 0.02**k @ h_mat) for k in range(4)]
+        st += [(low_b @ dag(low_b)) * 0.02**k for k in range(4)]
+        cl4.append((fm * (edge * xm)**4) @ dag(fm) + dag(h_mat) @ (low_b @ dag(low_b)) * 0.02**4 @ h_mat)
+        st4.append((low_b @ dag(low_b)) * 0.02**4)
+    ops5 = [*cl, *st, h_mat, v_mat, *cl4, *st4]
+    kw_s = dict(n_sets=2, g_s=2.0, edge=edge, first=0.8, return_trials=False, return_picks=True)
+    st_l = algebra.static_stage(lops, [jnp.asarray(a) for a in ops5], **kw_s)
+    st_f = algebra.static_stage(fops, [jax.device_put(jnp.asarray(a), face) for a in ops5], **kw_s)
+    st_w = algebra.run_stage(algebra.static_stage, cpu_mesh_2x2,
+                             [jax.device_put(jnp.asarray(a), face) for a in ops5], whole=True, **kw_s)
+    assert set(st_l["picks"].keys()) == {"clip", "regular", "lifts", "response"}
+    for st_x in (st_f, st_w):
+        assert set(st_x["picks"].keys()) == {"clip", "regular", "lifts", "response"}
+        assert algebra.all_finite(jax.tree.leaves(st_x), cpu_mesh_2x2) is True
+        for k in st_l["picks"]:
+            assert np.asarray(st_x["picks"][k]).dtype == np.int32
+            np.testing.assert_array_equal(np.asarray(st_x["picks"][k]), np.asarray(st_l["picks"][k]))
+
+    vecs = np.einsum("bij,bjk->bik", h_mat, rng.standard_normal((b, n, m)) + 1j * rng.standard_normal((b, n, m))) * 0.3
+    poles2 = rng.uniform(0.5, 5.0, (b, m)) ** 2
+    h_inv = np.linalg.inv(h_mat)
+    po_l = algebra.pole_stage(
+        lops, [jnp.asarray(h_mat), jnp.asarray(h_inv), st_l["weak"], *st_l["change"],
+               jnp.asarray(vecs), *st_l["window"]], jnp.asarray(poles2),
+        edge=edge, first=0.8, return_picks=True,
+    )
+    po_f = algebra.pole_stage(
+        fops, [jax.device_put(jnp.asarray(h_mat), face), jax.device_put(jnp.asarray(h_inv), face),
+               st_f["weak"], *st_f["change"], jax.device_put(jnp.asarray(vecs), face), *st_f["window"]],
+        jax.device_put(jnp.asarray(poles2), rep), edge=edge, first=0.8, return_picks=True,
+    )
+    po_w = algebra.run_stage(
+        algebra.pole_stage, cpu_mesh_2x2,
+        [jax.device_put(jnp.asarray(h_mat), face), jax.device_put(jnp.asarray(h_inv), face),
+         st_w["weak"], *st_w["change"], jax.device_put(jnp.asarray(vecs), face), *st_w["window"]],
+        jax.device_put(jnp.asarray(poles2), rep), whole=True, edge=edge, first=0.8, return_picks=True,
+    )
+    assert len(po_l["residues"]) == len(WIDE_POLES)
+    assert set(po_l["picks"].keys()) == {"lifts", "lowest"}
+    for po_x in (po_f, po_w):
+        assert set(po_x["picks"].keys()) == {"lifts", "lowest"}
+        assert algebra.all_finite(jax.tree.leaves(po_x), cpu_mesh_2x2) is True
+        for k in po_l["picks"]:
+            assert np.asarray(po_x["picks"][k]).dtype == np.int32
+            np.testing.assert_array_equal(np.asarray(po_x["picks"][k]), np.asarray(po_l["picks"][k]))
+
 

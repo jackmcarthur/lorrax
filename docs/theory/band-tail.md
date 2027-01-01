@@ -149,8 +149,7 @@ $$
 the distance from the centre $s=(2M_0-L-U)\,w^{-1}$, the clipped moment is
 $\tfrac12(L+U+f(s)\,w)$: $f(s)=s$ inside, bounded by 1 outside. $f$ is one inverse,
 $s_1=s/(1+0.24\,s^2)$, and an odd polynomial of degree 9 in $s_1$ (within 0.003 of $s$ for
-$\vert s\vert\le0.9$). Errors of the higher moments can put $U$ below $L$. Only then $U$ gets room: 2 % of
-$M_1$, if that is not enough 10 %, and then 50 %. Silicon does not need the clip; localized
+$\vert s\vert\le0.9$). Errors of the higher moments that put $U$ below $L$ (or leave $\mathrm{top}(M_0)>2\,\mathrm{top}(M_1)$) are refused strictly at the exact support $(0, 1)$ via NaN propagation rather than silently relaxing the support edge. Silicon does not need the clip; localized
 shells do (MgO with 1 % error in the stored pairs: 115 meV without, 1 meV with).
 
 ## 3 The tail's response {#response}

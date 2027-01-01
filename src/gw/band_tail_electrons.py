@@ -42,9 +42,9 @@ from common.units import RYD_TO_EV
 from . import band_tail_fields as btf, band_tail_moments as btm
 from .band_tail_crystal import TRIAL_WINDOW_EV, here
 
-#: Real-space ``table_eval (2, 5, 16, n_r)`` byte ceiling above which ``_closure_part`` streams
-#: sharded ``table_eval_G`` via ``blocks.values_from_g`` in ``<= 8``-channel chunks (0 monolith).
-_TABLE_RBOX_STREAM_BYTES = 256 << 20
+#: Optional override for the real-space ``table_eval`` byte ceiling (``None`` uses
+#: ``static_cap_bytes(0.08, floor=256 << 20, ceil=4 << 30)`` at runtime).
+_TABLE_RBOX_STREAM_BYTES: int | None = None
 
 
 def _gather_atoms_leading(arr, n_at: int, mesh):
@@ -265,8 +265,9 @@ def _finish_and_fold_pull(acc, crystal, mesh_xy):
     """Reduce Arch P-G :class:`btf.PulledG` accumulators and fold the constant-field correction."""
     if not isinstance(acc, btf.PulledG):
         raise TypeError(f"Expected Arch P-G PulledG accumulator, got {type(acc).__name__}")
-    return btf.finish_and_fold_pull_g_program(mesh_xy, acc.g_grid, crystal.atoms is not None)(
-        acc, crystal.atoms, crystal.long_waves)
+    has_atoms = crystal.atoms is not None and acc.kernel is not None
+    return btf.finish_and_fold_pull_g_program(mesh_xy, acc.g_grid, has_atoms)(
+        acc, crystal.atoms if has_atoms else None, crystal.long_waves)
 
 
 @lru_cache(maxsize=4)
@@ -324,6 +325,11 @@ def _closure_part(tail, acc, irr_idx, mesh_xy, *, outside: bool = True):
                 if table_sym is not table_rep:
                     safe_delete(table_rep)
                 table_rep = table_sym
+            from runtime.tiles import static_cap_bytes
+            stream_cap = (
+                int(_TABLE_RBOX_STREAM_BYTES) if _TABLE_RBOX_STREAM_BYTES is not None
+                else int(static_cap_bytes(0.08, floor=256 << 20, ceil=4 << 30))
+            )
             if hasattr(blocks, "_run_values_scan"):
                 b_mesh = blocks.mesh
                 alias_free = bool(btf.is_alias_free_wfn_grid(
@@ -333,7 +339,7 @@ def _closure_part(tail, acc, irr_idx, mesh_xy, *, outside: bool = True):
                     if alias_free else (btf.THETA_COMPRESSED_65 + btf.PULL_SLOPE_15)
                 )
                 table_bytes = n_comp_ch * 8 * n_r
-                if table_bytes > int(_TABLE_RBOX_STREAM_BYTES) and b_mesh == mesh_xy:
+                if table_bytes > stream_cap and b_mesh == mesh_xy:
                     x = values_from_g_compressed(
                         blocks, table_rep, g_grid, g_tables, ham,
                         n_bands=n_ext, ch_chunk=8, alias_free=alias_free,
@@ -360,7 +366,7 @@ def _closure_part(tail, acc, irr_idx, mesh_xy, *, outside: bool = True):
                     )
             else:
                 table_bytes = 2 * btm.N_LEFT * btm.N_ORB * 8 * n_r
-                if table_bytes > int(_TABLE_RBOX_STREAM_BYTES) and hasattr(blocks, "values_from_g"):
+                if table_bytes > stream_cap and hasattr(blocks, "values_from_g"):
                     x = blocks.values_from_g(
                         table_rep, g_grid, g_tables, ham, n_bands=n_ext, ch_chunk=8)
                 else:
@@ -490,10 +496,10 @@ def _own_part(x, first, count: int):
 
 
 @lru_cache(maxsize=16)
-def atom_matrices_program(mesh, n_r: int, count: int):
+def atom_matrices_program(mesh, n_r: int, count: int, with_envelope: bool = False):
     """The closure on ``count`` of each rank's atoms with one leg in the local functions: matrices for all orbitals alike.
 
-    ``(first, at, half, constant, index, basis, b, c, local, rho) -> (x, b_bar, c_bar, value)``, atoms ``first ..`` of the
+    ``(first, at, half, constant, index, basis, b, c, local, rho[, env]) -> (x, b_bar, c_bar, value)``, atoms ``first ..`` of the
     rank, at ``at ..`` in ``half``, for
 
         value = sum_n w_n sum_(kappa m) D_(kappa m)(e_n) <phi_n b_x| half_kappa basis^T |b_y phi_n> C^m_xy / n_r^2 .
@@ -503,8 +509,9 @@ def atom_matrices_program(mesh, n_r: int, count: int):
     ``c`` ``(atom, 3, P, Q, x, y)`` (:func:`real_coupling`).  In the second leg an orbital is a sum of the ``local``
     functions ``(atom, l, s)``, so what stands between them and a grid point is one matrix ``x`` ``(atom, j, Q, l, P, s)``
     per group of powers, :data:`_GROUPS`.  ``rho`` in the same form is the sum of both legs over the orbitals
-    (:func:`closure_atoms_program`); the slopes in ``b`` and ``c`` and the value need no more than that.  The work does
-    not grow with the number of orbitals.
+    (:func:`closure_atoms_program`); the slopes in ``b`` and ``c`` and the value need no more than that.  When
+    ``with_envelope=True``, accepts precomputed ``env`` on ``P(('x', 'y'), None)`` as the 11th argument instead of
+    recomputing :func:`gw.band_tail_moments._envelope_weights`.  The work does not grow with the number of orbitals.
     """
     from jax import lax
     from jax.sharding import PartitionSpec as P
@@ -512,10 +519,11 @@ def atom_matrices_program(mesh, n_r: int, count: int):
     from .wave_rows import compiled
     scale = 1.0 / float(n_r) ** 2
 
-    def one_atom(half, constant, index, basis, b, c, local, rho):
+    def one_atom(half, constant, index, basis, b, c, local, rho, env=None):
         n_s, r = (int(d) for d in basis.shape)
         n_x, n_l = int(b.shape[0]), int(local.shape[0])
-        live, env = jnp.any(basis != 0.0, axis=1) * 1.0, btm._envelope_weights(b)
+        live = jnp.any(basis != 0.0, axis=1) * 1.0
+        env = btm._envelope_weights(b) if env is None else env
         flat = n_r * (constant[:, index] * live).T                  # (s, 3): a constant field is no perturbation
         half = half + 0.5 * (flat[..., None] * jnp.sum(basis, axis=0) + live[:, None, None] * jnp.einsum(
             "sk,sr->kr", flat, basis))
@@ -545,14 +553,24 @@ def atom_matrices_program(mesh, n_r: int, count: int):
         c_bar = scale * jnp.sum(c_bar, axis=0)
         return 2.0 * scale * x, 2.0 * scale * b_bar.reshape(-1, n_x)[:n_s].T, c_bar, jnp.sum(c * c_bar)
 
-    def local(first, at, half, constant, index, basis, b, c, local_f, rho):
+    def _run(first, at, half, constant, index, basis, b, c, local_f, rho, env_f=None):
         c0 = constant[0] if constant.ndim == 3 else constant
         own = tuple(_own_part(a, first, count) for a in (index, basis, b, c, local_f))
-        return lax.map(lambda a: one_atom(a[0], c0, *a[1:]), (_own_part(half, at, count), *own, rho))
+        tail = (rho,) if env_f is None else (rho, _own_part(env_f, first, count))
+        return lax.map(lambda a: one_atom(a[0], c0, *a[1:]), (_own_part(half, at, count), *own, *tail))
+
+    local = (
+        (lambda first, at, half, constant, index, basis, b, c, local_f, rho, env_f:
+         _run(first, at, half, constant, index, basis, b, c, local_f, rho, env_f))
+        if with_envelope else
+        (lambda first, at, half, constant, index, basis, b, c, local_f, rho:
+         _run(first, at, half, constant, index, basis, b, c, local_f, rho))
+    )
 
     def per_atom(ndim):
         return P(("x", "y"), *(None,) * (ndim - 1))
-    return compiled(mesh, local, (P(), P(), per_atom(4), P(), *(per_atom(n) for n in (2, 3, 3, 6, 3, 6))),
+    dims = (2, 3, 3, 6, 3, 6, 2) if with_envelope else (2, 3, 3, 6, 3, 6)
+    return compiled(mesh, local, (P(), P(), per_atom(4), P(), *(per_atom(n) for n in dims)),
                     tuple(per_atom(n) for n in (6, 3, 6, 1)))
 
 
