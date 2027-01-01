@@ -28,7 +28,7 @@ matrix per point and k, one product and one transform per point and q, and one o
 No sum runs over pairs of bands.  The fitted value ``M~ = h^+ S h / N_r^2`` is ``Pi`` at the points,
 ``S_(mu' mu) = Pi_mu(r_mu')``.  What the closure gets is
 
-    M^all_kappa  ->  M^all_kappa - (X + X^+ - 2 M~)          kappa in :data:`MOMENTS`,
+    M^all_kappa  ->  M^all_kappa - (X + X^+ - 2 M~)          kappa in :data:`MOMENTS` (``M_0``),
 
 while the stored moments stay as they are: they also make the regular part of the omitted measure.
 """
@@ -54,7 +54,10 @@ _BY_ROW = P(None, ("x", "y"), None)
 _BY_BAND = P(None, ("x", "y"))
 _FACE = P(None, "x", "y")
 #: Even moments whose filled pairs get the exact product; those the closure does not form are left out.
-MOMENTS = (0, 2, 4)
+#: ``M_0`` carries the error: the pairs ``i = a`` at q = 0, the densities of the bands, have no weight in the higher
+#: moments.  With ``(0, 2, 4)`` the levels of hBN, MgO, NaCl (Na 2s 2p) and GaAs (Ga 3d) move by at most 0.014 meV
+#: (a Na 2s level; 0.008 meV near the gap), for five times the density matrices.
+MOMENTS = (0,)
 
 
 def pair_terms(moments) -> tuple:

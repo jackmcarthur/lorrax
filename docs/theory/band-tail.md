@@ -494,8 +494,6 @@ point and q, and one more overlap with the fields (`gw.band_tail_filled`). No su
 matrices of a tile of points serve all q. The stored moments $hX_\kappa h$ are left as they are, because one per cent of them is
 also the [regular part](#regular) of the omitted measure.
 
-FILLED_PAIRS_MEASURED
-
 ### 5d Settings for errors of about 1 meV {#settings}
 
 One number of bands for $W$ and $\Sigma$, about six per occupied band\*, the three options of sections 5a to 5c, and
