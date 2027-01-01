@@ -2406,13 +2406,14 @@ def add_band_tail_sigma(body, tail: BandTail, wfns, meta, mesh_xy, *, config, op
             f"{o['rank']:.0f} of {o['charges']:.0f} fields, pairs from {o['low_ha']:.2f} (space ends at "
             f"{o['nominal_ha']:.2f}) to {o['high_ha']:.2f} Ha, width {o['width_ha']:.2f} Ha, next order "
             f"{100.0 * o['next_order']:.1f} %, c = " + " ".join(f"{x:.4e}" for x in o["coefficients"]))))
-    for name, e in r.get("indicators", {}).items():             # one line each: band_tail_indicators.dat has all states
-        parts = [f"closure {e['closure_mev']:+.1f}"]
-        if "spread_mev" in e:
-            parts.append(f"half distance {e['spread_mev']:+.2f}")
-        if "outside_mev" in e:
-            parts.append(f"outside {e['outside_mev']:+.2f}")
-        details.append((name, f"k {e['k']} band {e['band']}: " + ", ".join(parts) + " meV"))
+    edges = r.get("indicators", {})
+    if edges:                                                       # one line per band edge; the file has all states
+        keys = [k for k in ("closure_mev", "spread_mev", "outside_mev") if k in next(iter(edges.values()))]
+        names = dict(closure_mev="closure", spread_mev="half distance", outside_mev="outside")
+        details.append(("indicators", ", ".join(names[k] for k in keys) + " (meV)"))
+        for name, e in edges.items():
+            details.append((name, f"k {e['k']} band {e['band']}: " + ", ".join(
+                f"{e[k]:+.1f}" if k == "closure_mev" else f"{e[k]:+.2f}" for k in keys)))
     emit_milestone(
         "Completed band-tail Sigma_c",
         elapsed_s=r.get("seconds", {}).get("Sigma_c"),
