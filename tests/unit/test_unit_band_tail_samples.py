@@ -13,6 +13,8 @@ from gw import band_tail_samples as bts                          # noqa: E402
 from solvers.moment_tail import local_ops                        # noqa: E402
 
 EV = 1.0 / RYD_TO_EV
+#: Largest error of the closure of the omitted internal states in the dense model below (mean of two bounds).
+CLOSURE_ERROR = 1.0e-2
 
 
 def test_frequencies_and_energies_are_the_fixed_ones():
@@ -185,7 +187,7 @@ def test_linear_stage_against_the_sum_over_excitations(n_low):
     every, energies = np.concatenate([y, y_low]), np.concatenate([w, w_low])
     exact = np.einsum("im,jm,j,ij,jn,in->", c.conj(), every, 0.5 * energies, 1.0 / (x[:, None] + energies[None]),
                       every.conj(), c).real
-    assert abs(got / exact - 1.0) < 1.0e-2, (got, exact)
+    assert abs(got / exact - 1.0) < CLOSURE_ERROR, (got, exact, got / exact - 1.0)
     for s, low in zip(out["pull"], out["low"]):
         assert np.abs(np.asarray(low[0]) - h @ np.asarray(s[0]) @ h.conj().T).max() < 1.0e-9 * np.abs(np.asarray(low[0])).max()
 
