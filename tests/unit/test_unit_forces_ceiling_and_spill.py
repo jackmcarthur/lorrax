@@ -980,8 +980,12 @@ def test_lever_l3f_local_functions_parked_and_stored_moments_zero_dev_budget(cpu
     fake_wfn = NS(nspin=1, nspinor=1, trs_holds=True, kvecs=lambda k="full_bz": np.zeros((1, 3)))
     fake_meta = NS(nkx=1, nky=1, nkz=1, nspinor_wfnfile=1, mu_basis=NS(n_packed=n_mu), tangential_capacity=None)
 
+    from lxkit import memory as _mem
     from symmetry_maps import QirrOperator
+    # A) Under tight HBM (live_used > 0.60 * eff -> aside_needed() is True):
+    # parks local_functions, forwards dyson_target_bytes, and passes available_device_bytes=0.0.
     with monkeypatch.context() as mp:
+        mp.setattr(_mem, "room_or_none", lambda **_kw: 0)
         mp.setattr(QirrOperator, "of", staticmethod(lambda _v: fake_op))
         mp.setattr(prep_mod, "read_levels", lambda *_a, **_kw: fake_levels)
         mp.setattr(prep_mod, "build_crystal", lambda *_a, **_kw: fake_crystal)
@@ -1002,6 +1006,36 @@ def test_lever_l3f_local_functions_parked_and_stored_moments_zero_dev_budget(cpu
         assert prep._other_aside_host_bytes == 0.0
     finally:
         prep.release()
+
+    # B) With ample HBM headroom (live_used <= 0.60 * eff -> aside_needed() is False):
+    # keeps local_functions resident on GPU (zero needless PCIe stall) and avoids shrinking kept tables.
+    seen.clear()
+    loc_dev2 = jnp.asarray(loc_np)
+    fake_crystal2 = _FakeCrystalL3(
+        atoms=None,
+        atom_states=NS(own=[0, 1], local=loc_dev2, g=None, fold=None, c=None, shift=0.0, n_r=8),
+        sets=[], blocks=NS(index=None), grid=(2, 2, 2),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(_mem, "room_or_none", lambda **_kw: int(1e12))
+        mp.setattr(QirrOperator, "of", staticmethod(lambda _v: fake_op))
+        mp.setattr(prep_mod, "read_levels", lambda *_a, **_kw: fake_levels)
+        mp.setattr(prep_mod, "build_crystal", lambda *_a, **_kw: fake_crystal2)
+        mp.setattr(bt, "_zeta_reader", lambda *_a, **_kw: (None, None, None, lambda *_e: None))
+        mp.setattr(bt, "Potentials", _FakePot)
+        mp.setattr(bt, "_stored_moments", _fake_stored_moments)
+        mp.setattr(Preparation, "_fields", _fake_fields)
+        prep2 = Preparation(
+            NS(), fake_wfn, fake_meta, NS(),
+            sym=fake_sym, V_q=None, zeta_source=None, mesh_xy=mesh,
+        )
+    try:
+        assert seen["available_device_bytes"] is None
+        assert seen["dyson_target_bytes"] is None
+        assert seen["local_during_fields"] is not None
+        assert prep2._other_aside_host_bytes == 0.0
+    finally:
+        prep2.release()
 
 
 def test_lever_l7f_dyson_anchored_table_share_and_mirrored_fields(cpu_mesh_2x2):
@@ -1088,18 +1122,21 @@ def test_dyson_ceiling_prior_peak_and_blocks_short_caps(cpu_mesh_2x2):
     )
     # matrix = 0.32768 GB; at live_used=16 GB (free=36 GB), full budget has plenty of room
     # (36 GB >= 30*0.328=9.8 GB), while dyson_target only has 8 GB left (< 9.8 GB)!
+    # Dynamic aside_needed(): 16 + 0.4*24 = 25.6 > 24 -> True; at live_used=8 GB: 8 + 9.6 = 17.6 <= 24 -> False!
     with _patch.object(_mem, "room", return_value=int(36.0e9)), \
          _patch.object(_mem, "room_or_none", return_value=int(36.0e9)):
+        assert prep.aside_needed() is True
         assert prep.short(range(0, 1), held=0) is True
-        # blocks() caps to _BLOCK * eff = 4.8 GB -> size=4 (NOT _BLOCK * 52 GB = 10.4 GB -> size=10).
+        # blocks() caps to min(0.2*52, 0.35*24) = 8.4 GB -> size=8 (NOT 0.2*52 = 10.4 GB -> size=10).
         blks = prep.blocks(12, range(0, 1), held=3)
-        assert [len(b) for b in blks] == [4, 4, 4]
-    # With live_used=4 GB (free=48 GB), eff headroom is 20 GB >= 9.8 GB -> short() is False.
+        assert [len(b) for b in blks] == [8, 4]
+    # With live_used=4 GB (free=48 GB), eff headroom is 20 GB >= 9.8 GB -> aside_needed & short are False.
     with _patch.object(_mem, "room", return_value=int(48.0e9)), \
          _patch.object(_mem, "room_or_none", return_value=int(48.0e9)):
+        assert prep.aside_needed() is False
         assert prep.short(range(0, 1), held=0) is False
         blks_ok = prep.blocks(12, range(0, 1), held=3)
-        assert [len(b) for b in blks_ok] == [4, 4, 4]
+        assert [len(b) for b in blks_ok] == [8, 4]
     prep.release()
 
 

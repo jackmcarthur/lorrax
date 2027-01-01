@@ -646,14 +646,16 @@ class StoredBands:
         _fields_ng = int(prep.fields.shape[2])
         self.opposite = None if _fields_complex else tuple(
             everywhere(x, self.mesh) for x in (spheres.partner, partners(q, g, live, self.convolution.grid)))
-        # L7-f: anchor act_ws (chunk & wide) to min(device_budget, dyson_target_bytes).
+        # L7-f: anchor act_ws (chunk & wide) to Dyson ceiling while saturating GPU GEMMs when headroom permits.
         eff_budget = _eff_target(prep)
+        raw_budget = float(getattr(prep, "device_budget", 0.0) or 0.0) or eff_budget
+        act_cap = min(0.1 * raw_budget, 0.18 * eff_budget) if eff_budget > 0.0 else 0.1 * raw_budget
         n_k, per_rank = len(spheres.k_crys), prep.n_mu // self.mesh.size
         fields = 16.0 * prep.n_q * _fields_ng
         others = 16.0 * 4 * n_k * spheres.spins**2 * spheres.g.shape[1]
-        self.chunk = max(1, min(per_rank, int(0.1 * eff_budget / (fields + others))))
+        self.chunk = max(1, min(per_rank, int(act_cap / (fields + others))))
         #: Points at a time for the product with the fields, which sends all of them around.
-        self.wide = max(1, int(0.1 * eff_budget / fields))
+        self.wide = max(1, int(act_cap / fields))
         self._mirrored_fields = None
         self._mirrored_fields_src = None
         self._resident_fields_cache = None

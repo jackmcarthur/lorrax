@@ -730,11 +730,10 @@ def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, real_
     """Compiled backward pass of the table on the grid through its orbitals, :func:`closure_orbital_pull`.
 
     JAX differentiates LorraX's orbital functions; its forward mode around that gives the slope in the energy.
-    Wall #1 Fix F4: drops the ``real_gamma`` ``floor=2`` constraint and auto-enables
-    ``remat_orbital`` whenever ``2 * tape_1 > cap_fft`` (0 runtime cost on small grids where
-    ``2 * tape_1 <= cap_fft``), combining ``jax.checkpoint`` + ``scan_ffts=True`` with exact
-    analytical ``e_n``-linearity to eliminate outer ``jax.jvp``-over-``jax.vjp`` tape doubling
-    (>5x peak FFT tape shrink).
+    Wall #1 Fix F4: drops the ``real_gamma`` ``floor=2`` constraint whenever ``2 * tape_1 > cap_fft`` and
+    auto-enables ``remat_orbital`` when ``tape_1 > cap_fft`` (0 runtime cost when ``tape_1 <= cap_fft``),
+    combining ``jax.checkpoint`` + ``scan_ffts=True`` with exact analytical ``e_n``-linearity to eliminate
+    outer ``jax.jvp``-over-``jax.vjp`` tape doubling (>5x peak FFT tape shrink).
     """
     from jax import lax
     from jax.sharding import PartitionSpec as P
@@ -763,7 +762,7 @@ def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, real_
         hoisted, beta_init = _hoisted(proj_mode, proj_t, real_gamma)
         tape_1 = (8.0 if real_gamma else 16.0) * 10.0 * btm.N_ORB * spins * n_r
         cap_fft = static_cap_bytes(0.25)
-        use_remat = bool(remat_orbital) or (2.0 * tape_1 > float(cap_fft))
+        use_remat = bool(remat_orbital) or (tape_1 > float(cap_fft))
         even = bool(real_gamma and n >= 2 and (2.0 * tape_1 <= float(cap_fft)))  # two real orbitals share a transform
         few = tile_units(tape_1, n, floor=2 if even else 1, balanced=True, multiple=2 if even else 1, cap_bytes=cap_fft)
         n_steps, cut = _band_steps(n_k, n, few)

@@ -376,7 +376,7 @@ class Closure:
         pulled_targets = self._pulled_park_targets(orbitals)
         parked_bytes = self._resident_targets_bytes(pulled_targets) if park_for_pulled else 0.0
         free_raw = memory.room_or_none(bucketed=True)               # the least of all ranks, in steps: it sets compiled shapes
-        free_body = eff_budget if free_raw is None else min(eff_budget, free_raw)
+        budget_f = float(getattr(prep, "device_budget", 0.0) or 0.0) or eff_budget
         # Guardrail #2: keep k_pass = 1 whenever it fits after parking (local, b, c) & orbitals,
         # while anchoring half's pass ceiling to eff_budget (GW Dyson ceiling).
         free_pass = (
@@ -384,7 +384,10 @@ class Closure:
             if free_raw is None
             else min(eff_budget, free_raw + parked_bytes)
         )
-        self.room = min(eff_budget, free_body / FORCES_CLOSURE_FREE)
+        # Keep few & _SPHERE_SHARE sized from real free room (capped at device_budget) so cards with
+        # headroom avoid 2x extra closure_on_atoms 3D-FFT passes and small GEMM K-dims, while tight
+        # cards shrink automatically via free_raw.
+        self.room = eff_budget if free_raw is None else min(budget_f, float(free_raw) / FORCES_CLOSURE_FREE)
         # Atoms of a rank in one pass over the fields, and of these at a time in the passes over the orbitals.
         many = self._parts(n_own, 8.0 * n_s * 3 * int(atoms.rank), FORCES_PASS_FRAC * free_pass)
         few = self._parts(many, 8.0 * n_s * 2 * len(bte._GROUPS) * n_mix**2 * n_local, FORCES_ATOMS_FRAC * self.room)

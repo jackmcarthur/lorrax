@@ -1178,8 +1178,9 @@ class Preparation:
                         "alias_free": bool(btf.is_alias_free_wfn_grid(self.crystal.blocks.index, self.crystal.grid)),
                     }
                 self.lap("orbital tables")
-            # L3-f: park local_functions before _stored_moments & _fields (untouched until Closure.__init__).
-            if isinstance(self.local_functions, jax.Array) and not self.local_functions.is_deleted():
+            # L3-f: park local_functions before _stored_moments & _fields only when HBM headroom requires it.
+            park_init = self.aside_needed()
+            if park_init and isinstance(self.local_functions, jax.Array) and not self.local_functions.is_deleted():
                 loc_arr = self.local_functions
                 self.local_functions = None
                 self._local_functions_set0 = None
@@ -1194,13 +1195,14 @@ class Preparation:
                     self.potentials = bt.Potentials(
                         self.crystal, op, wfn, meta, config,
                         zeta_source=zeta_source, mesh_xy=mesh_xy, reader=reader,
-                        dyson_target_bytes=self.dyson_target_bytes,
+                        dyson_target_bytes=(self.dyson_target_bytes if park_init else None),
                     )
                     reader = None
                     if self.n_q > 0 and hasattr(self.potentials, "prefetch"):
                         self.potentials.prefetch(0)
                     stored = bt._stored_moments(
-                        wfns, meta, config, levels, self.qids, mesh_xy, available_device_bytes=0.0,
+                        wfns, meta, config, levels, self.qids, mesh_xy,
+                        available_device_bytes=(0.0 if park_init else None),
                     )
                     self.lap("stored moments", *([stored.raw] if getattr(stored, "is_resident", False) else []))
                     self.real = np.zeros(self.n_q, bool)                    # q = -q, and so are its matrices (under TRS)
@@ -1352,10 +1354,17 @@ class Preparation:
     def dyson_target_bytes(self, value: float | None) -> None:
         self._dyson_target_bytes = None if value is None else float(value)
 
-    def aside_needed(self) -> bool:
-        """Whether ``aside()`` parking must engage (never short-circuited by ``roomy()`` under large budgets)."""
+    def aside_needed(self, need_bytes: float = 0.0) -> bool:
+        """Whether ``aside()`` parking must engage to keep live + reserve within ``eff = min(budget, dyson_target)``."""
+        from lxkit import memory
         budget = float(getattr(self, "device_budget", 0.0) or 0.0)
         target = float(self.dyson_target_bytes)
+        eff = min(budget, target) if (budget > 0.0 and target > 0.0) else (target or budget)
+        room = memory.room_or_none(bucketed=True)
+        if room is not None and budget > 0.0 and eff > 0.0:
+            live_used = max(0.0, budget - float(room))
+            reserve = max(float(need_bytes), FORCES_FREE * eff)
+            return (live_used + reserve) > eff
         if budget > 0.0 and target < budget - 1.0:
             return True
         roomy_fn = getattr(self, "roomy", None)
@@ -1654,7 +1663,8 @@ class Preparation:
         matrix = self.matrix(rows)
         budget = float(self.device_budget)
         eff = min(budget, float(self.dyson_target_bytes)) if float(self.dyson_target_bytes) > 0.0 else budget
-        room = min(_BLOCK * eff, float(memory.room(bucketed=False)) - _WORK * matrix)
+        blk_cap = min(_BLOCK * budget, 0.35 * eff) if (budget > 0.0 and eff > 0.0) else _BLOCK * eff
+        room = min(blk_cap, float(memory.room(bucketed=False)) - _WORK * matrix)
         size = max(1, int(room / (held * matrix)))
         return [np.arange(i, min(i + size, n)) for i in range(0, n, size)]
 
