@@ -260,13 +260,16 @@ def transitions(wfns, meta) -> tuple:
     return energy - middle, f, u, gap, float(energy[empty].max() - energy[filled].min())
 
 
-def stored_response(wfns, meta, config, qids, mesh, nodes, *, store, receipt: dict | None = None):
+def stored_response(wfns, meta, config, qids, mesh, nodes, *, store, receipt: dict | None = None,
+                    available_device_bytes: float | None = None):
     """``X(i u_a) = (1/N_k) sum_ia rho_ai rho_ai^+ x / (x^2 + u_a^2)`` of the stored bands, row ``a n_q + iq``.
 
     ``x = e_a - e_i`` between a filled ``i`` and an empty stored ``a``.  ``exp(-x tau)`` separates the two
-    states, so every time is one sum of :func:`gw._bank_moments.stored_band_products`, four at a call, and
-    costs as much as one moment of the stored bands.  Orientation and normalization are those of the stored
-    moments: ``2 g_s h^+ X h`` is the response between the fields.
+    states, so every time is one sum of :func:`gw._bank_moments.stored_band_products`, four at a call.  A call
+    convolves over the whole k mesh whatever q it is asked for, so as many q as memory allows are taken at a
+    call, as for the stored moments: with all q at once the work is that of one moment per four times,
+    O(N_k).  Orientation and normalization are those of the stored moments: ``2 g_s h^+ X h`` is the response
+    between the fields.
     """
     from common.collectives import device_put_process_local
     from common.host_spill import safe_delete
@@ -281,7 +284,15 @@ def stored_response(wfns, meta, config, qids, mesh, nodes, *, store, receipt: di
         below, above = np.where(filled, e, 0.0), np.where(empty, e, 0.0)
         execute = _bank_execution(meta, mesh, dict(seconds={}, memory=[], compiled=[]), config)
         rep, n_q, n = NamedSharding(mesh, P()), len(qids), len(nodes)
-        for iq in range(n_q):
+        # One q holds the sums of all frequencies twice while four products are mixed into them.
+        ranks, size = max(1, int(mesh.size)), float(int(meta.mu_basis.n_packed)) ** 2
+        width = n_q
+        if available_device_bytes is not None:
+            room = float(available_device_bytes) - (16.0 * n * n_q * size / ranks if store.is_resident else 0.0)
+            width = min(n_q, max(1, int(0.25 * max(0.0, room) // (16.0 * (2 * n + 4) * size / ranks))))
+        if receipt is not None:
+            receipt.update(sample_q_at_once=width)
+        for q0 in (min(q, n_q - width) for q in range(0, n_q, width)):
             total = device_put_process_local(np.zeros((), np.complex128), rep)
             for first in range(0, len(tau), 4):
                 times = tau[first:first + 4]
@@ -289,14 +300,14 @@ def stored_response(wfns, meta, config, qids, mesh, nodes, *, store, receipt: di
                 for j, t in enumerate(times):
                     left[j], right[j] = filled * np.exp(below * t), empty * np.exp(-above * t)
                 x = stored_band_products(wfns, meta, left, right, waves=False, mesh_xy=mesh,
-                                         q_ids=(int(qids[iq]),), execute=execute)
+                                         q_ids=tuple(int(q) for q in qids[q0:q0 + width]), execute=execute)
                 part = np.zeros((n, 4))
                 part[:, :len(times)] = c[:, first:first + 4]
                 new = _mix_program(mesh)(x, device_put_process_local(part, rep), total)
                 safe_delete(x, total)
                 total = new
             for a in range(n):
-                store.put_device(a * n_q + iq, total[a], delete=True)
+                store.put_device(a * n_q + q0, total[a], delete=True)
             safe_delete(total)
         if not store.is_resident:
             store.flush(agree=True)

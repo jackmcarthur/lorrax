@@ -1813,7 +1813,8 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                                 len(samples.nodes) * n_q, n, mesh_xy, waits=False,
                                 available_device_bytes=0.5 * avail_stored)
                             stored_x = stored_response(
-                                wfns, meta, config, qids, mesh_xy, samples.nodes, store=stored_x, receipt=receipt)
+                                wfns, meta, config, qids, mesh_xy, samples.nodes, store=stored_x, receipt=receipt,
+                                available_device_bytes=0.5 * avail_stored)
                             lap("stored bands at the frequencies")
                 elif line and not use_prebuilt_set1:
                     avail_stored = _remaining_hbm(mesh_xy, wfns, op.values, crystal, v_store, prebuilt)
@@ -2265,7 +2266,9 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                 with timing.section("band_tail.sigma", announce=True, label="band tail: Sigma_c of the stored bands"):
                     (value, slope), own = stored_electron_sigma(
                         tail, wfns, meta, mesh_xy, irr_idx=np.asarray(sym.irr_idx_k),
-                        eta=float(sigma_regularization_for_config(config).resolved_ry))
+                        eta=float(sigma_regularization_for_config(config).resolved_ry),
+                        room_bytes=(int(_remaining_hbm(mesh_xy, wfns, tail.crystal, tail.residues, outside_grids))
+                                    if bool(_lx_mem.run()) else None))
                     el = tail.electrons
                     tail.electrons = dataclasses.replace(
                         el, value=el.value + value - slope * (own - el.energy), slope=el.slope + slope)

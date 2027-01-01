@@ -3971,6 +3971,7 @@ def gw_output_descriptions_lines(rows, *, directory: str) -> list[str]:
     """BerkeleyGW-style concise descriptions of written GW output files (<= WIDTH cols)."""
     from common.report_blocks import display_path
     written_by_base: dict[str, str] = {}
+    diagonal = set()                    # files of a run whose Sigma_c is band-diagonal (w_imaginary_samples)
     for _role, state, path in rows:
         if state != "written" or not path:
             continue
@@ -3978,9 +3979,15 @@ def gw_output_descriptions_lines(rows, *, directory: str) -> list[str]:
         base = os.path.basename(str(path))
         if base not in written_by_base:
             written_by_base[base] = rel
+        if str(_role).startswith("band-diagonal Sigma"):
+            diagonal.add(base)
     items: list[tuple[str, str]] = []
     for base, desc in _GW_OUTPUT_GUIDE:
         if base in written_by_base:
+            if base in diagonal:
+                desc = ("Matrices of Sigma_x and V_H, and Sigma_c on the band diagonal (on-shell values and "
+                        "slope).  No matrix of Sigma_c or of the total Sigma and no /qp_rotations: "
+                        "w_imaginary_samples forms Sigma_c for the band diagonal only.")
             items.append((written_by_base[base], desc))
     if not items:
         return []
