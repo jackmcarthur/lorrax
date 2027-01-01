@@ -1485,8 +1485,9 @@ def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, m
         # With samples of W on the imaginary axis (gw.band_tail_samples) a W model is built only for the
         # single poles below the ceiling of the window, if there are any.
         W_by_role = {} if tail.v_screen is None else screen(V_q_scr=tail.v_screen)
+        model = None if tail.v_screen is None else W_by_role["tangential"]
         W_by_role.update(_band_tail=tail, _band_tail_finish=partial(
-            finish_band_tail, tail, W_by_role.get("tangential"), wfns, meta, config, sym=sym,
+            finish_band_tail, tail, model, wfns, meta, config, sym=sym,
             mesh_xy=mesh_xy, V_q=V_q))
     except BaseException:
         tail.release_all()
