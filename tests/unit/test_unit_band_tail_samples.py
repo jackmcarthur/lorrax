@@ -184,7 +184,7 @@ def test_samples_stage_inverts_the_sum_of_both_responses(monkeypatch):
     assert parts.shape == exact.shape and np.abs(parts - exact).max() < 1.0e-10 * np.abs(exact).max()
 
 
-def _linear_case(n_low, n_moments, extra=()):
+def _linear_case(n_low, n_moments, extra=(), run=None):
     """:func:`bts.linear_stage` on a dense model: excitations of W, a few of them below the ceiling, and omitted charges.
 
     ``extra``: further energies (eV) behind the eight, with matrices of zero.  Returns what the stage gave, the exact
@@ -221,7 +221,10 @@ def _linear_case(n_low, n_moments, extra=()):
         more = dict(nodes=tuple(float(u) / edge for u in rule.nodes), ceiling=float(rule.ceiling),
                     weights=tuple(tuple(float(t) for t in row) for row in rows))
     operands += [jax.numpy.asarray(d[None]) for d in parts] + [jax.numpy.asarray(m[None]) for m in window]
-    out = bts.linear_stage(local_ops(), operands, *tables, edge=edge, first=first, poles=poles, **more)
+    if run is None:
+        out = bts.linear_stage(local_ops(), operands, *tables, edge=edge, first=first, poles=poles, **more)
+    else:
+        out = run(operands, tables, dict(edge=edge, first=first, poles=poles, **more))
     # sum_l Tr[S_l M_l] against sum_i c_i^+ B(x_i) c_i, B(x) = sum_j y_j y_j^+ w_j / (2 (x + w_j)).
     moments = [np.einsum("im,i,in->mn", c, x**l, c.conj()) for l in range(n_moments)]
     got = sum(np.trace(np.asarray(s[0]) @ m).real for s, m in zip(out["pull"], moments))
@@ -397,3 +400,86 @@ def test_the_band_diagonal_is_the_quasiparticle_energy():
     assert rotation is None
     assert np.allclose(energy, np.array([[-0.49, 0.01, 0.41], [-0.59, 0.11, 0.51]]), atol=1.0e-12)
     assert np.abs(np.linalg.eigvalsh(kin + sigma) - energy).max() > 0.09            # what the full matrix would give
+
+
+@pytest.mark.parametrize("whole", [False, True])
+@pytest.mark.parametrize("n_low", [0, 3])
+def test_linear_stage_on_a_mesh_equals_one_device(cpu_mesh_2x2, whole, n_low):
+    """The stage through algebra.run_stage on a 2x2 mesh, on faces and with whole matrices per device (where the
+    keywords are traced numbers), gives what the local algebra gives: residues, closure and the count of poles."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    face, rep = NamedSharding(cpu_mesh_2x2, P(None, "x", "y")), NamedSharding(cpu_mesh_2x2, P())
+
+    def on_mesh(operands, tables, kw):
+        return algebra.run_stage(bts.linear_stage, cpu_mesh_2x2, [jax.device_put(a, face) for a in operands],
+                                 *(jax.device_put(t, rep) for t in tables), whole=whole, **kw)
+    want, closure, exact, _, _ = _linear_case(n_low, 5)
+    got, closure_mesh, _, _, _ = _linear_case(n_low, 5, run=on_mesh)
+    assert abs(closure_mesh / closure - 1.0) < 1.0e-9 and abs(closure / exact - 1.0) < CLOSURE_ERROR
+    assert jax.tree.structure(want) == jax.tree.structure(got)
+    for x, y in zip(jax.tree.leaves(want), jax.tree.leaves(got)):
+        np.testing.assert_allclose(np.asarray(y), np.asarray(x), atol=1.0e-8 * max(np.abs(np.asarray(x)).max(), 1.0e-30))
+
+
+def test_poles_below_the_ceiling_are_a_prefix_with_the_bound_of_the_subtraction():
+    """The sweep over the single poles and their subtraction from the samples must count the same poles:
+    poles2 < ceiling^2, a pole at the ceiling itself stays in the samples, empty columns (0) never count."""
+    from gw.mpa.sigma import poles_below
+    poles2 = np.array([[0.04, 0.09, 0.25, 0.49, 0.0], [0.25, 0.36, 0.0, 0.0, 0.0], [0.01, 0.02, 0.03, 0.04, 0.05]])
+    counts = np.array([4, 2, 5])
+    assert poles_below(poles2, counts, 0.5).tolist() == [2, 0, 5]                  # 0.25 is the ceiling squared
+    assert poles_below(poles2, counts, 0.51).tolist() == [3, 1, 5]
+    assert poles_below(poles2, counts, 0.05).tolist() == [0, 0, 0]
+    for ceiling in (0.5, 0.51, 0.3, 0.05):
+        live = np.arange(5)[None] < counts[:, None]
+        assert poles_below(poles2, counts, ceiling).tolist() == ((poles2 < ceiling**2) & live).sum(axis=1).tolist()
+
+
+@pytest.mark.parametrize("room", [None, 1.0])
+def test_stored_response_is_the_sum_over_transitions(monkeypatch, room):
+    """X(i u_a) = sum of M x / (x^2 + u_a^2) over the transitions between a filled and an empty state, row a n_q + q.
+
+    The kernel is replaced by one that forms sum_k,i,a left_ki right_ka M_q,kia, which is what it computes with the
+    charges in the place of M.  A filled state taken for an empty one, a weight of the times in a wrong row, or a q
+    in a wrong row changes the result; with no room in memory the q go one at a call and give the same."""
+    import gw._bank_moments as bank
+    import gw._bank_quadrature as quadrature
+    import gw.response_bank as response_bank
+    from jax.sharding import Mesh
+    rng = np.random.default_rng(11)
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    energy = np.array([[-0.9, -0.3, 0.2, 0.7, 1.6], [-1.1, -0.2, 0.35, 0.9, 1.4]])          # Ry
+    f = np.array([[1.0, 1.0, 0.0, 0.0, 0.0]] * 2)
+    monkeypatch.setattr(quadrature, "response_weights", lambda wfns, meta: (energy, f, 1.0 - f, 0.0, {}))
+    monkeypatch.setattr(response_bank, "_bank_execution", lambda *a, **k: None)
+    n_q, n_mu, qids = 3, 4, (5, 7, 9)
+    m = rng.standard_normal((n_q, 2, 5, 5, n_mu, n_mu))                                      # q, k, i, a
+    calls = []
+
+    def products(wfns, meta, left, right, *, waves, mesh_xy, q_ids, execute):
+        calls.append(q_ids)
+        rows = [qids.index(q) for q in q_ids]
+        return jax.numpy.asarray(np.einsum("jki,jka,qkiamn->jqmn", left, right, m[rows]) + 0.0j)
+    monkeypatch.setattr(bank, "stored_band_products", products)
+    rows = {}
+    store = SimpleNamespace(is_resident=True, release=lambda: None,
+                            put_device=lambda row, batch, delete: rows.update(
+                                {row + i: np.asarray(x) for i, x in enumerate(batch)}))
+    rule = bts.sample_rule(80.0)
+    meta = SimpleNamespace(mu_basis=SimpleNamespace(n_packed=n_mu))
+    receipt = {}
+    bts.stored_response(None, meta, None, qids, mesh, rule.nodes, store=store, receipt=receipt,
+                        available_device_bytes=room)
+    x = energy[:, None, :] - energy[:, :, None]                                              # e_a - e_i
+    pair = (f[:, :, None] > 0.5) & (f[:, None, :] < 0.5)
+    assert receipt["sample_q_at_once"] == (3 if room is None else 1) and len(rows) == len(rule.nodes) * n_q
+    assert all(len(q) == receipt["sample_q_at_once"] for q in calls)
+    for a, u in enumerate(rule.nodes):
+        weight = np.where(pair, x / (x**2 + u**2), 0.0)
+        for iq in range(n_q):
+            want = np.einsum("kia,kiamn->mn", weight, m[iq])
+            assert np.abs(rows[a * n_q + iq] - want).max() < 1.0e-5 * np.abs(want).max(), (a, iq)
+    # Were an empty state taken as filled, a further transition would count:
+    wrong = np.einsum("kia,kiamn->mn", np.where(pair | (np.arange(5)[None, :, None] == 2) & (np.arange(5)[None, None, :] > 2),
+                                                 x / (x**2 + rule.nodes[1]**2), 0.0), m[0])
+    assert np.abs(rows[1 * n_q] - wrong).max() > 1.0e-2 * np.abs(wrong).max()

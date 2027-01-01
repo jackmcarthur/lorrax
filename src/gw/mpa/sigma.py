@@ -1945,6 +1945,18 @@ def _note_sc_fixed_quadrature(geometry, reasons) -> None:
                                       f"{geometry['n_windows']} windows rebuilt")
 
 
+def poles_below(poles2, counts, ceiling_ry: float) -> np.ndarray:
+    """How many poles of every q lie below ``ceiling_ry``: ``poles2 < ceiling_ry**2``, a prefix of the stored ones.
+
+    The poles of a q are stored in rising order (``counts`` of them), so the lowest ones are the leading
+    columns.  The bound is the one :func:`gw.band_tail_samples.linear_stage` subtracts with: a pole at the
+    ceiling itself stays in the samples of W.
+    """
+    poles2 = np.asarray(poles2)
+    return np.asarray([np.searchsorted(poles2[q, :int(k)], float(ceiling_ry) ** 2, side="left")
+                       for q, k in enumerate(np.asarray(counts))], dtype=np.int64)
+
+
 def compute_sigma_c_mpa_omega_grid(
     wfns,
     fit_src,
@@ -2139,10 +2151,8 @@ def compute_sigma_c_mpa_omega_grid(
                 poles2, counts = map(np.asarray, jax.device_get((poles_device, counts_device)))
                 del poles_device, counts_device
                 if pole_ceiling_ry is not None:
-                    # The census is what the windows and the synthesis select columns from: the
-                    # poles of a q are stored in rising order, so the lowest ones are a prefix.
-                    counts = np.asarray([np.searchsorted(poles2[q, :k], float(pole_ceiling_ry) ** 2)
-                                         for q, k in enumerate(counts)], dtype=np.int64)
+                    # The census is what the windows and the synthesis select columns from.
+                    counts = poles_below(poles2, counts, pole_ceiling_ry)
                 # A sector call scopes its rules by the map's union census
                 # (compute_sector_sigma), so sectors reuse each other's fits.
                 scope = (sector_context or {}).get("rule_census")
