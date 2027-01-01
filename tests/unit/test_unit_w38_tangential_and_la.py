@@ -792,7 +792,7 @@ def test_p2_2_streamed_moment_totals_honors_disk_spill_policy_and_host_reserved(
 
     # 2. With disk_q_spill_policy="auto", huge host_reserved forces kind="file"
     monkeypatch.setattr(collectives, "disk_q_spill_policy", lambda: "auto")
-    response_bank.streamed_moment_totals(NS(), meta, host_reserved=512 * 1024 * 1024, **kw)
+    response_bank.streamed_moment_totals(NS(), meta, host_reserved=1024 * 1024 * 1024, **kw)
     assert recorded_kinds[-1] == "file"
 
     # 3. With disk_q_spill_policy="auto" and host_reserved=0, ample RAM uses kind="host"

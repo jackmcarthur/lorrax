@@ -889,7 +889,7 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
                 pass
         if disk_pol == "on":
             bank_kind = "file"
-        elif tpin == "host" or disk_pol == "off":
+        elif tpin in ("gpu", "host") or disk_pol == "off":
             bank_kind = "host"
         else:
             bank_kind = "file" if nbytes > host_cap else "host"

@@ -1725,7 +1725,7 @@ def _identity_pad_block_diagonal(
                 c_idx = g_idx - yi * nl
                 for q in range(int(nq)):
                     target_store.raw.add_diag_elements(q, dev, r_idx, c_idx, one)
-        except OSError as exc:
+        except Exception as exc:
             if not disk_mode:
                 if not donate:
                     target_store.release()
@@ -1736,18 +1736,8 @@ def _identity_pad_block_diagonal(
                 target_store.release()
             raise
         if disk_mode:
-            from common.collectives import agree_io_error
             try:
-                if diag_err is not None:
-                    agree_io_error(
-                        diag_err, path=getattr(target_store.raw, "path", None),
-                        stage="isdf.identity_pad_diag",
-                    )
-                else:
-                    agree_io_error(
-                        None, path=getattr(target_store.raw, "path", None),
-                        stage="isdf.identity_pad_diag",
-                    )
+                target_store.raw.agree_io("isdf.identity_pad_diag", extra_error=diag_err)
                 target_store.flush(agree=True)
             except BaseException:
                 if not donate:

@@ -497,6 +497,7 @@ def test_p0_1_p1_4_dyson_v_plus_cache_disk_flush_agree_and_prefetch(monkeypatch,
 
 def test_p0_1_isdf_identity_pad_block_diagonal_disk_flush_and_error(monkeypatch, tmp_path):
     from common import collectives, q_store
+    from file_io._disk_spill import QDiskSpill
     from isdf.core import _identity_pad_block_diagonal
 
     mesh = _mesh2x2()
@@ -512,8 +513,10 @@ def test_p0_1_isdf_identity_pad_block_diagonal_disk_flush_and_error(monkeypatch,
     for donate in (False, True):
         st = _make_disk_q_store(m_np, sh, str(tmp_path), f"isdf_pad_{int(donate)}")
         flushes: list[bool] = []
-        agreed: list[BaseException | None] = []
+        agree_io_calls: list[tuple[str, BaseException | None, str, str]] = []
+        agreed_paths: list[tuple[BaseException | None, str | None]] = []
         orig_fl = q_store.DiskQStore.flush
+        orig_aio = QDiskSpill.agree_io
         orig_ag = collectives.agree_io_error
         with monkeypatch.context() as mp:
             mp.setattr(
@@ -521,9 +524,20 @@ def test_p0_1_isdf_identity_pad_block_diagonal_disk_flush_and_error(monkeypatch,
                 lambda self, *, agree=False: (flushes.append(bool(agree)), orig_fl(self, agree=agree))[1],
             )
             mp.setattr(
+                QDiskSpill, "agree_io",
+                lambda self, stage, *, context_error=None, extra_error=None, full_stage=None: (
+                    agree_io_calls.append((stage, extra_error, str(self._agree_path), str(self.path))),
+                    orig_aio(
+                        self, stage, context_error=context_error,
+                        extra_error=extra_error, full_stage=full_stage,
+                    ),
+                )[1],
+            )
+            mp.setattr(
                 collectives, "agree_io_error",
                 lambda err, **kw: (
-                    agreed.append(err) if kw.get("stage") == "isdf.identity_pad_diag" else None,
+                    agreed_paths.append((err, kw.get("path")))
+                    if kw.get("stage") == "isdf.identity_pad_diag" else None,
                     orig_ag(err, **kw),
                 )[1],
             )
@@ -533,7 +547,12 @@ def test_p0_1_isdf_identity_pad_block_diagonal_disk_flush_and_error(monkeypatch,
         try:
             assert out.tier == "disk"
             assert flushes and flushes[-1] is True
-            assert agreed == [None]
+            assert len(agree_io_calls) == 1
+            stage_c, extra_c, agree_key, raw_path = agree_io_calls[0]
+            assert stage_c == "isdf.identity_pad_diag" and extra_c is None
+            # Critic P0-1: agree_io_error MUST receive replicated logical key _agree_path, NOT rank-local path!
+            assert agreed_paths == [(None, agree_key)]
+            assert agree_key != raw_path
             got = _gather_np(out.get_device(0, nq, mesh_xy=mesh, agree=True))
             np.testing.assert_allclose(got, ref, rtol=0.0, atol=0.0)
         finally:
@@ -541,31 +560,47 @@ def test_p0_1_isdf_identity_pad_block_diagonal_disk_flush_and_error(monkeypatch,
             if not donate:
                 st.release()
 
-    # Single-rank OSError during add_diag_elements routes through agree_io_error and releases target_store.
-    st_err = _make_disk_q_store(m_np, sh, str(tmp_path), "isdf_pad_err")
-    agreed_err: list[BaseException | None] = []
-    orig_ag = collectives.agree_io_error
-    try:
-        from file_io._disk_spill import QDiskSpill
-        with monkeypatch.context() as mp:
-            mp.setattr(
-                QDiskSpill, "add_diag_elements",
-                lambda *a, **k: (_ for _ in ()).throw(OSError("diag pwrite EIO")),
-            )
-            mp.setattr(
-                collectives, "agree_io_error",
-                lambda err, **kw: (
-                    agreed_err.append(err) if kw.get("stage") == "isdf.identity_pad_diag" else None,
-                    orig_ag(err, **kw),
-                )[1],
-            )
-            with pytest.raises(RuntimeError, match="diag pwrite EIO"):
-                _identity_pad_block_diagonal(
-                    st_err, n_rmu_logical=n_log, mesh_xy=mesh, donate=False, scratch_dir=str(tmp_path),
+    # Critic P0-1 & P0-2: both OSError and non-OSError (ValueError) on diagonal ranks route
+    # through QDiskSpill.agree_io("isdf.identity_pad_diag", extra_error=diag_err) using the
+    # replicated logical key _agree_path, raise RuntimeError collectively, and release target_store.
+    for exc_cls, msg in ((OSError, "diag pwrite EIO"), (ValueError, "diag non-os failure")):
+        st_err = _make_disk_q_store(m_np, sh, str(tmp_path), f"isdf_pad_{exc_cls.__name__}")
+        agreed_err: list[tuple[BaseException | None, str | None]] = []
+        created_targets: list[object] = []
+        orig_ag = collectives.agree_io_error
+        from common import q_sweep as _qs_mod
+        orig_alloc_out = _qs_mod.allocate_q_spill_output
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    _qs_mod, "allocate_q_spill_output",
+                    lambda *a, **k: (created_targets.append(orig_alloc_out(*a, **k)), created_targets[-1])[1],
                 )
-        assert len(agreed_err) == 1 and isinstance(agreed_err[0], OSError)
-    finally:
-        st_err.release()
+                mp.setattr(
+                    QDiskSpill, "add_diag_elements",
+                    lambda *a, **k: (_ for _ in ()).throw(exc_cls(msg)),
+                )
+                mp.setattr(
+                    collectives, "agree_io_error",
+                    lambda err, **kw: (
+                        agreed_err.append((err, kw.get("path")))
+                        if kw.get("stage") == "isdf.identity_pad_diag" else None,
+                        orig_ag(err, **kw),
+                    )[1],
+                )
+                with pytest.raises(RuntimeError, match=msg):
+                    _identity_pad_block_diagonal(
+                        st_err, n_rmu_logical=n_log, mesh_xy=mesh, donate=False, scratch_dir=str(tmp_path),
+                    )
+            assert len(created_targets) == 1
+            tgt = created_targets[0]
+            assert tgt.is_deleted(), "target_store must be released on diagonal exception when donate=False"
+            assert len(agreed_err) == 1
+            assert isinstance(agreed_err[0][0], exc_cls)
+            assert agreed_err[0][1] == tgt.raw._agree_path
+            assert agreed_err[0][1] != tgt.raw.path
+        finally:
+            st_err.release()
 
 
 # ---------------------------------------------------------------------------
@@ -887,8 +922,13 @@ def test_p1_1_bank_moments_tier_pin_and_parenthesization(monkeypatch):
     response_bank.streamed_moment_totals(NS(), meta, host_reserved=7000, **kw)
     assert recorded_kinds[-1] == "file"
 
-    # 3) tier_pin_policy() == "host" keeps kind="host" even when nbytes > host_cap!
+    # 3) tier_pin_policy() in ("host", "gpu") keeps kind="host" even when nbytes > host_cap!
     monkeypatch.setattr(collectives, "tier_pin_policy", lambda: "host")
+    response_bank.streamed_moment_totals(NS(), meta, host_reserved=7000, **kw)
+    assert recorded_kinds[-1] == "host"
+
+    # Critic P1-2: tier_pin_policy() == "gpu" must ALSO disable disk spill (matching all other gates).
+    monkeypatch.setattr(collectives, "tier_pin_policy", lambda: "gpu")
     response_bank.streamed_moment_totals(NS(), meta, host_reserved=7000, **kw)
     assert recorded_kinds[-1] == "host"
 
@@ -1235,3 +1275,781 @@ def test_p1_5_minimax_screening_opaque_q_partner_disk_and_bitpacked_host(tmp_pat
         om_d_s.release()
         b_d_s.release()
         v_d_s.release()
+
+
+# ---------------------------------------------------------------------------
+# 9. Critic O2 Regression Tests (P0-3, P0-4, P1-3, P1-4, P1-5, P2-1..P2-4)
+# ---------------------------------------------------------------------------
+
+
+def _make_cd_fixture(mesh, *, nk: int = 2, nb: int = 6, n: int = 4, m0: int = 0, m1: int = 3, fast_sx: bool = False):
+    from common import collectives
+
+    face3 = NamedSharding(mesh, P(None, "x", "y"))
+    face4 = NamedSharding(mesh, P(None, "x", None, "y"))
+    rng = np.random.default_rng(2026)
+    grid = (nk, 1, 1)
+    c = lambda *s: (rng.normal(size=s) + 1j * rng.normal(size=s)).astype(np.complex128)
+    psi = c(nk, nb, 1, n) / 4.0
+    enk = np.sort(rng.uniform(-0.4, 0.4, (nk, nb)), axis=1)
+    efermi = 0.0
+    occ = (enk < efermi).astype(np.float64)
+    a_v = c(nk, n, n) / 3.0
+    b_v = c(nk, n, n) / 3.0
+    v_np = np.einsum("qij,qkj->qik", a_v, a_v.conj()) + 0.5 * np.eye(n)[None]
+    v_scr_np = np.einsum("qij,qkj->qik", b_v, b_v.conj()) + 0.4 * np.eye(n)[None]
+    kq = np.array([[
+        np.ravel_multi_index(
+            tuple((np.array(np.unravel_index(k, grid)) - np.array(np.unravel_index(q, grid))) % grid), grid
+        )
+        for k in range(nk)
+    ] for q in range(nk)])
+    sym = NS(
+        q_irr_full_idx=np.arange(nk), kq_map=kq.T,
+        irr_idx_k=np.arange(nk), sym_idx_k=np.zeros(nk, int),
+        sym_mats_k=np.zeros((2, 3, 3)), nk_red=nk, trs_allowed=True,
+    )
+    meta_kw = dict(
+        kgrid=grid, nkx=nk, nky=1, nkz=1, nk_tot=nk, nspin=1, nspinor_wfnfile=1,
+        b_id_4_chi_user=nb,
+        mu_basis=NS(n_packed=n, n_logical=n, pack_operator=None),
+    )
+    if fast_sx:
+        meta_kw.update(nb_sigma=nb, nelec=2, nspinor=1, n_rmu=n)
+    meta = NS(**meta_kw)
+    slices = NS(sigma=slice(m0, m1), sigma_sum=slice(0, nb), full=slice(0, nb), b0=0, b4_logical=nb)
+    wfns_kw = dict(
+        enk=jnp.asarray(enk), occ=jnp.asarray(occ), slices=slices,
+        psi_nmu=jax.device_put(psi, face4), green_parent=None,
+    )
+    if fast_sx:
+        wfns_kw.update(layout="face", psi_mun=jax.device_put(psi, face4))
+    wfns = NS(**wfns_kw)
+    chi_b = c(nk, n, n) / 40.0
+
+    def _fake_bank_chi0(wfns_, meta_, mesh_, z_ry, *, q_ids, mu_ry, rule_tolerance, slots, windows=None,
+                        rule_capacity=None, rules_file=None, time_reversal=False, save_path=None, allow_partial=False,
+                        band_windows=False, remote_margin_ry=None, print_fn=print):
+        sh4 = NamedSharding(mesh_, P(None, None, "x", "y"))
+
+        def chi(points):
+            z = np.asarray(points, np.complex128).ravel()[:, None, None, None]
+            return jax.device_put(
+                chi_b[None] / (z - 0.9) - np.conj(np.swapaxes(chi_b, 1, 2))[None] / (z + 0.9), sh4,
+            )
+
+        return chi, dict(
+            source="analytic test chi0", points=int(np.asarray(z_ry).size), windows=len(windows or []),
+            rule_groups=[dict(sampled_error=0.0)], rule_nodes=0, rule_tolerance=float(rule_tolerance),
+            band_windows=None,
+        )
+
+    v_dev = collectives.device_put_process_local(v_np, face3)
+    v_scr_dev = collectives.device_put_process_local(v_scr_np, face3)
+    return NS(
+        face3=face3, wfns=wfns, meta=meta, sym=sym, efermi=efermi,
+        v_np=v_np, v_scr_np=v_scr_np, v_dev=v_dev, v_scr_dev=v_scr_dev,
+        fake_bank_chi0=_fake_bank_chi0, omega_grid=np.array([-0.15, 0.15], dtype=np.float64),
+    )
+
+
+def test_critic_p0_3_cd_fast_sx_unwraps_device_q_store_and_resident_vsource(monkeypatch, tmp_path):
+    """P0-3: _use_fast_sx=True must unwrap resident DeviceQStore/VSource to raw jax.Array,
+    while keeping QStoreRowView and DiskQStore wrapped in VSource for cohsex_sigma."""
+    from common import q_store
+    from gw import cohsex_sigma
+    from gw.cd import sigma as cd
+    from gw.v_source import VSource
+    from symmetry_maps import QirrOperator
+
+    mesh = _mesh2x2()
+    fx = _make_cd_fixture(mesh, nk=2, nb=6, n=4, m0=0, m1=3, fast_sx=True)
+    monkeypatch.setattr(cd, "bank_chi0", fx.fake_bank_chi0)
+
+    seen_sx_args: list[object] = []
+
+    def _spy_compute_sigma_x(wfns_, vq_arg, meta_, mesh_, *, occupation_state=None):
+        seen_sx_args.append(vq_arg)
+        return jnp.zeros((2, 6, 6), dtype=jnp.complex128)
+
+    monkeypatch.setattr(cohsex_sigma, "compute_sigma_x", _spy_compute_sigma_x)
+
+    dev_store = q_store.wrap_q_store(fx.v_dev, mesh_xy=mesh)
+    row_view = dev_store.select_rows((0, 1))
+    disk_store = _make_disk_q_store(fx.v_np, fx.face3, str(tmp_path), "p03_disk")
+
+    def _run(tag, vq_in):
+        seen_sx_args.clear()
+        rdir = tmp_path / f"p03_{tag}"
+        rdir.mkdir(exist_ok=True)
+        handle = dict(
+            V_q=vq_in, V_q_scr=QirrOperator.whole_zone(fx.v_scr_dev),
+            imaginary_nodes=6, knot_step_ev=0.5, residue_reach_ev="auto",
+            knot_chunk=4, band_tile=2, run_dir=str(rdir), dyson_layout="local",
+        )
+        cd.compute_sigma_c_cd_omega_grid(
+            fx.wfns, handle, fx.meta, mesh, sym=fx.sym, config=None,
+            omega_grid_ry=fx.omega_grid, efermi_ry=fx.efermi,
+            regularization_width_ry=0.05, print_fn=lambda *a: None, run_dir=str(rdir),
+        )
+        assert len(seen_sx_args) == 1
+        return seen_sx_args[0]
+
+    try:
+        # 1) QirrOperator(DeviceQStore) -> unwrapped raw jax.Array (NOT VSource!)
+        arg1 = _run("qirr_dev_store", QirrOperator.whole_zone(dev_store))
+        assert isinstance(arg1, QirrOperator)
+        assert arg1.values is fx.v_dev
+        assert not cohsex_sigma._is_host_interaction(arg1)
+
+        # 2) Bare DeviceQStore -> unwrapped raw jax.Array
+        arg2 = _run("bare_dev_store", dev_store)
+        assert arg2 is fx.v_dev
+        assert not cohsex_sigma._is_host_interaction(arg2)
+
+        # 3) Resident VSource (_row_indices=None) -> unwrapped raw jax.Array
+        arg3 = _run("resident_vsource", QirrOperator.whole_zone(VSource.of(fx.v_dev, mesh_xy=mesh)))
+        assert isinstance(arg3, QirrOperator)
+        assert arg3.values is fx.v_dev
+        assert not cohsex_sigma._is_host_interaction(arg3)
+
+        # 4) QStoreRowView on DeviceQStore -> stays VSource with _row_indices=(0, 1)
+        arg4 = _run("dev_row_view", QirrOperator.whole_zone(row_view))
+        assert isinstance(arg4, QirrOperator)
+        assert isinstance(arg4.values, VSource)
+        assert arg4.values._row_indices == (0, 1)
+        assert cohsex_sigma._is_host_interaction(arg4)
+
+        # 5) DiskQStore -> wrapped in disk VSource
+        arg5 = _run("disk_store", QirrOperator.whole_zone(disk_store))
+        assert isinstance(arg5, QirrOperator)
+        assert isinstance(arg5.values, VSource)
+        assert arg5.values.tier == "disk"
+        assert cohsex_sigma._is_host_interaction(arg5)
+    finally:
+        disk_store.release()
+
+
+def test_critic_p0_4_cd_materialize_coulomb_preserves_caller_owned_resident_row_view(monkeypatch, tmp_path):
+    """P0-4: Resident QStoreRowView / VSource covering all rows (zero-copy alias of caller's jax.Array)
+    must NEVER be deleted by CD's _materialize_cd_coulomb or finally cleanup."""
+    from common import collectives, q_store
+    from gw.cd import sigma as cd
+    from gw.v_source import VSource
+    from symmetry_maps import QirrOperator
+
+    mesh = _mesh2x2()
+
+    # Case 1: 2-q full-row view (unpacked, need_pack=False) + 1-q full-row view (need_pack=True & False).
+    for nk_case, need_pack_case in ((2, False), (1, False), (1, True)):
+        fx = _make_cd_fixture(mesh, nk=nk_case, nb=6, n=4, m0=1, m1=3, fast_sx=False)
+        monkeypatch.setattr(cd, "bank_chi0", fx.fake_bank_chi0)
+        if need_pack_case:
+            # Pad caller's resident array to width 6 with pack_operator slicing back to n=4.
+            v_pad = np.zeros((nk_case, 6, 6), dtype=np.complex128)
+            v_pad[:, :4, :4] = fx.v_np
+            vs_pad = np.zeros((nk_case, 6, 6), dtype=np.complex128)
+            vs_pad[:, :4, :4] = fx.v_scr_np
+            v_caller = collectives.device_put_process_local(v_pad, fx.face3)
+            vs_caller = collectives.device_put_process_local(vs_pad, fx.face3)
+
+            def _pack_op(arr, *, spec=None, consume=False):
+                # Must NEVER receive consume=True for caller-owned resident alias!
+                assert consume is False, "pack_operator received consume=True for caller-owned resident alias!"
+                return collectives.device_put_process_local(
+                    np.asarray(jax.device_get(arr))[:, :4, :4], fx.face3,
+                )
+
+            fx.meta.mu_basis = NS(n_packed=4, n_logical=4, pack_operator=_pack_op)
+        else:
+            v_caller = fx.v_dev
+            vs_caller = fx.v_scr_dev
+
+        rows_all = tuple(range(nk_case))
+        v_rv = VSource.of(q_store.wrap_q_store(v_caller, mesh_xy=mesh).select_rows(rows_all), mesh_xy=mesh)
+        vs_rv = q_store.wrap_q_store(vs_caller, mesh_xy=mesh).select_rows(rows_all)
+
+        rdir = tmp_path / f"p04_nk{nk_case}_pack{int(need_pack_case)}"
+        rdir.mkdir(exist_ok=True)
+        handle = dict(
+            V_q=QirrOperator.whole_zone(v_rv),
+            V_q_scr=QirrOperator.whole_zone(vs_rv),
+            imaginary_nodes=6, knot_step_ev=0.5, residue_reach_ev="auto",
+            knot_chunk=4, band_tile=2, run_dir=str(rdir), dyson_layout="local",
+        )
+        cd.compute_sigma_c_cd_omega_grid(
+            fx.wfns, handle, fx.meta, mesh, sym=fx.sym, config=None,
+            omega_grid_ry=fx.omega_grid, efermi_ry=fx.efermi,
+            regularization_width_ry=0.05, print_fn=lambda *a: None, run_dir=str(rdir),
+        )
+        assert not v_caller.is_deleted(), f"Caller V_q deleted! nk={nk_case} pack={need_pack_case}"
+        assert not vs_caller.is_deleted(), f"Caller V_q_scr deleted! nk={nk_case} pack={need_pack_case}"
+        # Values still readable and intact
+        _ = _gather_np(v_caller)
+        _ = _gather_np(vs_caller)
+
+
+def test_critic_p1_3_no_class4_double_subtraction_of_committed_host_spills(monkeypatch, tmp_path):
+    """P1-3: screening._compute_static_w_host_staged, response_bank._spill_line_panels,
+    and tangential_constructor._face_reduce_even_compact must pass live_host_bytes=0.0
+    for already-committed host spills (no Class-4 MemAvailable double-subtraction)."""
+    from common import collectives, q_sweep as qs_mod, sanity
+    from gw import response_bank as rb, screening, tangential_constructor as tc
+    from symmetry_maps import QirrOperator
+
+    mesh = _mesh2x2()
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    rng = np.random.default_rng(1303)
+    nq, mu = 2, 4
+
+    monkeypatch.setenv("LORRAX_DISK_Q_SPILL", "0")
+    recorded_live: list[tuple[str, float]] = []
+    orig_alloc = qs_mod.allocate_q_spill_output
+
+    def _spy_alloc(*args, **kwargs):
+        recorded_live.append((str(kwargs.get("tag", "")), float(kwargs.get("live_host_bytes", 0.0))))
+        return orig_alloc(*args, **kwargs)
+
+    monkeypatch.setattr(qs_mod, "allocate_q_spill_output", _spy_alloc)
+
+    # 1) response_bank._spill_line_panels with 3 host-spilled arrays -> every call gets live_host_bytes=0.0
+    arr = lambda: collectives.device_put_process_local(
+        (rng.normal(size=(nq, mu, mu)) + 1j * rng.normal(size=(nq, mu, mu))).astype(np.complex128), sh,
+    )
+    sp = rb._spill_line_panels(
+        dict(sample=0, panels={"charge": arr(), "spin": arr()}, cross={"charge": arr()}),
+        scratch_dir=str(tmp_path),
+    )
+    try:
+        lp_calls = [(t, v) for t, v in recorded_live if t.startswith("line_panel_")]
+        assert len(lp_calls) == 3
+        assert all(v == 0.0 for _, v in lp_calls), f"Unexpected live_host_bytes in _spill_line_panels: {lp_calls}"
+    finally:
+        rb._release_line_panels([((0, nq), sp)])
+
+    # 2) screening._compute_static_w_host_staged -> w0_static receives live_host_bytes=0.0
+    recorded_live.clear()
+    v_np = np.stack([np.eye(mu) * (2.0 + q) for q in range(nq)]).astype(np.complex128)
+    chi_np = np.stack([-0.05 * np.eye(mu) for _ in range(nq)]).astype(np.complex128)
+    v_host = collectives.spill_to_q_host(collectives.device_put_process_local(v_np, sh), delete=True)
+    meta = NS(n_rmu=mu, nk_tot=nq, kgrid=(2, 1, 1))
+    sym = NS(trs_allowed=True, q_irr_full_idx=np.arange(nq, dtype=np.int32))
+    cfg = NS(screening=NS(w_band_tail=True), head=NS(correction="off"), write_restart_tensors=False)
+    monkeypatch.setattr("gw.v_q_g_flat.q_wedge", lambda **k: None)
+    monkeypatch.setattr(sanity, "sanity_enabled", lambda: False)
+    monkeypatch.setattr(
+        screening, "_build_chi0_for_role",
+        lambda *a, **k: (collectives.spill_to_q_host(collectives.device_put_process_local(chi_np, sh), delete=True), False),
+    )
+    monkeypatch.setattr("gw.ppm_pipeline.release_la_workspace", lambda _m: None)
+
+    def _fake_solve(V_in, chi_in, meta_, mesh_, *, out_host=None, **kw):
+        for q in range(nq):
+            wq = collectives.device_put_process_local(v_np[q : q + 1], sh)
+            collectives.write_q_host_slice(out_host, q, wq, delete=True)
+        collectives.release_host_spill(chi_in)
+        return out_host
+
+    monkeypatch.setattr("gw.w_isdf.solve_w", _fake_solve)
+    w0_op, w0_g = screening._compute_static_w_host_staged(
+        None, QirrOperator.whole_zone(v_host), None, e_ref=0.0, sym=sym, centroid_indices=None,
+        config=cfg, meta=meta, mesh_xy=mesh, direct_w0_path=None,
+        run_dir=str(tmp_path), print_fn=lambda *a, **k: None,
+    )
+    try:
+        w0_calls = [(t, v) for t, v in recorded_live if t == "w0_static"]
+        assert w0_calls == [("w0_static", 0.0)]
+    finally:
+        collectives.release_host_spill(w0_op.values)
+        collectives.release_host_spill(w0_g)
+        collectives.release_host_spill(v_host)
+
+    # 3) tangential_constructor._face_reduce_even_compact -> all 4 parked host stores pass live_host_bytes=0.0
+    recorded_live.clear()
+    gram_np = np.stack([np.eye(mu) * 2.0 for _ in range(nq)]).astype(np.complex128)
+    monkeypatch.setattr(tc, "_over_live_room", lambda _m, _p: True)
+    monkeypatch.setattr("gw.tangential_execution.kept_by_iteration", lambda *a, **k: False)
+    monkeypatch.setattr(
+        "gw.tangential_execution.face_even_members",
+        lambda *a, **k: dict(
+            g_eq=collectives.device_put_process_local(gram_np, sh),
+            output_eq=arr(), g_inf=collectives.device_put_process_local(np.zeros((nq, mu, 2), np.complex128), sh),
+            q_f=collectives.device_put_process_local(np.zeros((nq, mu, 2), np.complex128), sh),
+            rounding_bound=collectives.device_put_process_local(np.ones((nq,), np.float64) * 1e-12, rep),
+        ),
+    )
+    monkeypatch.setattr("gw.tangential_local.pack_panels", lambda *a, **k: [None, None, None])
+    monkeypatch.setattr("gw.tangential_execution.even_gram_action_program", lambda *a, **k: (lambda g, ga, u: jnp.copy(g)))
+    monkeypatch.setattr(tc, "_even_basis_program", lambda *a, **k: (lambda vecs, ga, u: jnp.copy(vecs["gz0"])))
+    monkeypatch.setattr("gw.tangential_execution.face_even_project", lambda st, basis, *, mesh: dict(t=basis))
+    monkeypatch.setattr(
+        "gw.tangential_execution._even_stage_programs",
+        lambda *a, **k: (None, None, lambda st, poles, rot: ((st["t"], poles, rot), None, {})),
+    )
+    monkeypatch.setattr(tc, "_precompile_even_stage3_ahead", lambda *a, **k: None)
+
+    class _GP:
+        def solves_in_place(self, s, d): return True
+        def batched(self, gram, cut=0.0, donate=False, last=None, reload=None):
+            return (
+                collectives.device_put_process_local(np.ones((nq, mu), np.float64), rep),
+                collectives.device_put_process_local(gram_np, sh),
+            )
+
+    class _RP:
+        def batched(self, t):
+            return (
+                collectives.device_put_process_local(np.ones((nq, mu), np.float64), rep),
+                collectives.device_put_process_local(gram_np, sh),
+            )
+
+    z_arr = collectives.device_put_process_local(np.zeros((nq, mu, mu), dtype=np.complex128), sh)
+    tables = dict(
+        points=np.ones((nq, mu), dtype=np.complex128),
+        order=np.zeros((nq, mu), dtype=np.int32),
+        active=np.ones((nq, mu), dtype=bool),
+    )
+    tc._face_reduce_even_compact(
+        [(None, z_arr, z_arr, z_arr)], (z_arr,), tables,
+        mesh=mesh, eigh_plans=(_GP(), _RP()),
+        width=nq, keep_budget=mu, carrier=mu, scratch_dir=str(tmp_path),
+    )
+    tc_calls = [(t, v) for t, v in recorded_live if t.startswith("tan_park_")]
+    assert len(tc_calls) == 4
+    assert all(v == 0.0 for _, v in tc_calls), f"Unexpected live_host_bytes in tangential_constructor: {tc_calls}"
+
+
+def test_critic_p1_4_cd_fast_sx_skips_or_releases_v_irr_and_unwinds_on_error(monkeypatch, tmp_path):
+    """P1-4:
+    (a) _use_fast_sx=True & V_q_scr is not V_q -> V_q is never materialized before compute_sigma_x.
+    (b) _use_fast_sx=True & V_q_scr is V_q -> owned v_irr is released before bank_chi0 runs.
+    (c) _use_fast_sx=False & bank_chi0 raises -> owned v_irr is released in finally."""
+    from common import q_store
+    from gw import cohsex_sigma, response_bank as rb
+    from gw.cd import sigma as cd
+    from symmetry_maps import QirrOperator
+
+    mesh = _mesh2x2()
+
+    # (a) _use_fast_sx=True, distinct V_q (disk) and V_q_scr (disk) -> 0 reads on V_q before compute_sigma_x
+    fx_a = _make_cd_fixture(mesh, nk=2, nb=6, n=4, m0=0, m1=3, fast_sx=True)
+    vq_disk = _make_disk_q_store(fx_a.v_np, fx_a.face3, str(tmp_path), "p14a_vq")
+    vqs_disk = _make_disk_q_store(fx_a.v_scr_np, fx_a.face3, str(tmp_path), "p14a_vqs")
+    vq_reads_before_sx = [0]
+    in_sx = [False]
+    orig_get = q_store.DiskQStore.get_device
+
+    def _spy_get(self, *a, **k):
+        if self is vq_disk and not in_sx[0]:
+            vq_reads_before_sx[0] += 1
+        return orig_get(self, *a, **k)
+
+    def _spy_sx(wfns_, vq_arg, meta_, mesh_, *, occupation_state=None):
+        in_sx[0] = True
+        return jnp.zeros((2, 6, 6), dtype=jnp.complex128)
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(cd, "bank_chi0", fx_a.fake_bank_chi0)
+            mp.setattr(q_store.DiskQStore, "get_device", _spy_get)
+            mp.setattr(cohsex_sigma, "compute_sigma_x", _spy_sx)
+            rdir = tmp_path / "p14a"
+            rdir.mkdir()
+            handle = dict(
+                V_q=QirrOperator.whole_zone(vq_disk),
+                V_q_scr=QirrOperator.whole_zone(vqs_disk),
+                imaginary_nodes=6, knot_step_ev=0.5, residue_reach_ev="auto",
+                knot_chunk=4, band_tile=2, run_dir=str(rdir), dyson_layout="local",
+            )
+            cd.compute_sigma_c_cd_omega_grid(
+                fx_a.wfns, handle, fx_a.meta, mesh, sym=fx_a.sym, config=None,
+                omega_grid_ry=fx_a.omega_grid, efermi_ry=fx_a.efermi,
+                regularization_width_ry=0.05, print_fn=lambda *a: None, run_dir=str(rdir),
+            )
+        assert vq_reads_before_sx == [0], "V_q must not be materialized before compute_sigma_x when V_q_scr is not V_q"
+        assert in_sx == [True]
+    finally:
+        vq_disk.release()
+        vqs_disk.release()
+
+    # (b) _use_fast_sx=True, V_q_scr is V_q (disk) -> v_irr deleted immediately after sqrt_v, before bank_chi0
+    fx_b = _make_cd_fixture(mesh, nk=2, nb=6, n=4, m0=0, m1=3, fast_sx=True)
+    vq_disk_b = _make_disk_q_store(fx_b.v_np, fx_b.face3, str(tmp_path), "p14b_vq")
+    captured_v: list[object] = []
+    deleted_at_bank_chi0 = [False]
+    orig_alg = rb._coulomb_algebra
+
+    def _spy_alg(*a, **k):
+        fn = orig_alg(*a, **k)
+
+        def _wrapped(v_in):
+            captured_v.append(v_in)
+            return fn(v_in)
+
+        return _wrapped
+
+    def _spy_bank_chi0(*a, **k):
+        assert len(captured_v) == 1
+        deleted_at_bank_chi0[0] = bool(captured_v[0].is_deleted())
+        return fx_b.fake_bank_chi0(*a, **k)
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(rb, "_coulomb_algebra", _spy_alg)
+            mp.setattr(cd, "bank_chi0", _spy_bank_chi0)
+            mp.setattr(
+                cohsex_sigma, "compute_sigma_x",
+                lambda *a, **k: jnp.zeros((2, 6, 6), dtype=jnp.complex128),
+            )
+            rdir = tmp_path / "p14b"
+            rdir.mkdir()
+            handle = dict(
+                V_q=QirrOperator.whole_zone(vq_disk_b),
+                imaginary_nodes=6, knot_step_ev=0.5, residue_reach_ev="auto",
+                knot_chunk=4, band_tile=2, run_dir=str(rdir), dyson_layout="local",
+            )
+            cd.compute_sigma_c_cd_omega_grid(
+                fx_b.wfns, handle, fx_b.meta, mesh, sym=fx_b.sym, config=None,
+                omega_grid_ry=fx_b.omega_grid, efermi_ry=fx_b.efermi,
+                regularization_width_ry=0.05, print_fn=lambda *a: None, run_dir=str(rdir),
+            )
+        assert deleted_at_bank_chi0 == [True], "Owned v_irr must be freed immediately after sqrt_v when _use_fast_sx=True"
+    finally:
+        vq_disk_b.release()
+
+    # (c) _use_fast_sx=False, disk V_q, exception in bank_chi0 -> owned v_irr released in finally
+    fx_c = _make_cd_fixture(mesh, nk=2, nb=6, n=4, m0=1, m1=3, fast_sx=False)
+    vq_disk_c = _make_disk_q_store(fx_c.v_np, fx_c.face3, str(tmp_path), "p14c_vq")
+    captured_c: list[object] = []
+
+    def _spy_alg_c(*a, **k):
+        fn = orig_alg(*a, **k)
+
+        def _wrapped(v_in):
+            captured_c.append(v_in)
+            return fn(v_in)
+
+        return _wrapped
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(rb, "_coulomb_algebra", _spy_alg_c)
+            mp.setattr(cd, "bank_chi0", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("chi0 boom")))
+            rdir = tmp_path / "p14c"
+            rdir.mkdir()
+            handle = dict(
+                V_q=QirrOperator.whole_zone(vq_disk_c),
+                imaginary_nodes=6, knot_step_ev=0.5, residue_reach_ev="auto",
+                knot_chunk=4, band_tile=2, run_dir=str(rdir), dyson_layout="local",
+            )
+            with pytest.raises(RuntimeError, match="chi0 boom"):
+                cd.compute_sigma_c_cd_omega_grid(
+                    fx_c.wfns, handle, fx_c.meta, mesh, sym=fx_c.sym, config=None,
+                    omega_grid_ry=fx_c.omega_grid, efermi_ry=fx_c.efermi,
+                    regularization_width_ry=0.05, print_fn=lambda *a: None, run_dir=str(rdir),
+                )
+        assert len(captured_c) == 1 and captured_c[0].is_deleted()
+    finally:
+        vq_disk_c.release()
+
+
+def test_critic_p1_5_screening_host_hold_and_probe_growth_disk_w0(monkeypatch, tmp_path):
+    """P1-5: When W0_op_host.values is QDiskSpill (direct_w0=None), record_host_hold must pass
+    disk_backed_w0=True and _probe_host_growth must NOT subtract _qm_live for disk-backed W0."""
+    import contextlib
+    from common import collectives, gpu_utils, sanity
+    from gw import screening
+    from gw._screening_plan import ScreeningHostStagingPlan, _screening_host_bytes
+    from gw.screening import ScreeningRequest
+    from symmetry_maps import QirrOperator
+
+    mesh = _mesh2x2()
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+    nq, mu = 2, 4
+    v_np = np.stack([np.eye(mu) * (2.0 + q) for q in range(nq)]).astype(np.complex128)
+    w0_np = np.stack([np.eye(mu) * (1.5 + 0.5 * q) for q in range(nq)]).astype(np.complex128)
+    chi_np = np.stack([-0.1 * np.eye(mu) for _ in range(nq)]).astype(np.complex128)
+    wp_np = np.stack([np.eye(mu) * (1.8 + 0.2 * q) for q in range(nq)]).astype(np.complex128)
+
+    meta = NS(n_rmu=mu, nk_tot=nq, kgrid=(2, 1, 1), mu_active_mask=np.ones(mu, dtype=bool))
+    sym = NS(trs_allowed=True, q_irr_full_idx=np.arange(nq, dtype=np.int32))
+    cfg = NS(
+        ppm=NS(fallback_omega=1.0),
+        head=NS(correction="off"),
+        screening=NS(w_band_tail=True),
+        write_restart_tensors=False,
+    )
+    host_plan = ScreeningHostStagingPlan(
+        mode="host_staged", dyson_tier=2, disk_backed_w0=False, reason="test_p15",
+        resident_peak_bytes=1e9, staged_peak_bytes=1e8, dyson_t2_bytes=1e8,
+        budget_bytes=1e9, host_bytes=1e8, disk_backed_poles=False, disk_backed_chi0=False,
+    )
+    monkeypatch.setenv("LORRAX_DISK_POLES", "0")
+    monkeypatch.setattr(sanity, "sanity_enabled", lambda: False)
+    monkeypatch.setattr("gw.gw_init_vcoul.resolve_screened_coulomb", lambda V, **k: (V, False))
+    monkeypatch.setattr(screening, "_stage_v_host_operator", lambda op, **k: (op, None, False))
+    monkeypatch.setattr(
+        screening, "_build_probe_quadrature",
+        lambda *a, **k: (NS(node_count=1), True, False),  # on_imag=True, on_real=False -> GN-PPM
+    )
+    monkeypatch.setattr(
+        screening, "_build_chi0_for_role",
+        lambda *a, **k: (collectives.spill_to_q_host(collectives.device_put_process_local(chi_np, sh), delete=True), False),
+    )
+    monkeypatch.setattr("gw.ppm_pipeline.release_la_workspace", lambda _m: None)
+    monkeypatch.setattr("gw.v_q_g_flat.q_wedge", lambda **k: None)
+
+    holds: list[float] = []
+    growths: list[float] = []
+    monkeypatch.setattr(gpu_utils, "record_host_hold", lambda _k, b: holds.append(float(b)))
+    monkeypatch.setattr(
+        screening, "vacate_psi_faces_for_class2",
+        lambda *a, **k: (growths.append(float(k.get("pending_host_growth_bytes", -1.0))), contextlib.nullcontext())[1],
+    )
+
+    def _fake_solve_w(V_in, chi_in, meta_, mesh_, *, on_q_solved=None, **kw):
+        for q in range(nq):
+            wq = collectives.device_put_process_local(wp_np[q : q + 1], sh)
+            on_q_solved(q, wq)
+            collectives.release_host_spill(wq)
+        collectives.release_host_spill(chi_in)
+
+    monkeypatch.setattr("gw.w_isdf.solve_w", _fake_solve_w)
+
+    # Expected _m_live and _qm_live (ranks = 4 on 2x2 mesh):
+    m_live = float(16 * mu * mu) / 4.0
+    qm_live = float(nq) * m_live
+
+    # Case 1: Static-only with disk W0 -> record_host_hold gets disk_backed_w0=True
+    v_host_1 = collectives.spill_to_q_host(collectives.device_put_process_local(v_np, sh), delete=True)
+    w0_disk_1 = _make_disk_q_store(w0_np, sh, str(tmp_path), "p15_w0_s").raw
+    monkeypatch.setattr(screening, "_compute_static_w_host_staged", lambda *a, **k: (QirrOperator.whole_zone(w0_disk_1), None))
+    res1 = screening.compute_screening_host_staged(
+        None, QirrOperator.whole_zone(v_host_1),
+        [ScreeningRequest(omega_ry=0.0j, role="static")],
+        quad=NS(node_count=1), e_ref=0.0, sym=sym, centroid_indices=None,
+        config=cfg, meta=meta, mesh_xy=mesh, host_plan=host_plan,
+        run_dir=str(tmp_path), _force_posix_io=False, print_fn=lambda *a, **k: None,
+    )
+    try:
+        exp_static = _screening_host_bytes(
+            qm_live, is_ppm=False, trs_allowed=True, disk_backed_v=False, disk_backed_w0=True,
+            m_bytes=m_live, release_v=False, release_w0=False, eager_head_fold=False,
+        )
+        assert holds[-1] == pytest.approx(exp_static)
+    finally:
+        screening.release_screening_spills(res1)
+        collectives.release_host_spill(v_host_1)
+        collectives.release_host_spill(w0_disk_1)
+
+    # Case 2: Static + Probe with disk V and disk W0, release_v=True, release_w0=True, ordered=False
+    # Neither disk V nor disk W0 frees host RAM, so _probe_host_growth == 0.5625 * nq * m_live (NOT 0.0!).
+    holds.clear()
+    growths.clear()
+    v_disk_2 = _make_disk_q_store(v_np, sh, str(tmp_path), "p15_v_p").raw
+    w0_disk_2 = _make_disk_q_store(w0_np, sh, str(tmp_path), "p15_w0_p").raw
+    monkeypatch.setattr(screening, "_compute_static_w_host_staged", lambda *a, **k: (QirrOperator.whole_zone(w0_disk_2), None))
+    res2 = screening.compute_screening_host_staged(
+        None, QirrOperator.whole_zone(v_disk_2),
+        [ScreeningRequest(omega_ry=0.0j, role="static"), ScreeningRequest(omega_ry=1.0j, role="probe")],
+        quad=NS(node_count=1), e_ref=0.0, sym=sym, centroid_indices=None,
+        config=cfg, meta=meta, mesh_xy=mesh, host_plan=host_plan,
+        release_v=True, release_w0=True,
+        run_dir=str(tmp_path), _force_posix_io=False, print_fn=lambda *a, **k: None,
+    )
+    try:
+        exp_probe_hold = _screening_host_bytes(
+            qm_live, is_ppm=True, trs_allowed=True, disk_backed_v=True, disk_backed_w0=True,
+            m_bytes=m_live, release_v=True, release_w0=True, eager_head_fold=False,
+            disk_backed_poles=False, disk_backed_chi0=False,
+        )
+        assert holds[-1] == pytest.approx(exp_probe_hold)
+        assert growths[-1] == pytest.approx(0.5625 * qm_live), (
+            f"Disk V/W0 must not be subtracted from _probe_host_growth: got {growths[-1]}"
+        )
+    finally:
+        screening.release_screening_spills(res2)
+        collectives.release_host_spill(v_disk_2)
+        collectives.release_host_spill(w0_disk_2)
+
+
+def test_critic_p2_1_tangential_screening_unwinding_and_secondary_release_error(monkeypatch, tmp_path):
+    """P2-1: _unwinding is captured before inner try: so secondary release errors are suppressed
+    when unwinding an original exception, while the original exception propagates."""
+    import inspect
+    from gw import tangential_screening as ts
+
+    src = inspect.getsource(ts.screen_tangential_poles)
+    assert "_unwinding = (_sys_rel.exc_info()[1] is not None)" in src
+    assert "if not _unwinding:" in src
+
+    mesh = _mesh2x2()
+    rel_calls = [0]
+
+    class _BoomResident:
+        fits = True
+
+        def release(self):
+            rel_calls[0] += 1
+            raise OSError("secondary release failure")
+
+    ledger = NS(live_stages=())
+    meta = NS(
+        mu_basis=NS(n_packed=4, n_logical=4, lattice=np.eye(3), canonical_indices=np.arange(4)),
+        tangential_capacity=ledger,
+        tangential_recipe={},
+        n_rmu=4, nk_tot=1, nspinor=1, kgrid=(1, 1, 1),
+    )
+    cfg = NS(
+        bispinor=False, restart=False, write_poles=False,
+        debug=NS(write_w=False), head=NS(correction="off"), screening=NS(diagrams="w_rpa"),
+    )
+    sym = NS(trs_allowed=True, q_irr_full_idx=np.array([0], dtype=np.int32))
+    monkeypatch.setattr(ts, "tangential_identity", lambda *a, **k: {"id": 1})
+    monkeypatch.setattr(ts, "_tangential_tables", lambda *a, **k: {})
+    monkeypatch.setattr(ts, "_bank_residence", lambda *a, **k: (_BoomResident(), {"residence": "file", "stage": "s", "reason": "r"}))
+    monkeypatch.setattr("file_io.tangential_store.initialize_tangential_bank", lambda *a, **k: None)
+    monkeypatch.setattr(ts, "_record_receipt", lambda *a, **k: None)
+    monkeypatch.setattr("gw.w_isdf.produce_w_bank", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("primary bank boom")))
+
+    with pytest.raises(RuntimeError, match="primary bank boom"):
+        ts.screen_tangential_poles(
+            NS(), None, meta, cfg, mesh_xy=mesh, sym=sym,
+            centroid_indices=np.arange(4), run_dir=str(tmp_path), label="p21",
+            wfn=None, wfn_fingerprint_binding=None, tensors_filename=None,
+            occupation_state=None, print_fn=lambda *a, **k: None,
+        )
+    assert rel_calls == [1]
+    assert ledger.live_stages == ()
+
+
+def test_critic_p2_2_bank_coulomb_resolve_host_budget_and_cent1_fallback(monkeypatch, tmp_path):
+    """P2-2: _CoulombRootHolder delegates stage_plan host cap to resolve_host_budget(..., host_fraction=0.50)
+    and checks cent[1] when cent[0] is None in .tier."""
+    from common import stage_plan as sp_mod
+    from gw import _bank_coulomb as bc
+
+    mesh = _mesh2x2()
+    seen_budget_calls: list[tuple[str, float]] = []
+
+    def _spy_resolve(stage_name, *, stage_plan=None, host_fraction=1.0, **kw):
+        seen_budget_calls.append((stage_name, float(host_fraction)))
+        return 1.0  # tiny budget forces predicted tier = "disk"
+
+    monkeypatch.setenv("LORRAX_DISK_Q_SPILL", "auto")
+    monkeypatch.setattr("distrib_la.mesh_platform", lambda _m: "CUDA")
+    monkeypatch.setattr(sp_mod, "resolve_host_budget", _spy_resolve)
+
+    fake_sp = NS(host_budget_bytes=10 << 30)
+    holder = bc._CoulombRootHolder(
+        meta=NS(mu_basis=None), config=NS(), bank_io={}, mesh_xy=mesh,
+        n_q=4, n=8, dyson=NS(), dyson_is_local=False,
+        spill_cache_fn=lambda **k: None,
+        predict_staged_fn=lambda *a, **k: True,
+        stage_plan=fake_sp,
+    )
+    assert seen_budget_calls == [("response_bank.coulomb_roots_host", 0.5)]
+    assert holder.tier == "disk"
+
+    # cent[0] is None, cent[1] is a HostQStore -> .tier falls back to cent[1] and returns "host"
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+    st_host = _make_host_q_store(np.zeros((2, 4, 4), dtype=np.complex128), sh)
+    cache_key = ("p22_key",)
+    cache_dict = {cache_key: (None, st_host)}
+    try:
+        holder._coulomb_roots_cache = lambda: cache_dict
+        holder._cache_key = lambda: cache_key
+        assert holder.tier == "host"
+    finally:
+        st_host.release()
+
+
+def test_critic_p2_3_dyson_v_plus_cache_failed_flush_not_populated(monkeypatch, tmp_path):
+    """P2-3: If DiskQStore.flush(agree=True) raises, failed slots must NOT be marked in _populated
+    and self.computes must NOT be incremented."""
+    from common import collectives, q_store
+    from gw import response_bank as rb
+
+    mesh = _mesh2x2()
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+    nq, n = 4, 4
+    h_np = np.stack([np.eye(n) * (1.0 + q) for q in range(nq)]).astype(np.complex128)
+
+    monkeypatch.setattr(rb, "_V_PLUS_DISK_MIN_N", 1)
+    monkeypatch.setattr("distrib_la.mesh_platform", lambda _m: "CUDA")
+    monkeypatch.setattr(collectives, "should_use_disk_q_spill", lambda **_k: True)
+    monkeypatch.setattr("common.stage_plan.resolve_host_budget", lambda *_a, **_k: 1 << 20)
+
+    cache = rb._DysonVPlusCache(
+        mesh_xy=mesh, n_q=nq, n=n, reuse_expected=True, scratch_dir=str(tmp_path),
+    )
+    assert cache._face_tier == "disk"
+    orig_flush = q_store.DiskQStore.flush
+    fail_flush = [True]
+
+    def _maybe_fail_flush(self, *, agree=False):
+        if fail_flush[0]:
+            raise RuntimeError("disk flush EIO")
+        return orig_flush(self, agree=agree)
+
+    monkeypatch.setattr(q_store.DiskQStore, "flush", _maybe_fail_flush)
+    try:
+        # 1) compute_and_store_1q fails on flush -> q=0 not in _populated, computes == 0
+        with pytest.raises(RuntimeError, match="disk flush EIO"):
+            cache.compute_and_store_1q(0, collectives.device_put_process_local(h_np[0:1], sh), consume_h=True)
+        assert 0 not in cache._populated and cache.computes == 0
+
+        # 2) Unpopulated compute_and_store_span fails on flush -> [1, 2] not in _populated, computes == 0
+        with pytest.raises(RuntimeError, match="disk flush EIO"):
+            cache.compute_and_store_span(1, 3, collectives.device_put_process_local(h_np[1:3], sh), donate_h=True)
+        assert not cache._populated and cache.computes == 0
+
+        # 3) Partially-populated compute_and_store_span: populate q=0 cleanly, then fail flush on [0, 2)
+        fail_flush[0] = False
+        v0 = cache.compute_and_store_1q(0, collectives.device_put_process_local(h_np[0:1], sh), consume_h=True)
+        collectives.release_host_spill(v0)
+        assert cache._populated == {0} and cache.computes == 1
+
+        fail_flush[0] = True
+        with pytest.raises(RuntimeError, match="disk flush EIO"):
+            cache.compute_and_store_span(0, 2, collectives.device_put_process_local(h_np[0:2], sh), donate_h=True)
+        assert cache._populated == {0} and cache.computes == 1
+    finally:
+        fail_flush[0] = False
+        cache.close()
+
+
+def test_critic_p2_4_spill_line_panels_releases_remaining_unspilled_arrays(monkeypatch, tmp_path):
+    """P2-4: On mid-dict exception in _spill_line_panels, already-spilled stores AND remaining
+    unspilled GPU arrays in panels/cross are all released."""
+    from common import collectives, q_sweep as qs_mod
+    from gw import response_bank as rb
+
+    mesh = _mesh2x2()
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+    arr_a = collectives.device_put_process_local(np.ones((2, 4, 4), dtype=np.complex128), sh)
+    arr_b = collectives.device_put_process_local(np.ones((2, 4, 4), dtype=np.complex128), sh)
+    arr_c = collectives.device_put_process_local(np.ones((2, 4, 4), dtype=np.complex128), sh)
+
+    monkeypatch.setenv("LORRAX_DISK_Q_SPILL", "1")
+    orig_alloc = qs_mod.allocate_q_spill_output
+    allocated: list[object] = []
+
+    def _fail_on_second(*a, **k):
+        if len(allocated) >= 1:
+            raise RuntimeError("alloc boom on second panel")
+        st = orig_alloc(*a, **k)
+        allocated.append(st)
+        return st
+
+    monkeypatch.setattr(qs_mod, "allocate_q_spill_output", _fail_on_second)
+    with pytest.raises(RuntimeError, match="alloc boom on second panel"):
+        rb._spill_line_panels(
+            dict(sample=0, panels={"a": arr_a, "b": arr_b}, cross={"c": arr_c}),
+            scratch_dir=str(tmp_path),
+        )
+    assert len(allocated) == 1 and allocated[0].is_deleted()
+    assert arr_a.is_deleted()
+    assert arr_b.is_deleted()
+    assert arr_c.is_deleted()

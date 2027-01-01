@@ -1855,7 +1855,11 @@ class _CoulombRootHolder:
                     elif stage_plan is not None and getattr(stage_plan, "host_budget_bytes", 0) > 0:
                         ranks_c = max(1, int(mesh_xy.size))
                         qm_c = 2.0 * float(self.n_q) * float(16 * self.n * self.n // ranks_c)
-                        hcap_c = 0.50 * float(stage_plan.host_budget_bytes)
+                        hcap_c = float(_stage_plan_mod.resolve_host_budget(
+                            "response_bank.coulomb_roots_host",
+                            stage_plan=stage_plan,
+                            host_fraction=0.50,
+                        ))
                         self._predicted_staged_tier = (
                             "disk" if _coll.should_use_disk_q_spill(
                                 qm_bytes=qm_c, host_budget_bytes=hcap_c, is_cpu=False,
@@ -1878,14 +1882,16 @@ class _CoulombRootHolder:
             if ck is not None:
                 cent = self._coulomb_roots_cache().get(ck)
                 if cent is not None:
-                    c_tier = getattr(cent[0], "tier", None)
-                    if c_tier in ("device", "host", "disk"):
-                        return str(c_tier)
-                    from common import collectives as _coll
-                    if _coll.is_disk_spill(cent[0]):
-                        return "disk"
-                    if _coll.is_host_spill(cent[0]):
-                        return "host"
+                    cand = cent[0] if cent[0] is not None else cent[1]
+                    if cand is not None:
+                        c_tier = getattr(cand, "tier", None)
+                        if c_tier in ("device", "host", "disk"):
+                            return str(c_tier)
+                        from common import collectives as _coll
+                        if _coll.is_disk_spill(cand):
+                            return "disk"
+                        if _coll.is_host_spill(cand):
+                            return "host"
             if self._predicted_staged_tier in ("host", "disk"):
                 return str(self._predicted_staged_tier)
             from common import collectives as _coll

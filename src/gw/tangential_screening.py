@@ -1175,13 +1175,14 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
                          f"({released['bytes'] / 2**30:.2f} GiB, {released['links']} link(s))")
     finally:
         if resident is not None:
+            import sys as _sys_rel
+            _unwinding = (_sys_rel.exc_info()[1] is not None)
             _res_leak = resident
             resident = None
             try:
                 _res_leak.release()
             except BaseException as rel_exc:
-                import sys as _sys_rel
-                if _sys_rel.exc_info()[1] is None:
+                if not _unwinding:
                     raise
                 log.warning(
                     f"tangential bank: suppressed secondary release error while unwinding: {rel_exc}"

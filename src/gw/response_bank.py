@@ -1660,7 +1660,6 @@ def _spill_line_panels(panels, *, scratch_dir: str | None = None, live_host_byte
     from common import collectives, q_store
     from common.q_sweep import allocate_q_spill_output
     out = dict(panels)
-    accum_host = float(live_host_bytes)
     try:
         for key in ("panels", "cross"):
             if key in panels and panels[key]:
@@ -1670,11 +1669,11 @@ def _spill_line_panels(panels, *, scratch_dir: str | None = None, live_host_byte
                     spec = getattr(getattr(arr, "sharding", None), "spec", None)
                     if (isinstance(arr, jax.Array) and arr.ndim >= 2
                             and (spec is None or len(spec) == 0 or spec[0] is None)):
-                        mesh_a = getattr(getattr(arr, "sharding", None), "mesh", None)
-                        ranks_a = max(1, int(mesh_a.size)) if mesh_a is not None else 1
+                        # Each completed put_device commits its pages into Linux RAM before
+                        # the next allocate_q_spill_output reads MemAvailable (no Class-4 double-sub).
                         st = allocate_q_spill_output(
                             arr.shape, arr.dtype, arr.sharding,
-                            live_host_bytes=accum_host,
+                            live_host_bytes=float(live_host_bytes),
                             scratch_dir=scratch_dir,
                             tag=f"line_panel_{key}_{f}",
                             as_q_store=True,
@@ -1686,18 +1685,22 @@ def _spill_line_panels(panels, *, scratch_dir: str | None = None, live_host_byte
                         except BaseException:
                             st.release()
                             raise
-                        if st.tier == "host":
-                            accum_host += float(st.host_resident_bytes()) / float(ranks_a)
                         spilled_map[f] = st
                     else:
                         spilled_map[f] = collectives.spill_to_host(arr, delete=True)
     except BaseException:
-        for key in ("panels", "cross"):
-            for obj in (out.get(key) or {}).values():
-                if q_store.is_q_store(obj):
-                    obj.release()
-                else:
-                    collectives.release_host_spill(obj)
+        seen_ids: set[int] = set()
+        for container in (out, panels):
+            for key in ("panels", "cross"):
+                for obj in (container.get(key) or {}).values():
+                    oid = id(obj)
+                    if oid in seen_ids:
+                        continue
+                    seen_ids.add(oid)
+                    if q_store.is_q_store(obj):
+                        obj.release()
+                    else:
+                        collectives.release_host_spill(obj)
         raise
     return out
 
@@ -2367,10 +2370,11 @@ class _DysonVPlusCache:
         try:
             store = self._ensure_face_store()
             store.put_device(q_i, v_1q, delete=False)
-            self._populated.add(q_i)
-            self.computes += 1
             if _flush and self._face_tier == "disk":
                 store.flush(agree=True)
+            if _flush or self._face_tier != "disk":
+                self._populated.add(q_i)
+                self.computes += 1
         except BaseException:
             collectives.release_host_spill(v_1q)
             raise
@@ -2389,6 +2393,7 @@ class _DysonVPlusCache:
                 collectives.release_host_spill(h_span)
             return self.read_span(q0_i, q1_i)
         if any(q in self._populated for q in range(q0_i, q1_i)):
+            pending_qs: list[int] = []
             try:
                 for pos, q_i in enumerate(range(q0_i, q1_i)):
                     if q_i in self._populated:
@@ -2396,10 +2401,14 @@ class _DysonVPlusCache:
                     h_1q = h_span if nb == 1 else _q_span_slice(h_span, pos, pos + 1, self.mesh_xy)
                     v_1q = self.compute_and_store_1q(q_i, h_1q, consume_h=(nb > 1 or donate_h), _flush=False)
                     collectives.release_host_spill(v_1q)
+                    pending_qs.append(q_i)
             finally:
                 if donate_h:
                     collectives.release_host_spill(h_span)
             self.flush(agree=True)
+            if self._face_tier == "disk":
+                self._populated.update(pending_qs)
+                self.computes += len(pending_qs)
             return self.read_span(q0_i, q1_i)
         v_span = _dyson_v_plus_face_program(self.mesh_xy, self.n, donate_h=bool(donate_h))(h_span)
         if donate_h and v_span is not h_span:
@@ -2407,10 +2416,10 @@ class _DysonVPlusCache:
         try:
             store = self._ensure_face_store()
             store.put_device(q0_i, v_span, delete=False)
-            self._populated.update(range(q0_i, q1_i))
-            self.computes += nb
             if self._face_tier == "disk":
                 store.flush(agree=True)
+            self._populated.update(range(q0_i, q1_i))
+            self.computes += nb
         except BaseException:
             collectives.release_host_spill(v_span)
             raise
@@ -4587,7 +4596,6 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                 _prev_dir = str(_lp_prev.get("conjugate_direction", "output"))
                                 _prev_line_mask = np.full(len(qids), _prev_dir == "conj_q", dtype=bool)
                         span_panels = []
-                        _line_panels_host_b = 0.0
                         _line_panels_sdir = bank_io.get("root") if isinstance(bank_io, dict) else None
                         try:
                             for span in _l_spans:
@@ -4725,13 +4733,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                         _sp_panels = _spill_line_panels(
                                             _sp_panels,
                                             scratch_dir=_line_panels_sdir,
-                                            live_host_bytes=_line_panels_host_b,
                                         )
-                                        _lp_ranks = float(max(1, int(mesh_xy.size)))
-                                        for _lp_k in ("panels", "cross"):
-                                            for _lp_v in (_sp_panels.get(_lp_k) or {}).values():
-                                                if q_store.is_q_store(_lp_v) and _lp_v.tier == "host":
-                                                    _line_panels_host_b += float(_lp_v.host_resident_bytes()) / _lp_ranks
                                     span_panels.append((span, _sp_panels))
                                 del lines, rows
                                 if _span_prog is not None:

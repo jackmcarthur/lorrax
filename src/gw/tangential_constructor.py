@@ -1012,16 +1012,17 @@ def _face_reduce_even_compact(
     iterate = kept_by_iteration(mesh, side, kept if kb is not None else side, gram_plan, nq)
     in_place = not iterate and gram_plan.solves_in_place(gram.shape, gram.dtype)
     parked = {}
-    parked_host_bytes = [0.0]
 
     def _park_array(arr, *, delete: bool, tag: str):
         spec = getattr(getattr(arr, "sharding", None), "spec", None)
         if not (isinstance(arr, jax.Array) and arr.ndim >= 2
                 and (spec is None or len(spec) == 0 or spec[0] is None)):
             return spill_to_host(arr, delete=delete)
+        # Each completed put_device commits its host pages into Linux RAM before
+        # the next allocate_q_spill_output reads MemAvailable (no Class-4 double-sub).
         store = allocate_q_spill_output(
             arr.shape, arr.dtype, arr.sharding,
-            live_host_bytes=parked_host_bytes[0],
+            live_host_bytes=0.0,
             scratch_dir=scratch_dir,
             tag=tag,
             as_q_store=True,
@@ -1033,8 +1034,6 @@ def _face_reduce_even_compact(
         except BaseException:
             store.release()
             raise
-        if store.tier == "host":
-            parked_host_bytes[0] += float(store.host_resident_bytes()) / float(max(1, int(mesh.size)))
         return store
 
     def _restore_parked(obj, *, consume: bool = True):

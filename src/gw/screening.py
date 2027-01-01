@@ -936,14 +936,6 @@ def _compute_static_w_host_staged(
                         chi0_disk_spill,
                         getattr(V_op_host, "values", None),
                     )
-                    _ranks_w0 = float(max(1, int(mesh_xy.size)))
-                    _w0_live_host = 0.0
-                    _v_st_w0 = q_store.try_wrap_q_store(getattr(V_op_host, "values", None), mesh_xy=mesh_xy)
-                    if _v_st_w0 is not None and _v_st_w0.tier == "host":
-                        _w0_live_host += float(_v_st_w0.host_resident_bytes()) / _ranks_w0
-                    _chi_st_w0 = q_store.try_wrap_q_store(chi0_host, mesh_xy=mesh_xy)
-                    if _chi_st_w0 is not None and _chi_st_w0.tier == "host":
-                        _w0_live_host += float(_chi_st_w0.host_resident_bytes()) / _ranks_w0
                     _w0_force_disk = (
                         True if (
                             host_plan is not None
@@ -952,9 +944,11 @@ def _compute_static_w_host_staged(
                             and collectives.tier_pin_policy() not in ("gpu", "host")
                         ) else None
                     )
+                    # V_op_host and chi0_host are already committed in RAM (absent from MemAvailable),
+                    # so pass live_host_bytes=0.0 to avoid Class-4 double-subtraction.
                     W0_host = allocate_q_spill_output(
                         chi0_host.shape, np.complex128, nat,
-                        live_host_bytes=_w0_live_host,
+                        live_host_bytes=0.0,
                         force_disk=_w0_force_disk,
                         source_hint=_w0_scratch_hints,
                         tag="w0_static",
@@ -1402,11 +1396,19 @@ def compute_screening_host_staged(
                 if "elapsed_s" in direct_w0_state:
                     W_by_role["_w0_direct_elapsed_s"] = float(direct_w0_state["elapsed_s"])
             if _qm_live > 0.0:
+                _v_is_disk_static = bool(
+                    disk_v is not None
+                    or (V_op_host is not None and collectives.is_disk_spill(V_op_host.values))
+                )
+                _w0_is_disk_static = bool(
+                    _direct_spec_static is not None
+                    or (W0_op_host is not None and collectives.is_disk_spill(W0_op_host.values))
+                )
                 record_host_hold(
                     "screening.host_staged",
                     _screening_host_bytes(
                         _qm_live, is_ppm=False, trs_allowed=(_trs_verdict(sym) is not False),
-                        disk_backed_v=(disk_v is not None), disk_backed_w0=(_direct_spec_static is not None),
+                        disk_backed_v=_v_is_disk_static, disk_backed_w0=_w0_is_disk_static,
                         m_bytes=_m_live, release_v=bool(release_v), release_w0=bool(release_w0),
                         eager_head_fold=bool(folded_head_terms),
                     ),
@@ -1461,13 +1463,21 @@ def compute_screening_host_staged(
         ordered, is_hl = bool(_tr_odd and on_imag), bool(on_real)
         model_label = "HL-PPM" if is_hl else "GN-PPM"
         eager_fold_probe = bool(can_eagerly_fold_screening_head(iteration_head_response, config))
+        _v_is_disk = bool(
+            disk_v is not None
+            or (V_op_host is not None and collectives.is_disk_spill(V_op_host.values))
+        )
+        _w0_is_disk = bool(
+            disk_w0_active
+            or (W0_op_host is not None and collectives.is_disk_spill(W0_op_host.values))
+        )
         if _qm_live > 0.0:
             _qm_hold_probe = max(_qm_live, float(int(meta.nk_tot)) * _m_live) if is_hl else _qm_live
             record_host_hold(
                 "screening.host_staged",
                 _screening_host_bytes(
                     _qm_hold_probe, is_ppm=True, trs_allowed=(trs_allowed is not False),
-                    disk_backed_v=(disk_v is not None), disk_backed_w0=bool(disk_w0_active),
+                    disk_backed_v=_v_is_disk, disk_backed_w0=_w0_is_disk,
                     m_bytes=_m_live, release_v=bool(release_v), release_w0=bool(release_w0),
                     eager_head_fold=eager_fold_probe, disk_backed_poles=use_disk_poles,
                     disk_backed_chi0=use_disk_chi0,
@@ -1810,12 +1820,16 @@ def compute_screening_host_staged(
                             if (V_probe_spill is not None or disk_v_probe is not None) else
                             f"{_w} fused 1-q full-BZ Dyson + {model_label} fit ({nq_probe} q, mu={_mu}{_probe_suffix})"
                         )
+                        _v_releases_host = bool(
+                            can_release_v_per_q and not collectives.is_disk_spill(v_op_probe.values)
+                        )
+                        _w0_releases_host = bool(can_release_w0_per_q and not _w0_is_disk)
                         _probe_host_growth = (
                             0.0 if use_disk_poles else max(
                                 0.0,
                                 (1.5625 if ordered else 0.5625) * (float(nq_probe) * _m_live)
-                                - (_qm_live if can_release_v_per_q else 0.0)
-                                - (_qm_live if can_release_w0_per_q else 0.0),
+                                - (_qm_live if _v_releases_host else 0.0)
+                                - (_qm_live if _w0_releases_host else 0.0),
                             )
                         )
                         with timing.section("W.exec", announce=True, label=_probe_label):
