@@ -114,7 +114,7 @@ def sample_rule(cutoff_ry: float, window_ev: float = WINDOW_EV, n: int = N_SAMPL
                       (float(window_ev) + _MARGIN_EV) / RYD_TO_EV if poles else None)
 
 
-def rule_for_run(wfns, wfn, meta, config, *, five: bool) -> SampleRule:
+def rule_for_run(wfns, wfn, meta, config, *, closures: bool) -> SampleRule:
     """The rule of a run; refuses what the samples do not describe.
 
     A state farther from its band edge than the lowest excitation of W can emit it.  Where the window is wider
@@ -122,12 +122,12 @@ def rule_for_run(wfns, wfn, meta, config, *, five: bool) -> SampleRule:
     taken as single poles from the W model of the run and subtracted from the samples
     (``w_samples_without_poles`` leaves them out, for comparisons).  Metals refuse.
     """
-    if not five:
+    if not closures:
         raise ValueError(
-            "GATE w_imaginary_samples_tail: got: w_imaginary_samples without the five moments of both closures, "
-            "or with forces; want: sigma_band_tail = true and band_tail_moments = 5 in a run without forces; "
-            "why: the samples hold the omitted bands as the mean of two bounds; fix: set the keys, or set "
-            "w_imaginary_samples = false.")
+            "GATE w_imaginary_samples_tail: got: w_imaginary_samples without sigma_band_tail, or with forces; "
+            "want: both closures in a run without forces; why: Sigma_c of all internal states is read from the "
+            "samples, and the forces hand over no matrices for them; fix: set sigma_band_tail = true and drop the "
+            "forces, or set w_imaginary_samples = false.")
     sigma, screening = config.sigma, config.screening
     window = sigma.w_qp_window_ev if bool(getattr(sigma, "w_qp_window_given", False)) else (-WINDOW_EV, WINDOW_EV)
     window_ev = max(abs(float(e)) for e in window)
@@ -270,32 +270,38 @@ def samples_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge:
     """The samples ``S(i u_a)`` of a group of q, in the place of :func:`gw.band_tail_algebra.static_stage`.
 
     ``operands``: closure moments and stored moments (set by set) and ``h_sub`` as there, with ``with_v`` the
-    Coulomb matrix ``V`` or a function that returns it, the fifth moments of the closure and of the stored
-    bands (set by set), then the stored bands' ``X(i u_a)`` between centroids.  ``nodes``: the frequencies
-    over the edge.  ``weak`` is the first sample, ``change`` the others (they take the places of the static
-    stage's matrices between the stages); ``tail`` the size of the static response of the omitted bands of
-    every q; ``v_screen`` (with ``with_v``) the Coulomb matrix ``V~ = V - h_sub K_t(0) [1 + K_t(0)]^-1 h_sub^+``
-    a W model for the single poles is built with, as in the static stage.
+    Coulomb matrix ``V`` or a function that returns it, with five moments the fifth ones of the closure and of
+    the stored bands (set by set), then the stored bands' ``X(i u_a)`` between centroids.  ``nodes``: the
+    frequencies over the edge.  ``weak`` is the first sample, ``change`` the others (they take the places of
+    the static stage's matrices between the stages); ``tail`` the size of the static response of the omitted
+    bands of every q; ``v_screen`` (with ``with_v``) the Coulomb matrix
+    ``V~ = V - h_sub K_t(0) [1 + K_t(0)]^-1 h_sub^+`` a W model for the single poles is built with, as in the
+    static stage.  The response of the omitted bands is the mean of the two bounds with five moments and the
+    lower bound with four.
     """
-    from .band_tail_algebra import fourth_moment, omitted_moments, response_mean, trial_stage
+    from .band_tail_algebra import fourth_moment, omitted_moments, response_lower, response_mean, trial_stage
     n, at = len(nodes), 8 * n_sets + (2 if with_v else 1)
     between = list(operands[len(operands) - n:])
     more = list(operands[at:len(operands) - n])
-    if len(more) != 2 * n_sets:
-        raise ValueError(f"samples_stage: expected {2 * n_sets} fifth-moment operands, got {len(more)}")
-    fourth = [tuple(more[i::n_sets]) for i in range(n_sets)]
+    if len(more) not in (0, 2 * n_sets):
+        raise ValueError(f"samples_stage: expected 0 or {2 * n_sets} fifth-moment operands, got {len(more)}")
+    fourth = [tuple(more[i::n_sets]) for i in range(n_sets)] if more else [None] * n_sets
     h_sub = operands[8 * n_sets]
     v = operands[8 * n_sets + 1] if with_v else None
     factor = 2.0 * g_s / edge
     closure, stored = ([operands[4 * (k + i):4 * (k + i + 1)] for i in range(n_sets)] for k in (0, n_sets))
     operands.clear()                                                # each is used once
     del more
-    moments, regular, _, _ = omitted_moments(
+    moments, regular, k0, static = omitted_moments(
         ops, closure[0], stored[0], h_sub, edge, factor=factor, return_static=True)
-    m4 = fourth_moment(ops, moments, regular, h_sub, *fourth[0], edge)
-    fourth[0] = None
-    values = response_mean(ops, [*moments, m4], regular, nodes=tuple(nodes))
-    del moments, regular, m4
+    if fourth[0] is None:
+        values = response_lower(ops, moments, regular, k0, static, factor, tuple(nodes))
+    else:
+        m4 = fourth_moment(ops, moments, regular, h_sub, *fourth[0], edge)
+        fourth[0] = None
+        values = response_mean(ops, [*moments, m4], regular, nodes=tuple(nodes))
+        del m4
+    del moments, regular, k0, static
     # The response of the omitted bands: positive, and falling along the imaginary axis.
     k_tail = [positive_part(ops, ops.lin((factor, values.pop(0))))]
     while values:
@@ -332,11 +338,12 @@ def linear_stage(ops: DenseOps, operands, poles2=None, *, edge: float, first: fl
                  weights: tuple, nodes: tuple = (), ceiling: float = 0.0, reach: tuple | None = None) -> dict:
     """What Sigma_c reads of the samples, in the place of :func:`gw.band_tail_algebra.pole_stage`.
 
-    ``operands``: ``h_sub``, the samples ``S(i u_a)``, and the five matrices of the window.  ``poles``: the
-    energies ``g_p`` over the edge; ``weights[p][a]``: ``C_pa``.  ``residues[a]`` is the sample between
-    centroids, ``h S h^+``, for the stored internal states; ``pull`` and ``low`` are the five matrices of
-    the omitted internal states, mean of the two bounds, and ``dressed``, ``between`` the interactions of
-    :mod:`gw.band_tail_exact` (with ``reach``), all with ``D_p`` at ``g_p``.
+    ``operands``: ``h_sub``, the samples ``S(i u_a)``, and the matrices of the window: five (then the omitted
+    internal states get the mean of the two bounds) or four (their lower bound).  ``poles``: the energies
+    ``g_p`` over the edge; ``weights[p][a]``: ``C_pa``.  ``residues[a]`` is the sample between centroids,
+    ``h S h^+``, for the stored internal states; ``pull`` and ``low`` are the matrices of the omitted internal
+    states, and ``dressed``, ``between`` the interactions of :mod:`gw.band_tail_exact` (with ``reach``), all
+    with ``D_p`` at ``g_p``.
 
     With ``poles2`` ``(q, m)`` (Ry^2) of a W model, ``h_inv`` and its vectors ``b`` ``(q, n, m)`` follow
     ``h_sub``: the poles below ``ceiling`` (Ry) are taken out of the samples (at ``nodes``, over the edge)
@@ -354,8 +361,8 @@ def linear_stage(ops: DenseOps, operands, poles2=None, *, edge: float, first: fl
         n_low = jnp.sum(low, axis=1).astype(jnp.float64)
         safe = jnp.where(low, poles2, 1.0)
     samples, window = list(operands[1:1 + n]), list(operands[1 + n:])
-    if len(window) != 5:
-        raise ValueError(f"linear_stage: expected the 5 matrices of the window, got {len(window)}")
+    if len(window) not in (4, 5):
+        raise ValueError(f"linear_stage: expected the 4 or 5 matrices of the window, got {len(window)}")
     operands.clear()
     if poles2 is not None:
         for a, nu in enumerate(nodes):
@@ -379,10 +386,11 @@ def linear_stage(ops: DenseOps, operands, poles2=None, *, edge: float, first: fl
     s = stationary_moments(ops, pairs, trial_nodes, vectors=vectors, energies=energies, residues=parts,
                            residue_nodes=poles)
     del pairs
-    upper = upper_moments(ops, window, vectors, energies, parts, first=first, poles=poles)
+    if len(window) == 5:
+        upper = upper_moments(ops, window, vectors, energies, parts, first=first, poles=poles)
+        s = [ops.lin((0.5, x), (0.5, y)) for x, y in zip(s, upper)] + [ops.lin((0.5, upper[4]))]
+        del upper
     del window
-    s = [ops.lin((0.5, x), (0.5, y)) for x, y in zip(s, upper)] + [ops.lin((0.5, upper[4]))]
-    del upper
     pull = [x if power == 0 else ops.lin((edge ** -power, x)) for power, x in enumerate(s)]
     del s
     out = dict(residues=residues, pull=pull, low=[between_centroids(x) for x in pull])

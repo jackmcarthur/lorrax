@@ -772,9 +772,9 @@ def refuse_unsupported_band_tail(config) -> None:
         if config.screening.w_imaginary_samples:
             raise ValueError(
                 "GATE w_imaginary_samples_tail: got: w_imaginary_samples = true without w_band_tail; want: "
-                "w_band_tail, sigma_band_tail and band_tail_moments = 5; why: the samples of W hold the "
-                "bands above number_bands, and Sigma_c of all internal states is read from them; fix: set "
-                "the three keys, or set w_imaginary_samples = false.")
+                "w_band_tail and sigma_band_tail; why: the samples of W hold the bands above number_bands, "
+                "and Sigma_c of all internal states is read from them; fix: set both keys, or set "
+                "w_imaginary_samples = false.")
         return
     bad, head = [], config.head
     if config.compute_mode is not ComputeMode.TANGENTIAL:
@@ -838,14 +838,10 @@ def refuse_unsupported_band_tail(config) -> None:
                     "set sigma_omega_grid_debug = false, or set sigma_band_tail = false"))
     if config.screening.w_imaginary_samples:
         off = "or set w_imaginary_samples = false"
-        if not (config.sigma.band_tail and int(config.sigma.band_tail_moments) == 5):
-            bad.append(("w_imaginary_samples_tail",
-                        f"sigma_band_tail = {str(bool(config.sigma.band_tail)).lower()}, "
-                        f"band_tail_moments = {int(config.sigma.band_tail_moments)}",
-                        "sigma_band_tail = true and band_tail_moments = 5",
-                        "the samples hold the omitted bands as the mean of two bounds, and Sigma_c of all "
-                        "internal states is read from them",
-                        f"set both, {off}"))
+        if not config.sigma.band_tail:
+            bad.append(("w_imaginary_samples_tail", "sigma_band_tail = false", "sigma_band_tail = true",
+                        "Sigma_c of all internal states is read from the samples",
+                        f"set sigma_band_tail = true, {off}"))
         if head.correction is not HeadCorrection.OFF:
             bad.append(("w_imaginary_samples_head", f"head_correction = {head.correction.value}",
                         "head_correction = off",
@@ -1665,8 +1661,7 @@ _DEFAULTS = {
     "band_tail_exact": False,
     # W from a few complete samples on the imaginary axis, with the band tail in them, and Sigma_c linear
     # in the samples (gw.band_tail_samples).  A W model is fitted only where the window of the wanted states
-    # is wider than the lowest transition energy, for its poles below the window.  Needs both closures and
-    # five moments.
+    # is wider than the lowest transition energy, for its poles below the window.  Needs both closures.
     "w_imaginary_samples": False,
     # With w_imaginary_samples: never take single poles from a W model (for comparisons: states farther
     # from their band edge than the lowest transition energy then lack that part of Sigma_c).

@@ -15,6 +15,8 @@ from solvers.moment_tail import local_ops                        # noqa: E402
 EV = 1.0 / RYD_TO_EV
 #: Largest error of the closure of the omitted internal states in the dense model below (mean of two bounds).
 CLOSURE_ERROR = 2.0e-3
+#: The same with four moments, the lower bound alone.
+LOWER_BOUND_ERROR = 5.0e-2
 
 
 def test_frequencies_and_energies_are_the_fixed_ones():
@@ -144,9 +146,11 @@ def test_samples_stage_inverts_the_sum_of_both_responses(monkeypatch):
     assert np.abs(np.asarray(out["weak"][0]) - np.linalg.solve(np.eye(n) + k_wrong, k_wrong)).max() > 1.0e-3
 
 
-@pytest.mark.parametrize("n_low", [0, 3])
-def test_linear_stage_against_the_sum_over_excitations(n_low):
-    """Residues are the samples between centroids; the closure of the omitted internal states is 0.2 % of the exact sum."""
+@pytest.mark.parametrize("n_low,n_moments", [(0, 5), (3, 5), (0, 4)])
+def test_linear_stage_against_the_sum_over_excitations(n_low, n_moments):
+    """Residues are the samples between centroids; the closure of the omitted internal states is 0.2 % of the exact sum.
+
+    With four moments of the window it is the lower bound alone, which is off by more."""
     rng = np.random.default_rng(5)
     rule = bts.sample_rule(80.0, poles=n_low > 0)
     n, edge, first = 6, 2.5, 1.2
@@ -163,7 +167,7 @@ def test_linear_stage_against_the_sum_over_excitations(n_low):
     # Omitted internal states: 40 charges c with energies from the lowest one up, and their moments over the edge.
     c = rng.standard_normal((40, n)) + 1.0j * rng.standard_normal((40, n))
     x = first * edge * (1.0 + 2.0 * rng.random(40))
-    window = [np.einsum("im,i,in->mn", c, (x / edge) ** l, c.conj()) for l in range(5)]
+    window = [np.einsum("im,i,in->mn", c, (x / edge) ** l, c.conj()) for l in range(n_moments)]
     poles = tuple(float(g) / edge for g in rule.energies)
     weights = tuple(tuple(float(t) for t in row) for row in rule.weights)
     operands = [jax.numpy.asarray(h[None])]
@@ -182,12 +186,15 @@ def test_linear_stage_against_the_sum_over_excitations(n_low):
     if n_low:
         assert float(out["n_low"][0]) == n_low
     # sum_l Tr[S_l M_l] against sum_i c_i^+ B(x_i) c_i, B(x) = sum_j y_j y_j^+ w_j / (2 (x + w_j)).
-    moments = [np.einsum("im,i,in->mn", c, x**l, c.conj()) for l in range(5)]
+    moments = [np.einsum("im,i,in->mn", c, x**l, c.conj()) for l in range(n_moments)]
+    assert len(out["pull"]) == n_moments
     got = sum(np.trace(np.asarray(s[0]) @ m).real for s, m in zip(out["pull"], moments))
     every, energies = np.concatenate([y, y_low]), np.concatenate([w, w_low])
     exact = np.einsum("im,jm,j,ij,jn,in->", c.conj(), every, 0.5 * energies, 1.0 / (x[:, None] + energies[None]),
                       every.conj(), c).real
-    assert abs(got / exact - 1.0) < CLOSURE_ERROR, (got, exact, got / exact - 1.0)
+    assert abs(got / exact - 1.0) < (CLOSURE_ERROR if n_moments == 5 else LOWER_BOUND_ERROR), (got, exact, got / exact - 1.0)
+    if n_moments == 4:                                              # the two bounds differ: the mean is not the lower one
+        assert abs(got / exact - 1.0) > CLOSURE_ERROR
     for s, low in zip(out["pull"], out["low"]):
         assert np.abs(np.asarray(low[0]) - h @ np.asarray(s[0]) @ h.conj().T).max() < 1.0e-9 * np.abs(np.asarray(low[0])).max()
 
@@ -199,7 +206,7 @@ def test_keys_refuse_without_the_band_tail():
         refuse_unsupported_band_tail(config)
     refuse_unsupported_band_tail(SimpleNamespace(screening=SimpleNamespace(w_band_tail=False, w_imaginary_samples=False)))
     with pytest.raises(ValueError, match="GATE w_imaginary_samples_tail"):
-        bts.rule_for_run(None, None, None, None, five=False)
+        bts.rule_for_run(None, None, None, None, closures=False)
 
 
 def test_metals_and_windows(monkeypatch):
@@ -214,13 +221,13 @@ def test_metals_and_windows(monkeypatch):
     monkeypatch.setattr(quadrature, "response_weights", table(np.array([[1.0, 1.0, 0.0, 0.0]] * 2)))
     e, f, u, lowest, highest = bts.transitions(None, None)
     assert np.isclose(lowest, 0.1) and np.isclose(highest, 1.4) and e[0, 1] < 0.0 < e[0, 2]
-    rule = bts.rule_for_run(None, wfn, None, config, five=True)                   # gap 1.36 eV, window 2.5 eV
+    rule = bts.rule_for_run(None, wfn, None, config, closures=True)                   # gap 1.36 eV, window 2.5 eV
     assert np.isclose(rule.ceiling * RYD_TO_EV, 5.0)
     config.screening.w_samples_without_poles = True
-    assert bts.rule_for_run(None, wfn, None, config, five=True).ceiling is None
+    assert bts.rule_for_run(None, wfn, None, config, closures=True).ceiling is None
     config.screening.w_samples_without_poles = False
     config.sigma = SimpleNamespace(w_qp_window_ev=(-1.0, 1.2), w_qp_window_given=True)
-    assert bts.rule_for_run(None, wfn, None, config, five=True).ceiling is None  # inside the gap: no poles
+    assert bts.rule_for_run(None, wfn, None, config, closures=True).ceiling is None  # inside the gap: no poles
     monkeypatch.setattr(quadrature, "response_weights", table(np.array([[1.0, 0.6, 0.4, 0.0]] * 2)))
     with pytest.raises(ValueError, match="GATE w_imaginary_samples_gap"):
-        bts.rule_for_run(None, wfn, None, config, five=True)
+        bts.rule_for_run(None, wfn, None, config, closures=True)

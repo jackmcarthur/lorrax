@@ -514,7 +514,7 @@ all states they agree within 4 meV, in 8 min. With 450 bands (3.3 per occupied b
 
 ### 5e $W$ from samples on the imaginary axis {#samples}
 
-`w_imaginary_samples = true`, with both closures and five moments (`gw.band_tail_samples`). The response of all
+`w_imaginary_samples = true`, with both closures (`gw.band_tail_samples`); what follows is for five moments, with four the lower bounds of sections 3 and 5 take the place of the means. The response of all
 transitions is formed at $N_u=8$ imaginary frequencies $iu_a$ and factorized once at each. $\Sigma_c$ of states in a
 window around the gap is linear in these samples. The static part in the Coulomb matrix, the common poles with their
 three inversions and the pole model of section 4 are not needed, except for the excitations that a wanted state can reach.
@@ -609,7 +609,7 @@ of the stored bands agree to $10^{-5}$ to $10^{-4}$ of their norm in silicon.
 
 **Limits.** One-shot energies of the states in the window only: a level outside of it is wrong by tens of meV and more
 (silicon 2.9 eV below the valence edge with $X=2.5$ eV: 32 meV). A metal refuses, and so do `head_correction = full`,
-forces, four moments and `write_restart_tensors = true` (no static $W$ is written, so a BSE cannot follow). Where single
+forces and `write_restart_tensors = true` (no static $W$ is written, so a BSE cannot follow). Where single
 poles are needed the complete pole model is still fitted, and the time of that run does not go down. Where the lowest
 transition energy lies between $X$ and $X+2.5$ eV no pole is taken, and excitations below the lowest $g_p$ are
 interpolated from above it: an excitation at 3.5 eV read with $g_1=5.2$ eV is off by 1 % of its contribution far from

@@ -994,6 +994,25 @@ def response_mean(ops: DenseOps, m, regular, *, nodes: tuple = WIDE_NODES) -> li
     return list(ops.first_sound(mean, _RESPONSE_TRIES))
 
 
+def response_lower(ops: DenseOps, moments, regular, k0, static_total, factor, nodes: tuple) -> list:
+    """``int dmu x / (x^2 + nu^2)`` of the omitted bands at ``nodes`` from four moments: its lower bound.
+
+    The values :func:`tail_kernels` forms at :data:`COMMON_NODES`, here at any frequencies (over the edge) and
+    without the factor: ``moments``, ``regular``, ``k0`` and ``static_total`` as :func:`omitted_moments` returns them.
+    """
+    j0 = ops.lin((1.0, static_total), (-1.0 / factor, k0))
+    delta0 = ops.lin((_REG_INV_SUM, regular), (-1.0, j0))
+    del j0
+    out = [ops.lin((1.0 / factor, k0))]
+    for nu in nodes[1:]:
+        a_nu, t_nu = dynamic_value_and_vectors(ops, moments, static_total, nu, assume_hermitian=True)
+        j_nu = _regular_functional(ops, regular, t_nu, nu=nu, delta0=delta0)
+        del t_nu
+        out.append(ops.lin((1.0, a_nu), (-1.0, j_nu)))
+        del a_nu, j_nu
+    return out
+
+
 def fourth_moment(ops: DenseOps, moments, regular, h_sub, closure4, stored4, unit: float):
     """``M_4`` beside ``M_0 .. M_3`` of :func:`omitted_moments`, energies over ``unit``.
 

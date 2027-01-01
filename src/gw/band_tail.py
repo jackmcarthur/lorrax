@@ -1713,7 +1713,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         samples = None
         if bool(getattr(getattr(config, "screening", None), "w_imaginary_samples", False)):
             from .band_tail_samples import rule_for_run
-            samples = rule_for_run(wfns, wfn, meta, config, five=five and line and prebuilt is None)
+            samples = rule_for_run(wfns, wfn, meta, config, closures=line and prebuilt is None)
         avail_entry = _remaining_hbm(mesh_xy, wfns, op.values, prebuilt)
         # With samples of W a pole model is built only for the single poles below the window's ceiling;
         # without it nothing reads a weakened Coulomb matrix.
