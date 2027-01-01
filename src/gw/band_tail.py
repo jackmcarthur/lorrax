@@ -1165,10 +1165,12 @@ def _finish_first_stage_group(
 
 
 def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, levels, meta, sym, lap,
-                 *, whole: bool, left_out_all: list[int], tables_done=None, stored4=None) -> _Group:
+                 *, whole: bool, left_out_all: list[int], tables_done=None, stored4=None, filled=None) -> _Group:
     """Frame, closure moments and static response of one group; ``V~`` goes to the store.
 
     ``tables_done()`` is called when the last group needs the orbital tables and zeta no more.
+    ``filled`` (:class:`gw.band_tail_filled.FilledPairs`): the stored pairs of two filled bands leave the closure
+    of W with one exact product.
     """
     from common.q_store import slice_q_span
     mesh, line = fields.mesh, tail.n_external > 0
@@ -1219,6 +1221,11 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
             moments, local = tail.outside.add(iq, f, waves, moments)
             group.outside.append(_park_outside(tail, iq, local, paired, mesh, fields.n_q))
             lap("outside of the space")
+        if filled is not None:
+            h_sub_1q = slice_q_span(h_sub, i, 1, mesh)
+            moments = filled.subtract(iq, f, waves, moments, h_sub_1q)
+            safe_delete_owned(h_sub_1q, h_sub)
+            lap("filled pairs", moments)
         parts.append(moments)
         del moments
         real = real and paired
@@ -1697,7 +1704,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         lap = Laps(receipt["seconds"])
         crystal = None
         stored = stored4 = None
-        fields = None
+        fields = filled = None
         try:
             use_prebuilt_set1 = False
             if prebuilt is None:
@@ -1845,12 +1852,18 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     from .band_tail_outside import OutsideTerm
                     tail.outside = OutsideTerm(
                         fields, crystal, tail.wedge.star_sizes(), volume=float(meta.cell_volume), spin=g_s)
+                if prebuilt is None and bool(getattr(getattr(config, "sigma", None), "band_tail_exact", False)):
+                    from .band_tail_filled import FilledPairs
+                    filled = FilledPairs(fields, wfn, meta, levels, mesh_xy, n_moments=5 if _five(crystal) else 4)
+                    lap("filled pairs", filled.psi, filled.at)
                 left_out_all: list[int] = []
                 tables: list[int] = []                              # host bytes of the orbital tables, once they are there
 
                 def away(made=()):
                     """Before the last group's matrices are inverted: zeta goes, then the tables make room."""
                     jax.block_until_ready(made)                     # no transfer reads zeta any more
+                    if filled is not None:
+                        filled.release()
                     if fields is not None:
                         fields.close()
                     if zeta_done is not None:
@@ -1870,7 +1883,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     if prebuilt is None:
                         tail.groups.append(_first_stage(
                             rows_g, tail, fields, coulomb, stored, levels,
-                            meta, sym, lap, whole=whole_g, left_out_all=left_out_all,
+                            meta, sym, lap, whole=whole_g, left_out_all=left_out_all, filled=filled,
                             **({} if stored4 is None else dict(stored4=stored4)), **last_g))
                     else:
                         tail.groups.append(_first_stage_prebuilt(
@@ -1880,6 +1893,15 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 if tail.outside is not None:
                     receipt["outside"] = tail.outside.finish()
                     lap("outside of the space", tail.outside.grids)
+                if filled is not None:
+                    filled.release()
+                    receipt["filled_pairs"] = dict(
+                        moments=tuple(filled.places), n_filled=int(filled.n_filled), grid=tuple(filled.grid),
+                        seconds=float(filled.seconds))
+                    log.info(
+                        "  W closure: one exact product for the pairs of two filled bands in "
+                        f"{', '.join(f'M_{k}' for k in filled.places)}; {filled.n_filled} filled bands, grid "
+                        f"{'x'.join(str(n) for n in filled.grid)}, {filled.seconds:.1f} s")
                 if stored4 is not None:
                     stored4.release()
                     stored4 = None
@@ -1917,6 +1939,8 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 record_host_hold("band tail", parked)
                 lap("to the host", tail.v_screen.values if v_store.is_resident else (), sync=True)
         except BaseException as exc:
+            if filled is not None:
+                filled.release()
             if fields is not None:
                 fields.close(type(exc), exc, exc.__traceback__)
             if stored is not None:
