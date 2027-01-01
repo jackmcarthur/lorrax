@@ -189,14 +189,14 @@ def resolve_dense_h_eigh(
 @functools.lru_cache(maxsize=16)
 def _sharded_hermitian_skew_kernel(mesh):
     _load_deps()
+    from lxkit import to_transpose_partner
     px = int(mesh.shape["x"])
     py = int(mesh.shape["y"])
     if px != py:
         return None
-    perm = [(ix * py + iy, iy * py + ix) for ix in range(px) for iy in range(py)]
 
     def _skew(H_tile, h_pad):
-        H_T = jax.lax.ppermute(H_tile, ("x", "y"), perm).T.conj()
+        H_T = to_transpose_partner(H_tile, px).T.conj()
         loc = jnp.max(jnp.abs(H_tile - H_T))
         return jax.lax.pmax(loc, ("x", "y")) / h_pad
 

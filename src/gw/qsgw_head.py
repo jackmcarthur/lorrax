@@ -1352,54 +1352,28 @@ def _rotation_kernel(mesh: Mesh) -> Callable:
         raise ValueError(
             "_rotation_kernel requires a square mesh, got "
             f"{p_side}x{int(mesh.shape[ax_y])}")
-    from common.collectives import to_transpose_partner
+    from ffi import _services
+    _services.ensure_on_path()
+    from distrib_la import adjoint_face, panel_matmul
+    from runtime.tiles import TILE_BYTES
 
-    skew_a = [(x * p_side + y, x * p_side + ((y - x) % p_side))
-              for x in range(p_side) for y in range(p_side)]
-    skew_b = [(x * p_side + y, ((x - y) % p_side) * p_side + y)
-              for x in range(p_side) for y in range(p_side)]
-    shift_m1 = [(i, (i - 1) % p_side) for i in range(p_side)]
+    pb = int(TILE_BYTES)
+    out_sh = NamedSharding(mesh, P(None, None, "x", "y"))
 
-    def _cannon_matmul(a_loc, b_loc):
-        if p_side == 1:
-            return jnp.matmul(a_loc, b_loc)
-        a0 = jax.lax.ppermute(a_loc, (ax_x, ax_y), skew_a)
-        b0 = jax.lax.ppermute(b_loc, (ax_x, ax_y), skew_b)
-        acc0 = jnp.zeros(
-            a_loc.shape[:-1] + (b_loc.shape[-1],),
-            dtype=jnp.result_type(a_loc, b_loc),
-        )
-
-        def _step(carry, _):
-            acc, a_cur, b_cur = carry
-            acc = acc + jnp.matmul(a_cur, b_cur)
-            a_next = jax.lax.ppermute(a_cur, ax_y, shift_m1)
-            b_next = jax.lax.ppermute(b_cur, ax_x, shift_m1)
-            return (acc, a_next, b_next), None
-
-        (acc, _, _), _ = jax.lax.scan(_step, (acc0, a0, b0), None, length=p_side)
-        return acc
-
-    def _local(velocity_cart, U):
-        # 2-D Cannon ring contraction: zero all_gather, O(nb^2 / P) memory per rank.
-        u_h = jnp.swapaxes(jnp.conj(to_transpose_partner(U, p_side)), -1, -2)
+    @partial(jax.jit, out_shardings=out_sh)
+    def _kernel(velocity_cart, U):
+        dt = jnp.result_type(velocity_cart.dtype, U.dtype)
+        v_in = velocity_cart.astype(dt)
+        u_in = U.astype(dt)
+        u_h = adjoint_face(u_in, mesh=mesh)
 
         def _one_comp(_carry, v_comp):
-            tmp = _cannon_matmul(v_comp, U)
-            return None, _cannon_matmul(u_h, tmp)
+            tmp = panel_matmul(v_comp, u_in, mesh=mesh, panel_bytes=pb)
+            return None, panel_matmul(u_h, tmp, mesh=mesh, panel_bytes=pb)
 
-        _, rotated = jax.lax.scan(_one_comp, None, velocity_cart)
+        _, rotated = jax.lax.scan(_one_comp, None, v_in)
         return rotated
 
-    _kernel = jax.jit(
-        shard_map(
-            _local,
-            mesh=mesh,
-            in_specs=(P(None, None, "x", "y"), P(None, "x", "y")),
-            out_specs=P(None, None, "x", "y"),
-            check_vma=False,
-        )
-    )
     _KERNEL_CACHE[key] = _kernel
     return _kernel
 
@@ -2660,8 +2634,6 @@ def _head_wing_kernel_face(
                      for x in range(p_side) for y in range(p_side)]
         unalign_y = [(x * p_side + y, x * p_side + ((x + y) % p_side))
                      for x in range(p_side) for y in range(p_side)]
-        swap_xy = [(x * p_side + y, y * p_side + x)
-                   for x in range(p_side) for y in range(p_side)]
         shift_p1 = [(i, (i + 1) % p_side) for i in range(p_side)]
 
         def _block(a, start, axis, transpose_nmu=False):
@@ -3076,7 +3048,8 @@ def _head_wing_kernel_face(
 
             Y_x, Z_x = _ring_pass(
                 _load_shared, mode="yz", scatter_axis=ax_x, sum_axis=ax_y, unalign_perm=unalign_x)
-            Z_y = Z_x if p_side == 1 else jax.lax.ppermute(Z_x, (ax_x, ax_y), swap_xy)
+            from lxkit import to_transpose_partner
+            Z_y = to_transpose_partner(Z_x, p_side)
         else:
             def _load_y(start):
                 if mun_is_nmu:
@@ -3782,7 +3755,7 @@ def _static_density_panel_kernel(
         raise ValueError(
             f"_static_density_panel_kernel: mun_is_nmu=True requires square mesh, got {p_x}x{p_y}"
         )
-    swap_xy = [(x * p_x + y, y * p_x + x) for x in range(p_x) for y in range(p_x)] if mun_is_nmu else []
+    from lxkit import to_transpose_partner
     from common.wfn_layout import psi_specs
     from runtime.tiles import TILE_BYTES
     nmu_spec, mun_spec = psi_specs(layout)
@@ -3915,10 +3888,7 @@ def _static_density_panel_kernel(
                     right_p = jax.lax.psum(right_p, ax_x)  # exact-reduce: one owner per band row, zeros elsewhere
 
                     if mun_is_nmu:
-                        left_p = jnp.swapaxes(
-                            right_p if p_x == 1 else jax.lax.ppermute(right_p, (ax_x, ax_y), swap_xy),
-                            0, 1,
-                        )
+                        left_p = jnp.swapaxes(to_transpose_partner(right_p, p_x), 0, 1)
                     else:
                         loc_y = g - y0
                         own_y = in_win & (loc_y >= 0) & (loc_y < nb_loc_y)
@@ -3937,10 +3907,7 @@ def _static_density_panel_kernel(
                         0.0,
                     )
                     if mun_is_nmu:
-                        left_p = jnp.swapaxes(
-                            right_p if p_x == 1 else jax.lax.ppermute(right_p, (ax_x, ax_y), swap_xy),
-                            0, 1,
-                        )
+                        left_p = jnp.swapaxes(to_transpose_partner(right_p, p_x), 0, 1)
                     else:
                         left_p = jnp.where(
                             in_win[None, :],

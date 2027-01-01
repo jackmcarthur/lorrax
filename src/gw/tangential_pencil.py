@@ -13,8 +13,8 @@ from functools import lru_cache
 import jax
 import jax.numpy as jnp
 import numpy as np
-from distrib_la import (face_sharding, hermitian_block, hermitian_part,
-                        join_columns, on_face)
+from distrib_la import (adjoint_face, face_sharding, hermitian_block,
+                        hermitian_part, join_columns, on_face)
 
 
 def _matrix_layout(a, matrix_sharding):
@@ -95,20 +95,17 @@ def tile_split(a, sizes, axis, matrix_sharding):
 
 def tile_adjoint(a, matrix_sharding):
     """``a^H`` of a face matrix: the tile at the mirrored grid position, conjugate-transposed.
-    On the square mesh that is one ``ppermute`` across the grid's diagonal (the tiles keep the
-    tile-interleaved order, which rows and columns share)."""
+    On the square mesh that is one ``to_transpose_partner`` across the grid's diagonal."""
     if matrix_sharding is None:
         return _adjoint(a)
-    p = tile_count(matrix_sharding)
-    across = tuple((x * p + y, y * p + x) for x in range(p) for y in range(p))
-    return on_tiles(lambda t: _adjoint(jax.lax.ppermute(t, ('x', 'y'), perm=across)), matrix_sharding, (a,))
+    return adjoint_face(a, mesh=matrix_sharding.mesh)
 
 
 def tile_hermitian(a, matrix_sharding):
     """``(a + a^H) / 2`` on the face (``distrib_la.hermitian_part``'s arithmetic)."""
     if matrix_sharding is None:
         return hermitian_part(a)
-    return (a + tile_adjoint(a, matrix_sharding)) * 0.5
+    return hermitian_part(a, mesh=matrix_sharding.mesh)
 
 
 def tile_block(rows, matrix_sharding):
@@ -939,7 +936,7 @@ def gram_tiles_program(mesh, finite: int, real_paired: bool, phases: bool, strip
     from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
     from distrib_la import cuda_lhs_jit
-    from lxkit import ordered_psum
+    from lxkit import ordered_psum, to_transpose_partner
     p = int(mesh.shape["x"])
     if int(mesh.shape["y"]) != p or int(finite) % p:
         raise ValueError(f"GATE tangential_tile_order: got: {int(finite)} finite columns on a "
@@ -950,7 +947,6 @@ def gram_tiles_program(mesh, finite: int, real_paired: bool, phases: bool, strip
         raise ValueError(f"GATE tangential_real_pair: got: {f} finite rows per rank; want: an even number; "
                          "why: every (Re, Im) micro-pair must stay rank-local")
     strip_rows = _real_gram_strip if real_paired else _complex_gram_strip
-    across = tuple((x * p + y, y * p + x) for x in range(p) for y in range(p))
     height = even * max(1, -(-f // (even * int(strips))))
 
     def adjoint_rows(a, lo, n):
@@ -961,7 +957,7 @@ def gram_tiles_program(mesh, finite: int, real_paired: bool, phases: bool, strip
         """
         t = jax.lax.dynamic_slice_in_dim(a, lo, n, axis=-1)
         flat = t.reshape(t.shape[0], -1)
-        return _adjoint((jax.lax.ppermute(flat, ("x", "y"), perm=across) if p > 1 else flat).reshape(t.shape))
+        return _adjoint(to_transpose_partner(flat, p).reshape(t.shape))
 
     def local(a, g, w, rows, cols):
         def step(lo, n, carry):

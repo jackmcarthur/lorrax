@@ -1448,22 +1448,19 @@ def test_hermiticity_gate_refuses_corrupted_projection(tmp_path, monkeypatch, cp
     with WfnLoader(str(w_o), mesh=cpu_mesh_1x1) as wo:
         _write_rotations_from_wfn(rot_p, wo, U_full=U4, E_full_ry=E4, band_start=0, band_stop=4)
 
-    # Inject a deterministic non-Hermitian perturbation into the final diagonal-add kernel
-    orig_add = sst._add_diag_and_zero_pad_2d_kernel
+    # Inject a deterministic non-Hermitian perturbation into the final diagonal-add op
+    import distrib_la
 
-    def _corrupted_add(mesh, nb_logical, nb_pad):
-        fn = orig_add(mesh, nb_logical, nb_pad)
-        if nb_logical == 4:
-            def _wrapped(mat, diag_row):
-                out = fn(mat, diag_row)
-                # Only corrupt when adding E_new_dft (positive/mixed diag; dH_old has negative diag)
-                if float(np.asarray(jax.device_get(diag_row))[0, -1]) > 0.0:
-                    return out.at[0, 0, 1].add(1.0e-3)
-                return out
-            return _wrapped
-        return fn
+    orig_add = distrib_la.add_face_diagonal
 
-    monkeypatch.setattr(sst, "_add_diag_and_zero_pad_2d_kernel", _corrupted_add)
+    def _corrupted_add(mat, diag_row, *, nb_logical=None, mesh=None):
+        out = orig_add(mat, diag_row, nb_logical=nb_logical, mesh=mesh)
+        # Only corrupt when adding E_new_dft (positive/mixed diag; dH_old has negative diag)
+        if nb_logical == 4 and float(np.asarray(jax.device_get(diag_row))[0, -1]) > 0.0:
+            return out.at[0, 0, 1].add(1.0e-3)
+        return out
+
+    monkeypatch.setattr(distrib_la, "add_face_diagonal", _corrupted_add)
     with WfnLoader(str(w_n), mesh=cpu_mesh_1x1) as wn:
         inp = _build_sc_inputs(wn, cpu_mesh_1x1, input_dir=str(tmp_path), band_stop=4)
         with pytest.raises(ValueError, match="GATE sc_seed_transfer_hermiticity"):
@@ -1798,10 +1795,9 @@ def test_trivial_view_sym_multi_k_and_gamma_little_group(tmp_path, cpu_mesh_2x2)
 
 
 def test_slice_carry_kernel_no_all_gather_hlo_and_parity_2x2(cpu_mesh_2x2):
-    """P1-1: _slice_carry_kernel with nb_new=6 < nb_pad=8 on 2x2 emits ZERO all-gather."""
+    """P1-1: _slice_carry_2d (via staged_reshard.permute_sharded_axis) emits ZERO all-gather."""
     from common.collectives import device_put_process_local
-    from gw.sc_iteration import _carry_sharding
-    from gw.sc_seed_transfer import _slice_carry_kernel
+    from gw.sc_iteration import _carry_sharding, _slice_carry_2d
 
     rng = np.random.default_rng(1101)
     nb_new = 6
@@ -1817,8 +1813,7 @@ def test_slice_carry_kernel_no_all_gather_hlo_and_parity_2x2(cpu_mesh_2x2):
     carry_sh = _carry_sharding(nb_new, cpu_mesh_2x2)
     assert tuple(carry_sh.spec) == (None, "x", "y")
 
-    fn = _slice_carry_kernel(cpu_mesh_2x2, nb_new, carry_sh)
-    out = fn(H_dev)
+    out = _slice_carry_2d(H_dev, nb_new, cpu_mesh_2x2, carry_sh)
     assert out.shape == (nk, nb_new, nb_new)
     assert out.sharding == carry_sh
     np.testing.assert_array_equal(
@@ -1826,11 +1821,17 @@ def test_slice_carry_kernel_no_all_gather_hlo_and_parity_2x2(cpu_mesh_2x2):
         H_host[:, :nb_new, :nb_new],
     )
 
-    hlo_text = fn.lower(H_dev).compile().as_text().lower()
+    hlo_text = (
+        jax.jit(lambda a: _slice_carry_2d(a, nb_new, cpu_mesh_2x2, carry_sh))
+        .lower(H_dev)
+        .compile()
+        .as_text()
+        .lower()
+    )
     hlo_ops = "\n".join(line for line in hlo_text.splitlines() if "=" in line and "{" not in line.split("=", 1)[0])
     assert "all-gather" not in hlo_ops, f"Unexpected all-gather in HLO:\n{hlo_ops}"
     assert "all_gather" not in hlo_ops, f"Unexpected all_gather in HLO:\n{hlo_ops}"
-    assert "collective-permute" in hlo_ops
+    assert "all-to-all" in hlo_ops
 
 
 def test_gw_output_write_results_stamps_bispinor_for_2c_soc(tmp_path, cpu_mesh_2x2):
@@ -2148,3 +2149,435 @@ def test_non_trim_antiunitary_trs_folded_complex_u_ibz_2x2(tmp_path, cpu_mesh_2x
                 H_wrong = W.conj().T @ H_pos_expected @ W
                 np.testing.assert_allclose(H_new[kf_new], H_conj_exp, rtol=1e-12, atol=1e-12)
                 assert float(np.max(np.abs(H_new[kf_new] - H_wrong))) > 0.1
+
+
+# ---------------------------------------------------------------------------
+# 8. Canonical distrib_la face ops & kpoint_utils return_umklapp / cKDTree
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mesh_fixture", ["cpu_mesh_1x1", "cpu_mesh_2x2"])
+def test_distrib_la_new_face_ops_parity_and_hlo(request, mesh_fixture):
+    """Verify col_scale_face, add_face_diagonal, all_finite_face, hermitian_part_checked on P=1 & P=4."""
+    from distrib_la import (
+        add_face_diagonal,
+        all_finite_face,
+        col_scale_face,
+        hermitian_part_checked,
+    )
+    from common.collectives import device_put_process_local
+
+    mesh = request.getfixturevalue(mesh_fixture)
+    p = int(mesh.shape["x"])
+    rng = np.random.default_rng(1501 + p)
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    rep_1d = NamedSharding(mesh, P())
+    rep_2d = NamedSharding(mesh, P(None, None))
+
+    nk, n = 2, 8
+    A_h = (rng.standard_normal((nk, n, n)) + 1j * rng.standard_normal((nk, n, n))).astype(np.complex128)
+    v_1d = rng.standard_normal((n,)).astype(np.float64)
+    v_2d = rng.standard_normal((nk, n)).astype(np.float64)
+    A_d = device_put_process_local(A_h, face_sh)
+    v1_d = device_put_process_local(v_1d, rep_1d)
+    v2_d = device_put_process_local(v_2d, rep_2d)
+
+    # 1. col_scale_face (1D & 2D vec, zero all-gather)
+    cs1 = col_scale_face(A_d, v1_d, mesh=mesh)
+    cs2 = col_scale_face(A_d, v2_d, mesh=mesh)
+    assert cs1.sharding == face_sh and cs2.sharding == face_sh
+    np.testing.assert_allclose(np.asarray(jax.device_get(cs1)), A_h * v_1d[None, None, :], atol=1e-14)
+    np.testing.assert_allclose(np.asarray(jax.device_get(cs2)), A_h * v_2d[:, None, :], atol=1e-14)
+
+    # 2. add_face_diagonal (full & nb_logical pad-zeroing)
+    ad_full = add_face_diagonal(A_d, v2_d, mesh=mesh)
+    exp_full = A_h.copy()
+    for ik in range(nk):
+        exp_full[ik, np.arange(n), np.arange(n)] += v_2d[ik]
+    np.testing.assert_allclose(np.asarray(jax.device_get(ad_full)), exp_full, atol=1e-14)
+
+    ad_log = add_face_diagonal(A_d, v2_d, nb_logical=6, mesh=mesh)
+    exp_log = A_h.copy()
+    exp_log[:, 6:, :] = 0.0
+    exp_log[:, :, 6:] = 0.0
+    for ik in range(nk):
+        exp_log[ik, np.arange(6), np.arange(6)] += v_2d[ik, :6]
+    np.testing.assert_allclose(np.asarray(jax.device_get(ad_log)), exp_log, atol=1e-14)
+
+    # 3. all_finite_face
+    assert bool(jax.device_get(all_finite_face(A_d, mesh=mesh))) is True
+    A_nan = A_h.copy()
+    A_nan[1, 5, 7] = np.nan
+    assert bool(jax.device_get(all_finite_face(device_put_process_local(A_nan, face_sh), mesh=mesh))) is False
+    A_inf = A_h.copy()
+    A_inf[0, 1, 6] = np.inf
+    assert bool(jax.device_get(all_finite_face(device_put_process_local(A_inf, face_sh), mesh=mesh))) is False
+
+    # 4. hermitian_part_checked (single to_transpose_partner ppermute, 0 all-gather)
+    H_h, fin_h, asym_h = hermitian_part_checked(A_d, mesh=mesh)
+    exp_herm = 0.5 * (A_h + np.swapaxes(A_h.conj(), -1, -2))
+    exp_asym = float(np.max(np.abs(A_h - np.swapaxes(A_h.conj(), -1, -2))))
+    assert H_h.sharding == face_sh
+    np.testing.assert_allclose(np.asarray(jax.device_get(H_h)), exp_herm, atol=1e-14)
+    assert bool(jax.device_get(fin_h)) is True
+    np.testing.assert_allclose(float(jax.device_get(asym_h)), exp_asym, atol=1e-14)
+
+    _, fin_nan, _ = hermitian_part_checked(device_put_process_local(A_nan, face_sh), mesh=mesh)
+    assert bool(jax.device_get(fin_nan)) is False
+
+    if p == 2:
+        # Verify HLO on 2x2: zero all-gather in all 4 ops, and exactly 1 collective-permute in hermitian_part_checked.
+        def _ops(fn, *args):
+            txt = jax.jit(fn).lower(*args).compile().as_text().lower()
+            return "\n".join(ln for ln in txt.splitlines() if "=" in ln and "{" not in ln.split("=", 1)[0])
+
+        for op_fn, args in (
+            (lambda a, v: col_scale_face(a, v, mesh=mesh), (A_d, v2_d)),
+            (lambda a, v: add_face_diagonal(a, v, nb_logical=6, mesh=mesh), (A_d, v2_d)),
+            (lambda a: all_finite_face(a, mesh=mesh), (A_d,)),
+        ):
+            ops = _ops(op_fn, *args)
+            assert "all-gather" not in ops and "all_gather" not in ops
+
+        ops_hc = _ops(lambda a: hermitian_part_checked(a, mesh=mesh), A_d)
+        assert "all-gather" not in ops_hc and "all_gather" not in ops_hc
+        assert ops_hc.count("collective-permute(") == 1
+
+
+def test_match_kpoints_periodic_umklapp_and_kdtree_fast_path():
+    """Verify return_umklapp=True, backward-compat return_umklapp=False, and cKDTree path (nk > 256)."""
+    from common.kpoint_utils import _KDTREE_PAIR_THRESHOLD, match_kpoints_periodic
+
+    rng = np.random.default_rng(1601)
+    # 1. Small grid (vectorized path): both sign=-1 and sign=+1 with umklapp shifts & seam jitter
+    grid_small = np.stack(
+        np.meshgrid(np.linspace(0, 0.75, 4), np.linspace(0, 0.75, 4), [0.0], indexing="ij"),
+        axis=-1,
+    ).reshape(-1, 3)
+    perm_s = rng.permutation(grid_small.shape[0])
+    shifts_s = rng.integers(-2, 3, size=grid_small.shape, dtype=np.int32)
+    dst_minus = grid_small[perm_s] + shifts_s + rng.uniform(-1e-8, 1e-8, size=grid_small.shape)
+
+    idx_old, err_old = match_kpoints_periodic(dst_minus, grid_small, sign=-1, tol=1e-6)
+    idx_u, g0_u, err_u = match_kpoints_periodic(
+        dst_minus, grid_small, sign=-1, tol=1e-6, return_umklapp=True,
+    )
+    assert idx_old.dtype == np.int32 and idx_u.dtype == np.int32 and g0_u.dtype == np.int32
+    assert np.array_equal(idx_old, perm_s)
+    assert np.array_equal(idx_u, perm_s)
+    assert np.array_equal(g0_u, shifts_s)
+    assert err_old == err_u and err_u < 1e-6
+
+    # sign=+1: k_dst + k_src[idx] == g0
+    dst_plus = -grid_small[perm_s] + shifts_s
+    idx_p, g0_p, err_p = match_kpoints_periodic(
+        dst_plus, grid_small, sign=+1, tol=1e-6, return_umklapp=True,
+    )
+    assert np.array_equal(idx_p, perm_s)
+    assert np.array_equal(g0_p, shifts_s)
+    assert err_p < 1e-12
+
+    # 2. Large grid (nk = 343 = 7x7x7 -> 343^2 = 117,649 > _KDTREE_PAIR_THRESHOLD) exercises cKDTree!
+    pts_1d = np.arange(7, dtype=np.float64) / 7.0
+    grid_large = np.stack(np.meshgrid(pts_1d, pts_1d, pts_1d, indexing="ij"), axis=-1).reshape(-1, 3)
+    assert grid_large.shape[0] ** 2 > _KDTREE_PAIR_THRESHOLD
+    perm_l = rng.permutation(grid_large.shape[0])
+    shifts_l = rng.integers(-1, 2, size=grid_large.shape, dtype=np.int32)
+    dst_large = grid_large[perm_l] + shifts_l
+    dst_large[0, 0] -= 1.0e-17  # seam-adjacent IEEE-754 wrap check
+    idx_l, g0_l, err_l = match_kpoints_periodic(
+        dst_large, grid_large, sign=-1, tol=1e-6, return_umklapp=True,
+    )
+    assert np.array_equal(idx_l, perm_l)
+    assert np.array_equal(g0_l, shifts_l)
+    assert err_l < 1e-12
+
+    # sign=+1 on cKDTree path
+    dst_large_p = -grid_large[perm_l] + shifts_l
+    idx_lp, g0_lp, err_lp = match_kpoints_periodic(
+        dst_large_p, grid_large, sign=+1, tol=1e-6, return_umklapp=True,
+    )
+    assert np.array_equal(idx_lp, perm_l)
+    assert np.array_equal(g0_lp, shifts_l)
+    assert err_lp < 1e-12
+
+    # Empty input with return_umklapp=True
+    e_idx, e_g0, e_err = match_kpoints_periodic(
+        np.zeros((0, 3)), np.zeros((0, 3)), return_umklapp=True,
+    )
+    assert e_idx.shape == (0,) and e_g0.shape == (0, 3) and e_err == 0.0
+
+
+def test_make_initial_state_from_qp_rotations_2d_little_group_2x2(tmp_path, cpu_mesh_2x2):
+    """Unified 2D little-group projector + _finalize_seeded_sc_state on make_initial_state_from_qp_rotations (moved > 0)."""
+    from ffi import _services
+    _services.ensure_on_path()
+    from wfn_loader import WfnLoader
+    from gw.sc_iteration import _carry_sharding, make_initial_state_from_qp_rotations
+
+    nb_active, nbands = 4, 6
+    wfn_path = tmp_path / "WFN_sym_same.h5"
+    rot_path = tmp_path / "rot_sym_same.h5"
+    g_gamma = np.array(
+        [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0],
+         [1, 1, 0], [-1, 1, 0], [1, -1, 0], [-1, -1, 0], [0, 0, 1], [0, 0, -1]],
+        dtype=np.int32,
+    )
+    c_sym = np.zeros((nbands, 1, g_gamma.shape[0]), dtype=np.complex128)
+    c_sym[0, 0, 0] = 1.0
+    c_sym[1, 0, 1:5] = 0.5
+    c_sym[2, 0, 1], c_sym[2, 0, 2] = 1.0 / np.sqrt(2.0), -1.0 / np.sqrt(2.0)
+    c_sym[3, 0, 3], c_sym[3, 0, 4] = 1.0 / np.sqrt(2.0), -1.0 / np.sqrt(2.0)
+    c_sym[4, 0, 9] = 1.0
+    c_sym[5, 0, 10] = 1.0
+    _write_bgw_wfn(
+        wfn_path,
+        kpoints=np.array([[0.0, 0.0, 0.0]], dtype=np.float64),
+        kweights=np.array([1.0]),
+        kgrid=(1, 1, 1),
+        nbands=nbands,
+        gvecs_per_k=[g_gamma],
+        coeffs_per_k=[c_sym],
+        energies_kn=np.array([[-0.5, -0.1, 0.4, 0.4, 1.0, 1.2]], dtype=np.float64),
+        sym_ops=_C4V_2D_OPS,
+        n_occ=2,
+    )
+
+    H_brk = np.diag([-0.6, -0.05, 0.55, 0.35]).astype(np.complex128)
+    H_brk[2, 3], H_brk[3, 2] = 0.04 + 0.02j, 0.04 - 0.02j
+    E_old, U_old = np.linalg.eigh(H_brk)
+    with WfnLoader(str(wfn_path), mesh=cpu_mesh_2x2) as wfn:
+        _write_rotations_from_wfn(
+            rot_path, wfn, U_full=U_old[None, :, :], E_full_ry=E_old[None, :],
+            band_start=0, band_stop=nb_active, k_storage="full",
+        )
+        inp = _build_sc_inputs(
+            wfn, cpu_mesh_2x2, input_dir=str(tmp_path), band_stop=nb_active,
+            initial_state_role="external_qp_seed", initial_seed_path=str(rot_path),
+        )
+        state = make_initial_state_from_qp_rotations(inp, str(rot_path))
+        assert state.H_qp_dft.shape == (1, nb_active, nb_active)
+        assert state.H_qp_dft.sharding == _carry_sharding(nb_active, cpu_mesh_2x2)
+        H_out = np.asarray(jax.device_get(state.H_qp_dft), dtype=np.complex128)[0]
+        np.testing.assert_allclose(H_out[2, 2], 0.45, atol=1e-12)
+        np.testing.assert_allclose(H_out[3, 3], 0.45, atol=1e-12)
+        np.testing.assert_allclose(abs(H_out[2, 3]), 0.0, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# 9. Regression tests for Critic O3 P0/P1/P2 hardening fixes
+# ---------------------------------------------------------------------------
+
+
+def test_little_group_projection_2d_nan_gate_never_swallowed(tmp_path, monkeypatch, cpu_mesh_2x2):
+    """P0: NaN/Inf in H_pad_stack or moved must raise GATE sc_little_group_projection_nonfinite."""
+    from ffi import _services
+    _services.ensure_on_path()
+    from wfn_loader import WfnLoader
+    from common.collectives import device_put_process_local
+    from gw import sc_iteration as SI
+
+    nb_active, nbands = 4, 6
+    wfn_path = tmp_path / "WFN_sym_nan.h5"
+    rot_path = tmp_path / "rot_sym_nan.h5"
+    g_gamma = np.array(
+        [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0],
+         [1, 1, 0], [-1, 1, 0], [1, -1, 0], [-1, -1, 0], [0, 0, 1], [0, 0, -1]],
+        dtype=np.int32,
+    )
+    c_sym = np.zeros((nbands, 1, g_gamma.shape[0]), dtype=np.complex128)
+    c_sym[0, 0, 0] = 1.0
+    c_sym[1, 0, 1:5] = 0.5
+    c_sym[2, 0, 1], c_sym[2, 0, 2] = 1.0 / np.sqrt(2.0), -1.0 / np.sqrt(2.0)
+    c_sym[3, 0, 3], c_sym[3, 0, 4] = 1.0 / np.sqrt(2.0), -1.0 / np.sqrt(2.0)
+    c_sym[4, 0, 9] = 1.0
+    c_sym[5, 0, 10] = 1.0
+    _write_bgw_wfn(
+        wfn_path,
+        kpoints=np.array([[0.0, 0.0, 0.0]], dtype=np.float64),
+        kweights=np.array([1.0]),
+        kgrid=(1, 1, 1),
+        nbands=nbands,
+        gvecs_per_k=[g_gamma],
+        coeffs_per_k=[c_sym],
+        energies_kn=np.array([[-0.5, -0.1, 0.4, 0.4, 1.0, 1.2]], dtype=np.float64),
+        sym_ops=_C4V_2D_OPS,
+        n_occ=2,
+    )
+
+    face_sh = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    with WfnLoader(str(wfn_path), mesh=cpu_mesh_2x2) as wfn:
+        for bad_val in (np.nan, np.inf):
+            H_bad = np.diag([-0.6, -0.05, 0.45, 0.45]).astype(np.complex128)[None, :, :]
+            H_bad[0, 2, 2] = bad_val
+            H_dev = device_put_process_local(H_bad, face_sh)
+            with pytest.raises(ValueError, match="GATE sc_little_group_projection_nonfinite"):
+                SI.project_hamiltonian_on_little_groups_2d(
+                    wfn, H_dev, None,
+                    band_start=0, band_stop=nb_active, nb_pad=nb_active,
+                    mesh=cpu_mesh_2x2, panel_bytes=8 << 20,
+                )
+
+        # Defense-in-depth in make_initial_state_from_qp_rotations: NaN moved must never
+        # fall into `moved > 0.0 == False` -> precomputed_eu.
+        E_ok = np.array([-0.6, -0.05, 0.45, 0.45], dtype=np.float64)
+        U_ok = np.eye(nb_active, dtype=np.complex128)
+        _write_rotations_from_wfn(
+            rot_path, wfn, U_full=U_ok[None, :, :], E_full_ry=E_ok[None, :],
+            band_start=0, band_stop=nb_active, k_storage="full",
+        )
+        inp = _build_sc_inputs(
+            wfn, cpu_mesh_2x2, input_dir=str(tmp_path), band_stop=nb_active,
+            initial_state_role="external_qp_seed", initial_seed_path=str(rot_path),
+        )
+        monkeypatch.setattr(
+            SI, "project_hamiltonian_on_little_groups_2d",
+            lambda _wfn, H_stack, *_a, **_kw: (H_stack, float("nan")),
+        )
+        with pytest.raises(ValueError, match="GATE sc_little_group_projection_nonfinite"):
+            SI.make_initial_state_from_qp_rotations(inp, str(rot_path))
+
+
+def test_pad_host_face_to_device_1x1_1x2_2x1_and_oversize_gate(cpu_mesh_1x1):
+    """P1-2: _pad_host_face_to_device handles slice(None, None, None) on px==1 / py==1 meshes."""
+    from jax.sharding import Mesh
+    from gw.sc_iteration import _pad_host_face_to_device
+
+    rng = np.random.default_rng(1701)
+    H_host = (rng.standard_normal((2, 3, 3)) + 1j * rng.standard_normal((2, 3, 3))).astype(np.complex128)
+    devs = jax.devices()
+    mesh_1x2 = Mesh(np.array(devs[:2]).reshape(1, 2), ("x", "y"))
+    mesh_2x1 = Mesh(np.array(devs[:2]).reshape(2, 1), ("x", "y"))
+
+    for mesh in (cpu_mesh_1x1, mesh_1x2, mesh_2x1):
+        padded = _pad_host_face_to_device(H_host, target_side=6, mesh=mesh)
+        assert padded.shape == (2, 6, 6)
+        assert padded.sharding == NamedSharding(mesh, P(None, "x", "y"))
+        got = np.asarray(jax.device_get(padded), dtype=np.complex128)
+        np.testing.assert_array_equal(got[:, :3, :3], H_host)
+        assert np.all(got[:, 3:, :] == 0.0)
+        assert np.all(got[:, :, 3:] == 0.0)
+
+    with pytest.raises(ValueError, match="exceeds target_side"):
+        _pad_host_face_to_device(H_host, target_side=2, mesh=cpu_mesh_1x1)
+
+
+def test_distrib_la_place_replicated_rejects_non_replicated_jax_array(cpu_mesh_1x1, cpu_mesh_2x2):
+    """P1-4: _place_replicated refuses non-replicated concrete jax.Arrays without D2H gather."""
+    from distrib_la import add_face_diagonal, col_scale_face
+    from common.collectives import device_put_process_local
+    from gw.sc_iteration import _carry_sharding, _slice_carry_2d
+
+    rng = np.random.default_rng(1801)
+    nk, n = 2, 8
+    A_h = (rng.standard_normal((nk, n, n)) + 1j * rng.standard_normal((nk, n, n))).astype(np.complex128)
+    v_h = rng.standard_normal((n,)).astype(np.float64)
+    A_d = device_put_process_local(A_h, NamedSharding(cpu_mesh_2x2, P(None, "x", "y")))
+
+    # Sharded 1D jax.Array on target mesh -> must raise ValueError (no hidden D2H)
+    v_sharded = device_put_process_local(v_h, NamedSharding(cpu_mesh_2x2, P("y")))
+    with pytest.raises(ValueError, match="replicated jax.Array"):
+        col_scale_face(A_d, v_sharded, mesh=cpu_mesh_2x2)
+    with pytest.raises(ValueError, match="replicated jax.Array"):
+        add_face_diagonal(A_d, v_sharded, mesh=cpu_mesh_2x2)
+
+    # Replicated on a DIFFERENT mesh -> must also raise ValueError
+    v_other_mesh = device_put_process_local(v_h, NamedSharding(cpu_mesh_1x1, P()))
+    with pytest.raises(ValueError, match="replicated jax.Array"):
+        col_scale_face(A_d, v_other_mesh, mesh=cpu_mesh_2x2)
+
+    # Host NumPy array still works cleanly
+    out_np = col_scale_face(A_d, v_h, mesh=cpu_mesh_2x2)
+    np.testing.assert_allclose(np.asarray(jax.device_get(out_np)), A_h * v_h[None, None, :], atol=1e-14)
+
+    # _slice_carry_2d pre-placed idx_dev path (concrete array with nb_pad > nb_new)
+    out_sh = _carry_sharding(6, cpu_mesh_2x2)
+    sliced = _slice_carry_2d(A_d, 6, cpu_mesh_2x2, out_sh)
+    assert sliced.shape == (nk, 6, 6)
+    assert sliced.sharding == out_sh
+    np.testing.assert_allclose(np.asarray(jax.device_get(sliced)), A_h[:, :6, :6], atol=1e-14)
+
+
+def test_to_transpose_partner_keep_diagonal_false_and_sigma_tangential_raw_move(cpu_mesh_2x2):
+    """P1-1: keep_diagonal=False skips diagonal jnp.where select copy in HLO and matches raw partner semantics."""
+    from lxkit import to_transpose_partner
+    from common.collectives import device_put_process_local
+    from gw.mpa.sigma_tangential import _raw_partner_move_fn
+
+    spec = P(None, "x", "y")
+    sh = NamedSharding(cpu_mesh_2x2, spec)
+    rng = np.random.default_rng(1901)
+    A_h = (rng.standard_normal((2, 4, 4)) + 1j * rng.standard_normal((2, 4, 4))).astype(np.complex128)
+    A_d = device_put_process_local(A_h, sh)
+
+    fn_keep = jax.jit(
+        jax.shard_map(
+            lambda t: to_transpose_partner(t, 2, keep_diagonal=True),
+            mesh=cpu_mesh_2x2, in_specs=spec, out_specs=spec, check_vma=False,
+        )
+    )
+    fn_raw = jax.jit(
+        jax.shard_map(
+            lambda t: to_transpose_partner(t, 2, keep_diagonal=False),
+            mesh=cpu_mesh_2x2, in_specs=spec, out_specs=spec, check_vma=False,
+        )
+    )
+    fn_sigma = _raw_partner_move_fn(cpu_mesh_2x2)
+
+    out_keep = np.asarray(jax.device_get(fn_keep(A_d)), dtype=np.complex128)
+    out_raw = np.asarray(jax.device_get(fn_raw(A_d)), dtype=np.complex128)
+    out_sigma = np.asarray(jax.device_get(fn_sigma(A_d)), dtype=np.complex128)
+
+    # Off-diagonal (0, 1) and (1, 0) tiles swap identically; diagonal (0, 0) and (1, 1) are zeroed when keep_diagonal=False.
+    np.testing.assert_array_equal(out_raw[:, :2, 2:], A_h[:, 2:, :2])
+    np.testing.assert_array_equal(out_raw[:, 2:, :2], A_h[:, :2, 2:])
+    np.testing.assert_array_equal(out_raw[:, :2, :2], np.zeros((2, 2, 2), dtype=np.complex128))
+    np.testing.assert_array_equal(out_raw[:, 2:, 2:], np.zeros((2, 2, 2), dtype=np.complex128))
+    np.testing.assert_array_equal(out_keep[:, :2, :2], A_h[:, :2, :2])
+    np.testing.assert_array_equal(out_keep[:, 2:, 2:], A_h[:, 2:, 2:])
+    np.testing.assert_array_equal(out_sigma, out_raw)
+
+    def _ops(fn):
+        txt = fn.lower(A_d).compile().as_text().lower()
+        return "\n".join(ln for ln in txt.splitlines() if "=" in ln and "{" not in ln.split("=", 1)[0])
+
+    ops_raw = _ops(fn_raw)
+    ops_sigma = _ops(fn_sigma)
+    ops_keep = _ops(fn_keep)
+    assert "select(" not in ops_raw and ops_raw.count("collective-permute(") == 1
+    assert "select(" not in ops_sigma and ops_sigma.count("collective-permute(") == 1
+    assert "select(" in ops_keep and ops_keep.count("collective-permute(") == 1
+
+
+@pytest.mark.parametrize("mesh_fixture", ["cpu_mesh_1x1", "cpu_mesh_2x2"])
+def test_hermitian_part_checked_non_square_and_large_finite_no_overflow(request, mesh_fixture):
+    """P2-2: hermitian_part_checked validates square trailing shape and avoids 0.5*(a+a^H) overflow at 1e308."""
+    from distrib_la import hermitian_part_checked
+    from common.collectives import device_put_process_local
+
+    mesh = request.getfixturevalue(mesh_fixture)
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+
+    # Non-square and 1D inputs must raise ValueError up front
+    rect = device_put_process_local(np.zeros((2, 4, 6), dtype=np.complex128), face_sh)
+    with pytest.raises(ValueError, match="square"):
+        hermitian_part_checked(rect, mesh=mesh)
+    with pytest.raises(ValueError, match="square"):
+        hermitian_part_checked(np.zeros((4,), dtype=np.complex128), mesh=mesh)
+
+    # Large finite Hermitian matrix near float64 max (~1.2e308): a + a^H would overflow to inf,
+    # whereas 0.5 * a + 0.5 * a^H stays exact and finite.
+    A_big = np.zeros((2, 4, 4), dtype=np.complex128)
+    for ik in range(2):
+        np.fill_diagonal(A_big[ik], 1.2e308)
+        A_big[ik, 0, 3] = 1.0e308 + 0.5e308j
+        A_big[ik, 3, 0] = 1.0e308 - 0.5e308j
+        A_big[ik, 1, 2] = -1.1e308 + 0.3e308j
+        A_big[ik, 2, 1] = -1.1e308 - 0.3e308j
+    A_big_d = device_put_process_local(A_big, face_sh)
+    H_h, fin_h, asym_h = hermitian_part_checked(A_big_d, mesh=mesh)
+    assert bool(jax.device_get(fin_h)) is True
+    H_out = np.asarray(jax.device_get(H_h), dtype=np.complex128)
+    assert np.all(np.isfinite(H_out))
+    np.testing.assert_allclose(H_out, A_big, rtol=1e-14, atol=0.0)
+    assert float(jax.device_get(asym_h)) == 0.0
