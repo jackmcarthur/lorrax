@@ -3008,4 +3008,147 @@ def test_run_forces_release_forward_wiring(monkeypatch, tmp_path):
     ]
 
 
+@pytest.mark.parametrize("p_size", [1, 4])
+@pytest.mark.parametrize("real_gamma", [False, True])
+def test_act_excitons_batching_parity_and_potentials_count(cpu_mesh_2x2, monkeypatch, p_size, real_gamma):
+    """M4 Task 2: act_excitons matches per-exciton act to <1e-13 on P=1 & P=4 with ceil(M/B) _potentials calls."""
+    from copy import copy
+    from dataclasses import replace
+    from jax.sharding import Mesh
+    from gw.forces.kernel import Kernel
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y")) if p_size == 1 else cpu_mesh_2x2
+    rng, grid, n_v, n_c, n_mu, m_ex = np.random.default_rng(77 + p_size + int(real_gamma)), (8, 8, 1), 2, 3, 16, 6
+    k = np.array([[0.0, 0.0, 0.0]])
+    g = np.array([[i, j, 0] for i in (-1, 0, 1) for j in (-1, 0, 1)])[None]
+    live = np.ones((1, 9), bool)
+    index = np.stack(np.meshgrid(np.arange(4), np.arange(4), [0], indexing="ij"), -1).reshape(-1, 3)
+    grid_idx = np.stack(np.meshgrid(np.arange(8), np.arange(8), [0], indexing="ij"), -1).reshape(-1, 3)
+    waves_mu = np.exp(2j * np.pi * g[0] @ (index / 8.0).T) / 8.0
+    waves_r = np.exp(2j * np.pi * g[0] @ (grid_idx / 8.0).T) / 8.0
+    partner = pw.partners(k, g, live, grid)
+
+    def _even_g(x):
+        return 0.5 * (x + np.conj(np.take_along_axis(x, partner[:, None], 2)))
+
+    fields_c = _even_g(_random(rng, 1, n_mu, 9))
+    f_r = 8.0 * fields_c @ waves_mu
+    z_raw = _hermitian(rng, 1, n_mu, n_mu)
+    z_mat = 0.02 * (z_raw.real if real_gamma else z_raw)
+    c_raw = _even_g(_random(rng, 1, n_v + n_c, 9)) if real_gamma else _random(rng, 1, n_v + n_c, 9)
+    pad_n = (-(n_v + n_c + 1)) % p_size
+    pad = np.pad(c_raw, ((0, 0), (1, pad_n), (0, 0)))
+    pad[:, 0] = (_even_g(_random(rng, 1, 1, 9)) if real_gamma else _random(rng, 1, 1, 9))[:, 0]
+    spheres = pw.Spheres(grid, (1, 1, 1), k, np.arange(1), g, live, partner=partner if real_gamma else None, spins=1)
+    basis = NS(lattice=grid, packed_indices=index, canonical_indices=index, active_mask=np.ones(n_mu))
+    meta = NS(mu_basis=basis)
+    rows_dev = _rows(pad, mesh)
+    if real_gamma:
+        from gw.wave_rows import real_rows_sharded_program
+        orbitals = pw.make_real_gamma_orbitals(rows_dev, spheres, np.zeros((1, 10)), 2, n_v + n_c + 1, meta, mesh)
+        fields_dev = real_rows_sharded_program(mesh, pw.ROWS)(_rows(fields_c, mesh))
+        frame_dev = _face(np.swapaxes(f_r.real, 1, 2), mesh)
+    else:
+        orbitals = pw.Orbitals(
+            rows_dev, pw.at_points(rows_dev, spheres, meta, mesh),
+            np.zeros((1, pad.shape[1])), 2, n_v + n_c + 1,
+        )
+        fields_dev = _rows(fields_c, mesh)
+        frame_dev = _face(np.swapaxes(f_r, 1, 2), mesh)
+
+    # Even v_q0 so real-Gamma exchange potential U is strictly real.
+    v0 = 1.0 / (1.0 + np.sum(g**2, axis=2))
+    stored = object.__new__(bands.StoredBands)
+    stored.mesh, stored.chunk, stored.wide = mesh, max(1, n_mu // p_size), max(1, n_mu // p_size)
+    stored.spheres = spheres
+    stored.frame = frame_dev
+    stored.convolution = pw.Convolution(spheres, k, g, live, mesh)
+    stored.opposite = (
+        tuple(pw.everywhere(x, mesh) for x in (partner, pw.partners(k, g, live, stored.convolution.grid)))
+        if real_gamma else None
+    )
+    stored.prep = NS(
+        n_mu=n_mu, n_q=1, n_occ=3 + n_v, even=True, fields=fields_dev, meta=meta,
+        lap=lambda *_a: None, device_budget=None,
+        potentials=NS(q=k, g=np.moveaxis(g, 1, 2), live=live, v=v0),
+    )
+
+    # Pure real amplitudes in real_gamma mode -> exactly M=6 exciton terms (1 real part each).
+    amps = rng.normal(size=(m_ex, 1, n_c, n_v)) + (0.0j if real_gamma else 1.0j * rng.normal(size=(m_ex, 1, n_c, n_v)))
+    shares = np.linspace(0.1, 0.35, m_ex)
+    shares /= shares.sum()
+    n_win = 3 + np.arange(n_v + n_c)
+    kinds = [np.pad(on * np.ones((1, 1)), ((0, 0), (3, 0))) for on in (n_win >= 3 + n_v, n_win < 3 + n_v)]
+    only = [pw.everywhere(orbitals.pad(x)[..., None], mesh) for x in kinds]
+
+    def _on_grid(rows):
+        return np.asarray(rows) @ waves_r
+
+    density_calls, on_calls = [], []
+
+    def _spy_density(orb_in, chi):
+        density_calls.append(1)
+        return 2.0 * np.sum((_on_grid(orb_in.rows).conj() * _on_grid(chi)).real, axis=(0, 1))
+
+    def _spy_on(u, orb_in):
+        on_calls.append(np.iscomplexobj(u))
+        out_r = (np.asarray(u).reshape(1, 1, -1) * _on_grid(orb_in.rows)) @ waves_r.conj().T
+        return _rows(out_r, mesh)
+
+    field = NS(grid=grid, density=_spy_density, on=_spy_on)
+
+    # Build reference via per-exciton StoredBands.act + exchange loop
+    from distrib_la import matmul
+    z_face = _face(z_mat, mesh)
+    half_ref = matmul(stored.frame, z_face, mesh=mesh, batched_route="auto")
+    if not real_gamma:
+        half_ref = half_ref + 0.0j
+    ref_attr = jnp.zeros_like(orbitals.rows)
+    ref_total = jnp.zeros_like(orbitals.rows)
+    pts_list = []
+    kern = Kernel("", 3, 0.0, 0.0, 0.0, 0.0, (1, 1, 1), np.zeros((1, 5, 5)), np.zeros((1, 5)), amps, shares, 0.6)
+    for sh, a in zip(shares, amps):
+        mix = np.zeros((1, 5, 5), complex)
+        mix[:, n_v:, :n_v], mix[:, :n_v, n_v:] = np.conj(a), np.swapaxes(a, 1, 2)
+        p_rows = pw.combine(pw.device_face(kern.on_rows(orbitals, kern.on_rows(orbitals, mix, 1), 2), mesh), orbitals.rows, mesh)
+        pts = pw.at_points(p_rows, spheres, meta, mesh, real_gamma=real_gamma)
+        pts_list.append(pts)
+        pair = replace(orbitals, points=pts)
+        outer, inside = bands.Outer(pair, mesh), copy(stored)
+        inside.bands = inside.occupied = pair
+        inside.by_point = outer.by_point
+        made = inside.act([half_ref], outer, kinds, kinds, ((0, 0, 0, 1.0), (0, 1, 1, 1.0)), need_t=False)[1]
+        ref_attr = ref_attr + float(sh) * sum(x * on for x, on in zip(made, only))
+        re_d, im_d = (_spy_density(pair, z * p_rows * only[0]) for z in (1.0, -1.0j))
+        from gw.forces.kernel import _potential_at_zero
+        u_ref = 0.6 * _potential_at_zero(stored.prep.potentials, 0.5 * (re_d - 1.0j * im_d).reshape(grid))
+        made_tot = [x + _spy_on(v, replace(pair, rows=p_rows)) for x, v in zip(made, (u_ref, np.conj(u_ref)))]
+        ref_total = ref_total + float(sh) * sum(x * on for x, on in zip(made_tot, only))
+
+    # 1. Direct act_excitons vs per-exciton act parity (< 1e-13)
+    got_attr = stored.act_excitons(half_ref, orbitals, pts_list, shares, kinds)
+    np.testing.assert_allclose(np.asarray(got_attr), np.asarray(ref_attr), rtol=1e-13, atol=1e-13)
+
+    # 2. Full Kernel.opened parity (< 1e-13) + spy _potentials call count == ceil(M/B) = ceil(6/4) = 2!
+    density_calls.clear()
+    on_calls.clear()
+    pot_calls = []
+    orig_pot = stored._potentials
+
+    def _spy_pot(halves, real):
+        pot_calls.append(len(halves))
+        return orig_pot(halves, real)
+
+    monkeypatch.setattr(stored, "_potentials", _spy_pot)
+    got_total = kern.opened(orbitals, stored, field, NS(all_q=lambda _r: z_face), 0)
+    np.testing.assert_allclose(np.asarray(got_total), np.asarray(ref_total), rtol=1e-13, atol=1e-13)
+    assert len(pot_calls) == -(-m_ex // 4) == 2
+    if real_gamma:
+        assert len(density_calls) == m_ex
+        assert len(on_calls) == m_ex and not any(on_calls)
+    else:
+        assert len(density_calls) == 2 * m_ex
+        assert len(on_calls) == 2 * m_ex
+
+
 

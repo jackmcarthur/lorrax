@@ -1120,14 +1120,16 @@ def load_orbitals(
 # Products on the grid, summed over k
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=16)
 def _convolution_program(
-    mesh, orbital_plan, field_plan, kgrid, spins: int, table: tuple, real: bool,
+    mesh, orbital_plan, field_plan, kgrid, spins: int, topo: tuple, real: bool,
     trs_spinor: bool = False, orb_gamma: bool = False, field_gamma: bool = False,
     need_t: bool = True,
 ):
     """``real``: all rows are real ones, and points in pairs are real and imaginary part of one function.
 
+    ``topo`` carries only integer ``(c, i, j)`` indices while weights/signs enter as a traced ``REP``
+    array so weight/sign changes reuse the same compiled FFT program.
     ``trs_spinor``: for ``spins == 2`` with measured TRS, real time-even weights, and real supercell
     potentials, ``inner`` and ``outer`` hold only the 2 spin-up blocks ``(uu, ud)``; ``back`` reconstructs
     ``du = -conj(ud(-k, -G))`` and ``dd = conj(uu(-k, -G))`` without extra FFTs.
@@ -1141,9 +1143,9 @@ def _convolution_program(
     to_momenta = make_local_kfft_klead(mesh, kgrid, kind="fftn", norm="forward")
     pairs = spins**2                                                # functions per point: its component times theirs
     active_pairs = 2 if trs_spinor else pairs
-    n_y_only = max((i for _, i, _, _ in table), default=-1) + 1
+    n_y_only = max((i for _, i, _ in topo), default=-1) + 1
 
-    def _run_common(fields, inner, outer, waves, spheres, trs_tables):
+    def _run_common(fields, inner, outer, weights, waves, spheres, trs_tables):
         n, many = fields[0].shape[1], 2 if real else 1
         # The functions on the grid of every k, one result, and the work space of the transforms.
         n_orb = (len(inner) if need_t else 0) + len(outer)
@@ -1225,27 +1227,30 @@ def _convolution_program(
             def one_y(args):
                 a = [on_lattice(x, waves, field_plan, field_gamma) for x in args[0]]
                 g = [on_lattice(x, spheres, orbital_plan, orb_gamma) for x in args[1]]
-                return [back(sum(w * times(g[j], a[c], True) for c, to, j, w in table if to == i))
+                return [back(sum(weights[idx] * times(g[j], a[c], True)
+                                 for idx, (c, to, j) in enumerate(topo) if to == i))
                         for i in range(n_y_only)]
             return for_all(one_y, (fields, outer))
 
         def one(args):
             a = [on_lattice(x, waves, field_plan, field_gamma) for x in args[0]]
             v, g = ([on_lattice(x, spheres, orbital_plan, orb_gamma) for x in xs] for xs in args[1:])
-            return ([back(sum(w * times(v[i], a[c], False) for c, i, to, w in table if to == j))
+            return ([back(sum(weights[idx] * times(v[i], a[c], False)
+                              for idx, (c, i, to) in enumerate(topo) if to == j))
                      for j in range(len(g))],
-                    [back(sum(w * times(g[j], a[c], True) for c, to, j, w in table if to == i))
+                    [back(sum(weights[idx] * times(g[j], a[c], True)
+                              for idx, (c, to, j) in enumerate(topo) if to == i))
                      for i in range(len(v))])
         return for_all(one, (fields, inner, outer))
 
     if not need_t:
-        def _pw_conv_y_only(fields, outer, waves, spheres, trs_tables):
-            return _run_common(fields, (), outer, waves, spheres, trs_tables)
-        return _compiled(mesh, _pw_conv_y_only, (ROWS, ROWS, REP, REP, REP), ROWS)
+        def _pw_conv_y_only(fields, outer, weights, waves, spheres, trs_tables):
+            return _run_common(fields, (), outer, weights, waves, spheres, trs_tables)
+        return _compiled(mesh, _pw_conv_y_only, (ROWS, ROWS, REP, REP, REP, REP), ROWS)
 
-    def _pw_conv_ty(fields, inner, outer, waves, spheres, trs_tables):
-        return _run_common(fields, inner, outer, waves, spheres, trs_tables)
-    return _compiled(mesh, _pw_conv_ty, (ROWS, ROWS, ROWS, REP, REP, REP), (ROWS, ROWS))
+    def _pw_conv_ty(fields, inner, outer, weights, waves, spheres, trs_tables):
+        return _run_common(fields, inner, outer, weights, waves, spheres, trs_tables)
+    return _compiled(mesh, _pw_conv_ty, (ROWS, ROWS, ROWS, REP, REP, REP, REP), (ROWS, ROWS))
 
 
 @lru_cache(maxsize=4)
@@ -1360,6 +1365,7 @@ class Convolution:
                     for ax, frac in enumerate(axes)
                 )
             return plan, gamma, (put(index), phase, put(grid_place(k, spheres.kgrid).astype(np.int32)), put(partner))
+        self.mesh = mesh
         self.grid = grid
         orbital_plan, orb_gamma, self.spheres = tables(spheres.k_crys, spheres.g, spheres.live)
         field_plan, field_gamma, self.waves = tables(q_crys, q_g, q_live)
@@ -1395,11 +1401,13 @@ class Convolution:
         """The lists ``(T, Y)`` from those of ``A, V, G`` (or ``([], Y)`` when ``need_t=False``)."""
         real = not jnp.iscomplexobj(fields[0])
         use_trs = bool(trs_spinor and self.trs_ready and not real)
+        topo = tuple((int(c), int(i), int(j)) for c, i, j, _ in table)
+        weights = everywhere(np.asarray([float(w) for _, _, _, w in table], dtype=np.float64), self.mesh)
         if not need_t:
-            y_out = self.program(table, real, use_trs, need_t=False)(
-                fields, outer, self.waves, self.spheres, self.trs_tables,
+            y_out = self.program(topo, real, use_trs, need_t=False)(
+                fields, outer, weights, self.waves, self.spheres, self.trs_tables,
             )
             return [], y_out
-        return self.program(table, real, use_trs, need_t=True)(
-            fields, inner, outer, self.waves, self.spheres, self.trs_tables,
+        return self.program(topo, real, use_trs, need_t=True)(
+            fields, inner, outer, weights, self.waves, self.spheres, self.trs_tables,
         )

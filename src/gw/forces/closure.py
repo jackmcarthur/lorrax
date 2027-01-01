@@ -26,6 +26,7 @@ The products ``s_kappa F`` serve the grid and the atoms, so both are pulled in o
 """
 from __future__ import annotations
 
+import inspect
 import math
 from contextlib import contextmanager
 from dataclasses import replace
@@ -62,6 +63,15 @@ _TABLE_SHARE = 0.15
 _MADE_AT_ONCE = 4
 #: Largest relative difference of the two ways to the closure's value.
 _VALUE_ERROR = 1.0e-2
+
+
+def _accepts_kwarg(fn, name: str) -> bool:
+    """True when ``fn`` accepts keyword argument ``name`` (or ``**kwargs``)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 @lru_cache(maxsize=2)
@@ -138,7 +148,8 @@ class Closure:
         self.b, self.c = self._by_atom(b), self._by_atom(c)
         # The local functions, times the envelope that sphere_kernels takes out of the projectors.
         loc = prep.local_functions
-        self.local = self._by_atom(loc * btm._envelope_weights(b)[:, None, :])
+        env_use = self._resolve_envelope(b)
+        self.local = self._by_atom(loc * env_use[:, None, :])
         if getattr(prep, "_local_functions_set0", None) is loc:
             prep._local_functions_set0 = None
         if getattr(prep, "_local_functions_set1", None) is loc:
@@ -148,6 +159,33 @@ class Closure:
         self._aside_parked = False
         if hasattr(prep, "_register_closure"):
             prep._register_closure(self)
+
+    def _resolve_envelope(self, b):
+        """Return verified projector envelope ``(n_own, n_s)`` and cache non-aliased ``self.envelope`` if handed off."""
+        env_force = btm._envelope_weights(b)
+        env_fwd = getattr(self.prep, "envelope", None)
+        if env_fwd is None:
+            self.envelope = None
+            return env_force
+        env_fwd_arr = jnp.asarray(env_fwd, dtype=jnp.float64)
+        if env_fwd_arr.shape != env_force.shape:
+            raise ValueError(
+                f"GATE forces_closure_envelope: got: forward envelope shape {env_fwd_arr.shape} "
+                f"!= Closure envelope shape {env_force.shape}; want: matching (n_own, n_s); "
+                "why: forward sphere_kernels and Closure must share the exact same projector envelope; "
+                "fix: rebuild Preparation and Closure from the same crystal and projectors.")
+        d_raw, s_raw = jnp.abs(env_fwd_arr - env_force), jnp.abs(env_fwd_arr)
+        diff = jnp.max(jnp.where(jnp.isfinite(d_raw), d_raw, jnp.inf)) if env_force.size else jnp.asarray(0.0)
+        scale = jnp.max(jnp.where(jnp.isfinite(s_raw), s_raw, jnp.inf)) if env_force.size else jnp.asarray(0.0)
+        err, ref = (float(v) for v in btm._process_reduce_device(jnp.stack([diff, scale]), self.prep.mesh, "max"))
+        if not (np.isfinite(err) and np.isfinite(ref) and err <= 1.0e-10 * max(1.0, ref)):
+            raise ValueError(
+                f"GATE forces_closure_envelope: got: max|env_fwd - env_force| = {err:.3e} "
+                f"(scale {ref:.3e}); want: <= 1e-10 * max(1, scale); why: forward sphere_kernels "
+                "and Closure must share the exact same projector envelope weights; "
+                "fix: rebuild Preparation and Closure from the same crystal and projectors.")
+        self.envelope = self._by_atom(jnp.copy(env_fwd_arr))
+        return env_fwd_arr
 
     def _projectors(self):
         """``(place, projectors)`` of the own atoms in plane waves, made for a few atoms at a time: 0.3 GB for each."""
@@ -173,8 +211,11 @@ class Closure:
 
     def release(self) -> None:
         """Release the device arrays of the atoms."""
-        safe_delete(getattr(self, "b", None), getattr(self, "c", None), getattr(self, "local", None))
-        self.b = self.c = self.local = None
+        safe_delete(
+            getattr(self, "b", None), getattr(self, "c", None),
+            getattr(self, "local", None), getattr(self, "envelope", None),
+        )
+        self.b = self.c = self.local = self.envelope = None
 
     @contextmanager
     def aside(self):
@@ -246,6 +287,8 @@ class Closure:
         many = self._parts(n_own, 8.0 * n_s * 3 * int(atoms.rank), FORCES_PASS_FRAC * free)
         few = self._parts(many, 8.0 * n_s * 2 * len(bte._GROUPS) * n_mix**2 * n_local, FORCES_ATOMS_FRAC * self.room)
         spheres, put = (atoms.index, self.hamiltonian.projectors.position, self.local), lambda x: everywhere(np.int32(x), mesh)
+        env_dev = getattr(self, "envelope", None)
+        use_env = bool(env_dev is not None and _accepts_kwarg(bte.atom_matrices_program, "with_envelope"))
         e_ref, done = everywhere(np.float64(crystal.levels.top_ry), mesh), 0
         for start in self._starts(n_own, many):
             half, *grid = self._pulled(s_of, put(start), many, with_table=done == 0, exterior=exterior)
@@ -264,8 +307,14 @@ class Closure:
                         continue
                     on_atoms = partial(bte.closure_on_atoms, mesh, *operands, e_ref, put(first), few, spheres, n_mix, **how)
                     rho = on_atoms()
-                    x, b_part, c_part, v_part = bte.atom_matrices_program(mesh, n_r, few)(
-                        put(first), put(at), half, constant, atoms.index, atoms.basis, self.b, self.c, self.local, rho)
+                    prog = (
+                        bte.atom_matrices_program(mesh, n_r, few, with_envelope=True)
+                        if use_env else bte.atom_matrices_program(mesh, n_r, few)
+                    )
+                    x, b_part, c_part, v_part = prog(
+                        put(first), put(at), half, constant, atoms.index, atoms.basis,
+                        self.b, self.c, self.local, rho, *((env_dev,) if use_env else ()),
+                    )
                     safe_delete(rho)
                     if skip:
                         x = x * jnp.tile((jnp.arange(few) >= skip) * 1.0, int(mesh.size)).reshape(-1, *(1,) * (x.ndim - 1))
@@ -335,14 +384,14 @@ class Closure:
                     turned = btf.turned_rows_program(mesh, paired, n_rows)(f, s, start)
                     if with_table:
                         acc = btf.turned_pull_program(mesh, fields.plan, fields.pull_block_size(paired), paired)(acc, turned, waves)
+                    half = btf.half_pull_program(mesh, fields.plan, block, many, paired, count)(
+                        half, turned, waves, atoms.index, atoms.basis, first)
+                    safe_delete(turned)
                     if outside is not None:
                         turned_out = btf.turned_rows_program(mesh, paired, n_rows)(f, s_out, start)
                         acc_out = btf.turned_pull_program(
                             mesh, fields.plan, fields.pull_block_size(paired), paired)(acc_out, turned_out, waves)
                         safe_delete(turned_out)
-                    half = btf.half_pull_program(mesh, fields.plan, block, many, paired, count)(
-                        half, turned, waves, atoms.index, atoms.basis, first)
-                    safe_delete(turned)
                 if s_out is not None:
                     safe_delete(s_out)
             finally:
