@@ -18,7 +18,8 @@ def _read(path):
             k += 1
         if line.startswith("n="):
             f = dict(x.split("=") for x in re.sub(r"=\s+", "=", line).split())
-            rows[k, int(f.pop("n"))] = {a: float(c) for a, c in f.items()}
+            n = int(f.pop("n"))
+            rows[k, n] = {a: float(c) for a, c in f.items()}
     return rows
 
 
