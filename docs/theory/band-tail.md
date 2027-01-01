@@ -538,7 +538,7 @@ crystals; 282 states; 2 to 8 bands per occupied band; references with the final 
 - `outside` follows the point set (it changes by factors of 1.2 to 140 between sets at 25 Ry and by 1.3 to 1.4 between tolerances of 10 and 2 meV at the default cutoff) and the Coulomb
   cutoff (0 to 40 meV in the mean of a run at 25 Ry, 35 to 140 meV at the default). At 25 Ry the error does not follow it. At the default cutoff a tenth of its size was a ceiling: the error was below
   0.1 times `outside` for 96 % of the states and below 0.13 times for every state from 3.4 bands per occupied band on (0.35 times with 2.25), and in Si, SiC, NaCl and GaAs the error of
-  three point sets at six bands per occupied band fell in the order of `outside` (in MgO it did not).
+  three point sets at six bands per occupied band fell in the order of `outside`, which is also the order of their tolerances (in MgO it did not).
 - Together: the error was below $0.9\,(\vert$`half_distance`$\vert+0.1\,\vert$`outside`$\vert)$ for all 1,120 states of the 114 runs, below 0.64 times from 3.4 bands per occupied band on,
   and 0.09 times at the median; the mean error of a run was at most 0.38 times the largest value of that sum among its states. This is a ceiling about ten times above the error. It
   certifies 1 meV only where it is below about 6 meV itself, which no run at the default cutoff reached although thirteen of them have a mean error below 1 meV.
