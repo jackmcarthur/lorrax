@@ -591,20 +591,29 @@ interpolation points. The closure has one number for each, and the second stage 
 Both belong to the state's own energy and use fitted products of the stored bands. For a state that the frequency grid of Σ covers they equal the differences of complete runs
 (upper against lower estimate; with against without the outside term) to 0.001 meV in MgO, GaAs and hBN; the exact product of [5c](#exact) adds up to 0.1 meV to the first of these differences.
 
-**What they are worth**, measured on 81 runs of Si, SiC, MgO, NaCl, GaAs, TiO$_2$ and a hBN sheet against sums over all bands (Coulomb cutoff 25 Ry, 822 states within 2.5 eV of
-the band edges, 2 to 13.5 stored bands per occupied band, up to six point sets at fixed bands):
+**What they are worth**, measured against sums over all bands for the states within 2.5 eV of the band edges: 83 runs with a Coulomb cutoff of 25 Ry (Si, SiC, MgO, NaCl, GaAs,
+TiO$_2$ and a hBN sheet; 838 states; 2 to 13.5 stored bands per occupied band; up to six point sets at fixed bands) and 38 runs with the default cutoff (the five two-atom
+crystals; 349 states; 2 to 13.5 bands per occupied band; references with the final states above the plane-wave sphere).
 
-- `half_distance` follows the bands and nothing else: it falls by a factor of 3 to 21 along a band series and changes by 0 to 6 % between point sets. It is not an estimate of the
-  error but a ceiling for it: the error of $\Sigma_x+{\rm Re}\,\Sigma_c$ was below 1.4 times its size for every state of every run and below 0.7 times from 3.4 bands per occupied
-  band on; the median state is at a tenth of it and nine states in ten below a third, because the two estimates are placed so that their errors cancel in the mean. Every run whose
-  largest `half_distance` was below 6 meV (14 runs) had a mean error below 1 meV, and 28 of the 29 below 8 meV; above 8 meV 30 of 52 runs were off by more than 1 meV. This test is
-  conservative where the closure term is large (MgO: 12.7 meV at six bands per occupied band, mean error 0.45 meV). Along a band series it ranks the runs exactly as the number of bands does.
-- `outside` follows the point set (it changes by factors of 1.2 to 140 between sets at fixed bands, and it is zero where the interpolation space fills the Coulomb sphere), but the
-  error does not follow it: no factor relates the two, and the rank correlation between point sets has either sign. It says how much of $\Sigma_c$ rests on the model of 5a, whose own
-  error is about a tenth of its size.
+- `half_distance` follows the bands and nothing else: it falls by a factor of 3 to 21 along a band series, changes by 0 to 6 % between point sets at 25 Ry (up to 14 % at the default
+  cutoff) and hardly with the Coulomb cutoff. It is not an estimate of the error but a ceiling for the part that the band sum of $\Sigma$ causes; the two estimates are placed so that their
+  errors cancel in the mean, and the median state is off by a tenth of it at 25 Ry and by a quarter at the default cutoff. At 25 Ry, where the interpolation space nearly fills the Coulomb sphere, the whole error of
+  $\Sigma_x+{\rm Re}\,\Sigma_c$ stayed below 1.4 times its size in every state (0.7 times from 3.4 bands per occupied band on), and every run whose largest `half_distance` was below 6 meV
+  (15 runs) had a mean error below 1 meV. At the default cutoff this fails: single states of NaCl with 108, GaAs with 114 and GaAs with 56 bands have errors of 1.9, 1.9 and 1.6 times `half_distance`, and
+  12 of the 15 runs below 6 meV are off by more than 1 meV in the mean.
+- `outside` follows the point set (it changes by factors of 1.2 to 140 between sets at 25 Ry and by 1.3 to 1.4 between tolerances of 10 and 2 meV at the default cutoff) and the Coulomb
+  cutoff (0 to 40 meV in the mean of a run at 25 Ry, 22 to 140 meV at the default). At 25 Ry the error does not follow it. At the default cutoff a tenth of its size was a ceiling: the error was below
+  0.1 times `outside` for 96 % of the states and below 0.13 times for every state from 3.4 bands per occupied band on (0.35 times with 2.25), and in Si, SiC, NaCl and GaAs the error of
+  three point sets at six bands per occupied band fell in the order of `outside`, which is also the order of their tolerances (in MgO it did not).
+- Together: the error was below $0.9\,(\vert$`half_distance`$\vert+0.1\,\vert$`outside`$\vert)$ for all 1,187 states of the 121 runs, below 0.64 times from 3.4 bands per occupied band on,
+  and 0.09 (25 Ry) and 0.14 times (default cutoff) at the median; the mean error of a run was at most 0.38 times the largest value of that sum among its states. This is a ceiling seven to
+  ten times above the error, and it certifies no more than these factors say: at 25 Ry all 15 runs in which the sum stayed below 6 meV had a mean error below 1 meV, but at the default
+  cutoff three of the four such runs (12.5 and more bands per occupied band) are at 1.1 to 1.4 meV.
+- As a ranking neither number adds to what is known without it: along a band series `half_distance` ranks the runs exactly as the number of bands does, and across crystals at equal
+  bands per occupied band the rank correlation with the error is between $-1.0$ and $+0.8$.
 - Neither number contains the closure of the response in $W$ (section 3), nor the error of the fitted pairs of two filled bands in it, which is what separates point sets from six bands
-  per occupied band on and dominates in sheets. Half the difference of two complete runs with the upper and the lower estimate of that response was 0.8 to 24 meV, a third to two thirds of
-  `half_distance`; the sum of the two sizes times 0.6 covered the error of every state from two bands per occupied band on (24 runs).
+  per occupied band on at 25 Ry and dominates in sheets. Half the difference of two complete runs with the upper and the lower estimate of that response was 0.8 to 24 meV, a third to two thirds of
+  `half_distance` (24 runs at 25 Ry).
 
 **Cost.** One further pull per number (all transforms of the second stage once more), and the evaluation per state. One A100, programs in the compile cache: MgO with 24 bands and
 268 interpolation points 0.55 s of 39 s; rutile TiO$_2$ with 146 bands and 1,168 points 7.7 s of 62 s, 13 % of the run (its self-energy stage grows from 17 to 25 s, the device memory
