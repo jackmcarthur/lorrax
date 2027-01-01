@@ -761,8 +761,8 @@ the setting to use.
 [5c](#filled) (`band_tail_exact`), which the first stage applies before it chooses between the two forms of $W$, so
 this form holds the correction without a change of its own. Measured on the mean of the filled levels within 2.5 eV
 of the gap: in a hBN sheet (60 Ry, 3×3 k points, 23 bands, Coulomb cutoff 25 Ry) the correction moves them by
-+6.06 meV (points at a tolerance of 5 meV) and +1.66 meV (800 points) in this form and by +6.05 and +1.66 meV in the
-pole model; in MgO with 14 bands by −0.57 meV in both. Against a reference with all final states the filled levels of
++6.06 meV (points at a tolerance of 5 meV) and +1.66 meV (800 points) in this form and in the pole model alike
+(single levels agree within 0.005 meV; four GPUs against one: 0.001 meV); in MgO with 14 bands by −0.57 meV in both. Against a reference with all final states the filled levels of
 the sheet are then +1.56 and +1.66 meV off in this form and +0.95 and +1.13 meV with the pole model: the samples put
 them 0.5 to 0.6 meV above the pole model, with and without the correction (0.75 meV in MgO with 14 bands).
 
