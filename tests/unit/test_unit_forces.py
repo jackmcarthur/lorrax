@@ -2764,7 +2764,9 @@ def test_sublever_4a_last_use_release(cpu_mesh_2x2, monkeypatch, follow):
     monkeypatch.setattr(matrices, "closing_stage", spy_closing)
     parts_rel, csl_rel = energies.carrier_energy(w_car, broadening=ETA, kernel=kernel_car, release_forward=True)
     # On the last q-group (index 1 of 2), near + line + pairs + chi_tau (4 stacks) are already released before closing_stage!
-    assert len(stacks_at_closing) == 2 and stacks_at_closing[1] <= stacks_at_closing[0] - 4
+    # With fixed trial vectors the stage runs once per set of outer states, the occupied ones and the carriers.
+    each = 1 if follow else 2
+    assert len(stacks_at_closing) == 2 * each and max(stacks_at_closing[each:]) <= min(stacks_at_closing[:each]) - 4
     assert w_car.chi is None and w_car.prep.stored is not None and w_car.prep.stored in w_car.prep.stacks
     for k_p in parts_ref:
         assert parts_rel[k_p] == pytest.approx(parts_ref[k_p], abs=1e-14, rel=1e-14), k_p
