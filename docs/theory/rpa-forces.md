@@ -381,8 +381,9 @@ its own norm, so a row of padding, which an atom with fewer projector functions 
 exactly zero in both. The band tail transforms two real rows at once. Until January 2027 a padding row that shared its transform with
 a live row came back as the rounding of that row, $10^{-16}$ of it, and entered the envelope of the local functions with unit norm.
 The two values then agreed to $10^{-6}$ (MgO on four GPUs) or $10^{-3}$ (CO) only, and the $E_c$ force on the oxygen atom was off by
-0.006 eV/Å of 0.028 in MgO and by 0.05 eV/Å of 3.6 in CO; the energy did not change, because the band tail alone uses one envelope
-throughout. Rows are transformed in pairs only where the kinetic energy is even on the FFT grid (`_is_t_even`): all grid sizes odd,
+0.006 eV/Å of 0.028 in MgO and by 0.05 eV/Å of 3.6 in CO. $E_c$ did not change, because the band tail alone uses one envelope
+throughout; quasiparticle levels moved only through the cut of the local functions, which is made by weight under the envelope
+(MgO at 60 Ry, one against four GPUs: 0.07 meV near the gap, 0.36 meV for a state 18 eV above the valence band). Rows are transformed in pairs only where the kinetic energy is even on the FFT grid (`_is_t_even`): all grid sizes odd,
 or every axis with an even size orthogonal to the others, as in the cubic box of a molecule; not in an fcc or hexagonal cell with
 even sizes (silicon, GaAs, NaCl and the hBN sheet at 60 Ry were not affected). Which rows then share a transform depends on the
 numbers of projector functions of the atoms of a process: with an even largest number an atom with an odd number was affected in
