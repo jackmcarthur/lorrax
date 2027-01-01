@@ -494,6 +494,34 @@ point and q, and one more overlap with the fields (`gw.band_tail_filled`). No su
 matrices of a tile of points serve all q. The stored moments $hX_\kappa h$ are left as they are, because one per cent of them is
 also the [regular part](#regular) of the omitted measure.
 
+**Measured.** Exact levels: contour deformation with every final state of a sphere of 160 Ry (hBN) or 200 Ry (MgO), the same
+broadening, fields to 25 Ry. Mean absolute error of $\Sigma_x+{\rm Re}\,\Sigma_c$ over the states within 2.5 eV of the band edges and
+distance between the levels of different point sets (largest minus smallest, averaged over the levels), in meV, without → with the
+product of the filled pairs:
+
+| | point sets | filled levels apart | empty levels apart | mean error of the sets | largest error |
+|---|---|---|---|---|---|
+| hBN sheet, 60 Ry, $3\times3$ k, 23 bands | 6 (226 to 1,100 points) | 4.7 → 0.43 | 1.4 → 0.25 | 0.6 to 2.5 → 1.28 to 1.39 | 5.2 → 2.3 |
+| MgO, 80 Ry, $2^3$ k, 14 bands | 5 | 1.3 → 0.46 | 2.0 → 1.3 | 0.6 to 1.5 → 0.7 to 0.8 | 3.3 → 3.4 |
+| MgO, 24 bands | 6 | 1.3 → 0.32 | 1.3 → 1.0 | 0.4 to 1.4 → 0.6 to 0.9 | 2.1 → 1.9 |
+| MgO, 32 bands | 5 | 1.2 → 0.30 | 2.7 → 1.5 | 0.2 to 0.7 → 0.04 to 0.3 | 2.5 → 1.5 |
+
+In Si, SiC, NaCl and GaAs at 3.5 and 6 bands per occupied band the filled levels of different point sets are 0.1 to 3.4 meV apart without
+the product and 0.03 to 0.35 meV with it (NaCl, 27 bands: 3.4 → 0.35), and their mean errors against the bands of the 80 Ry sphere change
+by $-0.26$ to $+0.09$ meV. What is left in the sheet is the error of the two closures themselves, the same for every point set: 3.7 to 4.0,
+2.2, 1.3 to 1.4 and 0.5 to 0.9 meV with 12, 16, 23 and 32 bands (3, 4, 5.75 and 8 per occupied band), against 0.1 to 0.9 meV at 6 bands per
+occupied band in six bulk crystals. With 23 bands in $W$ alone or in $\Sigma$ alone, and 53 in the other sum, the filled levels lie $+2.5$
+and $-2.1$ meV from those with 53 in both: the two closures cancel in part. In an hBN cell with 31.5 instead of 21 bohr between the sheets
+(80 Ry, reference in the sphere of the run) 23 bands give 1.8 meV with the product and 6.3 without. The scatter of the one empty level of
+MgO within the window has another cause.
+
+The product in $M_0$ alone is the default: with $M_2$ and $M_4$ as well no level of hBN, MgO, NaCl (Na 2s 2p), GaAs (Ga 3d) or
+TiO$_2$ (Ti 3s 3p) moves by more than 0.014 meV, because the densities of the bands, the pairs $i=a$ at $q=0$, have no weight there.
+The exact product for all stored pairs in the moments alone does not help (hBN, 32 bands: 0.9 → 1.6 meV): the fitted weight of a filled
+and an empty stored band has to match the response of the stored bands. Rutile TiO$_2$ (24 filled of 146 bands, 1,168 points,
+$2\times2\times3$ k, one A100): 1.0 s more in a run of 62 s and 0.05 GB more on the device; four GPUs and one agree within 0.006 meV, as
+they do without the product.
+
 ### 5d Settings for errors of about 1 meV {#settings}
 
 One number of bands for $W$ and $\Sigma$, about six per occupied band\*, the three options of sections 5a to 5c, and
