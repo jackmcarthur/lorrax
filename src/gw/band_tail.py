@@ -87,8 +87,10 @@ _FFT_TILE = BAND_TAIL_FFT_TILE_FRAC
 _STAGE1_PARK_ATOMS_MIN_BYTES = BAND_TAIL_STAGE1_PARK_ATOMS_MIN_BYTES
 
 
-def _resolve_scratch_dir(config=None, *hints) -> str | None:
-    """Resolve explicit scratch directory from ``config`` (``scratch_dir``/``tmp_dir``/``run_dir``) or spill hints."""
+def _config_dir_hints(config=None) -> tuple:
+    """Extract explicit path hints from ``config`` (``scratch_dir``/``tmp_dir``/``run_dir``) for ``collectives.resolve_scratch_dir``."""
+    if config is None:
+        return ()
     cands: list = []
     for obj in (config, getattr(config, "files", None), getattr(config, "io", None)):
         if obj is None:
@@ -97,8 +99,7 @@ def _resolve_scratch_dir(config=None, *hints) -> str | None:
             val = getattr(obj, attr, None)
             if isinstance(val, (str, os.PathLike)) and os.fspath(val):
                 cands.append(val)
-    cands.extend(hints)
-    return collectives.resolve_scratch_dir(*cands) if cands else None
+    return tuple(cands)
 
 
 def _agree_disk(store) -> bool:
@@ -190,9 +191,13 @@ def _file_backed_zeta_path(zeta_source, mesh_xy) -> str | None:
 
 
 def _crystal_park_estimate_bytes(crystal, mesh_xy) -> float:
-    """Per-local-device host bytes ``crystal.to_host()`` will park for Stage 2."""
+    """Per-local-device uncommitted (GPU-resident) bytes ``crystal.to_host()`` will park for Stage 2."""
     est_fn = getattr(crystal, "park_host_bytes", None)
-    return float(est_fn(mesh_xy)) if callable(est_fn) else 0.0
+    if not callable(est_fn):
+        return 0.0
+    if isinstance(crystal, Crystal):
+        return float(est_fn(mesh_xy, uncommitted_only=True))
+    return float(est_fn(mesh_xy))
 
 
 def _groups_host_bytes(groups) -> int:
@@ -285,7 +290,7 @@ class BandTail:
     _park_stores: dict = field(default_factory=dict)   # (kind, is_real[, overflow]) -> QStoreBase / PackedHermitianQStore
     _park_cursors: dict = field(default_factory=dict)  # store_key -> next free slot index
     _park_caps: dict = field(default_factory=dict)     # (kind, is_real) -> compact q capacity
-    _scratch_dir: str | None = None                    # explicit scratch dir from config/hints
+    scratch_dir: str | None = None                     # explicit scratch dir from config/hints
     _sym_policy: object = None          # cached QgridTrsPolicy hoisted once per BandTail
     _park_to_disk: bool = False         # whether lazy disk parking is active
     _defer_frame: bool = False          # recompute (h_sub, h_inv) from live V_q in Stage 2
@@ -613,11 +618,6 @@ class Potentials:
             dyson_target_bytes = getattr(meta, "dyson_target_bytes", None)
         if dyson_target_bytes is None:
             dyson_target_bytes = getattr(getattr(meta, "tangential_capacity", None), "dyson_target_bytes", None)
-        if dyson_target_bytes is None:
-            n_mu_p = int(meta.mu_basis.n_packed)
-            ranks = max(1, int(mesh_xy.size))
-            m_b = 16.0 * float(n_mu_p * n_mu_p) / float(ranks)
-            dyson_target_bytes = max(20.0 * m_b, 4.0 * float(self.n_q) * m_b, float(4 << 30))
         self._tile_budget_bytes = btf._quantize_tile_budget_bytes(dyson_target_bytes)
         self._read, g_all, ngk, self._close_fn = reader or _zeta_reader(zeta_source, meta, mesh_xy)
         try:
@@ -715,7 +715,8 @@ class Potentials:
         h_own = algebra.in_field(h_inv, self.mesh, real=True) if paired else h_inv
         step = btf.field_part_program(self.mesh, paired)
         f_acc = None
-        odd = collectives.device_put_process_local_cached(np.float64(0.0), rep) if paired else 0.0
+        odd_init = collectives.device_put_process_local_cached(np.float64(0.0), rep) if paired else 0.0
+        odd = odd_init
         done = 0
 
         def take(part, first: int) -> None:
@@ -732,7 +733,10 @@ class Potentials:
                 first_d = collectives.device_put_process_local_cached(np.int32(first), rep)
                 skip_d = collectives.device_put_process_local_cached(np.int32(skip), rep)
                 if paired:
+                    prev_odd = odd
                     f_acc, odd = step(f_acc, odd, part, h_own, v_dev, waves.partner, first_d, skip_d)
+                    if isinstance(prev_odd, jax.Array) and prev_odd is not odd_init and prev_odd is not odd:
+                        safe_delete(prev_odd)
                 else:
                     f_acc = step(f_acc, part, h_own, v_dev, first_d, skip_d)
                 done = max(done, int(first) + m_loc)
@@ -745,8 +749,8 @@ class Potentials:
             else:
                 take(self._read(iq), 0)
         except BaseException:
-            safe_delete(f_acc)
-            if isinstance(odd, jax.Array):
+            safe_delete(f_acc, *jax.tree.leaves(waves))
+            if isinstance(odd, jax.Array) and odd is not odd_init:
                 safe_delete(odd)
             raise
         finally:
@@ -754,7 +758,8 @@ class Potentials:
             safe_delete_owned(h_own, h_inv)
         if sync_odd and isinstance(odd, jax.Array):
             odd_val = float(odd)
-            safe_delete(odd)
+            if odd is not odd_init:
+                safe_delete(odd)
             odd = odd_val
         return f_acc, waves, paired, (float(odd) if sync_odd else odd)
 
@@ -1061,7 +1066,7 @@ def _alloc_park_slot(
         cap_slots = max(int(n_slots), max(1, int(default_cap_q)) * int(slots_per_q))
     st = q_store.allocate_q_store(
         (cap_slots, int(inner_shape[0]), int(inner_shape[1])), dtype, sharding,
-        tier=tier, scratch_dir=tail._scratch_dir, tag=tag, preallocate=False,
+        tier=tier, scratch_dir=getattr(tail, "scratch_dir", None), tag=tag, preallocate=False,
         hermitian_pack=bool(hermitian_pack),
     )
     tail._park_stores[cand_key] = st
@@ -1615,8 +1620,9 @@ def _build_set1_crystal_from_handoff(
         if base_crystal._cart_host is not None
         else np.asarray(btc.here(ham_base.cart), dtype=np.float64)
     )
+    owns_g_cart = ham_base.g_cart is None
     g_cart_dev = (
-        ham_base.g_cart if ham_base.g_cart is not None else btm.box_momenta_device(grid, cart)
+        ham_base.g_cart if not owns_g_cart else btm.box_momenta_device(grid, cart)
     )
     v_scf_base = ham_base.v_scf
     proj_base = ham_base.projectors
@@ -1698,6 +1704,8 @@ def _build_set1_crystal_from_handoff(
             atom_order=(None if share is None else share.order_array),
         )
     except BaseException:
+        if owns_g_cart:
+            safe_delete_owned(g_cart_dev, ham_base.g_cart)
         if v_scf_use is not v_scf_base:
             safe_delete(v_scf_use)
         if proj_use is not proj_base:
@@ -1733,34 +1741,31 @@ def _build_set1_crystal_from_handoff(
     return out_crystal
 
 
-def _early_park_crystal_stage1(crystal, mesh_xy, *, line: bool, scratch_dir: str | None,
-                               live_host_bytes: float = 0.0) -> None:
+def _early_park_crystal_stage1(crystal, mesh_xy, *, line: bool, scratch_dir: str | None) -> None:
     """Levers L3-bt & L4-bt: shed Stage-2-only crystal leaves immediately and phase-park large basis+kernels."""
     if not isinstance(crystal, Crystal):
         return
     if not line:
         crystal.drop_stage2_only()
     else:
-        live_host_bytes += crystal.park_stage2_only(
-            mesh_xy, scratch_dir=scratch_dir, live_host_bytes=live_host_bytes,
-        )
+        crystal.park_stage2_only(mesh_xy, scratch_dir=scratch_dir, live_host_bytes=0.0)
     if crystal.atoms is not None:
         s1_atom_b = _array_device_bytes(getattr(crystal.atoms, "basis", None), mesh_xy) + sum(
             _array_device_bytes(getattr(s, "kernel", None), mesh_xy) for s in (crystal.sets or ())
         )
         if s1_atom_b >= float(_STAGE1_PARK_ATOMS_MIN_BYTES):
-            crystal.park_stage1_atoms(
-                mesh_xy, scratch_dir=scratch_dir, live_host_bytes=live_host_bytes,
-            )
+            # Stage-2 leaves are already committed in host RAM (reflected in MemAvailable): pass live_host_bytes=0.0.
+            crystal.park_stage1_atoms(mesh_xy, scratch_dir=scratch_dir, live_host_bytes=0.0)
 
 
 def _crystal_to_host(crystal, mesh_xy, tail: BandTail) -> int:
     """Park ``crystal`` between Stage 1 and Stage 2, preserving 0-arg mock ``to_host()`` compatibility."""
     if isinstance(crystal, Crystal):
         crystal.release_stage1_kernels()
+        # Already-parked tail stores are committed in host RAM (reflected in MemAvailable): pass live_host_bytes=0.0.
         return int(crystal.to_host(
-            mesh=mesh_xy, scratch_dir=tail._scratch_dir,
-            live_host_bytes=_live_tail_parked_host_bytes(tail, mesh_xy),
+            mesh=mesh_xy, scratch_dir=tail.scratch_dir,
+            live_host_bytes=0.0,
             force_disk=(True if tail._park_to_disk else None),
         ))
     return int(crystal.to_host())
@@ -1818,7 +1823,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         five = int(getattr(getattr(config, "sigma", None), "band_tail_moments", 4)) == 5
         levels = read_levels(wfns, wfn, meta, n_external=int(wfns.slices.nb_sigma) if line else 0, five=five)
         avail_entry = _remaining_hbm(mesh_xy, wfns, op.values, prebuilt)
-        scratch_dir = _resolve_scratch_dir(config, V_q, zeta_source, prebuilt)
+        scratch_dir = collectives.resolve_scratch_dir(*_config_dir_hints(config), V_q, zeta_source, prebuilt)
         v_store = matrix_store(
             n_q, n, mesh_xy, waits=False, available_device_bytes=avail_entry, scratch_dir=scratch_dir,
         )
@@ -1830,7 +1835,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         tail = BandTail(edge_ry=levels.edge_ry, wedge=dataclasses.replace(op, values=None),
                         n_external=int(wfns.slices.nb_sigma) if line else 0,
                         _v_screen_store=v_store,
-                        _scratch_dir=scratch_dir,
+                        scratch_dir=scratch_dir,
                         _sym_policy=_symmetry_policy(op, meta, sym),
                         _g_s=g_s)
         receipt = tail.receipt
@@ -1845,10 +1850,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     crystal = build_crystal(
                         wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=receipt, sym=sym, five=five)
                     _drop_local_functions(crystal)
-                    _early_park_crystal_stage1(
-                        crystal, mesh_xy, line=line, scratch_dir=scratch_dir,
-                        live_host_bytes=_live_tail_parked_host_bytes(tail, mesh_xy),
-                    )
+                    _early_park_crystal_stage1(crystal, mesh_xy, line=line, scratch_dir=scratch_dir)
                     if line and levels.window is not None:
                         tail.first = float(levels.first_ry) / float(levels.edge_ry)
                     tail.exact_product = bool(line and getattr(getattr(config, "sigma", None), "band_tail_exact", False))
@@ -1885,10 +1887,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                                 mesh_xy=mesh_xy, sym=sym, receipt=receipt, kernel_tol=prebuilt.kernel_tol,
                             )
                             _drop_local_functions(crystal)
-                            _early_park_crystal_stage1(
-                                crystal, mesh_xy, line=line, scratch_dir=scratch_dir,
-                                live_host_bytes=_live_tail_parked_host_bytes(tail, mesh_xy),
-                            )
+                            _early_park_crystal_stage1(crystal, mesh_xy, line=line, scratch_dir=scratch_dir)
                             lap("orbital tables")
                     fields, prebuilt.potentials = prebuilt.potentials, None
                     fields.crystal = crystal
@@ -2164,8 +2163,8 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
     from file_io.tangential_store import (
         open_tangential_model, read_tangential_matrix, validate_tangential_model)
     from .v_source import VSource
-    if tail._scratch_dir is None:
-        tail._scratch_dir = _resolve_scratch_dir(config, V_q)
+    if tail.scratch_dir is None:
+        tail.scratch_dir = collectives.resolve_scratch_dir(*_config_dir_hints(config), V_q)
     lap = Laps(tail.receipt["seconds"])
     n_q, n = int(tail.wedge.n_wedge), int(meta.mu_basis.n_packed)
     line = tail.crystal is not None
@@ -2218,7 +2217,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
         if line and tail.exact_product:
             from .band_tail_exact import ExactProduct
             exact = ExactProduct(
-                tail, tail.crystal.blocks.wfn, meta, mesh_xy, n_q, scratch_dir=tail._scratch_dir,
+                tail, tail.crystal.blocks.wfn, meta, mesh_xy, n_q, scratch_dir=tail.scratch_dir,
             )
 
         if tail._sym_policy is None and not tail.wedge.is_whole_zone():
@@ -2238,10 +2237,10 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                     _prefetch_group_held(tail, tail.groups[0])
                 while tail.groups:
                     group = tail.groups.pop(0)
-                    if tail.groups:
-                        _prefetch_group_held(tail, tail.groups[0])
                     q0 = group.rows.start
                     held = _restore_held(tail, group, coulomb, n_q, mesh_xy)
+                    if tail.groups:
+                        _prefetch_group_held(tail, tail.groups[0])
                     b, poles2, _ = read_tangential_matrix(io, group.span, meta=meta, header=header)
                     if group.real:
                         b_r, poles2 = algebra.real_columns(b, poles2, mesh_xy)
@@ -2272,7 +2271,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                                 host_bytes=cum_host, device_bytes=avail_finish,
                                 n_poles=len(tail.poles), n_low=len(_low_out),
                                 exact_stores=(None if exact is None else exact.stores),
-                                n_exact=len(_more_out), scratch_dir=tail._scratch_dir,
+                                n_exact=len(_more_out), scratch_dir=tail.scratch_dir,
                             )
                         for store, x in zip((*tail.residues, *low, *(() if exact is None else exact.stores)),
                                             (*_res_out, *_low_out, *_more_out)):
@@ -2358,9 +2357,15 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
             )
             acc, low = None, []
             if exact is not None:
-                # Stage 2 Phase 2c: shed heavy crystal arrays before ExactProduct.finish.
+                # Stage 2 Phase 2c: shed heavy crystal & outside arrays before ExactProduct.finish.
                 if isinstance(tail.crystal, Crystal):
                     tail.crystal.release_for_exact()
+                if tail.outside is not None:
+                    rel_out = getattr(tail.outside, "release", None)
+                    if callable(rel_out):
+                        rel_out()
+                    tail.outside = None
+                    outside_grids = None
                 exact_room = (
                     int(_remaining_hbm(mesh_xy, wfns, tail.crystal, tail.residues, outside_grids,
                                        exact.rows_store, exact.stores))

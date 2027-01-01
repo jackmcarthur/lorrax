@@ -320,10 +320,18 @@ def _pack_tree_to_parked_set(
 
 
 def _restore_tree_from_parked_set(bundle, *, consume: bool = True):
-    """Restore a tree previously packed by :func:`_pack_tree_to_parked_set`."""
+    """Restore a tree previously packed by :func:`_pack_tree_to_parked_set` (including any ``HostSpill`` leaves)."""
+    from common.collectives import is_host_spill
+    from common.host_spill import restore_tree_from_host, safe_delete
+
     parked, treedef, dev_idx, template = bundle
     restored = parked.restore(consume=bool(consume))
-    out = list(template)
+    try:
+        tpl_out = restore_tree_from_host(template, consume=bool(consume), is_leaf=is_host_spill)
+    except BaseException:
+        safe_delete(*restored)
+        raise
+    out = list(tpl_out)
     for i, arr in zip(dev_idx, restored):
         out[i] = arr
     return jax.tree_util.tree_unflatten(treedef, out)
@@ -415,13 +423,22 @@ class Crystal:
         return None
 
     @property
+    def _can_reconstruct_wyckoff_basis(self) -> bool:
+        return bool(
+            self._wyckoff_basis_reps is not None
+            and self.k_star is not None
+            and self.k_star.orbits is not None
+            and self.k_star.sym_spheres is not None
+        )
+
+    @property
     def has_parked_stage1_atoms(self) -> bool:
         """True when ``atoms.basis`` or ``sets[i].kernel`` are currently parked off-GPU for Stage 1."""
         return bool(
             self._parked_basis is not None
             or self._parked_kernels is not None
             or (isinstance(self.atoms, ShardedAtoms) and self.atoms.basis is None
-                and self._wyckoff_basis_reps is not None)
+                and self._can_reconstruct_wyckoff_basis)
         )
 
     def drop_stage2_only(self) -> None:
@@ -529,7 +546,7 @@ class Crystal:
 
         parked_b = 0.0
         if isinstance(self.atoms, ShardedAtoms) and self.atoms.basis is not None:
-            if self._wyckoff_basis_reps is not None:
+            if self._can_reconstruct_wyckoff_basis:
                 safe_delete(self.atoms.basis)
                 self.atoms = replace(self.atoms, basis=None)
             elif self._parked_basis is None:
@@ -545,9 +562,10 @@ class Crystal:
                 if getattr(s, "kernel", None) is not None and isinstance(s.kernel, jax.Array)
             ]
             if k_indices:
+                # _parked_basis is already committed in host RAM (reflected in MemAvailable): do not add parked_b.
                 k_set = ParkedArraySet.park(
                     [self.sets[i].kernel for i in k_indices],
-                    mesh=mesh, live_host_bytes=float(live_host_bytes) + parked_b,
+                    mesh=mesh, live_host_bytes=float(live_host_bytes),
                     tag="band_tail_kernels", force_disk=force_disk, scratch_dir=scratch_dir, delete=True,
                 )
                 self._parked_kernels = (k_set, tuple(k_indices))
@@ -561,8 +579,7 @@ class Crystal:
     def restore_stage1_atoms(self, mesh, *, consume: bool = False) -> None:
         """Restore ``atoms.basis`` and ``sets[i].kernel`` onto GPU for ``atom_projection_program``."""
         if isinstance(self.atoms, ShardedAtoms) and self.atoms.basis is None:
-            if (self._wyckoff_basis_reps is not None and self.k_star is not None
-                    and self.k_star.orbits is not None and self.k_star.sym_spheres is not None):
+            if self._can_reconstruct_wyckoff_basis:
                 rebuilt = _reconstruct_wyckoff_basis_sharded(
                     self._wyckoff_basis_reps, self.k_star.orbits, self.k_star.sym_spheres,
                     n_atoms=self.atoms.n_atoms, mesh=mesh,
@@ -589,7 +606,7 @@ class Crystal:
         from common.host_spill import safe_delete
 
         if isinstance(self.atoms, ShardedAtoms) and self.atoms.basis is not None:
-            if self._parked_basis is not None or self._wyckoff_basis_reps is not None:
+            if self._parked_basis is not None or self._can_reconstruct_wyckoff_basis:
                 safe_delete(self.atoms.basis)
                 self.atoms = replace(self.atoms, basis=None)
         if self._parked_kernels is not None and self.sets:
@@ -616,8 +633,8 @@ class Crystal:
                 safe_delete(*to_del)
             self.sets = [replace(s, kernel=None) if getattr(s, "kernel", None) is not None else s for s in self.sets]
 
-    def park_host_bytes(self, mesh_xy) -> float:
-        """Exact per-local-device host bytes that :meth:`to_host` will park (or already parked) for Stage 2."""
+    def park_host_bytes(self, mesh_xy, *, uncommitted_only: bool = False) -> float:
+        """Per-local-device host bytes that :meth:`to_host` will park (or already parked, unless ``uncommitted_only``)."""
         from common.collectives import is_host_spill
         from common.host_spill import spill_tree_host_bytes
 
@@ -628,7 +645,7 @@ class Crystal:
             if isinstance(self.hamiltonian, btm.Hamiltonian) else self.hamiltonian
         )
         atoms_tree = (
-            ((self.atoms.index, self.atoms.counts) if (self._wyckoff_basis_reps is not None or self._parked_basis is not None)
+            ((self.atoms.index, self.atoms.counts) if (self._can_reconstruct_wyckoff_basis or self._parked_basis is not None)
              else (self.atoms.index, self.atoms.basis, self.atoms.counts))
             if isinstance(self.atoms, ShardedAtoms) else None
         )
@@ -649,10 +666,13 @@ class Crystal:
                         if (sh is not None and hasattr(sh, "shard_shape"))
                         else float(leaf.nbytes) / float(p_sz)
                     )
-            elif is_host_spill(leaf):
-                total += float(spill_tree_host_bytes(leaf, is_leaf=is_host_spill)) / float(n_loc)
-            elif isinstance(leaf, np.ndarray):
-                total += float(leaf.nbytes) / float(n_loc)
+            elif not uncommitted_only:
+                if is_host_spill(leaf):
+                    total += float(spill_tree_host_bytes(leaf, is_leaf=is_host_spill)) / float(n_loc)
+                elif isinstance(leaf, np.ndarray):
+                    total += float(leaf.nbytes) / float(n_loc)
+        if uncommitted_only:
+            return total
         if self._parked_stage2 is not None:
             total += _parked_bundle_host_bytes(self._parked_stage2[0], mesh_xy)
             ast_meta = self._parked_stage2[1]
@@ -723,19 +743,20 @@ class Crystal:
             at_b = 0.0
             if isinstance(self.atoms, ShardedAtoms):
                 keep_basis = self.atoms.basis
-                if keep_basis is not None and (self._wyckoff_basis_reps is not None or self._parked_basis is not None):
+                if keep_basis is not None and (self._can_reconstruct_wyckoff_basis or self._parked_basis is not None):
                     safe_delete(keep_basis)
                     keep_basis = None
                 if keep_basis is not None:
                     from common.q_sweep import ParkedArraySet
+                    # s2_b is already committed in host RAM (reflected in MemAvailable): pass uncommitted live_host_bytes only.
                     self._parked_basis = ParkedArraySet.park(
-                        [keep_basis], mesh=mesh, live_host_bytes=float(live_host_bytes) + s2_b,
+                        [keep_basis], mesh=mesh, live_host_bytes=float(live_host_bytes),
                         tag="band_tail_basis", force_disk=force_disk, scratch_dir=scratch_dir, delete=True,
                     )
                 bundle_at = _pack_tree_to_parked_set(
                     (self.atoms.index, self.atoms.counts), mesh=mesh, tag="band_tail_atoms_meta",
                     scratch_dir=scratch_dir,
-                    live_host_bytes=float(live_host_bytes) + s2_b + (0.0 if self._parked_basis is None else float(self._parked_basis.host_bytes)),
+                    live_host_bytes=float(live_host_bytes),
                     force_disk=force_disk,
                 )
                 self._parked_atoms = (
@@ -768,7 +789,7 @@ class Crystal:
         atoms_for_spill = self.atoms
         if isinstance(self.atoms, ShardedAtoms):
             keep_basis = self.atoms.basis
-            if keep_basis is not None and (self._wyckoff_basis_reps is not None or self._parked_basis is not None):
+            if keep_basis is not None and (self._can_reconstruct_wyckoff_basis or self._parked_basis is not None):
                 if isinstance(keep_basis, jax.Array):
                     dropped_devs.append(keep_basis)
                 keep_basis = None
@@ -809,8 +830,7 @@ class Crystal:
             self._parked_atoms = None
             idx_d, cnt_d = _restore_tree_from_parked_set(bundle_at, consume=True)
             basis_d = None
-            if (self._wyckoff_basis_reps is not None and self.k_star is not None
-                    and self.k_star.orbits is not None and self.k_star.sym_spheres is not None):
+            if self._can_reconstruct_wyckoff_basis:
                 basis_d = _reconstruct_wyckoff_basis_sharded(
                     self._wyckoff_basis_reps, self.k_star.orbits, self.k_star.sym_spheres,
                     n_atoms=n_atoms, mesh=mesh,
@@ -822,8 +842,7 @@ class Crystal:
         elif self.atoms is not None:
             atoms = restore_tree_from_host(self.atoms, consume=True, is_leaf=is_host_spill)
             if isinstance(atoms, ShardedAtoms) and atoms.basis is None:
-                if (self._wyckoff_basis_reps is not None and self.k_star is not None
-                        and self.k_star.orbits is not None and self.k_star.sym_spheres is not None):
+                if self._can_reconstruct_wyckoff_basis:
                     rebuilt = _reconstruct_wyckoff_basis_sharded(
                         self._wyckoff_basis_reps, self.k_star.orbits, self.k_star.sym_spheres,
                         n_atoms=atoms.n_atoms, mesh=mesh,

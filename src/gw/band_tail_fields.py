@@ -510,15 +510,10 @@ def field_part_program(mesh, paired: bool):
 
         return _over_panels(rows_part, p, width, n_panel, multiply, f_acc[0])[None]
 
-    if not paired:
-        def local_cplx(f_acc, part, h_inv, v, first, skip):
-            m = int(part.shape[1])
-            rows_part = jnp.where((jnp.arange(m, dtype=jnp.int32) >= skip)[:, None], part[0], 0)
-            return _accum(f_acc, rows_part, h_inv, v, first)
-
-        return _compiled(
-            mesh, local_cplx, (_BY_ROW, _BY_ROW, _FACE, P(), P(), P()), _BY_ROW, donate_argnums=(0,),
-        )
+    def local_cplx(f_acc, part, h_inv, v, first, skip):
+        m = int(part.shape[1])
+        rows_part = jnp.where((jnp.arange(m, dtype=jnp.int32) >= skip)[:, None], part[0], 0)
+        return _accum(f_acc, rows_part, h_inv, v, first)
 
     def local_real(f_acc, odd, part, h_inv, v, partner, first, skip):
         m, n_g = int(part.shape[1]), int(part.shape[2])
@@ -540,6 +535,10 @@ def field_part_program(mesh, paired: bool):
         (rows_part, odd_new), _ = lax.scan(one, (jnp.zeros((m, n_g), dtype=jnp.float64), odd), starts, unroll=1)
         return _accum(f_acc, rows_part, h_inv, v, first), lax.pmax(odd_new, ("x", "y"))
 
+    if not paired:
+        return _compiled(
+            mesh, local_cplx, (_BY_ROW, _BY_ROW, _FACE, P(), P(), P()), _BY_ROW, donate_argnums=(0,),
+        )
     return _compiled(
         mesh, local_real, (_BY_ROW, P(), _BY_ROW, _FACE, P(), P(), P(), P()), (_BY_ROW, P()),
         donate_argnums=(0,),
@@ -584,15 +583,12 @@ def _quantize_tile_budget_bytes(tile_budget_bytes: float | None) -> float | None
     """Anchor ``tile_budget_bytes`` to ``min(run_budget, tile_budget_bytes)`` (power-of-2 bucketed)."""
     if tile_budget_bytes is None:
         return None
-    tb = float(tile_budget_bytes)
-    if not (np.isfinite(tb) and tb > 0.0):
-        return None
     from common.gpu_utils import device_budget_bytes
     from lxkit import memory as _lx_mem
+    from .stage_inventory import band_tail_tile_budget_bytes
     raw_b = _lx_mem.run().get("budget")
     base_b = float(raw_b) if (raw_b is not None and not isinstance(raw_b, bool) and float(raw_b) > 0.0) else float(device_budget_bytes())
-    eff = min(base_b, tb)
-    return float(_lx_mem.snap_pow2_bucket(eff, floor=float(256 << 20), ceil=float(1 << 40)))
+    return band_tail_tile_budget_bytes(base_b, dyson_target_bytes=tile_budget_bytes)
 
 
 def _r_super_cap_bytes(r_super_cap: int, *, budget_bytes: float | None = None) -> int:
@@ -626,8 +622,6 @@ def _kept_tables_cap_bytes(budget_bytes: float | None = None) -> int:
     """Kept-table cap in :func:`_moment_program_pg`, anchored to ``budget_bytes`` when set."""
     import runtime.tiles as _tiles
     from .stage_inventory import BAND_TAIL_KEPT_FRAC
-    if budget_bytes is None:
-        return int(_tiles.static_cap_bytes(BAND_TAIL_KEPT_FRAC, floor=1, ceil=1 << 40, snap=False))
     return int(_tiles.static_cap_bytes(
         BAND_TAIL_KEPT_FRAC, floor=1, ceil=1 << 40, snap=True, budget_bytes=budget_bytes,
     ))

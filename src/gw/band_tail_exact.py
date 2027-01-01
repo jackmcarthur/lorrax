@@ -32,7 +32,6 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
-from scipy.fft import next_fast_len
 
 from common.fft_helpers import SphereBoxPlan
 from common.host_spill import safe_delete
@@ -41,6 +40,7 @@ from lxkit import ordered_psum, ordered_psum_scatter
 from .stage_inventory import (
     BAND_TAIL_EXACT_ROWS_CEIL,
     BAND_TAIL_EXACT_ROWS_DEV_FRAC,
+    BAND_TAIL_EXACT_ROWS_FLOOR,
 )
 from .wave_rows import apply_face_to_wave_rows, compiled, from_real_rows
 
@@ -290,9 +290,10 @@ class ExactProduct:
     """Collects the matrices q by q in the second stage, then sums over the stored bands."""
 
     def __init__(self, tail, wfn, meta, mesh, n_q: int, *, scratch_dir: str | None = None):
+        from common import collectives
         levels = tail.crystal.levels
         self.tail, self.wfn, self.meta, self.mesh, self.n_q = tail, wfn, meta, mesh, n_q
-        self._scratch_dir = scratch_dir if scratch_dir is not None else getattr(tail, "_scratch_dir", None)
+        self.scratch_dir = collectives.resolve_scratch_dir(scratch_dir, tail)
         e, f = levels.band_energy, levels.occupation
         self.f = np.zeros_like(e)
         self.f[:, : f.shape[1]] = f
@@ -331,27 +332,33 @@ class ExactProduct:
                     st.release()
             self.stores = []
 
-    def _live_host_bytes(self) -> float:
+    def _uncommitted_host_bytes(self) -> float:
+        """Uncommitted (not-yet-written) per-device host bytes promised by lazy host stores."""
+        ranks = max(1, int(self.mesh.size))
         n_loc = max(1, len(self.mesh.local_devices))
-        stores_h = sum(float(st.host_resident_bytes()) for st in self.stores if st is not None) / float(n_loc)
-        from .band_tail import _live_tail_parked_host_bytes
-        tail_h = _live_tail_parked_host_bytes(self.tail, self.mesh) if hasattr(self.tail, "groups") else 0.0
-        return tail_h + stores_h
+        uncommitted = 0.0
+        for st in (*self.stores, *(getattr(self.tail, "residues", ()) or ())):
+            if st is not None and getattr(st, "tier", None) == "host":
+                planned = float(st.nbytes_total()) / float(ranks)
+                committed = float(st.host_resident_bytes()) / float(n_loc)
+                uncommitted += max(0.0, planned - committed)
+        return uncommitted
 
     def _alloc_rows_store(self, shape_1q: tuple[int, int, int], *, as_real: bool):
         from common import collectives
         from common.collectives import reduce_scalar_processes
-        from common.gpu_utils import device_budget_bytes
         from common.q_store import allocate_q_store
         from common.q_sweep import allocate_q_spill_output
+        from runtime.tiles import static_cap_bytes
 
         dtype = np.float32 if as_real else np.complex64
         store_shape = (self.n_q * N_MATRIX, int(shape_1q[1]), int(shape_1q[2]))
         row_sh = NamedSharding(self.mesh, _BY_ROW)
         est_bytes = float(np.dtype(dtype).itemsize) * float(np.prod(store_shape)) / max(1, int(self.mesh.size))
-        dev_cap = min(
-            float(BAND_TAIL_EXACT_ROWS_CEIL),
-            float(BAND_TAIL_EXACT_ROWS_DEV_FRAC) * float(device_budget_bytes()),
+        dev_cap = static_cap_bytes(
+            BAND_TAIL_EXACT_ROWS_DEV_FRAC,
+            floor=BAND_TAIL_EXACT_ROWS_FLOOR,
+            ceil=BAND_TAIL_EXACT_ROWS_CEIL,
         )
         tpin = collectives.tier_pin_policy()
         local_on_dev = bool(
@@ -366,9 +373,9 @@ class ExactProduct:
         return allocate_q_spill_output(
             store_shape, dtype, row_sh,
             qm_bytes=est_bytes,
-            live_host_bytes=self._live_host_bytes(),
+            live_host_bytes=self._uncommitted_host_bytes(),
             force_disk=(True if getattr(self.tail, "_park_to_disk", False) else None),
-            scratch_dir=self._scratch_dir,
+            scratch_dir=self.scratch_dir,
             tag="band_tail_exact_rows",
             as_q_store=True,
         )
@@ -376,15 +383,13 @@ class ExactProduct:
     def _partner_dev(self, iq: int, n_g: int, *, waves=None):
         if waves is not None and getattr(waves, "partner", None) is not None:
             return waves.partner, False
-        from common.collectives import device_put_process_local
         w_fn = getattr(self.tail.potentials, "waves", None)
         if callable(w_fn):
             w_iq = w_fn(iq)[0]
-            try:
-                p_np = np.asarray(w_iq.partner, dtype=np.int32)
-            finally:
-                safe_delete(*jax.tree.leaves(w_iq))
-            return device_put_process_local(p_np, NamedSharding(self.mesh, P())), True
+            partner = w_iq.partner
+            safe_delete(*(a for a in jax.tree.leaves(w_iq) if a is not partner))
+            return partner, True
+        from common.collectives import device_put_process_local
         return device_put_process_local(np.arange(int(n_g), dtype=np.int32), NamedSharding(self.mesh, P())), True
 
     def _promote_store_to_complex(self, n_written: int) -> None:
@@ -448,6 +453,7 @@ class ExactProduct:
 
     def finish(self, wfns, sym, *, room_bytes=None, force_stream_dens: bool | None = None) -> dict:
         """``2 (mixed - fitted)`` of every external state ``(k, n)`` in Ry: exchange and ``Sigma_c``."""
+        from scipy.fft import next_fast_len
         from common.collectives import device_put_process_local, device_put_process_local_cached
         from common.kpoint_utils import match_kpoints_periodic
         from runtime.tiles import static_cap_bytes

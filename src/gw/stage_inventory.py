@@ -305,20 +305,41 @@ FORCES_FREE, FORCES_RESERVE = 0.4, 60
 #: The closure of the forces: if this part of the budget is free it takes the whole budget as its room, else as much less.
 FORCES_CLOSURE_FREE = 0.65
 #: Share of what is free that the pull of the atoms done in one pass over the fields may take:
-#: atom-tiled ``half_pull_program`` (``a_blk = 4``) removes the ``+1.4x half`` transient einsum copy.
+#: atom-tiled ``half_pull_program`` (``a_blk = 4``) removes the ``+1.4x half`` transient einsum copy,
+#: while keeping ``FORCES_PASS_FRAC + FORCES_ATOMS_FRAC / FORCES_CLOSURE_FREE = 0.935 < 1.0`` headroom.
 #: Share of the room for the matrices of those that a rank works on at a time.
-FORCES_PASS_FRAC, FORCES_ATOMS_FRAC = 0.70, 0.25
+FORCES_PASS_FRAC, FORCES_ATOMS_FRAC = 0.55, 0.25
 #: What the closure keeps of the atoms, in the units of ``BAND_TAIL_BASES`` and measured with 368 atoms on 4 ranks: their bases,
 #: and these with the local functions and the powers of the projectors.
 FORCES_BASES, FORCES_ATOMS = 690, 1140
+
+
+def band_tail_tile_budget_bytes(
+    budget_bytes: float, *, dyson_target_bytes: float | None = None,
+) -> float | None:
+    """Quantized Dyson-anchored tile budget shared by ``band_tail_plan`` and ``Potentials.__init__``.
+
+    Returns ``snap_pow2_bucket(min(budget_bytes, dyson_target_bytes), 256 MiB, 1 TiB)`` when
+    a positive finite ``dyson_target_bytes`` is supplied; ``None`` when unanchored.
+    """
+    if dyson_target_bytes is None:
+        return None
+    tb = float(dyson_target_bytes)
+    if not (math.isfinite(tb) and tb > 0.0):
+        return None
+    from lxkit import memory as _lx_mem
+    base_b = float(budget_bytes) if (math.isfinite(float(budget_bytes)) and float(budget_bytes) > 0.0) else tb
+    return float(_lx_mem.snap_pow2_bucket(min(base_b, tb), floor=float(256 << 20), ceil=float(1 << 40)))
 
 
 def _kept_tables_bytes(
     n_sets: int, n_r: float, slab_cap: float, tiles: float, budget: float, *, ch_per_set: int = 66,
 ) -> float:
     """The 66 (or 174 for 5-moment) real channels per set on the whole grid, where ``gw.band_tail_fields.moment_program`` keeps them."""
+    from runtime.tiles import static_cap_bytes
     whole = 8.0 * float(ch_per_set) * float(n_sets) * float(n_r)
-    return whole if (tiles > 1.0 and slab_cap < whole <= BAND_TAIL_KEPT_FRAC * budget) else 0.0
+    kept_cap = float(static_cap_bytes(BAND_TAIL_KEPT_FRAC, floor=1, ceil=1 << 40, snap=True, budget_bytes=budget))
+    return whole if (tiles > 1.0 and slab_cap < whole <= kept_cap) else 0.0
 
 
 def _closure_work_bytes(*, face: float, fields: float, n_sets: int, right: float, kept: float, slab: float,
@@ -432,13 +453,10 @@ def band_tail_plan(
     acc_bytes = float(acc_fields) * 8.0 * n_2zeta / float(P) if n_sets >= 2 else 0.0
 
     # Host RAM caps, remaining HBM budget, unclamped orbital-table cap (band_tail_orbitals.tables),
-    # and Dyson-anchored tile_budget for r_super/slab/kept (Lever L7-bt).
+    # and Dyson-anchored tile_budget for r_super/slab/kept (Lever L7-bt, shared with Potentials.__init__).
     eff_budget = float(budget_bytes) if float(budget_bytes) > 0.0 else float(32 << 30)
-    tile_budget = (
-        min(eff_budget, float(dyson_target_bytes))
-        if (dyson_target_bytes is not None and float(dyson_target_bytes) > 0.0)
-        else eff_budget
-    )
+    anchored_tb = band_tail_tile_budget_bytes(eff_budget, dyson_target_bytes=dyson_target_bytes)
+    tile_budget = eff_budget if anchored_tb is None else anchored_tb
     avail_hbm = max(0.0, eff_budget - max(0.0, float(resident_bytes)))
     acc_cap = float(static_cap_bytes(
         BAND_TAIL_SLAB_FRAC,

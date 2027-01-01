@@ -34,6 +34,8 @@ from gw.band_tail_fields import ShardedAtoms  # noqa: E402
 from gw.band_tail_orbitals import load_orbital_blocks  # noqa: E402
 from gw.stage_inventory import (  # noqa: E402
     BAND_TAIL_TURNED_CEIL,
+    FORCES_ATOMS_FRAC,
+    FORCES_CLOSURE_FREE,
     FORCES_PASS_FRAC,
     Deck,
     band_tail_plan,
@@ -181,14 +183,25 @@ def test_half_pull_program_atom_tiled_parity(cpu_mesh_2x2, paired, count):
 
 
 def test_forces_pass_frac_and_forces_plan_l1():
-    """Lever L1: ``FORCES_PASS_FRAC == 0.70`` and ``forces_plan`` omits the deleted ``+1.4 * pass_b`` transient."""
-    assert FORCES_PASS_FRAC == pytest.approx(0.70)
+    """Lever L1 + Critic P1-2: ``FORCES_PASS_FRAC == 0.55`` keeps ``pass + atoms/closure_free < 1.0``
+    and keeps 368-at P=16 ``forces_plan`` within budget."""
+    assert FORCES_PASS_FRAC == pytest.approx(0.55)
+    assert FORCES_PASS_FRAC + FORCES_ATOMS_FRAC / FORCES_CLOSURE_FREE < 1.0
     d = Deck(
         nk=1, n_parent=1, nq=1, ns=1, nb=64, nb_qp=16, ng=20000, ng_zeta=20000,
         fft=(64, 64, 64), nmu=2000, kgrid=(1, 1, 1), compute_mode="tangential", band_tail_sets=1,
     )
     est = forces_plan(d, 4, budget_bytes=64e9, resident_bytes=0.0)
     assert est["hbm_bytes"] > 0.0 and np.isfinite(est["hbm_bytes"])
+    # When pass_b + FORCES_ATOMS_FRAC * closure_room dominates (not unsharded orb_diff_1),
+    # FORCES_PASS_FRAC=0.55 keeps forces.closure strictly below budget_bytes (19.81G < 20G; 0.70 overshot at 21.01G!).
+    d_headroom = Deck(
+        nk=1, n_parent=1, nq=1, ns=1, nb=64, nb_qp=1, ng=20000, ng_zeta=100000,
+        fft=(80, 80, 80), nmu=4000, kgrid=(1, 1, 1), compute_mode="tangential",
+        band_tail_sets=1, forces_carriers=True,
+    )
+    est_hr = forces_plan(d_headroom, 1, budget_bytes=20e9, resident_bytes=0.0)
+    assert est_hr["closure_hbm_bytes"] < 20e9, est_hr["closure_hbm_bytes"]
 
 
 # ---------------------------------------------------------------------------
@@ -539,7 +552,7 @@ def test_exact_product_disk_strip_reads_and_ext_batch_parity(cpu_mesh_2x2, tmp_p
             crystal=NS(levels=levels, grid=grid),
             potentials=pot,
             _park_to_disk=(mode == "disk"),
-            _scratch_dir=str(sdir),
+            scratch_dir=str(sdir),
             _g_s=2.0,
         )
         ex = bte.ExactProduct(tail, _StubWfn(), meta, mesh, n_q=n_q, scratch_dir=str(sdir))
@@ -771,7 +784,7 @@ def test_band_tail_mixed_q_compact_slots_disk_spill_and_crystal_phase_split(cpu_
             _park_to_disk=use_disk,
             _defer_frame=False,
             _herm_pack_shape=bt._hermitian_pack_shape(n, mesh),
-            _scratch_dir=str(sdir),
+            scratch_dir=str(sdir),
             _park_caps={
                 ("held", True): 1, ("held", False): 2,
                 ("frame", True): 1, ("frame", False): 2,
@@ -1003,3 +1016,275 @@ def test_dyson_anchored_tile_caps_and_turned_ceil_guardrail(monkeypatch):
     assert est_an["r_super_cap_bytes"] < est_un["r_super_cap_bytes"]
     assert est_an["slab_tile_bytes"] < est_un["slab_tile_bytes"]
     assert est_an["s1_hbm_bytes"] < est_un["s1_hbm_bytes"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Critic B1 Regression Tests (P0-1, P1-1, P1-3, P1-4)
+# ---------------------------------------------------------------------------
+
+def test_critic_p0_1_host_spill_atom_states_stage2_restore_and_rollback(cpu_mesh_2x2, tmp_path, monkeypatch):
+    """Critic P0-1: ``Crystal`` with ``HostSpill``-backed ``AtomStates.(g, fold, c)`` (from forces handoff)
+    restores all leaves as live ``jax.Array``s through ``to_host -> to_device_for_pull -> restore_stage2_only``,
+    and rolls back restored arrays cleanly if ``restore_tree_from_host`` fails."""
+    from common.host_spill import is_host_spill, spill_to_host
+
+    mesh = cpu_mesh_2x2
+    p_sz = int(mesh.size)
+    grid = (4, 4, 4)
+    rep = NamedSharding(mesh, P())
+    sh_at2 = NamedSharding(mesh, P(("x", "y"), None))
+    sh_at3 = NamedSharding(mesh, P(("x", "y"), None, None))
+    sh_at1 = NamedSharding(mesh, P(("x", "y"),))
+    rng = np.random.default_rng(801)
+
+    g_np = (rng.standard_normal((p_sz, 2, 3)) + 1j * rng.standard_normal((p_sz, 2, 3))).astype(np.complex128)
+    fold_np = rng.standard_normal((p_sz, 3, 2)).astype(np.float64)
+    c_np = (rng.standard_normal((p_sz, 3, 2)) + 1j * rng.standard_normal((p_sz, 3, 2))).astype(np.complex128)
+    v_scf_np = rng.standard_normal(grid).astype(np.float64)
+    idx_np = np.zeros((p_sz, 3), dtype=np.int32)
+    bas_np = rng.standard_normal((p_sz, 3, 2)).astype(np.float64)
+
+    g_grid = btf.S2ZetaGrid.from_cutoff(grid, np.eye(3, dtype=np.float64), 3.0, p_sz)
+    ham = btc.btm.Hamiltonian(
+        g_cart=btc.btm.box_momenta_device(grid, np.eye(3, dtype=np.float64)),
+        cart=jax.device_put(jnp.eye(3, dtype=np.float64), rep),
+        v_scf=jax.device_put(jnp.asarray(v_scf_np), rep),
+        projectors=None,
+    )
+    atoms = ShardedAtoms(
+        index=jax.device_put(jnp.asarray(idx_np), sh_at2),
+        basis=jax.device_put(jnp.asarray(bas_np), sh_at3),
+        counts=jax.device_put(jnp.full((p_sz,), 3, dtype=jnp.int32), sh_at1),
+        n_atoms=p_sz, n_s=3, rank=2, grid=grid,
+    )
+    # Forces handoff spills AtomStates.(g, fold, c) via HostSpill BEFORE Crystal.to_host().
+    ast = btc.btm.AtomStates(
+        own=tuple(range(p_sz)),
+        g=spill_to_host(jax.device_put(jnp.asarray(g_np), sh_at3), delete=True),
+        fold=spill_to_host(jax.device_put(jnp.asarray(fold_np), sh_at3), delete=True),
+        c=spill_to_host(jax.device_put(jnp.asarray(c_np), sh_at3), delete=True),
+        shift=np.zeros((p_sz,), dtype=np.float64),
+        n_r=int(np.prod(grid)),
+    )
+    assert is_host_spill(ast.g) and is_host_spill(ast.fold) and is_host_spill(ast.c)
+
+    crys = btc.Crystal(
+        grid=grid, levels=None, blocks=None, hamiltonian=ham, atoms=atoms, sets=[],
+        atom_states=ast, long_waves=1.0, g_grid=g_grid, g_tables=None,
+        _cart_host=np.eye(3, dtype=np.float64),
+    )
+    try:
+        crys.to_host(mesh=mesh, scratch_dir=str(tmp_path))
+        assert crys.hamiltonian is None and crys.atom_states is None and crys.atoms is None
+
+        crys.to_device_for_pull(mesh)
+        assert crys.atoms is not None and isinstance(crys.atoms.basis, jax.Array)
+        assert crys.hamiltonian is None and crys.atom_states is None
+
+        # Verify rollback deletes restored ParkedArraySet arrays if HostSpill restore raises.
+        deleted_on_rollback: list[jax.Array] = []
+        orig_parked_restore = crys._parked_stage2[0][0].restore
+
+        def _spy_restore(*, consume=True):
+            arrs = orig_parked_restore(consume=False)
+            deleted_on_rollback.extend(arrs)
+            return arrs
+
+        with monkeypatch.context() as mp:
+            mp.setattr(crys._parked_stage2[0][0], "restore", _spy_restore)
+            mp.setattr("common.host_spill.restore_tree_from_host", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")))
+            with pytest.raises(RuntimeError, match="boom"):
+                btc._restore_tree_from_parked_set(crys._parked_stage2[0], consume=False)
+        assert deleted_on_rollback and all(a.is_deleted() for a in deleted_on_rollback)
+
+        # Now real Stage-2 restore MUST return live jax.Arrays matching originals bit-identically!
+        crys.restore_stage2_only(mesh)
+        assert crys.hamiltonian is not None and isinstance(crys.hamiltonian.v_scf, jax.Array)
+        assert crys.atom_states is not None
+        for got, ref in ((crys.atom_states.g, g_np), (crys.atom_states.fold, fold_np), (crys.atom_states.c, c_np)):
+            assert isinstance(got, jax.Array) and not is_host_spill(got) and not got.is_deleted()
+            np.testing.assert_array_equal(np.asarray(got), ref)
+        np.testing.assert_array_equal(np.asarray(crys.hamiltonian.v_scf), v_scf_np)
+    finally:
+        crys.release()
+
+
+@pytest.mark.parametrize("fail_after_parts", [0, 1])
+def test_critic_p1_1_potentials_make_exception_preserves_cached_odd_and_frees_waves(cpu_mesh_2x2, fail_after_parts):
+    """Critic P1-1: exceptions in streaming ``Potentials.make`` MUST NOT delete the globally cached
+    ``0.0`` scalar in ``lxkit.placement._cache``, MUST free ``waves``, and MUST allow subsequent calls."""
+    mesh = cpu_mesh_2x2
+    p_sz = int(mesh.size)
+    rng = np.random.default_rng(811 + fail_after_parts)
+    grid = (4, 4, 4)
+    n_g, n_loc = 16, 4
+    n_mu = n_loc * p_sz
+    q_crys = np.array([0.0, 0.0, 0.0])
+    plan, g_pad, live, cart, _waves_np, paired = _make_sphere_waves(grid, q_crys, n_g, seed=41)
+    assert paired
+
+    zeta_np = (rng.standard_normal((1, n_mu, n_g)) + 1j * rng.standard_normal((1, n_mu, n_g))).astype(np.complex128)
+    h_np = rng.standard_normal((1, n_mu, n_mu)).astype(np.float64)
+    v_np = np.where(live, 1.0, 0.0)
+    sh_face = NamedSharding(mesh, bt._FACE)
+    rep = NamedSharding(mesh, P())
+    h_dev = jax.device_put(jnp.asarray(h_np), sh_face)
+
+    cached_zero = collectives.device_put_process_local_cached(np.float64(0.0), rep)
+    assert not cached_zero.is_deleted()
+
+    devs = list(mesh.local_devices)
+    should_fail = {"flag": True}
+    calls = {"n": 0}
+    captured_waves: list = []
+
+    def _fetch(first: int, m: int, bufs: dict):
+        if should_fail["flag"] and calls["n"] >= fail_after_parts:
+            raise RuntimeError("simulated read failure")
+        calls["n"] += 1
+        for r_idx, dev in enumerate(devs):
+            bufs[dev.id][...] = zeta_np[0, r_idx * n_loc + first : r_idx * n_loc + first + m, :]
+        return lambda: None
+
+    def _read_stream(iq: int, take=None, *, rows=None):
+        del iq, rows
+        return read_rows(mesh, n_mu, n_g, _fetch, take, rows=2)
+
+    _read_stream.takes_parts = True
+
+    pot = bt.Potentials.__new__(bt.Potentials)
+    pot.mesh = mesh
+    pot.n_q = 1
+    pot.q = q_crys[None, :]
+    pot.g = g_pad.T[None, :, :]
+    pot.live = live[None, :]
+    pot.v = v_np[None, :]
+    pot._cart = cart
+    pot.plan = plan
+    pot._position = None
+    pot._skip_zero_phase = False
+    pot._read = _read_stream
+    orig_waves = pot.waves
+
+    def _spy_waves(iq: int):
+        w, p = orig_waves(iq)
+        captured_waves.append(w)
+        return w, p
+
+    pot.waves = _spy_waves
+
+    with pytest.raises(RuntimeError, match="simulated read failure"):
+        pot.make(0, h_dev, real=True, sync_odd=True)
+
+    # 1. Global cached 0.0 MUST remain alive and usable!
+    assert not cached_zero.is_deleted()
+    assert float(cached_zero) == 0.0
+    # 2. All waves leaves allocated during the failed make() MUST be deleted!
+    assert len(captured_waves) == 1
+    w_leaves = [a for a in jax.tree.leaves(captured_waves[0]) if isinstance(a, jax.Array)]
+    assert w_leaves and all(a.is_deleted() for a in w_leaves)
+
+    # 3. Subsequent Potentials.make succeeds cleanly using the intact cached 0.0!
+    should_fail["flag"] = False
+    f_ok, w_ok, p_ok, _odd_ok = pot.make(0, h_dev, real=True, sync_odd=True)
+    assert p_ok is True and not f_ok.is_deleted() and not cached_zero.is_deleted()
+    safe_delete(f_ok, *jax.tree.leaves(w_ok))
+
+
+def test_critic_p1_3_uncommitted_host_bytes_no_double_subtraction(cpu_mesh_2x2, tmp_path):
+    """Critic P1-3: ``Crystal.park_host_bytes(uncommitted_only=True)`` drops to 0 once arrays are parked,
+    and ``ExactProduct._uncommitted_host_bytes()`` drops to 0 once host store slots are committed."""
+    mesh = cpu_mesh_2x2
+    p_sz = int(mesh.size)
+    grid = (4, 4, 4)
+    rep = NamedSharding(mesh, P())
+    sh_at1 = NamedSharding(mesh, P(("x", "y"),))
+    sh_at2 = NamedSharding(mesh, P(("x", "y"), None))
+    sh_at3 = NamedSharding(mesh, P(("x", "y"), None, None))
+    sh_face = NamedSharding(mesh, bt._FACE)
+
+    ham = btc.btm.Hamiltonian(
+        g_cart=btc.btm.box_momenta_device(grid, np.eye(3, dtype=np.float64)),
+        cart=jax.device_put(jnp.eye(3, dtype=np.float64), rep),
+        v_scf=jax.device_put(jnp.ones(grid, dtype=jnp.float64), rep),
+        projectors=None,
+    )
+    atoms = ShardedAtoms(
+        index=jax.device_put(jnp.zeros((p_sz, 2), dtype=jnp.int32), sh_at2),
+        basis=jax.device_put(jnp.ones((p_sz, 2, 2), dtype=jnp.float64), sh_at3),
+        counts=jax.device_put(jnp.full((p_sz,), 2, dtype=jnp.int32), sh_at1),
+        n_atoms=p_sz, n_s=2, rank=2, grid=grid,
+    )
+    ast = btc.btm.AtomStates(
+        own=tuple(range(p_sz)),
+        g=jax.device_put(jnp.ones((p_sz, 1, 2), dtype=jnp.complex128), sh_at3),
+        fold=jax.device_put(jnp.ones((p_sz, 2, 2), dtype=jnp.float64), sh_at3),
+        c=jax.device_put(jnp.ones((p_sz, 2, 2), dtype=jnp.complex128), sh_at3),
+        shift=np.zeros((p_sz,), dtype=np.float64), n_r=int(np.prod(grid)),
+    )
+    crys = btc.Crystal(
+        grid=grid, levels=None, blocks=None, hamiltonian=ham, atoms=atoms, sets=[],
+        atom_states=ast, long_waves=1.0, g_grid=None, g_tables=None,
+        _cart_host=np.eye(3, dtype=np.float64),
+    )
+    try:
+        before_all = crys.park_host_bytes(mesh, uncommitted_only=False)
+        before_unc = crys.park_host_bytes(mesh, uncommitted_only=True)
+        assert before_unc > 0.0 and before_all >= before_unc
+
+        crys.park_stage2_only(mesh, scratch_dir=str(tmp_path), force_disk=False)
+        after_s2_unc = crys.park_host_bytes(mesh, uncommitted_only=True)
+        assert after_s2_unc < before_unc  # Stage-2 leaves already committed -> no longer uncommitted!
+
+        crys.to_host(mesh=mesh, scratch_dir=str(tmp_path), force_disk=False)
+        assert crys.park_host_bytes(mesh, uncommitted_only=True) == 0.0
+        assert crys.park_host_bytes(mesh, uncommitted_only=False) > 0.0
+    finally:
+        crys.release()
+
+    # ExactProduct._uncommitted_host_bytes: planned before write, 0 once written!
+    st_host = allocate_q_store((2, 4, 4), np.complex128, sh_face, tier="host")
+    ex = bte.ExactProduct.__new__(bte.ExactProduct)
+    ex.mesh = mesh
+    ex.stores = [st_host]
+    ex.tail = NS(residues=[])
+    try:
+        planned = float(st_host.nbytes_total()) / float(p_sz)
+        assert ex._uncommitted_host_bytes() == pytest.approx(planned)
+        blk = jax.device_put(jnp.zeros((2, 4, 4), dtype=jnp.complex128), sh_face)
+        st_host.put_device(0, blk, delete=True)
+        assert ex._uncommitted_host_bytes() == pytest.approx(0.0)
+    finally:
+        st_host.release()
+
+
+@pytest.mark.parametrize("dyson_target", [None, 7e9, 15.17e9, 37.09e9])
+def test_critic_p1_4_band_tail_plan_vs_runtime_potentials_tile_budget_alignment(monkeypatch, dyson_target):
+    """Critic P1-4: ``band_tail_plan`` and runtime ``btf`` tile caps (``r_super``, ``plane_slab``, ``kept``)
+    use the exact same ``band_tail_tile_budget_bytes`` + ``snap=True`` formula with zero drift."""
+    from lxkit import memory as _lx_mem
+    from gw.stage_inventory import BAND_TAIL_KEPT_FRAC, band_tail_tile_budget_bytes
+    from runtime.tiles import static_cap_bytes
+
+    budget = 63.4e9
+    d = Deck(
+        nk=1, n_parent=1, nq=1, ns=1, nb=2000, nb_qp=100, ng=80000, ng_zeta=430000,
+        fft=(180, 180, 180), nmu=14720, kgrid=(1, 1, 1), compute_mode="tangential", band_tail_sets=1,
+    )
+    est = band_tail_plan(d, 16, budget_bytes=budget, resident_bytes=0.0, dyson_target_bytes=dyson_target)
+
+    with monkeypatch.context() as mp:
+        mp.setattr("common.gpu_utils.device_budget_bytes", lambda: float(budget))
+        mp.setattr(_lx_mem, "run", lambda: {"budget": float(budget)})
+        rt_tb = btf._quantize_tile_budget_bytes(dyson_target)
+        assert rt_tb == band_tail_tile_budget_bytes(budget, dyson_target_bytes=dyson_target)
+
+        rt_r_super = btf._r_super_cap_bytes(btf._R_SUPER_TILE_BYTES, budget_bytes=rt_tb)
+        rt_slab = btf._plane_slab_cap_bytes(btf._PLANE_SLAB_BYTES, budget_bytes=rt_tb)
+        rt_kept = btf._kept_tables_cap_bytes(budget_bytes=rt_tb)
+
+    assert est["r_super_cap_bytes"] == pytest.approx(float(rt_r_super))
+    assert est["slab_tile_bytes"] == pytest.approx(min(8.0 * 42.0 * float(180**3), float(rt_slab)))
+    eff_tb = budget if rt_tb is None else rt_tb
+    plan_kept_cap = float(static_cap_bytes(BAND_TAIL_KEPT_FRAC, floor=1, ceil=1 << 40, snap=True, budget_bytes=eff_tb))
+    assert float(rt_kept) == pytest.approx(plan_kept_cap)
