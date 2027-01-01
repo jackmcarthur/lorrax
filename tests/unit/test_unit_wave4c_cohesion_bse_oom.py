@@ -1,5 +1,4 @@
-"""Unit tests for Wave 4C: separable Convolution.phase, BSE SlabIO psi_slope,
-analytical _direct_program backward, triplet exchange skip, shifted k-grid gate,
+"""Unit tests for Wave 4C: separable Convolution.phase, triplet exchange skip, shifted k-grid gate,
 forces spin/magnetic-SOC gates, match_kpoints_periodic, broadcast_from_process
 complex128, rank0_compute_broadcast, and wave_rows/band_tail_crystal helpers.
 """
@@ -8,12 +7,10 @@ from __future__ import annotations
 from math import prod, sqrt
 from types import SimpleNamespace as NS
 
-import h5py
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 jax.config.update("jax_enable_x64", True)
@@ -24,7 +21,7 @@ from bse import bse_gradient  # noqa: E402
 from common import collectives as coll  # noqa: E402
 from common.kpoint_utils import match_kpoints_periodic  # noqa: E402
 from gw import band_tail_crystal as btc, band_tail_orbitals as bto, wave_rows  # noqa: E402
-from gw.forces import kernel as forces_kernel, planewaves as pw, preparation, quadrature  # noqa: E402
+from gw.forces import planewaves as pw, preparation, quadrature  # noqa: E402
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -169,86 +166,35 @@ def test_convolution_separable_1d_phase_matches_dense_meshgrid(cpu_mesh_2x2, kgr
 
 
 # ---------------------------------------------------------------------------
-# 2. Analytical _direct_program backward vs jax.value_and_grad parity
+# 2. The tiled _direct_program against a dense sum
 # ---------------------------------------------------------------------------
-
-def _direct_program_ad_ref(mesh, kgrid: tuple, rows: int):
-    """Reference implementation using jax.value_and_grad + custom_derivatives.linear_call."""
-    from ffi.fft import make_local_kfft_klead
-    from lxkit import ordered_psum
-    nk = prod(kgrid)
-    transform = make_local_kfft_klead(mesh, kgrid, kind="ifftn", norm="ortho")
-
-    def to_cells(t):
-        return jax.custom_derivatives.linear_call(lambda _, x: transform(x), lambda _, x: transform(x), (), t)
-
-    def energy(psi_c, psi_v, w, x, p):
-        t = jnp.einsum("kcsm,cvk->kvsm", psi_c, x)
-        t = to_cells(jnp.einsum("kvsm,kvtn->ksmtn", t, jnp.conj(psi_v)))
-        return -p / sqrt(nk) * jnp.sum(w[:, None, :, None] * (t.real**2 + t.imag**2))
-
-    def local(p, x, psi_c, psi_v, w_r, total_w):
-        x = bse_gradient._all(bse_gradient._all(x, "x", 0), "y", 1)
-        n, n_nu = w_r.shape[:2]
-
-        def tile(total, start):
-            first = jnp.minimum(start, n - rows)
-            new = first + jnp.arange(rows) >= start
-            c = lax.dynamic_slice_in_dim(psi_c, first, rows, axis=3) * new
-            w = lax.dynamic_slice_in_dim(w_r, first, rows, axis=0).reshape(rows, n_nu, nk)
-            e, (g_c, g_v, g_w) = jax.value_and_grad(energy, argnums=(0, 1, 2))(
-                c, psi_v, jnp.moveaxis(w, -1, 0).real, x, p)
-
-            def add(a, b, axis):
-                old = lax.dynamic_slice_in_dim(a, first, rows, axis=axis)
-                return lax.dynamic_update_slice_in_dim(a, old + b, first, axis=axis)
-            return (total[0] + e, add(total[1], g_c * new, 3), total[2] + g_v, add(total[3], g_w, 1)), None
-        start = jnp.zeros((), dtype=jnp.float64), jnp.zeros_like(psi_c), jnp.zeros_like(psi_v), total_w
-        (e, g_c, g_v, g_w), _ = lax.scan(tile, start, jnp.arange(0, n, rows), unroll=1)
-        return ordered_psum(e, ("x", "y")), ordered_psum(g_c, "y"), ordered_psum(g_v, "x"), g_w
-    return jax.jit(
-        shard_map(
-            local, mesh=mesh,
-            in_specs=(P(), bse_gradient._X, bse_gradient._AT_X, bse_gradient._AT_Y,
-                      P("x", "y", None, None, None), bse_gradient._PAIRS),
-            out_specs=(P(), bse_gradient._AT_X, bse_gradient._AT_Y, bse_gradient._PAIRS),
-            check_vma=False,
-        )
-    )
-
 
 @pytest.mark.parametrize("n_s, kgrid, tile_rows", [
     (1, (3, 1, 2), 2),
     (2, (3, 1, 2), 2),
     (2, (2, 2, 1), 3),
 ])
-def test_direct_program_analytical_backward_matches_ad(cpu_mesh_2x2, n_s, kgrid, tile_rows):
-    """Analytical backward in _direct_program matches jax.value_and_grad < 1e-13 for scalar & spinor multi-k."""
+def test_direct_program_against_a_dense_sum(cpu_mesh_2x2, n_s, kgrid, tile_rows):
+    """The attraction and its slope in W, for scalar and spinor orbitals and several k."""
     rng, mesh = np.random.default_rng(710 + n_s * 10 + tile_rows), cpu_mesh_2x2
-    nk, n_c, n_v, n_mu = prod(kgrid), 4, 2, 6                        # 3 mu per rank; tile_rows=2 tests non-divisible tail
-    p = jnp.float64(0.73)
-    x = jax.device_put(jnp.asarray(_random(rng, n_c, n_v, nk)), NamedSharding(mesh, bse_gradient._X))
-    psi_c = jax.device_put(jnp.asarray(_random(rng, nk, n_c, n_s, n_mu)), NamedSharding(mesh, bse_gradient._AT_X))
-    psi_v = jax.device_put(jnp.asarray(_random(rng, nk, n_v, n_s, n_mu)), NamedSharding(mesh, bse_gradient._AT_Y))
-    w_r = jax.device_put(
-        jnp.asarray(rng.normal(size=(n_mu, n_mu, *kgrid)) + 0.0j),
-        NamedSharding(mesh, P("x", "y", None, None, None)),
-    )
-    init_pairs = rng.normal(size=(nk, n_mu, n_mu))
-    pairs_a = jax.device_put(jnp.asarray(init_pairs), NamedSharding(mesh, bse_gradient._PAIRS))
-    pairs_b = jax.device_put(jnp.asarray(init_pairs), NamedSharding(mesh, bse_gradient._PAIRS))
+    nk, n_c, n_v, n_mu, p = prod(kgrid), 4, 2, 6, 0.73                # 3 mu per rank; tile_rows=2 tests non-divisible tail
+    x, psi_c, psi_v = _random(rng, n_c, n_v, nk), _random(rng, nk, n_c, n_s, n_mu), _random(rng, nk, n_v, n_s, n_mu)
+    w_r, given = rng.normal(size=(n_mu, n_mu, *kgrid)), rng.normal(size=(nk, n_mu, n_mu))
+    t = np.einsum("kcsm,cvk,kvtn->ksmtn", psi_c, x, psi_v.conj()).reshape(*kgrid, -1)
+    t = np.fft.ifftn(t, axes=(0, 1, 2), norm="ortho").reshape(nk, n_s, n_mu, n_s, n_mu)
+    slope = -p / sqrt(nk) * np.sum(np.abs(t) ** 2, axis=(1, 3))
 
-    e_a, gc_a, gv_a, gw_a = bse_gradient._direct_program(mesh, kgrid, tile_rows)(p, x, psi_c, psi_v, w_r, pairs_a)
-    e_r, gc_r, gv_r, gw_r = _direct_program_ad_ref(mesh, kgrid, tile_rows)(p, x, psi_c, psi_v, w_r, pairs_b)
-
-    assert float(e_a) == pytest.approx(float(e_r), rel=1e-14, abs=1e-14)
-    np.testing.assert_allclose(np.asarray(gc_a), np.asarray(gc_r), rtol=1e-13, atol=1e-13)
-    np.testing.assert_allclose(np.asarray(gv_a), np.asarray(gv_r), rtol=1e-13, atol=1e-13)
-    np.testing.assert_allclose(np.asarray(gw_a), np.asarray(gw_r), rtol=1e-13, atol=1e-13)
+    def put(a, spec):
+        return jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec))
+    energy, found = bse_gradient._direct_program(mesh, kgrid, tile_rows)(
+        jnp.float64(p), put(x, bse_gradient._X), put(psi_c, bse_gradient._AT_X), put(psi_v, bse_gradient._AT_Y),
+        put(w_r + 0.0j, P("x", "y", None, None, None)), put(given, bse_gradient._PAIRS))
+    assert float(energy) == pytest.approx(np.sum(slope * np.moveaxis(w_r.reshape(n_mu, n_mu, nk), 2, 0)), rel=1e-12)
+    np.testing.assert_allclose(np.asarray(found), given + slope, rtol=1e-12, atol=1e-12)
 
 
 # ---------------------------------------------------------------------------
-# 3. Triplet exchange skip, shifted k-grid gate, & distributed SlabIO psi_slope
+# 3. Triplet exchange skip & shifted k-grid gate
 # ---------------------------------------------------------------------------
 
 def _toy_bse_system(rng, mesh, *, kgrid=(3, 1, 2), n_c=3, n_v=2, n_mu=5, n_s=1, exchange_factor=2.0, channel="singlet"):
@@ -325,8 +271,7 @@ def test_triplet_exchange_skip_and_shifted_kgrid_gate(cpu_mesh_2x2, monkeypatch)
     out = bse_gradient.exciton_gradient(data, mesh, x_dev, evals, (1.0,))
     assert out["exchange"] == 0.0
     assert out["omega"] == pytest.approx(out["bands"] + out["direct"], abs=1e-10)
-    assert out["psi_c"].sharding == NamedSharding(mesh, bse_gradient._AT_X)
-    assert out["psi_v"].sharding == NamedSharding(mesh, bse_gradient._AT_Y)
+    assert out["amplitudes"].sharding.spec[1:3] == ("x", "y")       # never on one device
 
     # Shifted k-grid refusal (both k_shift and kshift keys)
     for bad_key in ("k_shift", "kshift"):
@@ -334,131 +279,6 @@ def test_triplet_exchange_skip_and_shifted_kgrid_gate(cpu_mesh_2x2, monkeypatch)
         bad_data[bad_key] = (0.5, 0.0, 0.0)
         with pytest.raises(ValueError, match="GATE exciton_gradient: got: exciton_weights with shifted k-grid"):
             bse_gradient.exciton_gradient(bad_data, mesh, x_dev, evals, (1.0,))
-
-
-@pytest.mark.parametrize("n_s, use_gauge", [(1, False), (1, True), (2, False)])
-def test_psi_slope_slab_io_and_legacy_fallback(cpu_mesh_2x2, tmp_path, monkeypatch, n_s, use_gauge):
-    """psi_slope writes/reads via SlabIO (0 host gather in exciton_gradient, 0 KV broadcast, legacy fallback)."""
-    mesh = cpu_mesh_2x2
-    kgrid = (1, 1, 1) if use_gauge else (3, 1, 2)
-    n_c, n_v, n_mu = 3, 2, 5                                        # n_mu=5 not divisible by mesh.size=4!
-    nk = prod(kgrid)
-    rng = np.random.default_rng(730 + n_s * 10 + int(use_gauge))
-    _, data, x_dev, evals, cells = _toy_bse_system(
-        rng, mesh, kgrid=kgrid, n_c=n_c, n_v=n_v, n_mu=n_mu, n_s=n_s,
-        exchange_factor=(1.0 if n_s == 2 else 2.0), channel="singlet",
-    )
-
-    # 1. Verify exciton_gradient NEVER gathers psi_c or psi_v to host
-    gathered_ndims: list[int] = []
-    orig_gather = coll.gather_to_host
-
-    def _spy_gather(a, *args, **kwargs):
-        gathered_ndims.append(int(np.ndim(a)))
-        return orig_gather(a, *args, **kwargs)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(coll, "gather_to_host", _spy_gather)
-        out = bse_gradient.exciton_gradient(data, mesh, x_dev, evals, (0.6, 0.4))
-    assert 4 not in gathered_ndims, f"4D psi_slope must stay distributed, gathered ndims={gathered_ndims}"
-
-    # 2. Write via SlabIO and inspect on-disk HDF5 structure
-    path = str(tmp_path / bse_gradient.FILE)
-    bse_gradient.write_exciton_gradient(path, out, data, mesh, n_occ=4)
-    expected_slope_4d = np.concatenate([np.asarray(out["psi_v"]), np.asarray(out["psi_c"])], axis=1)[..., :n_mu]
-    with h5py.File(path, "r") as f:
-        assert "psi_slope" in f
-        assert f["psi_slope"].attrs.get("storage") == "slab"
-        np.testing.assert_allclose(f["psi_slope"][()], expected_slope_4d, atol=1e-15)
-
-    # 3. Verify read_kernel + Kernel.opened reads via SlabIO directly into ROWS with 0 KV payload for psi_slope
-    import file_io.commit_state as cs
-    seen_payload_slopes = []
-    orig_r0_read = cs.rank0_read_payload
-
-    def _spy_r0_read(p, *, stage, read, mesh=None):
-        res = orig_r0_read(p, stage=stage, read=read, mesh=mesh)
-        if stage == "bse.exciton_gradient.read" and res is not None:
-            seen_payload_slopes.append(res[6])                      # slope_h slot in _read()
-        return res
-
-    order = rng.permutation(nk)
-    k_crys = cells[order] / np.asarray(kgrid) + np.array([1.0, -1.0, 0.0])
-
-    with monkeypatch.context() as mp:
-        mp.setattr(cs, "rank0_read_payload", _spy_r0_read)
-        kern = forces_kernel.read_kernel(path, k_crys, mesh)
-    assert seen_payload_slopes == [None], "psi_slope dataset must NEVER travel through rank0_read_payload"
-    assert kern._slope is None
-
-    # Reference Kernel with explicit host slope
-    expected_flat = np.swapaxes(expected_slope_4d[order], 2, 3).reshape(nk, n_v + n_c, n_mu * n_s)
-    np.testing.assert_allclose(kern.slope, expected_flat, atol=1e-15)
-    kern_ref = forces_kernel.Kernel(
-        kern.path, kern.first, kern.omega, kern.bands, kern.exchange, kern.direct,
-        kern.kgrid, kern.density_matrix, expected_flat, kern.virial,
-    )
-
-    if use_gauge:
-        # Unitary block rotation across [2, 7) (n_v+n_c = 5)
-        u_rand = _random(rng, 5, 5)
-        q_mat, _ = np.linalg.qr(u_rand)
-        gauge = pw.RealGammaGauge(count=9, blocks=((0, 2, np.eye(2, dtype=np.complex128)), (2, 7, q_mat)))
-        kern = kern.rotated(gauge)
-        kern_ref = kern_ref.rotated(gauge)
-        assert kern._slope is None                                  # still deferred on disk!
-
-    # Build Spheres + Orbitals with before = kern.first - orbitals.first = 1 > 0
-    grid = (6, 6, 6)
-    g_base = np.array([[i, j, 0] for i in (-1, 0, 1) for j in (-1, 0, 1)], dtype=np.int32)
-    g_all = np.broadcast_to(g_base[None], (nk, len(g_base), 3)).copy()
-    live = np.ones((nk, len(g_base)), dtype=bool)
-    spheres = pw.Spheres(grid, kgrid, k_crys, pw.grid_place(k_crys, kgrid), g_all, live, None, n_s)
-    pts_idx = np.array([[0, 0, 0], [1, 2, 0], [2, 1, 3], [4, 0, 2], [5, 5, 1]], dtype=np.int32)
-    basis = NS(canonical_indices=pts_idx, lattice=grid)
-    nb_pad = 8                                                      # first=1, kern=[2, 7) -> before=1, after=2
-    orbitals = NS(first=1, rows=jnp.zeros((nk, nb_pad, n_s * len(g_base)), dtype=jnp.complex128))
-
-    opened_slab = kern.opened(orbitals, spheres, basis, mesh)
-    opened_ref = kern_ref.opened(orbitals, spheres, basis, mesh)
-    assert opened_slab.sharding == NamedSharding(mesh, pw.ROWS)
-    np.testing.assert_allclose(np.asarray(opened_slab), np.asarray(opened_ref), atol=1e-13, rtol=1e-13)
-
-    # 4. Legacy format A: plain HDF5 dataset without attrs["storage"] (old io.write_attr format)
-    legacy_ds_path = str(tmp_path / "legacy_ds.h5")
-    with h5py.File(path, "r") as src, h5py.File(legacy_ds_path, "w") as dst:
-        for k_nm in src:
-            src.copy(k_nm, dst)
-        if "storage" in dst["psi_slope"].attrs:
-            del dst["psi_slope"].attrs["storage"]
-    kern_leg_ds = forces_kernel.read_kernel(legacy_ds_path, k_crys, mesh)
-    if use_gauge:
-        kern_leg_ds = kern_leg_ds.rotated(gauge)
-    np.testing.assert_allclose(
-        np.asarray(kern_leg_ds.opened(orbitals, spheres, basis, mesh)),
-        np.asarray(opened_ref),
-        atol=1e-13, rtol=1e-13,
-    )
-
-    # 5. Legacy format B: psi_slope stored strictly in HDF5 attrs (no dataset)
-    legacy_attr_path = str(tmp_path / "legacy_attr.h5")
-    with h5py.File(path, "r") as src, h5py.File(legacy_attr_path, "w") as dst:
-        for k_nm in src:
-            if k_nm != "psi_slope":
-                src.copy(k_nm, dst)
-        dst.attrs["psi_slope"] = expected_slope_4d
-    eg_attr = bse_gradient.read_exciton_gradient(legacy_attr_path, k_crys=k_crys, mesh=mesh)
-    assert eg_attr is not None and eg_attr.psi_slope_is_dataset is False
-    np.testing.assert_allclose(eg_attr.psi_slope, expected_slope_4d[order], atol=1e-15)
-    kern_leg_attr = forces_kernel.read_kernel(legacy_attr_path, k_crys, mesh)
-    assert kern_leg_attr._slope is not None
-    if use_gauge:
-        kern_leg_attr = kern_leg_attr.rotated(gauge)
-    np.testing.assert_allclose(
-        np.asarray(kern_leg_attr.opened(orbitals, spheres, basis, mesh)),
-        np.asarray(opened_ref),
-        atol=1e-13, rtol=1e-13,
-    )
 
 
 # ---------------------------------------------------------------------------

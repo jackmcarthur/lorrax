@@ -24,10 +24,12 @@ write_zeta           = true    # keeps tmp/zeta.h5, which a restart with the ban
 
 1. **Stored bands up to 55 eV above the valence edge**, no more. Their number follows from the volume of the cell alone, about one orbital per 5 bohr³
    in a solid and per 6 to 7 in a sheet with its vacuum, and twice that for spinors. Let the NSCF run make a few more, then count them in the WFN.
+   With bands to 35 to 41 eV the $E_c$ force was 1.7 % off in CO, 2.3 % in GaAs and 2.2 % in hBN.
 2. **Interpolation points by tolerance, for exactly these bands:** `lorrax interp-points` with `p_tolerance = 5.0` (meV) and the `number_bands` of the run. Never raise
    `number_bands` with old points: with 1 to 2 points per band the $E_c$ force of silicon was 1 to 11 % off, although more bands were stored.
    Oxygen needs this more than other atoms. In 184 atoms of an aluminosilicate, with 12,800 of the 21,890 points that `interp-points` predicts and bands up to 32 eV, twice the points change
    the $E_c$ force on O by 6 % (0.04 eV/Å, rms), and so do twice the bands with these points ([numbers](../theory/rpa-forces.md#accuracy)).
+   In 46 atoms of the same material the $E_c$ force on O was 5 % off with 25 points per occupied band, 1.2 % with 50 and about 0.5 % with 100.
 3. **Everything else stays at its default.** Frequencies and times follow from the gap.
 4. **Look at what the run says about itself:** the edge of the stored bands, and the sum of each force over the atoms, which should vanish. The run warns below
    45 eV and when the per-atom RMS net-force error ($|\sum F|/\sqrt{3}\,N_{\rm at}$) exceeds 5 % of the RMS force. Symmetry can make the sum zero, and a small sum does not prove the $E_c$ part.
@@ -78,8 +80,8 @@ eqp_corrections   = "eqp0.dat"   # the energies the force pass differentiates, w
 exciton_weights   = [1.0]        # of the lowest states; [0.0, 1.0] is the second one, [0.5, 0.5] a mixture
 ```
 
-`exciton_weights` writes `exciton_gradient.h5`: how the energy of these excitons changes with the band energies, the orbitals and
-$W(0)$. The weights are divided by their sum; degenerate excitons must be given equal weights (`GATE exciton_weights_degeneracy`). One force pass serves any mixture.
+`exciton_weights` writes `exciton_gradient.h5`: the amplitudes of these excitons, their density matrix and where electron and hole are relative to each other.
+The weights are divided by their sum; degenerate excitons must be given equal weights (`GATE exciton_weights_degeneracy`). One force pass serves any mixture.
 
 **3. The force pass**, `lorrax gw` again:
 
@@ -184,6 +186,27 @@ A BSE file gives a weight to every band of the BSE window. The run leaves out th
 of the electrons or of the holes. One of the others deeper than 0.75 of the gap makes it take W next to the real axis and
 broaden every pair ([why](../theory/exciton-forces.md#rule)).
 
+## Dynamics {#dynamics}
+
+A trajectory is a loop over complete runs: SCF, NSCF, points, and for an exciton GW, BSE and its gradient, then one force pass with `rpa_forces = true` and `gw_density_file`. What a CO molecule needed to conserve energy
+([ground state](../theory/rpa-forces.md#accuracy), [exciton](../theory/exciton-forces.md#accuracy)):
+
+1. **The total energy** is that of `pw.x`, plus what the header of `rpa_forces.dat` tells to add, plus the energy of the exciton (`eigenvalues.dat`), plus the kinetic energy of the atoms.
+2. **The same numbers of points, stored bands and functions in the fit (`zeta_rank`) and the same `force_frequencies` at every step**, all given by hand. Take `zeta_rank` about 7 % below the `effective rank` that the log of the first step reports, because the number falls by up to 6 % on the way:
+    it takes two thirds of the scatter out of $E_c$ ([numbers](../theory/rpa-forces.md#accuracy)). Choose the points anew at every step, for the bands of the run. Bands up to 35 eV conserved the energy of CO
+    about as well as bands up to 62 eV ([numbers](../theory/rpa-forces.md#accuracy)). Where the highest stored band and the next one come closer than 1 meV, GW stops (`BandWindowDegeneracyError`). Take one band more for this step.
+3. **Take the common force of all atoms out,** with the masses as weights. The code prints it and leaves it in.
+4. **Follow an exciton by its character, not by its number.** Excitons of other symmetry cross it. The next one is that with the largest
+
+    $$
+    \Bigl|\sum_{cv,c'v'}A_{cv}^*\,\langle c\vert c'\rangle\,A'_{c'v'}\,\langle v'\vert v\rangle\Bigr|^2 ,
+    $$
+
+    with the amplitudes $A$ and $A'$ from `eigenvectors.h5` (`write_eigenvectors`; valence bands count from the top down) and the orbitals from the WFN of both steps. Give its place to `exciton_weights`, `[0.0, 1.0]` for the second.
+5. **Leave deep bands such as O 2s out of the BSE window** (`number_val_bands_fine`). A hole there needs $W$ next to the real axis over 20 eV, whatever its weight, and stops the run.
+
+Several runs side by side on one node need CPU cores of their own, 16 per GPU. `srun --overlap` with a small `-c` gives all of them the same cores, and the integration rules then take a minute instead of two seconds.
+
 ## Size {#size}
 
 About 100 atoms with 28,000 interpolation points fit on four nodes with 16 A100. The number of GPUs must be a square.
@@ -207,7 +230,7 @@ Every force run writes a structured HDF5 archive **`forces.h5`** (Schema v1, ato
 | file | contents |
 |---|---|
 | `forces.h5` | Schema v1 HDF5 archive (`sign_convention = "force = -dE/dR"`): `/system/` (cell, reciprocal lattice, fractional/bohr/Å coordinates, atomic numbers and symbols), `/calculation/` (k/q grids, frequencies/times, `/calculation/band_tail/` kept/dropped mask and receipt, `/calculation/timings_s/`), and `/states/<name>/` (`total_force` in Ry/bohr, `total_force_ev_a` in eV/Å, `components/` with `exchange_minus_xc`, `rpa_correlation`, `local_ionic_nlcc`, `nonlocal`, `nonlocal_explicit`, `energies/`, and `diagnostics/` with ASR & CG residuals) |
-| `rpa_forces.dat` | x, y, z of the sum to add to the DFT forces; of its part $E_x-E_{xc}$; of its part $E_c$. The header notes that each individual part omits a cancelling finite-$\Gamma$ piece and is meaningful only in their sum (and records `energy_pseudo_dir` when used) |
+| `rpa_forces.dat` | x, y, z of the sum to add to the DFT forces; of its part $E_x-E_{xc}$; of its part $E_c$. The header notes that each individual part omits a cancelling finite-$\Gamma$ piece and is meaningful only in their sum (and records `energy_pseudo_dir` when used), and the energy that belongs to these forces, what to add to the total energy of the DFT run. Do not build it with the "xc contribution" of `pw.x`, which contains the [core charge](../theory/rpa-forces.md#slope) |
 | `gw_density_forces.dat` | x, y, z of the force of the carriers, or of the excitons (plus `gw_density_forces_<name>.dat` per state when evaluating multiple states in one pass). The header lists the parts of the energy and their sum, in eV: weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$, $\Sigma_c$ and the head of `head_correction = full`, and with a BSE file exchange and attraction instead of the head. `H - levels` is what $\langle H\rangle$ of the ground state, whose slope the force is, has more than the levels in the WFN: up to 0.3 eV for a state in an empty cage, because QE cuts the core charge at its density cutoff and the force pass does not |
 
 **Reading `forces.h5` in Python / ASE:**

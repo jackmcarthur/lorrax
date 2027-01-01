@@ -20,6 +20,7 @@ from common import collectives  # noqa: E402
 from common.units import RYD_TO_EV  # noqa: E402
 from gw.forces import bands, driver, energies, head, planewaves as pw, quadrature  # noqa: E402
 from gw.forces.kernel import Kernel  # noqa: E402
+from gw.forces.meanfield import MeanField  # noqa: E402
 from gw.forces.preparation import Preparation, Stack  # noqa: E402
 
 
@@ -546,12 +547,13 @@ def test_need_t_false_and_captured_bare_exchange_parity(cpu_mesh_2x2, real_gamma
 def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch, real):
     """Active-band sliced CG on hybrid cyclic-empty bands runs on k_act < L and matches full-band CG < 1e-13.
 
-    ``real``: all functions are real at Gamma, and the solver works on their real rows; the reference is complex."""
+    ``real``: the orbitals are real at Gamma, and the solver works on real rows.  What the bands have to follow is not real
+    (terms with complex times leave one of two conjugate halves), and its real part is what counts; the reference is complex."""
     rng, mesh = np.random.default_rng(606), cpu_mesh_2x2
     n_occ, n_b = 3, 15
     spheres, c_all, energy, meta, n_mu = _make_gamma_system(rng, n_b, n_occ, real_gamma=True, n_k=1)
-    # Place empty bands spanning [0.3, 4.5] so ~half are below e_max - _BELOW_BORDER (3.5)
-    energy = np.array([[-1.5, -0.9, -0.3, 0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.5, 3.6, 3.8, 4.0, 4.2, 4.5]])
+    # About half of the empty bands lie more than _BELOW_BORDER below the highest one
+    energy = np.array([[-1.5, -0.9, -0.3, 0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.5, 4.42, 4.44, 4.46, 4.48, 4.5]])
     f_raw = _random(rng, 1, n_mu, spheres.g.shape[1])
     f_even = 0.5 * (f_raw + np.conj(f_raw[:, :, spheres.partner[0]]))
     fields_dev = _rows(f_even.real - f_even.imag, mesh)
@@ -579,12 +581,16 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch, real):
     h_diag = 0.5 * (h_diag + h_diag[mirrored])
 
     def random_functions(shape):
-        x = _random(rng, *shape)
-        return _rows(0.5 * (x + np.conj(x[..., mirrored])), mesh)
+        return _rows(_random(rng, *shape), mesh)
+
+    def counts(x):
+        """The real part of the functions, where the orbitals are real."""
+        x = np.asarray(x)
+        return _rows(0.5 * (x + np.conj(x[..., mirrored])), mesh) if real else x
     field = NS(
         short_waves=pw.everywhere((1.0 / h_diag)[None, None, :], mesh),
         shifted=lambda x, orb: x * pw.everywhere(h_diag[None, None, :] - orb.energy[..., None], mesh),
-        _real_gamma=real, real=lambda x: _rows(np.asarray(x).real - np.asarray(x).imag, mesh),
+        _real_gamma=real, real=lambda x: MeanField.real(NS(mesh=mesh, _real_gamma=real, _partner=partner), x),
         as_complex=lambda x: x if jnp.iscomplexobj(x) else pw.complex_rows(x, partner, mesh),
     )
     work = NS(prep=prep, stored=sb, field=field)
@@ -622,13 +628,13 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch, real):
     low = live & (place >= n_occ) & (sb.bands.energy < float(sb.bands.energy[:, live].max(axis=1).min()) - energies._BELOW_BORDER)
     chi_ref, steps_ref = orig_cg(
         lambda x: back.outside(field.shifted(x, sb.bands)),
-        -1.0 * back.outside(back.open * pw.everywhere((low * 1.0)[..., None], mesh)),
+        -1.0 * back.outside(counts(back.open) * pw.everywhere((low * 1.0)[..., None], mesh)),
         lambda r: back.outside(r * field.short_waves), mesh,
-        what="reference full-band CG",
+        what="reference full-band CG", tol=energies._BORDER_RESIDUAL,
     )
     assert work.prep.receipt["steps_border"][-1] == steps_ref
     np.testing.assert_allclose(np.asarray(slope_sliced.pairs[-1][1]), np.asarray(chi_ref), atol=1e-13, rtol=1e-13)
-    np.testing.assert_allclose(np.asarray(slope_sliced.rhs), np.asarray(back.outside(back.final)), atol=1e-13)
+    np.testing.assert_allclose(np.asarray(slope_sliced.rhs), np.asarray(back.outside(counts(back.final))), atol=1e-13)
 
 
 # ---------------------------------------------------------------------------
@@ -712,6 +718,9 @@ def test_blocks_and_early_z_release(cpu_mesh_2x2, monkeypatch):
 # 8. Driver cohesion: without_small clamp, degenerate kernel gate, skip pruning
 # ---------------------------------------------------------------------------
 
+_NO_PAIRS = np.zeros((1, 1, 1, 1)), np.ones(1), 0.0                    # amplitudes, shares, weight of the exchange
+
+
 def test_driver_without_small_clamp_kernel_degen_gate_and_skip_pruning(tmp_path, monkeypatch):
     """without_small clamps share>=1, _refuse_split_kernel_window gates all systems, and shallow kernel skips prune."""
     # 1. without_small clamp for share >= 1.0 (never IndexError)
@@ -724,14 +733,14 @@ def test_driver_without_small_clamp_kernel_degen_gate_and_skip_pruning(tmp_path,
 
     # 2. _refuse_split_kernel_window refuses split degenerate multiplet at first OR stop (no RealGammaGauge!)
     e_deg = np.array([[-2.0, -1.0, -1.0, -1.0, 0.5, 0.5, 1.5]])     # multiplets [0], [1,4), [4,6), [6]
-    k_ok = Kernel("eg.h5", 1, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 5, 5)), None, np.zeros((1, 5)))
+    k_ok = Kernel("eg.h5", 1, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 5, 5)), np.zeros((1, 5)), *_NO_PAIRS)
     driver._refuse_split_kernel_window(k_ok, e_deg)                 # [1, 6) closed -> passes!
 
-    k_split_lo = Kernel("eg.h5", 2, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 4, 4)), None, np.zeros((1, 4)))
+    k_split_lo = Kernel("eg.h5", 2, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 4, 4)), np.zeros((1, 4)), *_NO_PAIRS)
     with pytest.raises(ValueError, match="GATE exciton_gradient_orbitals"):
         driver._refuse_split_kernel_window(k_split_lo, e_deg)
 
-    k_split_hi = Kernel("eg.h5", 1, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 4, 4)), None, np.zeros((1, 4)))
+    k_split_hi = Kernel("eg.h5", 1, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 4, 4)), np.zeros((1, 4)), *_NO_PAIRS)
     with pytest.raises(ValueError, match="GATE exciton_gradient_orbitals"):
         driver._refuse_split_kernel_window(k_split_hi, e_deg)
 
@@ -749,7 +758,7 @@ def test_driver_without_small_clamp_kernel_degen_gate_and_skip_pruning(tmp_path,
     occ_grid = np.array([[1.0, 1.0, 1.0, 0.0, 0.0, 0.0]])
     p_shallow = np.array([[0.0, -1e-4, -0.9999, 0.9999, 1e-4, 0.0]])  # max_depth = 0.2 <= 0.75 * 1.0
     p_deep = np.array([[-1e-4, 0.0, -0.9999, 0.9999, 0.0, 1e-4]])     # max_depth = 2.0 > 0.75 * 1.0
-    k_stub = Kernel("eg.h5", 0, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 6, 6)), None, np.zeros((1, 6)))
+    k_stub = Kernel("eg.h5", 0, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), np.zeros((1, 6, 6)), np.zeros((1, 6)), *_NO_PAIRS)
     wfn_stub = NS(ntran=1, kvecs=lambda k="full_bz": np.zeros((1, 3)))
     sym_stub = NS(nk_tot=1, q_irr_full_idx=np.array([0]))
     meta_stub = NS(b_id_3=6)

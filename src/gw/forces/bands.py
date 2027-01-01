@@ -38,7 +38,7 @@ from ..degen_average import TOL_DEGENERACY_RY
 from ..wave_rows import real_rows_sharded_program
 from .planewaves import (
     FACE, REP, ROWS, Convolution, Orbitals, RealGammaGauge, _compiled, _concat_rows_local_program,
-    _contiguous_to_cyclic_rows, _energy_diff_program, _multiplet_groups, _padded, _part_program,
+    _contiguous_to_cyclic_rows, _energy_diff_program, _multiplet_groups, _padded, _part_program, _real_part_program,
     _slice_mirrored_local_program, _slice_rows_local_program, _wave_chunks,
     at_points, build_real_gamma_gauge, combine, combine_all, complex_rows, device_face, device_rows, everywhere,
     is_hybrid_occ_prefix,
@@ -1131,7 +1131,7 @@ class Backward:
         """The part of rows above all stored bands."""
         mesh = self.stored.mesh
         if real_gamma_partner is not None:
-            x_r = real_rows_sharded_program(mesh, ROWS)(x)
+            x_r = _real_part_program(mesh)(x, real_gamma_partner)
             y_r = project_out_rows(x_r, self.stored.bands.split, mesh, mirrored_basis=mirrored_basis)
             return complex_rows(y_r, real_gamma_partner, mesh)
         return project_out_rows(x, self.stored.bands.rows, mesh, mirrored_basis=mirrored_basis)

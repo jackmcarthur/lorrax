@@ -417,7 +417,7 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
     of ``L`` and their set (5); for the attraction of electron and hole, which has no internal bands, ``L`` alone.
 
     ``value``: its diagonal sums to the integrand of ``E_c``, all its elements to ``Tr[S L]``, or to the attraction
-    ``-Tr[(1 + K)^-1 L]``; ``k_bar``: ``dE = Tr[k_bar dK]``; ``pull``: :func:`pull` for the occupied set; ``s`` and
+    ``-Tr[(1 + K)^-1 L]``, then with ``inverse``, ``(1 + K)^-1``; ``k_bar``: ``dE = Tr[k_bar dK]``; ``pull``: :func:`pull` for the occupied set; ``s`` and
     ``carrier_pull``.
 
     ``cell``: the tables of :class:`gw.forces.head.Cell`, whose wings are then the last operand and whose energy has
@@ -562,7 +562,11 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
         li = ops.mm(line_f, inverse)
         _free_device(line_f)
         k_bar_raw = ops.mm(inverse, li)
-        _free_device(inverse, li)
+        _free_device(li)
+        if has_mine:
+            _free_device(inverse)
+        else:
+            out["inverse"] = inverse
         k_bar = ops.herm(k_bar_raw)
         _free_if_distinct(k_bar, k_bar_raw)
         if pending_head_k_bar is not None:

@@ -31,8 +31,8 @@ from .bands import Backward, Outer, power_terms
 from .kernel import Kernel
 from .planewaves import (
     REP, ROWS, Orbitals, _compiled, at_points, combine, device_face, everywhere, imaginary_part, load_orbitals,
-    make_real_gamma_orbitals, overlaps, row_products, split)
-from .quadrature import REACH
+    make_real_gamma_orbitals, split)
+from .quadrature import N_POWERS, REACH
 
 #: Quasiparticle energies (Ry) closer than this do not count as different.
 _SAME_ENERGY = 1.0e-4
@@ -181,43 +181,32 @@ def across_the_gap(between, rho, slope, u, energy, filled) -> np.ndarray:
 
 
 def follow(work, kernel: Kernel, states: States, window: Orbitals, phase, outer: Outer, terms, z, pulls, row: int,
-           first_power: int, back: Backward, own_orbitals: float, captured: dict) -> tuple:
+           first_power: int, back: Backward, captured: dict) -> tuple:
     """``(Slope of the omitted bands, chi of the states, (window, its chi))``: ``Omega`` at fixed ``rho``.
 
     ``window, states, phase``: of :meth:`States.window`; ``outer``: the states ``a``, with what the xc potential leaves on
     them; ``terms``: the stored bands' for these states.
-    ``own_orbitals``: largest relative difference between the orbitals of this run and those of ``kernel``;
     ``captured``: see :meth:`gw.forces.bands.Backward.add`.
     """
-    from common.collectives import gather_to_host
     from common.host_spill import safe_delete
-    from .energies import _following, _outer_slope, _weights
+    from .energies import _aside, _following, _outer_slope, _weights
     prep, stored, mesh = work.prep, work.stored, work.prep.mesh
     n_k, n = len(prep.energy), states.mix.shape[1]
     u = phase[..., None] * kernel.rotation                          # <band|quasiparticle state>
-    with work.closure.aside():
+    # Exchange and attraction: slopes on the quasiparticle states of the exciton.
+    qp = rotated(stored, window, u, kernel.rotation_energy, states.first)
+    with _aside(work.closure):
+        opened = kernel.opened(qp, stored, work.field, z, first_power + N_POWERS)
         back.add(terms, z, outer, capture_y=captured)
     # The omitted bands, with the bands of the window and the diagonal of rho.
     p, _ = _weights(prep)
     tail = Outer(window, mesh)
     mine = _outer_slope(work, power_terms(prep.energy - prep.shift, p, first_power), z, pulls, row, tail, window.pad(p) / n_k, back)
     # The energies at which Sigma_c is read are <a|H|a> and <i|H|i>.
-    chi_states, chi = (_on_rows(0.5 * _diagonal(x.mixing) * x.orbitals.live, x.orbitals.rows, mesh)
-                       for x in (outer, tail))
-    # Exchange and attraction: slopes on the quasiparticle states of the exciton.
+    chi_states, chi = (_on_rows(0.5 * _diagonal(x.mixing) * x.orbitals.live, x.orbitals.rows, mesh) for x in (outer, tail))
     size = window.rows.shape[1]
-    qp = rotated(stored, window, u, kernel.rotation_energy, states.first)
-    opened = None
     try:
-        opened = kernel.opened(qp, stored.spheres, prep.meta.mu_basis, mesh)
-        expected = kernel.on_rows(qp, kernel.virial, 1)
-        error = np.abs(row_products(qp.rows, opened, mesh) - expected).max() / max(float(np.abs(expected).max()), 1.0e-30)
-        if not error < own_orbitals:
-            raise ValueError(
-                f"GATE exciton_gradient_orbitals: got: slopes in {kernel.path} that fit the quasiparticle states of this run "
-                f"to {error:.0e}; want: {own_orbitals:.0e}; why: they belong to single orbitals, phases included; fix: a BSE "
-                "run on the restart file and the qp_rotations_file of this GW run, with the same WFN and centroids.")
-        r = np.asarray(gather_to_host(overlaps(qp.rows, opened, mesh)))[:, :n, :n]
+        r = kernel.overlaps(qp, opened, prep.n_occ, mesh)[:, :n, :n]
         e, state = kernel.rotation_energy, states.first + np.arange(n)
         inside = (state >= kernel.first) & (state < kernel.stop)
         kind = np.where(inside, np.where(state < prep.n_occ, 1, 2), 0)                  # hole, electron, none of the exciton's

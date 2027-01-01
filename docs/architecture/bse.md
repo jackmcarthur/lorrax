@@ -756,10 +756,10 @@ same field ([TD-aGW end to end](../how-to/td-agw-workflow.md#circular-drives)).
   then do not index `dipole.h5`.
 - `exciton_gradient.h5` (`exciton_weights`), for the forces on the atoms
   ([equations](../theory/exciton-forces.md#kernel)), energies in Ry, bands in the order of the WFN: `density_matrix`
-  (N_k, n, n) of the window; `density` (N_k, bands), its diagonal, for all bands up to the top of the window; `psi_slope` (N_k, n, spinor, N_μ), the slope in the orbitals at the
-  interpolation points; `pair_distribution` (N_k, N_μ, N_μ), electron at the first point, hole at the second, one
-  matrix per lattice vector, with the energies `omega` = `bands` + `exchange` + `direct` as attributes; `virial`, by which
-  the force pass recognizes the orbitals.
+  (N_k, n, n) of the window; `density` (N_k, bands), its diagonal, for all bands up to the top of the window; `energies` (N_k, n) of the
+  one-particle part; `amplitudes` (S, c, v, N_k) of the excitons whose `exciton_weights` are not zero; `pair_distribution` (N_k, N_μ, N_μ), electron at the first point, hole at the second, one
+  matrix per lattice vector, with the energies `omega` = `bands` + `exchange` + `direct` and the factor `exchange_weight` of the exchange as attributes. The amplitudes carry the phases of
+  the orbitals, so the force pass needs the same WFN.
 - `absorption_haydock.h5` (ε₂, ε₁, `jdos`, α, β, norms; with `no_eps1 = true` the
   ε₁ dataset is ones) and one `absorption_haydock_<pol>_eh.dat` per
   polarization, `<pol>` = `b1`, `b2`, `b3`. Column 4 of the text files is headed

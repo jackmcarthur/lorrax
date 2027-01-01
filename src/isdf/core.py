@@ -2698,6 +2698,7 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
     from distrib_la import ROUTE_BATCH_RESHARD, checked_program, plan, room_class, RoomExhausted
     from isdf import cplus
     nq, n, _ = C_q.shape
+    ratio, _ = cplus.ratio_and_number(rcond)                        # what the check of the eigenpairs may leave out
     pad_mask_t = None
     if pad_mask is not None:
         pm_arr = np.asarray(pad_mask, dtype=bool)
@@ -2755,11 +2756,11 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
             if dist_route is not None:
                 B, figures = cplus.factor(
                     C, rcond=rcond, rank_log=True, n_log=n_log_phys, pad_mask=pad_arr,
-                    eigh=lambda c: eig.batched(c, cut=rcond, _rounds=rounds, _route=dist_route))
+                    eigh=lambda c: eig.batched(c, cut=ratio, _rounds=rounds, _route=dist_route))
             else:
                 B, figures = cplus.factor(
                     C, rcond=rcond, rank_log=True, n_log=n_log_phys, pad_mask=pad_arr,
-                    eigh=lambda c: eig.batched(c, cut=rcond, _rounds=rounds))
+                    eigh=lambda c: eig.batched(c, cut=ratio, _rounds=rounds))
             return B, figures
 
         _first_don_jit = None
@@ -2770,7 +2771,7 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
                 B, figures = cplus.factor(
                     C, rcond=rcond, rank_log=True, n_log=n_log_phys, pad_mask=pad_arr,
                     eigh=lambda c: eig.batched(
-                        c, cut=rcond, _rounds=rounds, _route=dist_route, donate=True,
+                        c, cut=ratio, _rounds=rounds, _route=dist_route, donate=True,
                     ),
                 )
                 return B, figures

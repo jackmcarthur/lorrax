@@ -37,7 +37,8 @@ x=\varepsilon_a-\varepsilon_i,\qquad b_{ai,\mu}=\langle a\vert F_\mu\vert i\rang
 \tag{RF 2}
 $$
 
-with $E_{\rm DFT}$ and $E_{xc}$ the total and the xc energy of the DFT run, $E_x$ the exact exchange of its occupied
+with $E_{\rm DFT}$ the total energy of the DFT run, $E_{xc}$ the xc energy of its valence electrons ([with a core charge](#slope) not all of the xc energy
+that `pw.x` prints), $E_x$ the exact exchange of its occupied
 orbitals, and $i\nu$ an imaginary frequency. The second energy belongs to the carriers,
 
 $$
@@ -88,6 +89,10 @@ With `nlcc = true`, the default, the energies keep $E_{xc}[\rho_{\rm val}+\rho_{
 exact exchange and correlation replace $E_{xc}[\rho_{\rm val}]$ only. The $V_{xc}$ taken out in $\vert R_i\rangle$
 and in (RF 3) is then that of $\rho_{\rm val}$, and so is $K_{xc}[\bar V_{xc}]$ in (RF 18). It does not see the
 core charge: $\bar\rho=0$, and $\bar V_{xc}$ drops out of the factor of $d\rho_{\rm core}$ in (RF 19).
+
+The energy that belongs to the forces is therefore $E_{\rm DFT}-E_{xc}[\rho_{\rm val}]+E_x+E_c$. The head of `rpa_forces.dat` holds $E_{xc}[\rho_{\rm val}]$ and what
+has to be added to the energy of the DFT run. The "xc contribution" in the output of `pw.x` is $E_{xc}[\rho_{\rm val}+\rho_{\rm core}]$. In a CO molecule its slope along the
+bond differs by 1.2 eV/Å at 1.21 Å and by 2.0 eV/Å at 1.13 Å, where that of $E_x-E_{xc}[\rho_{\rm val}]$ is 4.6 and 4.2 eV/Å.
 
 ## 3 Frequencies and times {#quadrature}
 
@@ -365,7 +370,8 @@ products with each other would square the sizes and lose what is below $3\cdot10
 by what is left of it after the stored bands. In a cell of 184 atoms (hackmanite) this moved the RPA forces on the oxygen atoms by up to 0.006 eV/Å, and by 0.009 in a run with an
 exciton. A sharper tolerance alone does not show it. With QR the tolerances $10^{-5}$ and $10^{-7}$ agree within 0.0007 eV/Å.
 The value that JAX differentiates and the one the energy is made of come from two programs. They agree to about
-$10^{-7}$, and the run refuses above 1 % (`GATE forces_closure`).
+$10^{-7}$ in crystals and to $5\cdot10^{-4}$ or better in a CO molecule. The run refuses above 1 % of the values of all orbitals, added without their signs (`GATE forces_closure`): those of the hole
+and the electron of an exciton nearly cancel, and their sum is no measure.
 
 ### Spinors {#spinors}
 
@@ -398,9 +404,10 @@ $$
 (H-\varepsilon_a)\vert y_a\rangle=-P\,\vert O_a\rangle,\qquad dE=\sum_a2\,{\rm Re}\,\langle a\vert dH\vert y_a\rangle ,
 $$
 
-with $P$ on the omitted bands. One linear solve serves all empty bands, and those less than 1 Ry below the border are left out: they count little and
-would make it slow. The part is 0.3 to 1.3 % of the $E_c$ force in the two-atom cells and 3 % in the MoS₂ sheet, 4.5 % there with 400 instead of 240
-stored bands. Without it the error grows with the number of bands.
+with $P$ on the omitted bands. One linear solve serves all empty bands, to a residual of $10^{-3}$. Only those less than 0.1 Ry below the highest stored band of
+their k are left out, because the first omitted one may lie right above it. The part is 0.3 to 1.3 % of the $E_c$ force in the two-atom cells and 3 % in the MoS₂ sheet,
+4.5 % there with 400 instead of 240 stored bands. Without it the error grows with the number of bands. With few stored bands those near the border count as well: in
+CO with bands to 35 eV, 34 of the 55 empty ones lie in the last 1 Ry, and without them the $E_c$ force on O is 3.7 instead of 1.7 % off.
 
 ## 7 States and energies follow the atoms {#following}
 
@@ -477,6 +484,8 @@ Together this is $O(N^3N_k)$, plus $N^2N_k\log N_k$ for the convolutions over k.
 nothing is stored for pairs (k, q). Where every k equals its opposite, as in a large cell at $\Gamma$, the fields and all sums
 over orbitals are real functions. The stored bands then run in real arithmetic, which takes a quarter of the operations in
 the largest product and half in the others, and two points share a transform.
+A carrier deeper than $0.75\,E_{\rm gap}$ has [complex times](exciton-forces.md#rule), and of each term only one of two conjugate halves is summed. What its stored bands have to follow is then a complex function. Only the
+real part meets $dH$, and the linear solves take that part before they go on with real rows.
 
 The lowest exciton of a defect in hackmanite at $\Gamma$, 14 frequencies, without the ground state, `memory_per_device_gb = 60`, on A100 with 80 GB,
 in seconds (30 December 2026):
@@ -560,14 +569,14 @@ $2\times2\times2$ k points or a similar grid:
 
 | cell | $E_c$ | $E_x-E_{xc}$ | sum of the $E_c$ force over the atoms |
 |---|---|---|---|
-| Si | 0.14 % | 0.17 % | 0.00 meV/bohr |
-| GaAs with Ga 3d | 1.65 % | 0.34 % | 0.34 meV/bohr |
-| hBN sheet, truncated Coulomb interaction | 1.62 % | 0.76 % | 0.15 meV/bohr |
-| MoS₂ sheet, spin–orbit coupling, 240 bands | 1.2 % | 0.3 % | 0.2 meV/bohr |
-| the same with 400 bands | 0.6 % | 0.4 % | 0.3 meV/bohr |
+| Si | 0.04 % | 0.17 % | 0.00 meV/bohr |
+| GaAs with Ga 3d | 1.78 % | 0.33 % | 0.14 meV/bohr |
+| hBN sheet, truncated Coulomb interaction | 1.85 % | 0.76 % | 0.18 meV/bohr |
+| MoS₂ sheet, spin–orbit coupling, 240 bands | 0.45 % | 0.3 % | 0.3 meV/bohr |
+| the same with 400 bands | 0.43 % | 0.4 % | 0.2 meV/bohr |
 
 These are shares of each part. Without the cell around Γ the two parts nearly cancel in Si and GaAs: 3.7 and 7.2 meV/bohr are left, against
-DFT forces of 335 and 202, and the errors of 0.2 and 1.7 meV/bohr are 5 and 24 % of that. In hBN the sum is 205 meV/bohr, 2.3 off.
+DFT forces of 335 and 202, and the errors of 0.1 and 1.8 meV/bohr are 3 and 25 % of that. In hBN the sum is 205 meV/bohr, 2.4 off.
 
 The reference for MoS₂ is a separate program with all 10,444 states per k point and plane waves in place of the interpolation vectors: 50 Ry, fully
 relativistic pseudopotentials, $3\times3$ k points, all atoms displaced, slopes along four coordinates. Take such references, not differences of LorraX's own
@@ -598,33 +607,67 @@ it is from converged:
 | 1,814 → 3,628 bands (up to 58 eV), 12,800 points | 0.052 | 0.035 | 0.031 | 0.007 |
 | the same with 25,600 points | 0.036 | 0.012 | 0.009 | 0.002 |
 
+In the cell with 46 atoms (135 occupied bands, 600 stored ones up to 38 eV, $2\times2\times1$ k points, 60 Ry, atoms displaced) two sets with 100 points per occupied band serve as the reference. Differences of the $E_c$ force from their mean, rms in eV/Å:
+
+| points per occupied band | share of the plane waves of an orbital | functions kept | O | S | Al, Si | Na |
+|---|---|---|---|---|---|---|
+| 25 | 0.09 | 3,375 of 3,375 | 0.055 | 0.066 | 0.004, 0.008 | 0.08 |
+| 50, two sets | 0.18 | 5,773 and 5,826 of 6,750 | 0.013 | 0.012 | 0.003, 0.004 | 0.03 |
+| 100, two sets against each other | 0.36 | 7,730 and 7,749 of 13,500 | 0.008 | 0.003 | 0.001, 0.001 | 0.03 |
+| size of the force | | | 1.09 | 0.43 | 0.14, 0.19 | 0.09 |
+
+With 50 points per occupied band the force on O is 1.2 % off. On Na, with its 2s and 2p electrons, two sets differ by 0.03 eV/Å whatever their number. $E_x-E_{xc}$ changes by at most 0.005 eV/Å from 50 to 100.
+
 Points and bands have to grow together. The interpolation is fitted to pairs with all stored bands, and with twice the bands on the same 12,800 points $E_x$ is off by 10 eV instead of 0.4.
 With 25,600 points the step takes 293 s on 16 A100, with 12,800 it takes 240 s on 4. One node with 256 GB of memory does not hold 25,600.
 
-**Trial-vector derivative and sensitivity to the regular part.** Earlier revisions held the trial vectors $t$ fixed,
-dropping a term of first order in the [regular part](band-tail.md#regular) weight $w$ (1 % by default). With the exact
-$dt=\hat K^{-1}(d\tilde g-d\tilde K\,t)$ and $d({\rm regular})$ pullback of [section 4](#functional) included (holding
-only `consistent_third` and `confine_zeroth` fixed, which fire only on near-singular or unconverged directions), the
-analytic gradient matches the discrete derivative of $E_c(w)$ and $J_c(w)$ and its sensitivity to $w$ drops from $O(w)$ to
-$O(w^2)$, matching the second-order stationarity of the energy itself. For historical reference, the fixed-$t$ sensitivity
-previously measured in a 184-atom cell (hackmanite, $E_c=-1557.3$ eV, stored bands up to only 32 eV above the valence edge)
-was:
+In a CO molecule (box of 10 bohr, 50 Ry, 30 Ry for the Coulomb interaction, 5 occupied bands, 1500 points) everything is known exactly. Along the bond the $E_c$ force on O is 5.68 eV/Å and that of
+$E_x-E_{xc}$ is −4.26:
 
-| regular part | $E_c$ against 1 % | fixed-$t$ RPA force against 1 %, eV/Å: largest component | rms | sum over the atoms, eV/Å |
-|---|---|---|---|---|
-| 3 % | +0.69 eV | 0.017 | 0.003 | 0.05 |
-| 1 % (the code) | | | | 0.05 |
-| 0.3 % | −0.45 eV | 0.053 | 0.009 | 0.14 |
-| 0.1 % | +1.04 eV | 0.038 | 0.011 | 0.09 |
+| stored bands up to | error of the $E_c$ force on O, eV/Å | on C, eV/Å |
+|---|---|---|
+| 17 eV (20 bands) | 0.24, 4.3 % | 0.38 |
+| 30 eV (40 bands) | 0.16, 2.7 % | 0.11 |
+| 35 eV (60 bands) | 0.10, 1.7 % | 0.10 |
+| 46 eV (90 bands) | 0.08, 1.4 % | 0.10 |
+| 62 eV (150 bands) | 0.07, 1.3 % | 0.08 |
 
-Below 0.3 % the error of the subtraction takes over. With the exact $dt$ pullback enabled, the first-order regularizer bias
-in the table above is eliminated, leaving only the $O(w^2)$ variational residual and any active moment-repair directions.
+With 600 points instead of 1500 the third row is 0.13 and 0.12. $E_x-E_{xc}$ is right to 0.01 to 0.03 eV/Å in all of them.
+
+**Conservation of energy.** The same molecule, its bond along a face diagonal, starts at rest at 1.222 Å, 0.08 Å longer than in equilibrium. Newton's equations are solved with these forces by velocity Verlet in steps of 0.5 fs for
+17 fs, one period. Every step has a DFT run, interpolation points and a force pass of its own, with the same numbers of points, bands and frequencies. The bond runs between 1.222 and 1.076 Å, and the atoms have up to 0.28 eV of kinetic
+energy. Changes of the total energy, in meV:
+
+| stored bands up to | largest | rms | after one period | of the largest: time step | $E_x-E_{xc}$ | $E_c$ |
+|---|---|---|---|---|---|---|
+| 62 eV (150 bands) | 4.8 | 1.8 | 2.2 | 2.5 | 2.3 | 3.9 |
+| 35 eV (60 bands) | 12.2 | 2.2 | 4.2 | 2.5 | 1.1 | 12.1 |
+
+Largest and last are counted from the first step, the rms from the mean. The last three columns are the largest contributions, not all at the same time: what the integrator does with exact forces, and the energy of each part against the work of its own force. The points are
+chosen anew at every step, and two sets for the same geometry give values of $E_c$ that differ by 2 meV. That scatter, once 6 meV from one step to the next, is most of what remains. With a time step of 1 fs the integrator alone would change the energy by 10 meV, with 2 fs by 31.
+
+**The same number of functions in every fit** (`zeta_rank`) removes most of the scatter. The cutoff `zeta_rcond` keeps another number $N$ for every set of points, and each function more lowers $E_c$ by about $A/N^2$, $A=0.613\ {\rm eV}\,N_{el}^2$ with $N_{el}$ electrons
+([total energies](#total)). At the geometries of the two trajectories, with the same points:
+
+| stored bands up to | functions kept | rms of $E_c$ about a smooth curve, meV | largest change of the total energy, meV |
+|---|---|---|---|
+| 62 eV (150 bands) | 831 to 902, then always 820 | 1.05, then 0.61 | 4.8, then 2.6 |
+| 35 eV (60 bands) | 476 to 507, then always 470 | 1.49, then 0.46 | 12.2, then 3.0 |
+
+In the cell with 46 atoms two sets of 50 points per occupied band differ by 136 meV in $E_c$, and by 8 meV if both keep 5,700 functions. The forces do not notice: on O they change by 0.001 eV/Å, and those on Na scatter as before.
+
+**What the trial vectors of the omitted bands contribute.** They are made from moments with a [regular part](band-tail.md#regular) of 1 %, so the functional is not
+quite stationary in them, and their change with the atoms adds to the slope (RF 11a). It is included. The [repairs](band-tail.md#consistent) of $M_3$ and $M_0$ are held fixed.
+The slope of a small model agrees with differences of its energy to $10^{-5}$ with it. The crystals stay about as far from their exact forces as without it, because that
+error comes from the closure and the interpolation: TRIALTABLE. In 184 atoms of hackmanite the term changes the force on O by 0.005 eV/Å (rms) and that on the two S atoms by 0.025.
+Between a regular part of 1 and 0.3 % $E_c$ changes by 0.45 eV there and the force on O by 0.015 eV/Å (rms), without the term by 0.012; on S by 0.16, without it by 0.03.
+The force of an exciton in a cell of the same size moves by 0.0004 eV/Å (rms) and at most 0.006.
 
 The forces sum to zero if the energy does not change when all atoms shift together and if its derivative is complete. Rank 0 prints the net sum $\vert\sum_A F_A\vert$, its per-atom value, and the per-atom RMS error $\sqrt{\frac{1}{3N_{\rm at}}\sum_\alpha(\sum_A F_{A\alpha})^2 / N_{\rm at}}$ as a fraction of the RMS force (`driver.check_net_force`, warning above 5 %), and the code does not remove it. In a
 two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 86 and 83 meV/bohr. Cells folded from the small ones and with their atoms in another order
-give the $E_c$ force of the small cell on every atom to 0.02 % (Si, 16 atoms), 0.6 % (GaAs, 16 atoms) and 0.13 % (MoS₂, 108 atoms at $\Gamma$ against 3 atoms with
-$6\times6\times1$ k points and 12 symmetry operations), that of $E_x-E_{xc}$ to 0.02 % or better. The difference comes from the bands within 1 Ry of the
-[border](#border), which are not the same in both cells. One and four GPUs agree to all printed digits, and in hBN with $3\times3\times1$ k points the wedge
+give the $E_c$ force of the small cell on every atom to 0.06 % (Si, 16 atoms), 0.6 % (GaAs, 16 atoms) and 0.13 % (MoS₂, 108 atoms at $\Gamma$ against 3 atoms with
+$6\times6\times1$ k points and 12 symmetry operations), that of $E_x-E_{xc}$ to 0.02 % or better. The two larger numbers are from a time when all bands within 1 Ry of the
+[border](#border), which are not the same in both cells, were left out of its solve. One and four GPUs agree to all printed digits, and in hBN with $3\times3\times1$ k points the wedge
 of 5 q gives the forces of all 9 to 0.001 meV/bohr.
 
 ### Total energies {#total}

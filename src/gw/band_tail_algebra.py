@@ -34,8 +34,7 @@ _FACE = P(None, "x", "y")
 #: electrons at all, and the error of the subtraction, 1e-5 to 1e-4 of the largest weight, may
 #: exceed what is left.  Above nearly complete stored bands the remainder is all error; the
 #: last entry leaves it out, a tail of zero.
-_REGULAR_CHOICES = ((1.0, 0.01, 0.0), (1.0, 0.01, 1.0e-4), (1.0, 0.01, 1.0e-3),
-                    (1.0, 0.1, 1.0e-2), (0.0, 0.01, 1.0e-4))
+_REGULAR_CHOICES = ((1.0, 0.01, 1.0e-4), (1.0, 0.01, 1.0e-3), (1.0, 0.1, 1.0e-2), (0.0, 0.01, 1.0e-4))
 #: The static response of a tail is positive.  Below this negative value it is refused
 #: (small noisy negative modes in ``(-0.1, 0)`` are projected cleanly to 0 by
 #: :func:`solvers.moment_tail.positive_part` instead of discarding the entire q-point's tail).
@@ -530,17 +529,18 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
         return jnp.full((nb,), float(val), dtype=jnp.float64)
 
     spread = [sum(c * x**kappa for x, c in _REGULAR) for kappa in range(4)]
+    size = ops.top(removed)
     last: dict = {}
 
     def safe(choice):
         nonlocal removed
         kept, weight, isotropic = (choice[i] for i in range(3))
         if last:                                                # the try before did not work: its matrices give these back
-            removed = ops.lin((1.0 / last["weight"], last["regular"]))
+            removed = ops.lin((1.0 / last["weight"], last["regular"]), one=-last["isotropic"] / last["weight"] * size)
             for kappa, a in last["m"].items():
                 bare[kappa] = ops.lin((1.0, a), (-spread[kappa], last["regular"]))
             last.clear()
-        regular = ops.lin((weight, ops.lift(removed, isotropic / weight)))
+        regular = ops.lin((weight, removed), one=isotropic * size)
         reg_typed = regular.astype(bare_dt) if regular.dtype != bare_dt else regular
         meta_tail = ()
         if return_kept or return_choice:
@@ -596,8 +596,8 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
 
         m = [ops.lin((kept, a), (spread[kappa], regular)) for kappa, a in enumerate(bare)]
         traced = any(isinstance(x, jax.core.Tracer) for x in (kept, regular))
-        if not traced and kept == 1.0 and isotropic == 0.0:     # four matrices fewer while the moments are repaired
-            last.update(weight=weight, regular=regular, m={kappa: m[kappa] for kappa in range(3)})
+        if not traced and kept == 1.0:                          # four matrices fewer while the moments are repaired
+            last.update(weight=weight, isotropic=isotropic, regular=regular, m={kappa: m[kappa] for kappa in range(3)})
             bare[:3], removed = [None] * 3, None
         m[3] = consistent_third(ops, m)
         m[0] = confine_zeroth(ops, m)

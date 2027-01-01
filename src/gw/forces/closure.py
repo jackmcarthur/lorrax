@@ -51,7 +51,7 @@ from .. import (
 )
 from ..band_tail_crystal import _ProjectorRows, _Share, everywhere, here
 from ..stage_inventory import FORCES_ATOMS_FRAC, FORCES_CLOSURE_FREE, FORCES_PASS_FRAC
-from .planewaves import Orbitals
+from .planewaves import Orbitals, row_products
 from .preparation import restore_aside_arrays, spill_aside_arrays
 
 #: Share of the closure's room that the fields on the atoms' spheres may take on their way to the owners.
@@ -277,7 +277,8 @@ class Closure:
                     done = first + few
             safe_delete(half)
         safe_delete(constant)
-        self._agrees(value, pulls, row)
+        # A value is quadratic in its orbital, so <n|open_n> is that of one orbital with its weight.
+        self._agrees(value, float(np.abs(row_products(orbitals.rows, rows[0], mesh)).sum()), pulls, row)
         b_bar[:, :, :beta_bar.shape[2]] += beta_bar                 # V_NL psi in the orbital functions
         b_bar, c_bar = (a.reshape(-1, *a.shape[2:]) for a in (b_bar, c_bar))
         moved, potential = [], jnp.zeros(crystal.grid)
@@ -345,14 +346,17 @@ class Closure:
         safe_delete(table_g)
         return half, table, self.compressed if on_grid else "stream_" + self.compressed, constant
 
-    def _agrees(self, value: float, pulls, row: int) -> None:
-        """What was differentiated must be what the energy was made of, ``sum_kappa Tr[s_kappa M_kappa]``."""
+    def _agrees(self, value: float, size: float, pulls, row: int) -> None:
+        """What was differentiated must be what the energy was made of, ``sum_kappa Tr[s_kappa M_kappa]``.
+
+        ``size``: the values of all orbitals without their signs, because those of electrons and holes nearly cancel.
+        """
         made = sum(float(algebra.column_sums(jnp.conj(pulls.get(row + kappa, rows)) * self.prep.closure.get(
             row + kappa, rows), self.prep.mesh).sum()) for rows in self.prep.groups for kappa in range(4))
-        error = abs(value - made) / max(abs(made), 1.0e-30)
+        error = abs(value - made) / max(size, 1.0e-30)
         self.prep.receipt.setdefault("closure_error", []).append(error)
         if error > _VALUE_ERROR:
             raise ValueError(
                 f"GATE forces_closure: got: {value:.6e} Ry from the orbitals and {made:.6e} Ry from the "
-                f"moments, {error:.1e} apart; want: at most {_VALUE_ERROR:.0e}; why: the force is the "
+                f"moments, {error:.1e} of the {size:.6e} Ry of all orbitals apart; want: at most {_VALUE_ERROR:.0e}; why: the force is the "
                 "derivative of the first, the energy uses the second; fix: a defect, please report it.")

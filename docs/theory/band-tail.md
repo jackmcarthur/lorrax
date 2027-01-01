@@ -111,29 +111,30 @@ with weight 1 on every stored band.
 than the omitted ones, and the difference is mostly error. Solving with it gives arbitrary
 numbers, because $M_1M_3-M_2^2$ can vanish. Three steps make every direction safe:
 
-1. *A regular part.* One per cent of what was subtracted, $0.01\,HX_0H$, is added as a known
-   measure at $x=\Delta$ (share 0.85) and $7\Delta$ (0.15), spread like the tail of a long wave.
-   Its own resolvent sum is known and is taken out of (BT 5) again. What stays is of second
+1. *A regular part.* One per cent of what was subtracted, $0.01\,HX_0H$, and an isotropic part of $10^{-4}$ of the size of that
+   matrix are added as a known measure at $x=\Delta$ (share 0.85) and $7\Delta$ (0.15), spread like the tail of a long wave.
+   The size is the unitarily- and pad-invariant Rayleigh spectral scale $\mathrm{Tr}(A^2)/\mathrm{Tr}(A)$ (capped at $\|A\|_F$).
+   The resolvent sum of this measure is known and is taken out of (BT 5) again. What stays is of second
    order, because these lines share the two trial functions with the tail: $K_t(0)$ comes out
-   about 1 % too small, 0.5 meV in silicon. Fields in a vacuum hardly couple to the electrons at all; what is left of them
-   can be smaller than the error of the subtraction, $10^{-5}$ to $10^{-4}$ of the matrix's
-   unitarily- and pad-invariant Rayleigh spectral scale $\mathrm{Tr}(A^2)/\mathrm{Tr}(A)$
-   (capped at $\|A\|_F$). If
-   the moments of a q therefore belong to no positive measure, an isotropic part of $10^{-4}$, then
-   $10^{-3}$ and $10^{-2}$ of that Rayleigh scale is added in the same way (monolayer MoS$_2$ needs the first).
+   about 1 % too small, 0.5 meV in silicon. The isotropic part is for fields in a vacuum. They hardly couple to the electrons at all, and what is left of them
+   can be smaller than the error of the subtraction, $10^{-5}$ to $10^{-4}$ of that size: without it some 15 directions per q of a CO molecule or of a hBN sheet belong to
+   no positive measure. Where nothing needs it, it changes nothing: with $10^{-6}$ instead, $E_c$ per cell differs by 0.07 meV in Si, 0.5 in GaAs and 0.1 in hBN. So it is always there, and no energy depends on whether
+   a direction asked for it. Only if the moments of a q still give no finite, positive response are $10^{-3}$ and $10^{-2}$ tried.
    Above nearly complete stored bands the remainder is all error; then no tail is added at
    that q, and the log says so. The same happens where the interpolation points are poor: the
    closure is exact and the stored bands go through the fit, so the difference contains the
    fit error of the stored pairs. Points from the weighted k-means alone, not refined in the
    Coulomb metric, can lose the tail even in large numbers.
-2. *A consistent* $M_3$ {#consistent}. A positive measure has $t=1-M_3^{-1}M_2M_1^{-1}M_2\ge0$ (the relative
+2. *A consistent* $M_3$ {#consistent}. A positive measure has $t=1-M_3^{-1}S\ge0$, $S=M_2M_1^{-1}M_2$ (the relative
    spread of its energies). Orbitals that are far from eigenstates break it: with Ga 3d at 40 Ry
    one direction per q has $t=-0.06$, and (BT 5) gives it a response of the wrong sign. There
    $M_3$ is raised, by $\tfrac12c\,[c/(c+t)]^8$ of itself with $c=0.05$: 0.01 % at $t=0.05$, 2.5 % at
-   $t=0$, 15 % at $-0.01$ and six times $M_3$ at $-0.025$. Where some direction lies lower still, it is
-   $0.09\,c\,[c/(c+t)]^8$ with $c=0.15$ (0.4, 1, 3). That takes the second trial function out, and
-   (BT 5) falls back to $M_0M_1^{-1}M_0$, a lower bound for any measure. GaAs with 39 bands in W and 77 in
-   G: $-1.8\pm1.1$ meV with this step, $-2.8\pm1.8$ without; silicon does not change.
+   $t=0$, 15 % at $-0.01$ and six times $M_3$ at $-0.025$. That takes the second trial function out, and
+   (BT 5) falls back to $M_0M_1^{-1}M_0$, a lower bound for any measure. A direction that lies lower still counts as if it were at $-0.025$: the eigenvalues of $M_3-S$ in the metric $S$ are raised to
+   $-0.025/1.025$. This is done for each direction by itself, so that one that is far off leaves the others as they are, and the energies are continuous functions of the geometry.
+   Until the end of 2026 stronger repairs of all directions together were tried in turn instead, and the first that worked was taken. In CO with bands to 35 eV the choice changed at a bond length of 1.39 Å, and $E_c$
+   jumped by 45 meV. GaAs with 39 bands in W and 77 in
+   G, in that earlier form: $-1.8\pm1.1$ meV with this step, $-2.8\pm1.8$ without; silicon does not change.
 3. *Confinement of* $M_0$. The error of the pairs with $x\approx0$, the largest ones, enters
    $M_0$ undamped and $M_1\ldots M_3$ with powers of $x/\Delta$. In units of the edge these confine
    $M_0$ to

@@ -188,28 +188,34 @@ D_R(\mu,\nu)=\Bigl\vert\frac1{N_k}\sum_{cvk}e^{ikR}\,\psi_{ck}(r_\mu)\,A_{cvk}\,
 $$
 
 with $w_x=2$ for the singlet, 1 for spinors, and $W_R=\sum_qe^{iqR}W_q(0)$. $D$ is the *pair distribution*: the electron at the point $r_\mu$,
-the hole at $r_\nu$, and $R$ between their cells. A mixture has the average of $\rho^\dagger V\rho$ and of $D$. `bse.bse_gradient`
-writes both terms as functions of $\psi$ and $W$, and JAX differentiates them,
+the hole at $r_\nu$, and $R$ between their cells. A mixture has the average of $\rho^\dagger V\rho$ and of $D$. Bands, orbitals
+and $W$ follow the atoms,
 
 $$
-d\Omega=\sum_np_n\,dE^{GW}_n+2\,{\rm Re}\sum_{n\mu}d\psi^*_n(r_\mu)\,\kappa_n(\mu)
+d\Omega=\sum_np_n\,dE^{GW}_n+2\,{\rm Re}\sum_n\langle d\psi_n\vert\kappa_n\rangle
 -\sum_q{\rm Tr}\bigl[D_q^{T}\,dW_q(0)\bigr].
 \tag{EF 7}
 $$
 
-$p$, $\kappa$ and $D$ are the file `exciton_gradient.h5` (written and read by `bse.bse_gradient`, with device-streamed
-density-matrix accumulation `_dm_accum_program`, deterministic `shard_map` virial reduction `_virial_program`, and
-explicit `float64` `pairs`). The BSE hands them to the GW run and not the other way round:
-$D$ is one matrix per $R$, while the change of $W$ would be one per atom and direction. The force pass then needs no
-pass of its own for the kernel.
+$A$, its density matrix, the energies of the bands and $D$ are the file `exciton_gradient.h5` (written and read by `bse.bse_gradient`). The BSE hands
+them to the GW run and not the other way round: $D$ is one matrix per $R$, while the change of $W$ would be one per atom and direction.
+The force pass then needs no pass of its own for the kernel.
 
 * **$W(0)$.** With $W=h\,(1+K)^{-1}h^\dagger$ the last term is ${\rm Tr}[(1+K)^{-1}L\,(1+K)^{-1}dK]/N_k$ with
   $L=N_k\,h^\dagger D_q^{T}h$ (`gw.forces.kernel.Kernel.line` transforms $D_R\to D_q$ via distributed local k-FFT) and $K$
   at $\nu=0$. That is one more sample beside those of section 3. Its $\bar K$ joins theirs before the pass through the
   occupied states.
-* **Orbitals.** $\kappa_n$ becomes the plane-wave function $\sum_\mu\kappa_n(\mu)\,\vert r_\mu\rangle$ via
-  `SphereBoxPlan.from_points` and joins the $\vert Q_n\rangle$ of section 4. The carriers are now all bands of the BSE
-  window.
+* **Orbitals.** With the partners $\vert P_c\rangle=\sum_vA^*_{cv}\vert v\rangle$ of an electron and $\vert P_v\rangle=\sum_cA_{cv}\vert c\rangle$ of a hole,
+
+$$
+\kappa_n(r)=\frac{w_x}{N_k}\,U(r)\,P_n(r)-\sum_\nu W(r,r_\nu)\Bigl[\sum_a\psi_a(r)\,P^*_a(r_\nu)\Bigr]P_n(r_\nu),
+\tag{EF 7a}
+$$
+
+  where $a$ runs over the states of the kind of $n$, electrons or holes, and $U$ is the potential of $\sum_c\psi_cP_c^*$, for a hole its conjugate. With several k points the
+  second term is a sum over $q$. It has the form of $\Sigma_x\vert n\rangle$, with $W(0)$ for $v$ and the partners at the interpolation points, and the same routine makes it
+  (`gw.forces.kernel.Kernel.opened`). At $\Gamma$ with real orbitals the real and the imaginary part of $A$ count as two excitons, and everything is real.
+  $\kappa_n$ joins the $\vert Q_n\rangle$ of section 4. The carriers are now all bands of the BSE window.
 * **Mixing among the electrons, or among the holes.** Here the kernel has a simple form, because $A$ solves the BSE:
 
 $$
@@ -220,14 +226,14 @@ $$
 
 multiplies $\langle c'\vert dH\vert c\rangle$. So the coherences between bands act through the DFT Hamiltonian, scaled by the ratio of
 the distances in GW and in DFT. [Del Grande and Strubbe](https://arxiv.org/abs/2502.05144) use this form. They leave out the change of $W$ and the mixing with
-all bands outside the window, which (EF 7) contains. For degenerate bands the ratio counts as one.
+all bands outside the window, which (EF 7) contains. The force pass takes the right-hand side, which has no small denominators. For degenerate bands the ratio counts as one.
 
-**Two checks** stop a file from another run: $\langle n\vert\kappa_n\rangle$ must come out as in the BSE run, phases included
-(`GATE exciton_gradient_orbitals`), and so must the attraction with the $W(0)$ of the force pass
-(`GATE exciton_gradient_screening`).
+**Two checks** stop a file from another run. $\sum_n\langle n\vert\kappa_n\rangle$ over the electrons, and over the holes, must be exchange plus attraction of the BSE run to 5 % of their
+sizes (`GATE exciton_gradient_orbitals`): the two differ by the error of the interpolation, and by much more if the amplitudes belong to orbitals with other phases. The attraction with the $W(0)$ of the
+force pass must be that of the BSE run (`GATE exciton_gradient_screening`).
 
-**What it neglects.** $\kappa_n$ multiplies $d\psi_n$ at the interpolation points only. The interpolation was made for
-products of unchanged orbitals, and the change of its vectors is left out. The [accuracy](#accuracy) contains this error.
+**The changed orbital stays on the FFT grid**, here as in the [ground state](rpa-forces.md). The interpolation vectors are fitted to products of unchanged orbitals. The slope in
+$\psi_n(r_\mu)$ alone would keep these vectors fixed. In CO that leaves out 3 to 4 % of the force of an exciton, whether there are 1500 or 4500 points, and the forces no longer sum to zero ([below](#accuracy)).
 
 **Terms with $q+G=0$.** For a neutral pair the heads cancel, because $\Sigma$ is read at the DFT energies and without $Z$: the head of $W(0)$ widens the GW gap by the energy
 that it adds to the attraction. That is 99 meV in silicon on a $2\times2\times2$ grid, 2.5 eV in the hBN sheet on a $3\times3$ grid and 0.73 eV in an MoS₂ sheet of 108 atoms at Γ, and the
@@ -311,15 +317,15 @@ Cells with displaced atoms, against the derivative of the same energy by finite 
 **Excitons.** The reference is the exciton energy of whole GW and BSE runs, each on its own DFT ground state, with the atoms
 moved by $\pm0.0025$ bohr along x, y and z. "Kernel" is the reference and the force without the GW energies of the bands:
 
-| cell | exciton | force | kernel part alone |
-|---|---|---|---|
-| Si, attraction 0.2 to 0.3 eV | lowest | 0.2 % | 2.6 % |
-| Si | second | 0.3 % | 3.0 % |
-| Si | third | 0.6 % | 1.2 % |
-| Si | mixture of the six lowest | 0.6 % | 6 % of a small rest |
-| hBN sheet, attraction 3.0 eV | lowest | 1.2 % | below 0.02 eV/bohr, as its error |
-| hBN sheet | mixture of the two lowest | 1.2 % | 28 %, 0.02 eV/bohr |
-| hBN sheet, attraction 1.8 eV | third | 0.2 % | 7 % |
+| cell | exciton | force | kernel, eV/bohr | its error |
+|---|---|---|---|---|
+| Si, attraction 0.2 to 0.3 eV | lowest | 0.3 % | 0.34 | 3 % |
+| Si | second | 0.3 % | 0.24 | 3 % |
+| Si | third | 0.6 % | 0.22 | 4 % |
+| Si | mixture of the six lowest | 0.7 % | 0.05 | 7 % |
+| hBN sheet, attraction 3.0 eV | lowest | 1.0 % | 0.02 | 9 % |
+| hBN sheet | mixture of the two lowest | 1.0 % | 0.06 | 5 % |
+| hBN sheet, attraction 1.8 eV | third | 0.2 % | 0.15 | 11 % |
 
 These differences are good to about 10 meV/bohr only. The full-frequency $\Sigma_c$ of a GW run is off by 1 to 2 meV, by an amount that changes by hundredths of a meV with the
 geometry, and the step is 0.005 bohr. That was measured in the MoS₂ sheet with spin–orbit coupling, for an electron and a hole at K, against $\Sigma$ with every
@@ -338,6 +344,32 @@ Exchange and attraction make 6 to 11 % of the force in silicon and 2 to 7 % in h
 stronger attraction. Nearly all of this comes from the change of the orbitals: the change of $W(0)$ contributes 0.3 to 1.7 % in silicon. In hBN it is
 6 % for the lowest exciton and has the other sign for the second one, 6 meV higher, so that 1.6 % are left in their average; for the third it is 0.4 %. DFT slopes in place of the GW slopes of the bands cost 1 to 2 % in silicon, but 26 % for the two lowest excitons of hBN and 10 % for the third. Larger steps mislead: at $\pm0.01$ bohr neighbouring excitons mix, and the reference for
 the third one in silicon is itself 44 % off.
+
+**A molecule.** CO along a general direction in a box of 10 bohr, 50 Ry, the mean of the four lowest singlets at 9.2 eV. The energies of three GW and BSE runs, with bond lengths 0.02 bohr apart, give a
+force of 9.36 eV/Å along the bond, 1.62 of it from the kernel:
+
+| stored bands up to | interpolation points | force along the bond | sum of the forces on C and O, eV/Å |
+|---|---|---|---|
+| 35 eV (60 bands) | 1500 | 0.3 % too large | 0.05 |
+| 62 eV (150 bands) | 1500 | 0.4 % too small | 0.06 |
+| 62 eV (150 bands) | 3000 | 0.5 % too small | 0.05 |
+
+A hole in the highest filled orbital and an electron in the two lowest empty ones, without kernel: 6.62 eV/Å, and 6.63 from the differences of the GW energies.
+Every part of the four singlets is known from differences as well: bands 7.75 eV/Å, their mixing 2.60, orbitals in the kernel −0.96 and $W(0)$ −0.02.
+
+**Conservation of energy.** The same molecule with its bond along a face diagonal, where excitons of different symmetry cross without mixing. It starts at rest at 1.140 Å, close to the equilibrium of the ground state, in the lowest bright singlet
+($5\sigma\to2\pi^*$, 8.97 eV), and follows $E_{\rm RPA}+\Omega$ by velocity Verlet in steps of 0.5 fs. Every step has a DFT, a GW and a BSE run of its own; the exciton is the one most like that of the step before (overlap squared 0.9985 or more),
+the first of the spectrum at the start and the fourth from 1.35 Å on. The bond goes out to 1.512 Å in 15 fs and back to 1.345 Å in 23 fs, with up to 0.59 eV of kinetic energy. Largest changes of the total energy, and of its
+parts against the work of their own forces, in meV:
+
+| stored bands up to | total energy | time step | $E_x-E_{xc}$ | $E_c$ | exciton |
+|---|---|---|---|---|---|
+| 62 eV (150 bands) | 9.0 | 3.2 | 2.9 | 4.0 | 8.9 |
+| 35 eV (60 bands) | 6.1 | 3.2 | 2.1 | 8.3 | 13.7 |
+
+The change belongs to the bond length more than to the time: at the same length it is the same on the way out and back to 1 to 4 meV. The part of the exciton is 0.3 to 0.4 % of the work of its force, 3.3 eV on the way out. With 60 bands $E_c$ has the
+opposite sign and takes half of it away. The forces of the exciton on C and O, 8 to 9.8 eV/Å, balance to 0.09 eV/Å at every step, also where band 2, with 6 % of the hole, comes to lie deeper than $0.75\,E_{\rm gap}$. One of the steps with 60 bands,
+at 1.37 Å, was made with 61, because bands 60 and 61 cross there within 1 meV.
 
 **Weights alone.** All 23 states of the displaced silicon cell within 3.2 eV of the band edges, 17 holes and 6 electrons, one at a time against exact slopes
 with all bands and no interpolation:

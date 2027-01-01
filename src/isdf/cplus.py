@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from common import rank_criterion
-from common.log import get_logger
+from common.log import get_logger, message as log_message
 from distrib_la import checked_local_eigh
 
 log = get_logger(__name__)
@@ -105,6 +105,13 @@ def _pad_eigenmode_exclude(lam, V, *, pad_mask=None, n_logical: int | None = Non
     return rank_pos < n_pad
 
 
+def ratio_and_number(cut: float) -> tuple[float, int]:
+    """``(rcond, number)`` of a cut.  Below 1 it is the least eigenvalue kept over the largest one.  From 1 on (deck key
+    ``zeta_rank``) it is how many functions are kept, those of the largest eigenvalues, none below the default ratio."""
+    from gw.gw_config import ZETA_RCOND_DEFAULT
+    return (float(cut), 0) if cut < 1.0 else (ZETA_RCOND_DEFAULT, int(cut))
+
+
 def factor(C_log, *, rcond: float, rank_log: bool, n_log: int,
            where: str = "zeta rank_truncate", eigh=_default_local_eigh,
            pad_mask=None):
@@ -144,6 +151,7 @@ def factor_from_eigh(lam, V, *, rcond: float, rank_log: bool,
     ``QDiskSpill``.
     """
     from isdf.core import _certify_the_cut, _close_the_cut
+    rcond, number = ratio_and_number(rcond)
     excl = _pad_eigenmode_exclude(
         lam, V, pad_mask=pad_mask, n_logical=n_logical, exclude=exclude,
     )
@@ -156,6 +164,8 @@ def factor_from_eigh(lam, V, *, rcond: float, rank_log: bool,
         phys = None
         lam_max = jnp.max(lam, axis=-1, keepdims=True)   # (nqb,1) largest λ per q
         keep = lam > (rcond * lam_max)       # near-null cut
+    if number:                               # ``lam`` ascends: counted from the largest
+        keep = keep & (jnp.cumsum(keep[..., ::-1], axis=-1)[..., ::-1] <= number)
     # …and the near-null cut is not allowed to stop mid-multiplet.  THIS
     # IS THE SEAM the 6×6×6 saga's §6 conjectured about
     # (tests/known_failures/2026-08-10-ibz-cascade-vs-full-bz-sigma-\
@@ -260,8 +270,9 @@ def report(figures, *, rcond: float, n_log: int,
             f"GATE isdf_cplus_finite: [{where}] got non-finite eigenpairs or C+ factor "
             f"at q indices {bad_q} (n_log={n_log}); want finite eigenvalues and eigenvectors"
         )
+    ratio, number = ratio_and_number(rcond)
     _report_the_cut(figures, where=where,
-                    kappa_certified=rank_criterion.KAPPA_CERTIFIED_GRAM, rcond=rcond)
+                    kappa_certified=rank_criterion.KAPPA_CERTIFIED_GRAM, rcond=ratio)
     if "rank" in figures:
         k, mx, mn, kp, dh, lo, mg = figures["rank"]
         # Per-q conditioning arrays are verbose-only; the main log prints the
@@ -274,6 +285,13 @@ def report(figures, *, rcond: float, n_log: int,
         if keep.size:
             _LAST_RANK[:] = [dict(where=str(where), n_log=int(n_log), rcond=float(rcond),
                                   kept_min=int(keep.min()), kept_max=int(keep.max()))]
+            if keep.min() < number:
+                log.warning(
+                    f"[{where}] zeta_rank = {number}, but only {int(keep.min())} functions are kept at one q: the others lie "
+                    f"below {ratio:.0e} of the largest eigenvalue, or share one with the next. Energies of runs with other "
+                    "numbers do not compare.",
+                    extra=log_message("zeta_rank_not_reached", found=("functions kept", f"{int(keep.min())}"),
+                                      needs=f"{number} at every q", fix="a smaller zeta_rank in all runs"))
 
 
 #: The last :func:`report`'s kept rank, until :func:`take_rank` reads it.
@@ -288,10 +306,11 @@ def take_rank() -> dict | None:
 
 
 def rank_text(rank: dict) -> str:
-    """The ``zeta rank`` row: ``6 of 6 kept per q (rcond 1e-08)``."""
+    """The ``zeta rank`` row: ``6 of 6 kept per q (rcond 1e-08)``, or ``(zeta_rank 6)``."""
     lo, hi = int(rank["kept_min"]), int(rank["kept_max"])
     kept = str(lo) if lo == hi else f"{lo}-{hi}"
-    return f"{kept} of {int(rank['n_log'])} kept per q (rcond {float(rank['rcond']):.0e})"
+    ratio, number = ratio_and_number(rank["rcond"])
+    return f"{kept} of {int(rank['n_log'])} kept per q (" + (f"zeta_rank {number})" if number else f"rcond {ratio:.0e})")
 
 
 def _host(a):

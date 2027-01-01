@@ -43,6 +43,7 @@ from ..wave_rows import (
     pack_real_pairs as _pack_real_pairs,
     padded as _padded,
     pair_real_rows as _pair_real,
+    real_part_rows as _real_part_rows,
     real_rows_sharded_program as _real_rows_sharded_program,
     unpack_real_pairs as _unpack_real_pairs,
     unpair_rows as _unpair,
@@ -171,6 +172,14 @@ def _complex_program(mesh):
     def _pw_complex_rows(x, partner):
         return jax.vmap(_from_real_rows)(x, partner) if partner.ndim == 2 else _from_real_rows(x, partner)
     return _compiled(mesh, _pw_complex_rows, (ROWS, REP), ROWS)
+
+
+@lru_cache(maxsize=2)
+def _real_part_program(mesh):
+    """Real rows of ``Re f(r)`` for rows of any functions ``f``; ``partner``: the places of ``-G - 2k``."""
+    def _pw_real_part(x, partner):
+        return jax.vmap(_real_part_rows)(x, partner) if partner.ndim == 2 else _real_part_rows(x, partner)
+    return _compiled(mesh, _pw_real_part, (ROWS, REP), ROWS)
 
 
 def complex_rows(rows, partner, mesh):

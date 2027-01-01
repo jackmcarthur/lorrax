@@ -289,6 +289,15 @@ def compute_V_xc(
         raise ValueError(f"Unknown XC level: {level}")
 
 
+def compute_E_xc(rho_total: jax.Array, rho_G_total: jax.Array, G_cart: jax.Array, xc_fn: Callable) -> jax.Array:
+    """``sum_r rho eps_xc`` of a GGA (Ry, times the volume of a grid point): the energy whose slope is :func:`compute_V_xc`."""
+    rho, grad_rho = jnp.maximum(rho_total, 1e-10), _compute_grad_array(rho_G_total, G_cart)
+    sigma = jnp.maximum(jnp.sum(grad_rho * grad_rho, axis=0), 0.0)
+    local = xc_fn(rho, jnp.zeros_like(rho))
+    mask = (rho_total > 1e-6) & (sigma > 1e-10)                     # as in _vxc_gga
+    return jnp.sum(rho * (local + jnp.where(mask, xc_fn(rho, sigma) - local, 0.0)))
+
+
 # ═══════════════════════════════════════════════════════════════════════
 #  Level-specific V_xc implementations
 # ═══════════════════════════════════════════════════════════════════════

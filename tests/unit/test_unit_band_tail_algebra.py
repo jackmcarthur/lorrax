@@ -13,7 +13,7 @@ jax.config.update("jax_enable_x64", True)
 
 from gw import band_tail_algebra as algebra                          # noqa: E402
 from solvers.moment_tail import (                                    # noqa: E402
-    COMMON_POLES, cap_psd, confine_zeroth, local_ops, positive_part,
+    COMMON_POLES, cap_psd, confine_zeroth, consistent_third, local_ops, positive_part,
 )
 
 G_S = 2.0
@@ -125,7 +125,7 @@ def test_face_ops_blocked_2d_matches_local_ops_end_to_end(cpu_mesh_2x2, monkeypa
 
 def test_face_ops_positive_part_cap_psd_confine_zeroth_blocked_2d_parity(cpu_mesh_2x2, monkeypatch):
     """Blocked 2D face_ops parity against local_ops on positive_part, 1/2-sided cap_psd,
-    and interior/outlier/below-edge confine_zeroth."""
+    interior/outlier/below-edge confine_zeroth, and consistent_third with a direction far off."""
     import distrib_la  # noqa: F401
     _ = distrib_la.block_inverse
     bi_mod = sys.modules["distrib_la.block_inverse"]
@@ -175,6 +175,15 @@ def test_face_ops_positive_part_cap_psd_confine_zeroth_blocked_2d_parity(cpu_mes
         ref = np.asarray(confine_zeroth(lops, [jnp.asarray(a) for a in m_cur]))[0]
         got = np.asarray(confine_zeroth(fops, [put(a) for a in m_cur]))[0]
         np.testing.assert_allclose(got, ref, atol=1e-6 * max(1.0, float(np.abs(ref).max())))
+
+    # consistent_third: exact moments, and one direction far from any measure, where M_3 itself is negative.
+    for delta3 in (0.0, -2.0 * float(np.linalg.norm(moms[3][0], 2)) * v_hi):
+        m_cur = [*moms[:3], moms[3] + delta3]
+        ref = np.asarray(consistent_third(lops, [jnp.asarray(a) for a in m_cur]))[0]
+        got = np.asarray(consistent_third(fops, [put(a) for a in m_cur]))[0]
+        np.testing.assert_allclose(got, ref, atol=1e-6 * max(1.0, float(np.abs(ref).max())))
+        single = moms[2][0] @ np.linalg.inv(moms[1][0]) @ moms[2][0]
+        assert np.linalg.eigvalsh(got - single).min() > 0.0
 
 
 def test_regular_functional_fused_matches_explicit_loop_and_panel_budget_bounds(monkeypatch):
@@ -663,7 +672,7 @@ def test_faces_per_q_18_window_api_and_safe_face_donation(cpu_mesh_2x2, monkeypa
 def test_a_later_try_gets_back_what_the_first_one_gave_up(cpu_mesh_2x2, real, scale):
     """Where the remainder is negative, beyond the first regular part: on faces the first try gives the raw differences
     up to save room, and later ones make them again from its moments.  The first q keeps the first try, the second
-    takes the third or the fourth, and the matrices are those of the local path, which keeps the differences."""
+    takes a later one, and the matrices are those of the local path, which keeps the differences."""
     b, n = 2, 12
     rng = np.random.default_rng(9)
     dagger = lambda a: np.conj(np.swapaxes(a, 1, 2))
@@ -680,8 +689,10 @@ def test_a_later_try_gets_back_what_the_first_one_gave_up(cpu_mesh_2x2, real, sc
                                        factor=2.0 * G_S / EDGE, return_static=True)
     whole = run(local_ops(), jnp.asarray)
     faces = run(algebra.face_ops(cpu_mesh_2x2), lambda a: jax.device_put(jnp.asarray(a), face))
-    first = 0.01 * (dagger(h) @ low @ h)                            # the regular part of the first try
-    off = [np.abs(np.asarray(whole[1])[q] - first[q]).max() / np.abs(first[q]).max() for q in range(b)]
+    weight = dagger(h) @ low @ h                                    # M_1 of the first try, which no repair changes
+    regular = 0.01 * np.asarray(local_ops().lift(jnp.asarray(weight), 0.01))
+    first = closure[1] / EDGE - weight + sum(c * x for x, c in algebra._REGULAR) * regular
+    off = [np.abs(np.asarray(whole[0][1])[q] - first[q]).max() / np.abs(first[q]).max() for q in range(b)]
     assert off[0] < 1e-12 and off[1] > 1e-3
     for x, y in zip(jax.tree.leaves(whole), jax.tree.leaves(faces)):
         x = np.asarray(x)

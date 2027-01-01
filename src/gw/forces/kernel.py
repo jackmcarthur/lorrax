@@ -1,46 +1,36 @@
 """The electron-hole kernel of an exciton: what the BSE wrote, in the form the backward pass takes.
 
-:mod:`bse.bse_gradient` differentiates the energy of the excitons ``Omega = bands + exchange + attraction`` in the
-band energies, the orbitals at the interpolation points and ``W(0)``.  Three things are left to do with the atoms:
+The energy of the excitons is ``Omega = bands + exchange + attraction``.  :mod:`bse.bse_gradient` hands over their
+amplitudes ``A_cv`` and the pair distribution ``D``.  Three things are left to do with the atoms:
 
 * bands: the density matrix ``P`` replaces the weights; its diagonal goes with the GW energies;
-* orbitals: ``2 Re sum conj(d psi_n(r_mu)) Q_n(mu)`` is ``2 Re <d psi_n|open_n>`` with ``open_n`` a sum of plane
-  waves, :meth:`Kernel.opened`, which joins what the carriers' orbitals follow anyway;
-* ``W(0)``: the pair distribution ``D`` stands where the Green's function stands in Sigma_c, at one more frequency,
+* orbitals: exchange and attraction change by ``sum_n 2 Re <dn|open_n>``, :meth:`Kernel.opened`, which joins what the
+  carriers' orbitals follow anyway;
+* ``W(0)``: the pair distribution stands where the Green's function stands in Sigma_c, at one more frequency,
   ``nu = 0``: ``attraction = - sum_q Tr[W_q D_q^T]``, :meth:`Kernel.line`.
 
 So the kernel costs no pass of its own.  Theory: docs/theory/exciton-forces.md.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from copy import copy
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import jax.numpy as jnp
 import numpy as np
-from jax import lax
-from jax.sharding import NamedSharding, PartitionSpec as P
 
-from ..band_tail_crystal import here
-from .planewaves import FACE, REP, ROWS, Orbitals, Spheres, _compiled, everywhere, from_points
+from common.units import RYD_TO_EV
+
+from .bands import Outer
+from .planewaves import FACE, REP, Orbitals, _compiled, at_points, combine, device_face, everywhere, overlaps
 from .preparation import Preparation, Stack
 
-_SLOPE_SLAB = P(None, None, None, ("x", "y"))
-
-
-class _LazySlope:
-    """Data descriptor preserving dataclass ``Kernel.slope`` while reading SlabIO lazily."""
-
-    def __get__(self, obj, objtype=None):
-        if obj is None:
-            return self
-        val = object.__getattribute__(obj, "_slope")
-        if val is not None:
-            return val
-        return obj._read_slope_host()
-
-    def __set__(self, obj, value):
-        object.__setattr__(obj, "_slope", value)
+#: Largest difference between exchange and attraction with the orbitals on the grid and those of the BSE run, relative to
+#: the sizes of the two.  It is the error of the interpolation, unless the amplitudes belong to other orbitals.
+_SAME_ENERGIES = 0.05
+#: DFT energies (Ry) closer than this count as equal.
+_ONE_LEVEL = 1.0e-4
 
 
 @dataclass(frozen=True)
@@ -55,12 +45,10 @@ class Kernel:
     direct: float
     kgrid: tuple
     density_matrix: np.ndarray          # (n_k, n, n): dOmega = sum P[m, n] <n|dH|m>
-    slope: np.ndarray | None = field(repr=False, compare=False)
-    virial: np.ndarray                  # (n_k, n): Re <psi_n|Q_n>
-    gauge_m: np.ndarray | None = None   # optional (n, n) unitary row rotation M applied to (slope, density_matrix)
-    k_order: np.ndarray | None = None
-    slope_shape: tuple[int, int, int, int] | None = None
-    _mesh: object = field(default=None, repr=False, compare=False)
+    energies: np.ndarray                # (n_k, n) the BSE was given
+    amplitudes: np.ndarray              # (S, n_k, c, v) of the excitons with a weight,
+    shares: np.ndarray                  # (S,) their weights, and
+    exchange_weight: float              # the factor of rho^+ V rho
     #: With ``qp_rotations_file`` the bands above are quasiparticle states: ``<band|state>`` and their energies.
     rotation: np.ndarray | None = None  # (n_k, m, m), both from rotation_first on
     rotation_energy: np.ndarray | None = None
@@ -73,59 +61,19 @@ class Kernel:
     def stop(self) -> int:
         return self.first + self.density_matrix.shape[1]
 
-    def _read_slope_host(self) -> np.ndarray:
-        """Read ``(n_k, n, mu * spins)`` host slope lazily from ``SlabIO`` (used on direct ``.slope`` access)."""
-        from bse.bse_gradient import read_psi_slope_slab
-        from common.collectives import gather_to_host
-        from common.host_spill import safe_delete
-        from file_io.commit_state import open_h5_settled
-
-        if self._mesh is not None:
-            slab = read_psi_slope_slab(self.path, self._mesh, partition_spec=_SLOPE_SLAB)
-            try:
-                raw = np.asarray(gather_to_host(slab))
-            finally:
-                safe_delete(slab)
-            if self.slope_shape is not None:
-                raw = raw[..., :int(self.slope_shape[3])]
-        else:
-            with open_h5_settled(self.path, "r") as f:
-                raw = np.asarray(f["psi_slope"][()])
-        if self.k_order is not None:
-            raw = raw[self.k_order]
-        arr = np.swapaxes(raw, 2, 3).reshape(*raw.shape[:2], -1)
-        if self.gauge_m is not None:
-            arr = np.einsum("ma,kap->kmp", self.gauge_m, arr)
-        return arr
-
     def rotated(self, gauge) -> "Kernel":
-        """Rotate ``density_matrix`` (``M^* P M^T = U^H P U``) and ``slope`` (``M Q``) into ``gauge``'s real basis."""
+        """The same excitons between the real orbitals ``sum_a M[m, a] |a>`` of ``gauge``."""
         if not gauge.is_closed(self.first, self.stop):
             raise ValueError(
                 f"GATE exciton_gradient_orbitals: got: BSE window [{self.first}, {self.stop}) splitting a "
                 "degenerate Gamma multiplet; want: multiplet-closed BSE window; why: rotating a partial "
-                "multiplet requires slopes for the omitted partners; fix: align nval/ncond to closed multiplets."
+                "multiplet requires amplitudes for the omitted partners; fix: align nval/ncond to closed multiplets."
             )
-        m = gauge.submatrix(self.first, self.stop)
-        dm_rot = np.einsum("ma,kab,nb->kmn", m.conj(), self.density_matrix, m)
-        raw_slope = object.__getattribute__(self, "_slope")
-        slope_rot = None if raw_slope is None else np.einsum("ma,kap->kmp", m, raw_slope)
-        new_gauge_m = m if self.gauge_m is None else (m @ self.gauge_m)
-        return Kernel(
-            self.path, self.first, omega=self.omega, bands=self.bands, exchange=self.exchange, direct=self.direct,
-            kgrid=self.kgrid, density_matrix=dm_rot, slope=slope_rot, virial=self.virial, gauge_m=new_gauge_m,
-            k_order=self.k_order, slope_shape=self.slope_shape, _mesh=self._mesh,
-            exciton_weights=self.exciton_weights,
-        )
-
-    def virial_from_overlaps(self, orbitals: Orbitals, r_face, mesh) -> np.ndarray:
-        """``Re <psi_old_n | opened_old_n>`` recovered from rotated ``r = <psi_new | opened_new>``."""
-        n_orb = int(orbitals.rows.shape[1])
-        m_pad = np.zeros((n_orb, n_orb), dtype=np.complex128)
-        lo = self.first - orbitals.first
-        hi = lo + int(self.gauge_m.shape[0])
-        m_pad[lo:hi, lo:hi] = self.gauge_m
-        return np.asarray(here(_rotated_virial_program(mesh)(r_face, everywhere(m_pad, mesh))))
+        m, n_v = gauge.submatrix(self.first, self.stop), self.amplitudes.shape[3]
+        return replace(
+            self, density_matrix=np.einsum("ma,kab,nb->kmn", m.conj(), self.density_matrix, m),
+            energies=self.energies @ (np.abs(m) ** 2).T,
+            amplitudes=np.einsum("ca,skab,vb->skcv", m[n_v:, n_v:].conj(), self.amplitudes, m[:n_v, :n_v]))
 
     def on_rows(self, orbitals: Orbitals, values, axis: int) -> np.ndarray:
         """An axis of the window as an axis of rows of ``orbitals``, which hold the whole window."""
@@ -134,48 +82,80 @@ class Kernel:
         pad[axis] = (before, orbitals.rows.shape[1] - before - np.shape(values)[axis])
         return np.pad(values, pad)
 
-    def rest(self, orbitals: Orbitals, weights, mesh):
-        """``P`` without the weights that go with the GW energies, a face."""
-        from common.collectives import device_put_process_local
-        p = self.on_rows(orbitals, self.on_rows(orbitals, self.density_matrix, 1), 2)
-        n = np.arange(p.shape[1])
-        p[:, n, n] -= weights
-        return device_put_process_local(p, NamedSharding(mesh, FACE))
+    def opened(self, orbitals: Orbitals, stored, field, matrices: Stack, row: int):
+        """Rows ``open_n``: exchange and attraction change by ``sum_n 2 Re <dn|open_n>`` with the orbitals.
 
-    def opened(self, orbitals: Orbitals, spheres: Spheres, basis, mesh):
-        """Rows ``open_n(G) = N_r^(-1/2) sum_mu exp(-i (k + G) r_mu) Q_n(mu)``."""
-        from common.host_spill import safe_delete
-        raw_slope = object.__getattribute__(self, "_slope")
-        if raw_slope is None:
-            from bse.bse_gradient import read_psi_slope_slab
-            slab = read_psi_slope_slab(self.path, mesh, partition_spec=_SLOPE_SLAB)
-            try:
-                n_mu = int(self.slope_shape[3]) if self.slope_shape is not None else len(basis.canonical_indices)
-                before = self.first - orbitals.first
-                has_k_order = self.k_order is not None
-                has_gauge = self.gauge_m is not None
-                k_ord_dev = everywhere(
-                    self.k_order if has_k_order else np.zeros(1, dtype=np.int32), mesh,
-                )
-                gauge_dev = everywhere(
-                    np.asarray(self.gauge_m, dtype=np.complex128) if has_gauge else np.zeros((1, 1), dtype=np.complex128),
-                    mesh,
-                )
-                rows = _slope_slab_to_rows_program(
-                    mesh, int(orbitals.rows.shape[1]), int(before), int(n_mu), has_gauge, has_k_order,
-                )(slab, k_ord_dev, gauge_dev)
-            finally:
-                safe_delete(slab)
-            try:
-                return from_points(rows, spheres, basis.canonical_indices, basis.lattice, mesh)
-            finally:
-                safe_delete(rows)
-        from common.collectives import device_put_process_local
-        rows = device_put_process_local(self.on_rows(orbitals, raw_slope, 1), NamedSharding(mesh, ROWS))
-        try:
-            return from_points(rows, spheres, basis.canonical_indices, basis.lattice, mesh)
-        finally:
-            safe_delete(rows)
+        With the partners ``|P_c> = sum_v A_cv^* |v>`` of an electron and ``|P_v> = sum_c A_cv |c>`` of a hole,
+
+            attraction:  open_n(r) = - sum_nu W(r, nu) [sum_a psi_a(r) P_a(nu)^*] P_n(nu),  ``a`` of the kind of ``n``;
+            exchange:    open_c = w U P_c,  open_v = w U^* P_v,  with ``U`` the potential of ``rho = sum_c psi_c P_c^*``.
+
+        The varied orbital stays on the grid, as in :mod:`gw.forces.bands`: its products with the others were not among
+        those the interpolation vectors were fitted to.  ``row`` of ``matrices``: ``-(1 + K)^-1`` at zero frequency, weights
+        of q included.
+        """
+        from distrib_la import matmul
+        mesh, prep, n_v = stored.mesh, stored.prep, self.amplitudes.shape[3]
+        n = self.first + np.arange(self.stop - self.first)
+        kinds = [np.pad(on * np.ones((len(orbitals.energy), 1)), ((0, 0), (self.first, 0)))
+                 for on in (n >= prep.n_occ, n < prep.n_occ)]       # electrons and holes, over all bands
+        only = [everywhere(orbitals.pad(x)[..., None], mesh) for x in kinds]
+        half = matmul(stored.frame, matrices.all_q(row), mesh=mesh, batched_route="auto")
+        total, excitons = jnp.zeros_like(orbitals.rows), list(zip(self.shares, self.amplitudes))
+        if orbitals.real_gamma:                                     # both energies are sums over the two real parts of A
+            excitons = [(share, x + 0.0j) for share, a in excitons for x in _real_parts(a)]
+        else:                                                       # sum_a psi_a(r) P_a(nu)^* is not real, whatever W is
+            half = half + 0.0j
+        for share, a in excitons:
+            mix = np.zeros((len(a), len(n), len(n)), complex)       # |P_n> = sum_m mix[n, m] |m>
+            mix[:, n_v:, :n_v], mix[:, :n_v, n_v:] = np.conj(a), np.swapaxes(a, 1, 2)
+            partner = combine(device_face(self.on_rows(orbitals, self.on_rows(orbitals, mix, 1), 2), mesh), orbitals.rows, mesh)
+            pair = replace(orbitals, points=at_points(partner, stored.spheres, prep.meta, mesh, real_gamma=orbitals.real_gamma))
+            outer, inside = Outer(pair, mesh), copy(stored)         # the points of the partners in the place of their own
+            inside.bands = inside.occupied = pair
+            inside.by_point = outer.by_point
+            made = inside.act([half], outer, kinds, kinds, ((0, 0, 0, 1.0), (0, 1, 1, 1.0)), need_t=False)[1]
+            if self.exchange_weight != 0.0:
+                re, im = (field.density(pair, z * partner * only[0]) for z in (1.0, -1.0j))
+                u = self.exchange_weight * _potential_at_zero(prep.potentials, 0.5 * (re - 1.0j * im).reshape(field.grid))
+                made = [x + field.on(v, replace(pair, rows=partner)) for x, v in zip(made, (u, np.conj(u)))]
+            total = total + float(share) * sum(x * on for x, on in zip(made, only))
+        prep.lap("exchange and attraction", total)
+        return total
+
+    def overlaps(self, orbitals: Orbitals, opened, n_occ: int, mesh) -> np.ndarray:
+        """``r[k, m, n] = <m|open_n>``.  Its trace over the electrons, or the holes, is exchange plus attraction."""
+        from common.collectives import gather_to_host
+        r = np.asarray(gather_to_host(overlaps(orbitals.rows, opened, mesh)))
+        each, filled = np.einsum("knn->n", r).real, orbitals.first + np.arange(r.shape[1]) < n_occ
+        found, want = np.array([each[~filled].sum(), each[filled].sum()]), self.exchange + self.direct
+        error = np.abs(found - want).max() / max(abs(self.exchange) + abs(self.direct), 1.0e-30)
+        if not error < _SAME_ENERGIES:
+            raise ValueError(
+                f"GATE exciton_gradient_orbitals: got: exchange and attraction of {found[0] * RYD_TO_EV:.5f} and "
+                f"{found[1] * RYD_TO_EV:.5f} eV from the orbitals of electron and hole, and {want * RYD_TO_EV:.5f} eV in "
+                f"{self.path}; want: the same to {_SAME_ENERGIES:.0%} of their sizes; why: the amplitudes belong to single "
+                "orbitals, phases included; fix: a BSE run on the restart file of this GW run, with the same WFN and "
+                "centroids, or more interpolation points.")
+        return r
+
+    def mixing(self, orbitals: Orbitals, r, weights, n_occ: int) -> np.ndarray:
+        """``mixing[m, n]`` of :class:`gw.forces.bands.Outer`: ``(r[m, n] - r[n, m]^*) / (e_n - e_m)``, and the bands.
+
+        Among the electrons of the window, or among its holes, that is ``P[m, n]`` times the ratio of their distances in
+        GW and DFT, as the amplitudes solve the BSE; for equal energies the ratio counts as one.  Taken that way it has no
+        small denominators.  ``weights``: the part of the diagonal that goes with the GW energies.
+        """
+        band, e = orbitals.first + np.arange(r.shape[1]), orbitals.energy
+        kind = np.where((band >= self.first) & (band < self.stop), np.where(band < n_occ, 1, 2), 0)
+        d, d_gw = (x[:, None, :] - x[:, :, None] for x in (e, self.on_rows(orbitals, self.energies, 1)))
+        apart, same = np.abs(d) >= _ONE_LEVEL, (kind[:, None] == kind) & (kind > 0)
+        d = np.where(apart, d, 1.0)
+        p = self.on_rows(orbitals, self.on_rows(orbitals, self.density_matrix, 1), 2)
+        out = np.where(same, p * np.where(apart, d_gw / d, 1.0), np.where(apart, (r - np.conj(np.swapaxes(r, 1, 2))) / d, 0.0))
+        at = np.arange(len(band))
+        out[:, at, at] -= weights
+        return out
 
     def line(self, prep: Preparation) -> Stack:
         """``N_k D_q^T`` between interpolation points, ``D_q = sum_R exp(2 pi i q R) D_R``."""
@@ -209,23 +189,22 @@ class Kernel:
         return out
 
 
-Kernel.slope = _LazySlope()
+def _real_parts(amplitude) -> list:
+    """Real and imaginary part, with the phase that makes the second one small; without it if it is rounding."""
+    turned = amplitude * np.exp(-0.5j * np.angle(np.sum(amplitude**2)))
+    return [x for x in (turned.real, turned.imag) if np.sum(x**2) > 1.0e-10 * np.sum(np.abs(amplitude) ** 2)]
 
 
-@lru_cache(maxsize=2)
-def _rotated_virial_program(mesh):
-    """``Re diag(M^T r M^*)`` on a distributed ``FACE`` overlap matrix ``r``."""
-    from lxkit import ordered_psum
-
-    def local(r, m_pad):
-        nx, ny = int(r.shape[1]), int(r.shape[2])
-        ix, iy = lax.axis_index("x") * nx, lax.axis_index("y") * ny
-        m_x = lax.dynamic_slice_in_dim(m_pad, ix, nx, axis=0)
-        m_y = lax.dynamic_slice_in_dim(m_pad, iy, ny, axis=0)
-        part = jnp.einsum("an,kab,bn->kn", m_x, r, jnp.conj(m_y)).real
-        return ordered_psum(part, ("x", "y"))
-
-    return _compiled(mesh, local, (FACE, REP), REP)
+def _potential_at_zero(potentials, density) -> np.ndarray:
+    """``v`` at ``q = 0`` of a function on the grid, with the plane waves and the cutoff of the interpolation vectors."""
+    from common.fft_helpers import SphereBoxPlan
+    box = SphereBoxPlan.full(density.shape)
+    iq = int(np.flatnonzero(~np.any(np.round(potentials.q, 9), axis=1))[0])
+    live, waves = potentials.live[iq], np.asarray(box.rbox_to_compact(jnp.asarray(density, complex)))
+    at = tuple(potentials.g[iq][:, live] % np.array(density.shape)[:, None])
+    out = np.zeros(density.shape, complex)
+    out[at] = potentials.v[iq][live] * waves[at]
+    return np.asarray(box.compact_to_rbox(jnp.asarray(out))) * density.size
 
 
 @lru_cache(maxsize=4)
@@ -242,47 +221,8 @@ def _to_momenta_program(mesh, kgrid: tuple[int, int, int]):
     return _compiled(mesh, local, (FACE, REP), FACE)
 
 
-@lru_cache(maxsize=8)
-def _slope_slab_to_rows_program(
-    mesh, nb_pad: int, before: int, n_mu: int, has_gauge: bool, has_k_order: bool,
-):
-    """Convert SlabIO ``psi_slope (n_k, n_bse, n_s, n_mu_pad)`` on ``_SLOPE_SLAB`` -> ``ROWS (n_k, nb_pad, n_mu*n_s)``."""
-    from lxkit import all_to_all
-
-    def local(slab, k_order, gauge_m):
-        if has_k_order:
-            slab = jnp.take(slab, k_order, axis=0)
-        if has_gauge:
-            slab = jnp.einsum("ma,kasp->kmsp", gauge_m, slab)
-        n_k, n_bse, n_s, n_mu_loc = (int(d) for d in slab.shape)
-        flat = jnp.swapaxes(slab, 2, 3).reshape(n_k, n_bse, n_mu_loc * n_s)
-        after = int(nb_pad) - int(before) - n_bse
-        padded = jnp.pad(flat, ((0, 0), (int(before), after), (0, 0)))
-
-        def _one_k(x_k):
-            y_k = all_to_all(x_k, ("x", "y"), split_axis=0, concat_axis=1, tiled=True)
-            return lax.slice_in_dim(y_k, 0, int(n_mu) * n_s, axis=1)
-
-        return lax.map(_one_k, padded)
-
-    return _compiled(mesh, local, (_SLOPE_SLAB, REP, REP), ROWS)
-
-
 def read_kernel(path: str, k_crys, mesh) -> Kernel | None:
-    """The slopes in ``path``, or None if it holds weights only."""
+    """The kernel in ``path``, or None if it holds weights only."""
     from bse.bse_gradient import read_exciton_gradient
-
-    eg = read_exciton_gradient(path, k_crys=k_crys, mesh=mesh, load_slope=False)
-    if eg is None:
-        return None
-    slope = (
-        None if eg.psi_slope is None
-        else np.swapaxes(eg.psi_slope, 2, 3).reshape(*eg.psi_slope.shape[:2], -1)
-    )
-    return Kernel(
-        eg.path, eg.first, omega=eg.omega, bands=eg.bands, exchange=eg.exchange, direct=eg.direct,
-        kgrid=eg.kgrid, density_matrix=eg.density_matrix, virial=eg.virial, slope=slope,
-        k_order=eg.k_order, slope_shape=eg.psi_slope_shape, _mesh=mesh,
-        rotation=eg.rotation, rotation_energy=eg.rotation_energy, rotation_first=eg.rotation_first,
-        rotation_between=eg.rotation_between, exciton_weights=getattr(eg, "exciton_weights", None),
-    )
+    found = read_exciton_gradient(path, k_crys=k_crys, mesh=mesh)
+    return None if found is None else Kernel(**{k: v for k, v in vars(found).items() if k != "kpts"})

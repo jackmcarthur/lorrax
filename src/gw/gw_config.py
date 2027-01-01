@@ -1489,6 +1489,9 @@ _DEFAULTS = {
     "degen_avg_tol_ry": 1.0e-6,
     # Rank-truncation cutoff (relative to λ_max, per q); canonical constant above.
     "zeta_rcond":           ZETA_RCOND_DEFAULT,
+    # Instead of that cutoff: how many functions are kept per q, those of the largest eigenvalues (0: as the cutoff has it).
+    # The same number in all runs makes E_c comparable between geometries (docs/theory/rpa-forces.md, "Accuracy").
+    "zeta_rank":            0,
     # Memory / chunking
     "memory_per_device_gb": 0.0,  # 0 = auto-detect
     "mc_average_vcoul_body": True,
@@ -2853,6 +2856,16 @@ def _input_memory_group(
     return (memory)
 
 
+def _zeta_cut(params) -> float:
+    """``zeta_rcond``, or ``zeta_rank`` where the deck fixes the number of functions (:func:`isdf.cplus.ratio_and_number`)."""
+    ratio, number = float(params["zeta_rcond"]), int(params.get("zeta_rank") or 0)
+    if number < 0 or (number > 0 and ratio != ZETA_RCOND_DEFAULT):
+        raise ValueError(
+            f"GATE zeta_rank: got: zeta_rank = {number} and zeta_rcond = {ratio:g}; want: one of the two, and a positive number; "
+            "why: both set the cut of the ISDF fit; fix: remove zeta_rcond from the deck, or zeta_rank.")
+    return float(number) if number else ratio
+
+
 def _input_backend(
         params, runtime_platform):
     """Produce the resolved factorization and contraction backends."""
@@ -2865,7 +2878,7 @@ def _input_backend(
     backend = BackendConfig(
         zeta_ridge=0.0,
         charge_zeta_solve="rank_truncate",
-        zeta_rcond=float(params["zeta_rcond"]),
+        zeta_rcond=_zeta_cut(params),
         gamma_contract_mode="take",
     )
     return (backend)
@@ -4809,7 +4822,7 @@ class BackendConfig:
     """Factorization and contraction settings resolved once at startup."""
     zeta_ridge: float          # charge-CCT Tikhonov ridge ε (rel. to tr/n)
     charge_zeta_solve: str     # "rank_truncate" | "cholesky"
-    zeta_rcond: float          # rank-truncation cutoff (·λ_max)
+    zeta_rcond: float          # rank-truncation cutoff (·λ_max), or from 1 on the number of functions (zeta_rank)
     gamma_contract_mode: str  # "take" | "einsum" | "scan"
 
     def summary(self) -> str:

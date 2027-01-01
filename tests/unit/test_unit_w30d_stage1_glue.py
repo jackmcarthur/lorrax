@@ -85,6 +85,48 @@ def test_p0_1_cct_host_syncs_zstores_max_agrees_and_no_room_swallow():
 # =============================================================================
 
 
+def test_zeta_rank_keeps_the_same_number_of_functions(cpu_mesh_2x2, monkeypatch):
+    """A cut of 1 or more is how many functions every q keeps, those of the largest eigenvalues, with pads between them and on
+    the face.  One that would reach below the default ratio keeps fewer and says so.  The deck calls it ``zeta_rank``."""
+    from gw.gw_config import ZETA_RCOND_DEFAULT, _zeta_cut
+    from isdf import core, cplus
+    rng, n = np.random.default_rng(31), 12
+    spectra = [2.0 ** -np.arange(0.0, 4 * n, 4)[::-1], 2.0 ** -np.arange(0.0, 2 * n, 2)[::-1]]
+    assert [int((e > ZETA_RCOND_DEFAULT).sum()) for e in spectra] == [7, 12]        # what the cutoff keeps
+    c = np.stack([_make_spd_matrix(rng, n, e) for e in spectra])
+
+    def best(number):
+        """``C^+`` of the ``number`` largest eigenvalues."""
+        w, v = np.linalg.eigh(c)
+        return np.stack([(v[q][:, -k:] / w[q][-k:]) @ v[q][:, -k:].conj().T for q, k in enumerate(number)])
+    live = np.array([0, 1, 3, 4, 6, 7, 8, 10, 11, 12, 14, 15])
+    wide = np.zeros((2, 16, 16), complex)
+    wide[:, live[:, None], live] = c
+    pads = np.isin(np.arange(16), live, invert=True)
+    said = []
+    monkeypatch.setattr(cplus.log, "warning", lambda text, **_kw: said.append(text))
+    for number, kept in ((3, (3, 3)), (7, (7, 7)), (9, (7, 9))):
+        want = best(kept)
+        for tag, a, more in (("whole", c, dict(n_logical=n)), ("pads between", wide, dict(pad_mask=jnp.asarray(pads)))):
+            b, figures = cplus.factor_from_eigh(*map(jnp.asarray, np.linalg.eigh(a)), rcond=float(number), rank_log=True, **more)
+            got = np.asarray(b) @ np.asarray(b).conj().swapaxes(1, 2)
+            got = got if tag == "whole" else got[:, live[:, None], live]
+            np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-6 * np.abs(want).max(), err_msg=f"{tag} {number}")
+            assert tuple(np.asarray(figures["rank"][0])) == kept, (tag, number)
+        said.clear()
+        b = np.asarray(core.factor_c_q(jax.device_put(c, jax.NamedSharding(cpu_mesh_2x2, jax.P(None, "x", "y"))), cpu_mesh_2x2,
+                                       zeta_rcond=float(number)))
+        np.testing.assert_allclose(b @ b.conj().swapaxes(1, 2), want, rtol=1e-6, atol=1e-6 * np.abs(want).max())
+        assert len(said) == (number == 9) and all("zeta_rank = 9, but only 7" in text for text in said)
+        text = cplus.rank_text(cplus.take_rank())
+        assert text == f"{'7-9' if number == 9 else number} of 12 kept per q (zeta_rank {number})"
+
+    assert _zeta_cut(dict(zeta_rcond=1e-8, zeta_rank=5)) == 5.0 and _zeta_cut(dict(zeta_rcond=1e-6)) == 1e-6
+    for bad in (dict(zeta_rcond=1e-6, zeta_rank=5), dict(zeta_rcond=1e-8, zeta_rank=-1)):
+        with pytest.raises(ValueError, match="GATE zeta_rank"):
+            _zeta_cut(bad)
+
+
 @pytest.mark.parametrize("case", ["well_conditioned", "tiny_neg_roundoff", "rank_deficient"])
 def test_p0_2_cplus_factor_from_eigh_pad_mask_and_suffix_parity(case):
     """``cplus.factor_from_eigh`` with interleaved ``pad_mask`` or suffix ``n_logical``

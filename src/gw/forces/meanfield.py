@@ -33,9 +33,9 @@ from jax import lax
 from common.fft_helpers import SphereBoxPlan
 
 from ..band_tail_crystal import _compute_density_via_qsgw, everywhere, here
-from ..wave_rows import pack_real_pairs, pair_real_rows, real_rows_sharded_program, unpack_real_pairs, unpair_rows
+from ..wave_rows import pack_real_pairs, pair_real_rows, unpack_real_pairs, unpair_rows
 from .planewaves import (
-    REP, ROWS, Orbitals, _compiled, _slice_rows_local_program, complex_rows, project_out_rows)
+    REP, ROWS, Orbitals, _compiled, _real_part_program, _slice_rows_local_program, complex_rows, project_out_rows)
 
 #: Maximum share of the per-device budget that resident grid-space occupied ``MeanField.psi`` may occupy.
 #: Above this share (e.g. 500-1000 atom ``nk=4`` systems), ``self.psi`` stays ``None`` (0 B persistent HBM)
@@ -763,8 +763,13 @@ class MeanField:
     # -- Rows of real functions ------------------------------------------------
 
     def real(self, rows):
-        """Rows as real ones, half the memory and a quarter of the work in a product, if they are real functions of r."""
-        return real_rows_sharded_program(self.mesh, ROWS)(rows) if getattr(self, "_real_gamma", False) else rows
+        """Where the orbitals are real functions of r: the real part of ``rows`` as real rows, half the memory and a quarter
+        of the work in a product.
+
+        Only that part of an adjoint meets the orbitals and ``dH``.  Terms with complex times leave an imaginary one as well,
+        because they come as one of two conjugate halves (:meth:`gw.forces.bands.StoredBands.halves`).
+        """
+        return _real_part_program(self.mesh)(rows, self._partner) if getattr(self, "_real_gamma", False) else rows
 
     def as_complex(self, rows):
         return rows if jnp.iscomplexobj(rows) else complex_rows(rows, self._partner, self.mesh)
@@ -964,6 +969,11 @@ class MeanField:
             return v_flat if is_rep else self.put(v_flat)
         v_arr = np.asarray(v).reshape(-1)
         return self.put(np.asarray(v_arr, dtype=np.float64) if cast_real else v_arr)
+
+    def e_xc(self) -> float:
+        """The xc energy (Ry per cell) that E_x and E_c replace: with ``nlcc`` that of the valence density alone."""
+        from psp.dft_operators import compute_E_xc
+        return float(compute_E_xc(*self.replaced_density, truncation_2d=self.slab)) * self.volume_element
 
     def on(self, v, orbitals: Orbitals):
         """``v psi_n`` as rows for one function ``v`` ``(n_r,)`` of the grid."""

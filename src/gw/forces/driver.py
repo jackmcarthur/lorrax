@@ -694,6 +694,7 @@ class ForceSession:
         g_corr, p_corr = self._gradient("RPA correlation force", rpa_slope, symmetrize=True)
         del rpa_slope
         e_x, ex_slope = _energies.exchange_minus_xc(self.work)
+        e_xc = self.work.field.e_xc() if hasattr(self.work.field, "e_xc") else None
         g_ex, p_ex = self._gradient("force of E_x - E_xc", ex_slope, symmetrize=True)
         del ex_slope
         g_tot = g_corr + g_ex
@@ -719,6 +720,8 @@ class ForceSession:
             "e_x": float(e_x),
             "e_total": float(e_c + e_x),
         }
+        if e_xc is not None:                                        # what E_x and E_c replace in the energy of the DFT run
+            en_ry["e_xc"] = float(e_xc)
         if "cell_energy_ev" in receipt:
             en_ry["cell"] = float(receipt["cell_energy_ev"]) / RYD_TO_EV
         if "start_ev" in receipt and getattr(self.work.field, "other", None) is not None:
@@ -747,6 +750,7 @@ class ForceSession:
             "rpa_exchange": g_ex,
             "e_c": float(e_c),
             "e_x": float(e_x),
+            "e_xc": e_xc,
             "record": rec,
         }
 
@@ -928,7 +932,7 @@ class ForceSession:
 
 def _write_rpa_dat(base: Path, wfn, prep, work, rpa_res: dict[str, Any], note: str) -> str:
     path = str(base / "rpa_forces.dat")
-    e_c, e_x = rpa_res["e_c"], rpa_res["e_x"]
+    e_c, e_x, e_xc = rpa_res["e_c"], rpa_res["e_x"], rpa_res.get("e_xc")
     write_forces(path, wfn, {
         "to add to the DFT forces": -rpa_res["rpa"],
         "of E_x - E_xc[DFT]": -rpa_res["rpa_exchange"],
@@ -938,6 +942,11 @@ def _write_rpa_dat(base: Path, wfn, prep, work, rpa_res: dict[str, Any], note: s
         "Not in the file: the forces of the DFT run itself.",
         f"E_c = {e_c * RYD_TO_EV:.8f} eV per cell, E_x = {e_x * RYD_TO_EV:.8f} eV without its "
         "q + G = 0 term",
+        *([] if e_xc is None else [
+            f"To add to the energy of the DFT run: E_x - E_xc + E_c = {(e_x + e_c - e_xc) * RYD_TO_EV:.8f} eV per cell, where "
+            f"E_xc = {e_xc * RYD_TO_EV:.8f} eV is that of the valence density" + (
+                " alone; E_DFT keeps what the core charge adds to it" if getattr(work.field, "nlcc", False)
+                else " and the core charge")]),
         "The cell around q = 0, for E_x and E_c together, "
         + (f"is in E_c: {prep.receipt['cell_energy_ev']:.7f} eV" if "cell_energy_ev" in prep.receipt
            else "is left out: head_correction = off"),
