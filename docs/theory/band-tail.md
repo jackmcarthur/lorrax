@@ -668,7 +668,8 @@ the sampled response of the stored bands agree to $10^{-5}$ to $10^{-4}$ of thei
   exchange sums (10 energies, 8 matrices; 112 for $X$ up to 5 eV). Measured on one GPU, second run of each: silicon
   at 60 Ry with 64 k points and 20 bands 36.9 s against 35.2 s for the pole model (the stored response at the
   frequencies 0.8 s); TiO$_2$ with 146 bands and 1,168 points on 2×2×3 k points 68.7 s against 62.3 s; NaCl with
-  27 bands, where no model is fitted, 25.9 s against 33.1 s.
+  27 bands, where no model is fitted, 26.7 s against 32.9 s; silicon with 26 bands and 242 single poles 35.0 s against
+  32.5 s.
 - *Memory.* The eight $D_p$ of every q wait between the stages in the place of the pole model's matrices. In the
   TiO$_2$ run (6 q) the peak on the device is 12.4 GB against 10.3 GB for the pole model with whole matrices per
   device, and 9.3 against 8.3 GB on faces. The store of the stored response ($8N_qN_\mu^2$, 1.0 GB there) stays on the
