@@ -250,17 +250,31 @@ def test_linear_stage_against_the_sum_over_excitations(n_low, n_moments):
 
 
 def test_trials_of_the_single_poles_do_not_feel_high_energies(monkeypatch):
-    """Two more energies with matrices of zero leave the closure as it is.
+    """Two more energies with matrices of zero leave the closure as it is, whatever their trial functions are.
 
     The trial functions of the single poles are interpolated between zero and the lowest three energies.  Between
-    all energies (a prototype did that) the added ones change the result, although they carry nothing."""
+    all energies (a prototype did that) the weights of the polynomial in w / (1 + w) add up to hundreds for a band
+    edge of 11 eV and eight energies, and to 1e5 for twelve: errors of the high trial functions then decide."""
+    from solvers.moment_tail import _interpolation
+    edge_ev, pole = 11.3, jax.numpy.asarray([1.5 / 11.3])
+    for n, least in ((8, 1.0e2), (12, 1.0e4)):
+        u = np.concatenate([[0.0], np.geomspace(4.0, 0.4 * 80.0 * RYD_TO_EV, n - 1)]) * EV
+        nodes = (0.0, *(bts.markov_energies(u, 5.0 * EV, 1.08 * 80.0) / (edge_ev * EV)))
+        assert float(np.abs(np.asarray(_interpolation(nodes, pole))).sum()) > least
+        assert float(np.abs(np.asarray(_interpolation(nodes[:bts._POLE_TRIALS], pole))).sum()) < 20.0
     _, plain, exact, _, _ = _linear_case(3, 5)
+    assert abs(plain / exact - 1.0) < CLOSURE_ERROR
+    # Trial functions of the two added energies that are wrong by a tenth: nothing may read them.
+    ritz, top = bts.ritz_vectors, float(bts.sample_rule(80.0).energies[-1]) / 2.5
+    def wrong(ops, moments, shift, **kw):
+        t0, t1 = ritz(ops, moments, shift, **kw)
+        return (t0, t1) if shift <= 1.001 * top else (1.1 * t0, 0.9 * t1)
+    monkeypatch.setattr(bts, "ritz_vectors", wrong)
     _, more, _, _, _ = _linear_case(3, 5, extra=(2000.0, 6000.0))
-    assert abs(more / plain - 1.0) < 1.0e-10 and abs(plain / exact - 1.0) < CLOSURE_ERROR
+    assert abs(more / plain - 1.0) < 1.0e-10, (more, plain)
     monkeypatch.setattr(bts, "_POLE_TRIALS", None)
-    _, every, _, _, _ = _linear_case(3, 5)
     _, every_more, _, _, _ = _linear_case(3, 5, extra=(2000.0, 6000.0))
-    assert abs(every_more / every - 1.0) > 1.0e-8, (every, every_more)
+    assert abs(every_more / plain - 1.0) > 1.0e-6, (every_more, plain)
 
 
 def test_keys_refuse_without_the_band_tail():
