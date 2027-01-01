@@ -323,6 +323,7 @@ def test_the_deck_is_read_with_the_keys(tmp_path):
     (_SAMPLES[:2], "w_imaginary_samples_static_w: got: write_restart_tensors = true"),         # and of the restart file
     (_SAMPLES + ("write_wfn_h5 = true",), "w_imaginary_samples_diagonal: got: write_wfn_h5 = true"),
     (_SAMPLES + ("write_qsgw_datasets = true",), "w_imaginary_samples_diagonal: got: write_qsgw_datasets = true"),
+    (_SAMPLES + ("band_tail_indicators = true",), "w_imaginary_samples_indicators: got: band_tail_indicators = true"),
     (("w_samples_without_poles = true",), "w_samples_without_poles: got: w_samples_without_poles = true without"),
     (_SAMPLES + ("rpa_forces = true", "forces_only = true"),
      "band_tail_outside_forces: got: w_imaginary_samples = true with rpa_forces"),
@@ -332,7 +333,8 @@ def test_the_deck_is_read_with_the_keys(tmp_path):
 ])
 def test_the_deck_alone_refuses(tmp_path, lines, gate):
     """What the samples do not give is refused when the deck is read, before anything is computed: head and wings,
-    a static W for a restart, rotated states and matrices of Sigma, forces (with and without forces_only)."""
+    a static W for a restart, rotated states and matrices of Sigma, the half distance of the two estimates of the
+    closure (``band_tail_indicators``), forces (with and without forces_only)."""
     with pytest.raises(ValueError, match=f"GATE {gate}.*want: .*why: .*fix: "):
         _read(tmp_path, *_DECK, *lines)
 

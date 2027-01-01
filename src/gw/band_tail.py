@@ -2135,7 +2135,9 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
         open_tangential_model, read_tangential_matrix, validate_tangential_model)
     from .v_source import VSource
     indicator_file = _indicator_path(config)
-    indicators = bool(getattr(getattr(config, "sigma", None), "band_tail_indicators", False))
+    # The stage of the samples does not form the two estimates apart (GATE w_imaginary_samples_indicators).
+    indicators = (tail.samples is None
+                  and bool(getattr(getattr(config, "sigma", None), "band_tail_indicators", False)))
     lap = Laps(tail.receipt["seconds"])
     n_q, n = int(tail.wedge.n_wedge), int(meta.mu_basis.n_packed)
     line = tail.crystal is not None

@@ -45,8 +45,9 @@ v1.0 (Dec 2026), newest first. Binding rulings:
 - **`exciton_gradient.h5`** holds the amplitudes and band energies of the excitons instead of
   slopes at the interpolation points. Files of older BSE runs are refused
   (`GATE exciton_gradient_amplitudes`): repeat the BSE run.
-- **Forces** refuse `band_tail_moments = 5`, `band_tail_outside` and `band_tail_exact` when the
-  deck is read (`GATE band_tail_outside_forces`); with `forces_only` they were ignored before.
+- **Forces** refuse `band_tail_moments = 5`, `band_tail_outside`, `band_tail_exact` and
+  `w_imaginary_samples` when the deck is read (`GATE band_tail_outside_forces`); with
+  `forces_only` the first three were ignored before.
 - **New keys:** `band_tail = true` sets the recommended closure
   ([settings](docs/theory/band-tail.md#settings)); `zeta_rank` keeps the same number of
   functions in every ISDF fit ([input reference](docs/input_reference.md));
@@ -54,6 +55,19 @@ v1.0 (Dec 2026), newest first. Binding rulings:
   its force, the pairs of omitted transitions outside of the space of the interpolation
   vectors ([equations and numbers](docs/theory/rpa-forces.md#outside)). It is off by
   default, and nothing changes without it.
+- **New keys of the quasiparticle path, all `false` by default:** `band_tail_indicators = true`
+  writes `band_tail_indicators.dat` beside `sigma_diag.dat` (output only): for every state,
+  half the distance of the two estimates of the closure and the term outside of the
+  interpolation space; use it to judge whether a run has enough stored bands
+  ([what the numbers are worth](docs/theory/band-tail.md#indicators)).
+  `w_imaginary_samples = true` takes W from eight samples on the imaginary axis, with the
+  band tail in them, in the place of the complete pole model; use it for band-diagonal
+  one-shot energies near the gap, without head correction, forces or a BSE run after it
+  ([theory and limits](docs/theory/band-tail.md#samples)). `w_samples_without_poles = true`
+  (only with the former) leaves the single poles out, for comparisons.
+  `band_tail_indicators` is refused together with `w_imaginary_samples`
+  (`GATE w_imaginary_samples_indicators`): the stage that reads the samples does not form
+  the two estimates apart.
 
 ### 2026-12-30 — `nlcc = true`: the core charge's exchange–correlation is in the energies
 

@@ -852,6 +852,12 @@ def refuse_unsupported_band_tail(config) -> None:
                         "head_correction = off",
                         "head and wings of W are not yet read at the frequencies of the samples",
                         f"set head_correction = off, {off}"))
+        if config.sigma.band_tail_indicators:
+            bad.append(("w_imaginary_samples_indicators", "band_tail_indicators = true",
+                        "band_tail_indicators = false",
+                        "the stage that reads the samples does not form the two estimates of the closure apart, "
+                        "so the file would hold zeros in the place of their half distance",
+                        f"set band_tail_indicators = false, {off}"))
         if config.write_restart_tensors:
             bad.append(("w_imaginary_samples_static_w", "write_restart_tensors = true",
                         "write_restart_tensors = false",
