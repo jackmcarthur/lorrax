@@ -696,13 +696,9 @@ def write_sigma_omega(
         band_extrapolation=band_extrapolation,
         band_axis=band_axis,
         on_shell=on_shell,
-        # Sigma_c from the samples of W (gw.band_tail_samples) is known on the band diagonal only.
-        band_diagonal=bool(getattr(config.screening, "w_imaginary_samples", False)),
         print_fn=print_fn,
     )
-    _emit_sigma_written(
-        "on-shell; Sigma_c on the band diagonal only, no matrices of Sigma_c and of the total"
-        if bool(getattr(config.screening, "w_imaginary_samples", False)) else "on-shell")
+    _emit_sigma_written("on-shell")
     return out_path
 
 

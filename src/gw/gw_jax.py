@@ -2701,6 +2701,14 @@ def _write_gw_results(
             bispinor=bool(config.bispinor),
             print_fn=print0,
         )
+        if (one_shot and bool(getattr(config.screening, "w_imaginary_samples", False))
+                and results.sigma_omega_h5_path):
+            # Band-diagonal Sigma_c (gw.band_tail_samples): its matrix and that of the total Sigma leave
+            # the file, after the receipt of the eqp files has read its k tables from them.
+            from file_io.sigma_output import drop_sigma_matrices_h5
+            _dropped = drop_sigma_matrices_h5(results.sigma_omega_h5_path)
+            log.info("  %s: %s removed, Sigma_c is known on the band diagonal only",
+                     os.path.basename(results.sigma_omega_h5_path), " and ".join(_dropped) or "no matrix")
         timing.record("gw_jax.output", time.perf_counter() - _t_out)
 
     rank0_transaction(
