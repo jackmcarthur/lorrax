@@ -14,7 +14,7 @@ from gw import band_tail_moments as btm                          # noqa: E402
 from gw import band_tail_outside as bto                          # noqa: E402
 from gw.forces import exterior                                   # noqa: E402
 from gw.gw_config import LorraxConfig                            # noqa: E402
-from tests._band_tail_tools import electron_pull                 # noqa: E402
+from tests._band_tail_tools import clear_programs, electron_pull  # noqa: E402
 from tests.unit import test_unit_band_tail_fifth as five         # noqa: E402
 from tests.unit import test_unit_band_tail_moments as toys       # noqa: E402
 
@@ -44,6 +44,56 @@ def test_local_moments_of_one_orbital_set(ns):
         np.testing.assert_allclose(got, of_two, atol=1e-12 * np.abs(brute).max())
     with pytest.raises(ValueError, match="with_local needs"):
         btf.moment_program(tail.mesh, plan, 2, False, 3, True)
+
+
+@pytest.mark.parametrize("q", [(0.0, 0.0, 0.0), (0.5, 0.0, -0.5)])
+def test_local_moments_of_one_set_on_four_devices_and_block_by_block_of_planes(q, cpu_mesh_2x2, monkeypatch):
+    """The same faces with two real fields in one transform, on four devices, and with the planes of the grid in blocks."""
+    toy, q, rng = toys._toy(1), np.asarray(q), np.random.default_rng(17)
+    g, coef = toys._real_fields(rng, q, n=five.N_FIELDS)
+    out = []
+    for mesh, pair, slab in ((five._mesh(), False, None), (five._mesh(), True, 60_000), (cpu_mesh_2x2, True, 60_000),
+                             (cpu_mesh_2x2, False, 60_000)):
+        with monkeypatch.context() as mp:
+            clear_programs()
+            if slab is not None:
+                mp.setattr(btf, "_PLANE_SLAB_BYTES", slab)
+                mp.setattr(btf, "_PLANE_SLAB_MAX_BYTES", slab)
+            tail = five._tail(toy, five._two_sets(toy), mesh)
+            f, waves, paired, plan = five._on_waves(tail, g, coef, q)
+            assert paired
+            moments = np.asarray(btf.moment_program(mesh, plan, 1, pair, 1, True)(f, waves, tuple(tail.sets[:1])))
+            assert moments.shape[0] == 5 + 2 and np.isrealobj(moments) == pair
+            out.append(moments.real)
+    clear_programs()
+    for x in out[1:]:
+        np.testing.assert_allclose(x, out[0], atol=1e-9 * np.abs(out[0]).max())
+
+
+def test_traces_of_one_q_on_four_devices(cpu_mesh_2x2):
+    """:func:`exterior._traces_program` against the sums written out: faces split over rows and columns, fields over rows."""
+    mesh, rng, n, n_g, first = cpu_mesh_2x2, np.random.default_rng(21), 8, 12, 4
+    faces = rng.standard_normal((first + 2, n, n)) + 1j * rng.standard_normal((first + 2, n, n))
+    faces = faces + np.conj(np.swapaxes(faces, 1, 2))
+    field = rng.standard_normal((1, n, n_g)) + 1j * rng.standard_normal((1, n, n_g))
+    coulomb = np.concatenate([rng.random(n_g - 2) + 0.5, np.zeros(2)])
+    field[..., -2:] = 0.0                                           # no field where there is no interaction
+    rep = NamedSharding(mesh, P())
+    moments, local, numbers = exterior._traces_program(mesh, first)(
+        jax.device_put(faces, NamedSharding(mesh, P(None, "x", "y"))),
+        jax.device_put(field, NamedSharding(mesh, P(None, ("x", "y"), None))),
+        jax.device_put(coulomb, rep), jax.device_put(np.float64(0.25), rep))
+    c0, c1, c2 = faces[0], faces[first], faces[first + 1]
+    trace = lambda a, b: np.sum(a.real * b.real + a.imag * b.imag)
+    want = 0.25 * np.array([trace(c0, c0), 2.0 * trace(c0, c1), 2.0 * (trace(c0, c2) + trace(c1, c1)),
+                            np.sum(np.abs(field[..., :-2]) ** 2 / coulomb[:-2])])
+    np.testing.assert_allclose(np.asarray(numbers), want, rtol=1e-12)
+    np.testing.assert_allclose(want[0], 0.25 * np.trace(c0 @ c0).real, rtol=1e-12)      # Hermitian faces: Tr[C C]
+    np.testing.assert_array_equal(np.asarray(moments), faces[:first])
+    np.testing.assert_array_equal(np.asarray(local), faces[first:])
+    grids = exterior._grids_program(mesh)(jax.device_put(rng.random((9, 30)), rep), jax.device_put(rng.random((7, 30)), rep),
+                                          jax.device_put(rng.random(8), rep))
+    assert np.asarray(grids).shape == (8, 30)
 
 
 @pytest.mark.parametrize("ns", [1, 2])
