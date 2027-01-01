@@ -915,6 +915,13 @@ def _power_step_program(grid: tuple, pair_real: bool = False, with_coupling: boo
             all_b = _unpack_real_pairs(
                 jnp.stack([b0, b1, b2], axis=0).reshape(3, m_pad // 2, -1), m, axis=1,
             ).reshape(3, a_cnt, n_b, -1)
+            # The powers of a function that is zero are zero.  In a pair it would come back as the rounding of its
+            # partner, 1e-16 of it, and whatever divides the rows by their norms (the envelope of the powers, the
+            # overlap of the atoms) would take that for a projector.  Which rows share a transform depends on the
+            # atoms before them in the batch, so on the number of processes.
+            live = jnp.any(z != 0.0, axis=2)
+            first = jnp.where(live[:, :, None], first, 0.0)
+            all_b = jnp.where(live[None, :, :, None], all_b, 0.0)
         else:
             b0, b1, b2, g1 = _fft_core(z.reshape(m, z.shape[2]), cells, t, v_loc)
             first = full.gather_from_compact(g1, cells, compact_index=True).reshape(a_cnt, n_b, -1)

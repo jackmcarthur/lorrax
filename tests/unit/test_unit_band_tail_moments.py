@@ -821,6 +821,56 @@ def test_nonlocal_powers_real_paired_and_batched_parity():
     np.testing.assert_allclose(c_sk_got, c_sk_ref, rtol=1e-13, atol=1e-13)
 
 
+def test_zero_projector_rows_keep_zero_powers_whatever_shares_their_transform():
+    """The powers of a zero row are exactly zero, so the envelope of an atom does not depend on its batch.
+
+    An atom with fewer projectors than the largest one carries zero rows.  Two real rows share one transform, and a
+    zero row next to a live one came back as the rounding of its partner, 1e-16 of it.  ``_envelope_weights`` divides
+    every row by its norm and took that for a projector.  Which rows are paired depends on the atoms before them in
+    the batch, that is on the number of processes: in MgO on four GPUs the local functions of O were made with one
+    envelope and used with another by the force pass, and the E_c force on O was off by 0.006 eV/A of 0.028.
+    """
+    rng = np.random.default_rng(89)
+    grid = (9, 9, 9)                                                # transforms of length 8 return exactly real functions
+    n_r = int(np.prod(grid))
+    cart_ortho = np.diag([0.7, 0.8, 0.9])
+    assert btm._is_t_even(grid, cart_ortho)                         # or nothing is paired
+    v_loc = jnp.asarray(rng.standard_normal(grid))
+    n_beta, live_rows = 5, (5, 3)                                   # the second atom: rows 3 and 4 are padding
+    real_p = rng.standard_normal((2, n_beta, *grid))
+    z_all = np.fft.fftn(real_p, axes=(-3, -2, -1), norm="forward").reshape(2, n_beta, n_r)
+    z_all[1, live_rows[1]:] = 0.0
+    cells = np.arange(n_r, dtype=np.int32)
+    couplings = np.zeros((2, 1, 1, n_beta, n_beta), np.complex128)
+    for a, n in enumerate(live_rows):
+        m = rng.standard_normal((n, n))
+        couplings[a, 0, 0, :n, :n] = 0.5 * (m + m.T)
+    indices = np.stack([rng.choice(n_r, size=200, replace=False) for _ in range(2)]).astype(np.int32)
+    counts = np.array([200, 180], dtype=np.int32)
+
+    def powers(atoms, real=True):
+        b, c = btm.nonlocal_powers_batch(
+            z_all[atoms], cells, couplings[atoms], v_loc, cart=cart_ortho,
+            indices=indices[atoms], counts=counts[atoms], z_is_real=real)
+        return np.asarray(b), np.asarray(c)
+
+    # A process with both atoms: the five rows of the first shift the pairs, and the zero rows of the second share a
+    # transform with each other.  A process with the second atom alone pairs its last live row with its first zero row.
+    (b_both, c_both), (b_alone, c_alone), (b_ref, c_ref) = powers([0, 1]), powers([1]), powers([1], real=False)
+    padding = [m * n_beta + x for m in range(3) for x in range(live_rows[1], n_beta)]
+    scale = np.abs(b_ref).max()
+    for b in (b_both[1], b_alone[0]):
+        assert not np.any(b[padding]), np.abs(b[padding]).max()
+        np.testing.assert_allclose(b, b_ref[0].real, rtol=1e-13, atol=1e-13 * scale)
+    np.testing.assert_allclose(c_alone[0], c_both[1], rtol=1e-12, atol=1e-12 * np.abs(c_both).max())
+    np.testing.assert_allclose(c_alone[0], c_ref[0], rtol=1e-12, atol=1e-12 * np.abs(c_ref).max())
+    env_both, env_alone, env_ref = (
+        np.asarray(btm._envelope_weights(jnp.asarray(b))) for b in (b_both[1], b_alone[0], b_ref[0].real))
+    assert env_ref.max() > 0.1
+    np.testing.assert_allclose(env_both, env_ref, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(env_alone, env_ref, rtol=0, atol=1e-12)
+
+
 @pytest.mark.parametrize("nb,with_proj", [(4, True), (5, True), (5, False)])
 def test_orbital_functions_real_gamma_parity(nb, with_proj):
     """2-for-1 real-orbital pairing at Gamma matches complex orbital_functions inside tables & values."""
