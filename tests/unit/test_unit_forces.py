@@ -659,6 +659,9 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
             shift = jnp.asarray(np.maximum(1.5 - orbitals.energy, 0.5))[..., None]
             return self.hamiltonian(x) + shift * x
 
+        def as_complex(self, rows):
+            return rows
+
         def density(self, orbitals, half):
             return np.sum((np.asarray(orbitals.rows).conj() * np.asarray(half)).real, axis=(0, 1))
 

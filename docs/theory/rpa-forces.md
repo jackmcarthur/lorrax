@@ -372,9 +372,10 @@ $$
 (H-\varepsilon_a)\vert y_a\rangle=-P\,\vert O_a\rangle,\qquad dE=\sum_a2\,{\rm Re}\,\langle a\vert dH\vert y_a\rangle ,
 $$
 
-with $P$ on the omitted bands. One linear solve serves all empty bands, and those less than 1 Ry below the border are left out: they count little and
-would make it slow. The part is 0.3 to 1.3 % of the $E_c$ force in the two-atom cells and 3 % in the MoS₂ sheet, 4.5 % there with 400 instead of 240
-stored bands. Without it the error grows with the number of bands.
+with $P$ on the omitted bands. One linear solve serves all empty bands, to a residual of $10^{-3}$. Only those less than 0.1 Ry below the highest stored band of
+their k are left out, because the first omitted one may lie right above it. The part is 0.3 to 1.3 % of the $E_c$ force in the two-atom cells and 3 % in the MoS₂ sheet,
+4.5 % there with 400 instead of 240 stored bands. Without it the error grows with the number of bands. With few stored bands those near the border count as well: in
+CO with bands to 35 eV, 34 of the 55 empty ones lie in the last 1 Ry, and without them the $E_c$ force on O is 3.7 instead of 1.7 % off.
 
 ## 7 States and energies follow the atoms {#following}
 
@@ -531,14 +532,14 @@ $2\times2\times2$ k points or a similar grid:
 
 | cell | $E_c$ | $E_x-E_{xc}$ | sum of the $E_c$ force over the atoms |
 |---|---|---|---|
-| Si | 0.14 % | 0.17 % | 0.00 meV/bohr |
-| GaAs with Ga 3d | 1.65 % | 0.34 % | 0.34 meV/bohr |
-| hBN sheet, truncated Coulomb interaction | 1.62 % | 0.76 % | 0.15 meV/bohr |
-| MoS₂ sheet, spin–orbit coupling, 240 bands | 1.2 % | 0.3 % | 0.2 meV/bohr |
-| the same with 400 bands | 0.6 % | 0.4 % | 0.3 meV/bohr |
+| Si | 0.04 % | 0.17 % | 0.00 meV/bohr |
+| GaAs with Ga 3d | 1.78 % | 0.33 % | 0.14 meV/bohr |
+| hBN sheet, truncated Coulomb interaction | 1.85 % | 0.76 % | 0.18 meV/bohr |
+| MoS₂ sheet, spin–orbit coupling, 240 bands | 0.45 % | 0.3 % | 0.3 meV/bohr |
+| the same with 400 bands | 0.43 % | 0.4 % | 0.2 meV/bohr |
 
 These are shares of each part. Without the cell around Γ the two parts nearly cancel in Si and GaAs: 3.7 and 7.2 meV/bohr are left, against
-DFT forces of 335 and 202, and the errors of 0.2 and 1.7 meV/bohr are 5 and 24 % of that. In hBN the sum is 205 meV/bohr, 2.3 off.
+DFT forces of 335 and 202, and the errors of 0.1 and 1.8 meV/bohr are 3 and 25 % of that. In hBN the sum is 205 meV/bohr, 2.4 off.
 
 The reference for MoS₂ is a separate program with all 10,444 states per k point and plane waves in place of the interpolation vectors: 50 Ry, fully
 relativistic pseudopotentials, $3\times3$ k points, all atoms displaced, slopes along four coordinates. Take such references, not differences of LorraX's own
@@ -576,14 +577,13 @@ $E_x-E_{xc}$ is −4.26:
 
 | stored bands up to | error of the $E_c$ force on O, eV/Å | on C, eV/Å |
 |---|---|---|
-| 18 eV (20 bands) | 0.54, 9.5 % | |
-| 35 eV (60 bands) | 0.2, 3 to 4 % | 0.14 |
-| 62 eV (150 bands) | 0.09, 1.6 % | 0.08 |
+| 17 eV (20 bands) | 0.24, 4.3 % | 0.38 |
+| 30 eV (40 bands) | 0.16, 2.7 % | 0.11 |
+| 35 eV (60 bands) | 0.10, 1.7 % | 0.10 |
+| 46 eV (90 bands) | 0.08, 1.4 % | 0.10 |
+| 62 eV (150 bands) | 0.07, 1.3 % | 0.08 |
 
-With 600 points instead of 1500 the second row is half as large again. $E_x-E_{xc}$ is right to 0.01 to 0.03 eV/Å in all of them. Differences of the program's own $E_c$ agree with its force to 0.02 eV/Å with 150 bands. With
-60 bands $E_c$ jumps by 0.045 eV at a bond length of 1.39 Å, while the force keeps the error of the table: do not judge a force by such differences. The cause is the closure. It tries a few ways to make the moments of the omitted
-bands [safe to invert](band-tail.md#regular) and takes the first that works, and with few stored bands that can be another one at the next geometry. Below 1.39 Å it raised $M_3$ strongly, above it added an isotropic part of $10^{-4}$. With 150 bands it took the
-second way at each of the eight geometries that were looked at, and nothing jumps.
+With 600 points instead of 1500 the third row is 0.13 and 0.12. $E_x-E_{xc}$ is right to 0.01 to 0.03 eV/Å in all of them.
 
 **Conservation of energy.** The same molecule, its bond along a face diagonal, starts at rest at 1.222 Å, 0.08 Å longer than in equilibrium. Newton's equations are solved with these forces by velocity Verlet in steps of 0.5 fs for
 17 fs, one period. Every step has a DFT run, interpolation points and a force pass of its own, with the same numbers of points, bands and frequencies. The bond runs between 1.222 and 1.076 Å, and the atoms have up to 0.28 eV of kinetic

@@ -46,8 +46,9 @@ log = get_logger(__name__)
 #: Largest difference between the attraction here and in the BSE run, relative or in eV: without q + G = 0 it may be
 #: close to zero.
 _SAME_SCREENING = 0.05, 0.02
-#: Empty bands closer (Ry) than this to the first omitted one do not mix with the omitted ones.
-_BELOW_BORDER = 1.0
+#: Empty bands closer (Ry) than this to the highest stored one of their k do not mix with the omitted ones, which may begin right
+#: above it; and the residual at which the solve for the others ends.
+_BELOW_BORDER, _BORDER_RESIDUAL = 0.1, 1.0e-3
 #: Minimum dropped rank-local complex entries ``n_k * (l_tot - k_act) * n_g`` to justify active-band CG slicing.
 _ACTIVE_CG_MIN_SAVED_ELEMS = 5_000_000
 
@@ -360,11 +361,10 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
     mesh = work.prep.mesh
     bands, energy = work.stored.bands, work.stored.bands.energy
     slope.pairs.append((bands, back.rotation(bands, back.mixing)))
-    # The empty bands mix with the omitted ones too.  Those close to the border count little and make the solve slow.
-    place = bands.band_indices
+    # The empty bands mix with the omitted ones too.
     live = bands.live
-    e_border = (float(energy[:, live].max(axis=1).min()) if np.any(live) else float(energy.max(axis=1).min())) - _BELOW_BORDER
-    low = live & (place >= work.prep.n_occ) & (energy < e_border)
+    top = np.where(live, energy, -np.inf).max(axis=1, keepdims=True)
+    low = live & (bands.band_indices >= work.prep.n_occ) & (energy < top - _BELOW_BORDER)
     if not np.any(low):
         slope.rhs = slope.rhs + back.outside(back.final)
         slope.pairs.append((bands, jnp.zeros_like(bands.rows)))
@@ -395,7 +395,8 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
             own = replace(bands, rows=rows, points=None, energy=e_act, split=None, order=None)
         chi, steps = conjugate_gradients(
             lambda x: outside(field.shifted(x, own)), -1.0 * outside(rows * everywhere((on * 1.0)[..., None], mesh)),
-            lambda r: outside(r * field.short_waves), mesh, what="mixing of the empty bands with the omitted ones")
+            lambda r: outside(r * field.short_waves), mesh, what="mixing of the empty bands with the omitted ones",
+            tol=_BORDER_RESIDUAL)
         if sliced:
             chi = _embed_rows_local_program(mesh, l_tot)(chi, j_lo_dev)
         chi = field.as_complex(chi)

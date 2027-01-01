@@ -552,8 +552,8 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch, real):
     rng, mesh = np.random.default_rng(606), cpu_mesh_2x2
     n_occ, n_b = 3, 15
     spheres, c_all, energy, meta, n_mu = _make_gamma_system(rng, n_b, n_occ, real_gamma=True, n_k=1)
-    # Place empty bands spanning [0.3, 4.5] so ~half are below e_max - _BELOW_BORDER (3.5)
-    energy = np.array([[-1.5, -0.9, -0.3, 0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.5, 3.6, 3.8, 4.0, 4.2, 4.5]])
+    # About half of the empty bands lie more than _BELOW_BORDER below the highest one
+    energy = np.array([[-1.5, -0.9, -0.3, 0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.5, 4.42, 4.44, 4.46, 4.48, 4.5]])
     f_raw = _random(rng, 1, n_mu, spheres.g.shape[1])
     f_even = 0.5 * (f_raw + np.conj(f_raw[:, :, spheres.partner[0]]))
     fields_dev = _rows(f_even.real - f_even.imag, mesh)
@@ -630,7 +630,7 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch, real):
         lambda x: back.outside(field.shifted(x, sb.bands)),
         -1.0 * back.outside(counts(back.open) * pw.everywhere((low * 1.0)[..., None], mesh)),
         lambda r: back.outside(r * field.short_waves), mesh,
-        what="reference full-band CG",
+        what="reference full-band CG", tol=energies._BORDER_RESIDUAL,
     )
     assert work.prep.receipt["steps_border"][-1] == steps_ref
     np.testing.assert_allclose(np.asarray(slope_sliced.pairs[-1][1]), np.asarray(chi_ref), atol=1e-13, rtol=1e-13)
