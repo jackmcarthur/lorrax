@@ -242,7 +242,8 @@ def _read_input_chunk(inp, q_chunk: list[int], mesh_xy):
         # safely by reading packed rows inside one agreed disk boundary and unpacking once after,
         # and avoids 2x HBM concat_face_q on all store types).
         arr = inp.select_rows(q_chunk).get_device(0, qn, mesh_xy=mesh_xy, agree=is_disk)
-        return arr, True
+        owned = (not inp.is_resident) or (arr is not inp.raw)
+        return arr, owned
     if hasattr(inp, "read_q_span"):
         if is_contig:
             arr = inp.read_q_span(q_chunk[0], q_chunk[-1] + 1, mesh_xy)
