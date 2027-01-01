@@ -510,7 +510,9 @@ In Si, SiC, NaCl and GaAs at 3.5 and 6 bands per occupied band the filled levels
 the product and 0.03 to 0.35 meV with it (NaCl, 27 bands: 3.4 → 0.35), and their mean errors against the bands of the 80 Ry sphere change
 by $-0.26$ to $+0.09$ meV. What is left in the sheet is the error of the two closures themselves, the same for every point set: 3.7 to 4.0,
 2.2, 1.3 to 1.4 and 0.5 to 0.9 meV with 12, 16, 23 and 32 bands (3, 4, 5.75 and 8 per occupied band), against 0.1 to 0.9 meV at 6 bands per
-occupied band in six bulk crystals. With 23 bands in $W$ alone or in $\Sigma$ alone, and 53 in the other sum, the filled levels lie $+2.5$
+occupied band in six bulk crystals. The MoS$_2$ sheet gives 1.2 to 1.3 meV at 6.1 and 0.7 to 0.9 meV at 8.1 bands per occupied band. In
+hBN the omitted bands begin 30 eV above the occupied ones with 23 bands, where the bulk crystals with 6 bands per occupied band reach 33
+to 55 eV: at equal energy the hBN sheet is as accurate as they are from 30 eV on. With 23 bands in $W$ alone or in $\Sigma$ alone, and 53 in the other sum, the filled levels lie $+2.5$
 and $-2.1$ meV from those with 53 in both: the two closures cancel in part. In an hBN cell with 31.5 instead of 21 bohr between the sheets
 (80 Ry, reference in the sphere of the run) 23 bands give 1.8 meV with the product and 6.3 without. The scatter of the one empty level of
 MgO within the window has another cause.
