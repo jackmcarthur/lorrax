@@ -1071,11 +1071,18 @@ def _slice_carry_2d(arr, nb: int, mesh: Mesh, out_sh: NamedSharding):
         from common.staged_reshard import permute_sharded_axis
         idx = np.arange(nb_i, dtype=np.int32)
         spec = P(None, "x", "y")
-        mid = permute_sharded_axis(arr, axis=1, source_map=idx, mesh=mesh, spec=spec)
+        idx_dev = None
+        mid = None
         try:
-            return permute_sharded_axis(mid, axis=2, source_map=idx, mesh=mesh, spec=spec)
+            if isinstance(arr, jax.core.Tracer):
+                src_map = jnp.asarray(idx, dtype=jnp.int32)
+            else:
+                idx_dev = device_put_process_local(idx, NamedSharding(mesh, P()))
+                src_map = idx_dev
+            mid = permute_sharded_axis(arr, axis=1, source_map=src_map, mesh=mesh, spec=spec)
+            return permute_sharded_axis(mid, axis=2, source_map=src_map, mesh=mesh, spec=spec)
         finally:
-            safe_delete(mid)
+            safe_delete(mid, idx_dev)
     return on_face(_slice_lead_square, out_sh, arr, nb=nb_i)
 
 
@@ -1090,6 +1097,10 @@ def _pad_host_face_to_device(arr_host: np.ndarray, target_side: int, mesh: Mesh)
     arr_np = np.asarray(arr_host, dtype=np.complex128)
     nk, nb_r, nb_c = (int(s) for s in arr_np.shape)
     t_side = int(target_side)
+    if nb_r > t_side or nb_c > t_side:
+        raise ValueError(
+            f"_pad_host_face_to_device: source ({nb_r}, {nb_c}) exceeds target_side={t_side}"
+        )
     face_sh = NamedSharding(mesh, P(None, "x", "y"))
     if nb_r == t_side and nb_c == t_side:
         return device_put_process_local(arr_np, face_sh)
@@ -1097,8 +1108,8 @@ def _pad_host_face_to_device(arr_host: np.ndarray, target_side: int, mesh: Mesh)
     local_shards = []
     for dev in face_sh.addressable_devices:
         _, sr, sc = idx_map[dev]
-        r0, r1 = int(sr.start or 0), int(sr.stop)
-        c0, c1 = int(sc.start or 0), int(sc.stop)
+        r0, r1, _ = sr.indices(t_side)
+        c0, c1, _ = sc.indices(t_side)
         tile = np.zeros((nk, r1 - r0, c1 - c0), dtype=np.complex128)
         rm = max(0, min(nb_r - r0, r1 - r0))
         cm = max(0, min(nb_c - c0, c1 - c0))
@@ -1128,7 +1139,7 @@ def project_hamiltonian_on_little_groups_2d(
     """
     from ffi import _services
     _services.ensure_on_path()
-    from distrib_la import hermitian_part, on_face, panel_matmul
+    from distrib_la import hermitian_part_checked, on_face, panel_matmul
     from common import q_store
     from common.host_spill import safe_delete
     from file_io.qp_wfn import (
@@ -1240,6 +1251,7 @@ def project_hamiltonian_on_little_groups_2d(
             iks = parent_to_iks[p]
             group_rows = groups[p]
             psi_p = idx_p_dev = inv_size = None
+            proj_raw = proj_h = fin_h = asym_h = moved_dev = None
             h_orig_by_ik: dict[int, jax.Array | None] = {}
             acc_by_ik: dict[int, jax.Array | None] = {}
             try:
@@ -1300,18 +1312,36 @@ def project_hamiltonian_on_little_groups_2d(
                     proj_raw = on_face(jnp.multiply, face_sh, acc_by_ik[ik], inv_size)
                     safe_delete(acc_by_ik[ik])
                     acc_by_ik[ik] = None
-                    proj_h = hermitian_part(proj_raw, mesh=mesh)
+                    proj_h, fin_h, asym_h = hermitian_part_checked(proj_raw, mesh=mesh)
                     if proj_h is not proj_raw:
                         safe_delete(proj_raw)
+                    proj_raw = None
+                    fin_ok = bool(jax.device_get(fin_h))
+                    safe_delete(fin_h, asym_h)
+                    fin_h = asym_h = None
                     moved_dev = on_face(_face_max_abs_diff, rep_sh, proj_h, h_orig_by_ik[ik])
-                    worst_moved = max(worst_moved, float(jax.device_get(moved_dev)))
+                    moved_val = float(jax.device_get(moved_dev))
                     safe_delete(moved_dev, h_orig_by_ik[ik])
+                    moved_dev = None
                     h_orig_by_ik[ik] = None
+                    if not (fin_ok and np.isfinite(moved_val)):
+                        raise ValueError(
+                            "GATE sc_little_group_projection_nonfinite: non-finite Hamiltonian "
+                            "encountered during 2D little-group symmetrization.\n"
+                            f"  got:  ik={ik} (parent={p}), finite={fin_ok}, max|dH|={moved_val}\n"
+                            "  want: finite projected Hamiltonian and finite max|dH|\n"
+                            "  why:  a NaN/Inf in H_pad_stack or its projection would silently "
+                            "bypass max(0.0, nan) == 0.0 and poison the SC seed.\n"
+                            "  fix:  inspect the seed Hamiltonian and WFN.h5 for non-finite values."
+                        )
+                    worst_moved = max(worst_moved, moved_val)
                     out_stack = q_store.update_q_span(out_stack, proj_h, ik, mesh)
                     safe_delete(proj_h)
+                    proj_h = None
             finally:
                 safe_delete(
                     psi_p, idx_p_dev, inv_size,
+                    proj_raw, proj_h, fin_h, asym_h, moved_dev,
                     *h_orig_by_ik.values(), *acc_by_ik.values(),
                 )
     except BaseException:
@@ -1488,6 +1518,11 @@ def make_initial_state_from_qp_rotations(
             band_start=b0, band_stop=b1, nb_pad=nb_pad,
             mesh=mesh, panel_bytes=pb,
         )
+        if not np.isfinite(moved):
+            raise ValueError(
+                "GATE sc_little_group_projection_nonfinite: non-finite max|dH|="
+                f"{moved} returned from 2D little-group symmetrization."
+            )
     except BaseException:
         safe_delete(H_pad_stack)
         raise

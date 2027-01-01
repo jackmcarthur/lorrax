@@ -116,7 +116,7 @@ def _raw_partner_move_fn(mesh_xy):
     sharding = NamedSharding(mesh_xy, spec)
 
     def _move_raw_partner(t):
-        return to_transpose_partner(t, p)
+        return to_transpose_partner(t, p, keep_diagonal=False)
 
     return jax.jit(
         shard_map(_move_raw_partner, mesh=mesh_xy, in_specs=spec, out_specs=spec,

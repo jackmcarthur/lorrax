@@ -762,7 +762,6 @@ def _green_operand_program_impl(
     from common.contract_bands import merge_spin_centroid
     px = int(mesh.shape["x"])
     py = int(mesh.shape["y"])
-    across = _transpose_partner_perm(px) if (px == py) else ()
     cap_b = int(_slab_gather_temp_cap_bytes() if temp_cap_bytes is None else temp_cap_bytes)
 
     @jax.jit
@@ -793,7 +792,7 @@ def _green_operand_program_impl(
                 def _gather_left_nmu(x):
                     return _row_slab_local(
                         x, jnp.int32(0), S_mu_i=int(x.shape[3]), px=px, py=py,
-                        across=across, left_is_nmu=True, input_layout="face",
+                        left_is_nmu=True, input_layout="face",
                         temp_cap_bytes=cap_b,
                     )
                 left_out = jax.shard_map(
@@ -814,7 +813,7 @@ def _green_operand_program_impl(
             def _gather_left(x):
                 return _row_slab_local(
                     x, jnp.int32(0), S_mu_i=int(x.shape[2]), px=px, py=py,
-                    across=across, left_is_nmu=False, input_layout="face",
+                    left_is_nmu=False, input_layout="face",
                     temp_cap_bytes=cap_b,
                 )
             left_out = jax.shard_map(
@@ -1260,7 +1259,6 @@ def _gather_row_slab_program_impl(
         raise ValueError(
             f"gather_row_slab_program: 1x psi_nmu input requires a square mesh, got {dict(mesh.shape)!r}"
         )
-    across = _transpose_partner_perm(px) if (px == py) else ()
 
     def _gather_left_only(psi_src, rs):
         if left_is_nmu:
@@ -1270,7 +1268,7 @@ def _gather_row_slab_program_impl(
 
         def _local(x, r0):
             return _row_slab_local(
-                x, r0, S_mu_i=S_mu_i, px=px, py=py, across=across,
+                x, r0, S_mu_i=S_mu_i, px=px, py=py,
                 left_is_nmu=left_is_nmu, input_layout=input_layout,
                 temp_cap_bytes=cap_b,
             )
@@ -1296,7 +1294,7 @@ def _gather_row_slab_program_impl(
 
             def _local(x, r0):
                 psi_l = _row_slab_local(
-                    x, r0, S_mu_i=S_mu_i, px=px, py=py, across=across,
+                    x, r0, S_mu_i=S_mu_i, px=px, py=py,
                     left_is_nmu=left_is_nmu, input_layout=input_layout,
                     temp_cap_bytes=cap_b,
                 )
@@ -1343,7 +1341,7 @@ def _gather_row_slab_program_impl(
             def _proj_local(p, r0):
                 return _chunked_band_gather_to_b_ns_mu(
                     p, r0, S_i=S_mu_i, gather_axis_name="y", p_gather=py,
-                    across=across, do_ppermute=(px > 1), temp_cap_bytes=cap_b,
+                    do_ppermute=(px > 1), temp_cap_bytes=cap_b,
                 )
             proj_l = jax.shard_map(
                 _proj_local, mesh=mesh,

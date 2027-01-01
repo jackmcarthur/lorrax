@@ -388,13 +388,17 @@ def permute_rows_local(current, source_map, *, mesh_axis, parts, is_local):
     return output
 
 
-def to_transpose_partner(t, p: int):
+def to_transpose_partner(t, p: int, *, keep_diagonal: bool = True):
     """Inside a ``shard_map`` over the square ``('x', 'y')`` mesh: rank (i, j)'s block to rank (j, i).
 
     One collective permute of this rank's block, no arithmetic; the body of
     ``transpose_xy`` and of any kernel that needs an operand's other face
     (a block held ``[.., a_X, b_Y]`` arrives as the partner's ``[.., a_Y, b_X]``).
     Uses off-diagonal pairs only so diagonal ranks skip the NCCL/RCCL self-copy.
+    When ``keep_diagonal=False``, skips the diagonal ``jnp.where`` select copy
+    (for ``p > 1``, diagonal ranks receive zeros from ``ppermute``; for
+    ``p == 1``, returns ``t`` with zero copy) for callers whose downstream
+    kernel reads the original tile directly on diagonal ranks.
     """
     import jax.numpy as jnp
     from jax import lax
@@ -423,6 +427,8 @@ def to_transpose_partner(t, p: int):
         )
     partner = [(i * p_i + j, j * p_i + i) for i in range(p_i) for j in range(p_i) if i != j]
     moved = lax.ppermute(t, ("x", "y"), partner)
+    if not keep_diagonal:
+        return moved
     on_diagonal = lax.axis_index("x") == lax.axis_index("y")
     return jnp.where(on_diagonal, t, moved)
 

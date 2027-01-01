@@ -81,8 +81,8 @@ def _hermitian(a):
 
 def _hermitian_checked(a):
     adj = _adjoint(a)
-    h = (a + adj) * 0.5
-    fin = jnp.all(jnp.isfinite(a)) & jnp.all(jnp.isfinite(adj))
+    h = 0.5 * a + 0.5 * adj
+    fin = jnp.all(jnp.isfinite(a)) & jnp.all(jnp.isfinite(adj)) & jnp.all(jnp.isfinite(h))
     asym = jnp.zeros((), dtype=a.real.dtype) if a.size == 0 else jnp.max(jnp.abs(a - adj))
     return h, fin, asym
 
@@ -162,13 +162,17 @@ def _xy_face_sharding(array, mesh=None):
 
 
 def _place_replicated(arr, mesh, ndim: int):
-    """Return ``arr`` placed replicated on ``mesh`` (zero copy if already placed or traced)."""
+    """Return ``arr`` placed replicated on ``mesh`` (never D2H-copies a concrete jax.Array)."""
     if isinstance(arr, jax.core.Tracer):
         return arr
     if isinstance(arr, jax.Array):
         sh = getattr(arr, "sharding", None)
         if isinstance(sh, NamedSharding) and sh.mesh == mesh and sh.is_fully_replicated:
             return arr
+        raise ValueError(
+            "distrib_la face op requires a replicated jax.Array on the target mesh "
+            f"(or a host NumPy array); got concrete jax.Array with sharding={sh!r}"
+        )
     return device_put_process_local(np.asarray(arr), NamedSharding(mesh, P(*((None,) * ndim))))
 
 
@@ -215,8 +219,12 @@ def _hermitian_part_checked_program(mesh, spec: P):
 
     def local(a_loc):
         adj = to_transpose_partner(_adjoint(a_loc), p)
-        h_loc = 0.5 * (a_loc + adj)
-        ok = (jnp.all(jnp.isfinite(a_loc)) & jnp.all(jnp.isfinite(adj))).astype(jnp.int32)
+        h_loc = 0.5 * a_loc + 0.5 * adj
+        ok = (
+            jnp.all(jnp.isfinite(a_loc))
+            & jnp.all(jnp.isfinite(adj))
+            & jnp.all(jnp.isfinite(h_loc))
+        ).astype(jnp.int32)
         diff = (
             jnp.zeros((), dtype=a_loc.real.dtype)
             if a_loc.size == 0
@@ -317,6 +325,12 @@ def hermitian_part(a, *, mesh=None):
 
 def hermitian_part_checked(a, *, mesh=None):
     """Return ``((a + a^H)/2, all_finite, max|a - a^H|)`` using one ``to_transpose_partner``."""
+    a_ndim = int(a.ndim) if hasattr(a, "ndim") else int(np.ndim(a))
+    a_shape = tuple(a.shape) if hasattr(a, "shape") else tuple(np.shape(a))
+    if a_ndim < 2 or int(a_shape[-2]) != int(a_shape[-1]):
+        raise ValueError(
+            f"hermitian_part_checked requires a square trailing matrix shape (..., n, n), got {a_shape}"
+        )
     face = _explicit_square_face(a, mesh) if mesh is not None else _square_face_sharding(a)
     if face is not None:
         return _hermitian_part_checked_program(face[0], face[1])(a)
@@ -337,14 +351,15 @@ def adjoint_face(a, *, mesh=None):
 
 def col_scale_face(a, vec, *, mesh=None):
     """Scale columns of 2D/stacked face ``(..., m, n)`` by ``vec`` ``(..., n)`` with zero all-gather."""
-    v_ndim = int(getattr(vec, "ndim", np.ndim(vec)))
+    v_ndim = int(vec.ndim) if hasattr(vec, "ndim") else int(np.ndim(vec))
+    v_shape = tuple(vec.shape) if hasattr(vec, "shape") else tuple(np.shape(vec))
     if int(a.ndim) < 2 or v_ndim < 1 or v_ndim > int(a.ndim) - 1:
         raise ValueError(
-            f"col_scale_face: incompatible shapes a={tuple(a.shape)}, vec={tuple(np.shape(vec))}"
+            f"col_scale_face: incompatible shapes a={tuple(a.shape)}, vec={v_shape}"
         )
-    if int(np.shape(vec)[-1]) != int(a.shape[-1]):
+    if int(v_shape[-1]) != int(a.shape[-1]):
         raise ValueError(
-            f"col_scale_face: column mismatch a.shape[-1]={a.shape[-1]} vs vec.shape[-1]={np.shape(vec)[-1]}"
+            f"col_scale_face: column mismatch a.shape[-1]={a.shape[-1]} vs vec.shape[-1]={v_shape[-1]}"
         )
     face = _xy_face_sharding(a, mesh)
     if face is not None:
@@ -357,14 +372,15 @@ def col_scale_face(a, vec, *, mesh=None):
 
 def add_face_diagonal(a, diag, *, nb_logical=None, mesh=None):
     """Add ``diag`` ``(..., m)`` onto the diagonal of face ``(..., m, n)``, optionally zeroing pad >= ``nb_logical``."""
-    d_ndim = int(getattr(diag, "ndim", np.ndim(diag)))
+    d_ndim = int(diag.ndim) if hasattr(diag, "ndim") else int(np.ndim(diag))
+    d_shape = tuple(diag.shape) if hasattr(diag, "shape") else tuple(np.shape(diag))
     if int(a.ndim) < 2 or d_ndim < 1 or d_ndim > int(a.ndim) - 1:
         raise ValueError(
-            f"add_face_diagonal: incompatible shapes a={tuple(a.shape)}, diag={tuple(np.shape(diag))}"
+            f"add_face_diagonal: incompatible shapes a={tuple(a.shape)}, diag={d_shape}"
         )
-    if int(np.shape(diag)[-1]) != int(a.shape[-2]):
+    if int(d_shape[-1]) != int(a.shape[-2]):
         raise ValueError(
-            f"add_face_diagonal: row mismatch a.shape[-2]={a.shape[-2]} vs diag.shape[-1]={np.shape(diag)[-1]}"
+            f"add_face_diagonal: row mismatch a.shape[-2]={a.shape[-2]} vs diag.shape[-1]={d_shape[-1]}"
         )
     nb_l = None if nb_logical is None else int(nb_logical)
     face = _xy_face_sharding(a, mesh)
