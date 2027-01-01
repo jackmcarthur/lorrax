@@ -104,6 +104,29 @@ def test_rows_and_points_equal_the_sums_over_pairs(request, mesh_name, ns, q):
 
 
 @pytest.mark.parametrize("mesh_name", ["1x1", "cpu_mesh_2x2"])
+@pytest.mark.parametrize("room", [1.0e12, 1.0])
+def test_rows_of_all_points_from_tiles(request, mesh_name, room):
+    """:meth:`FilledPairs.rows` gives the same rows from one tile and from tiles of one point (no room)."""
+    mesh = _mesh() if mesh_name == "1x1" else request.getfixturevalue(mesh_name)
+    toy, rep = dict(_toy(1, 1), q=1), NamedSharding(mesh, P())
+
+    def put(x):
+        return jax.device_put(jnp.asarray(x), rep)
+    plan, plan_z = SphereBoxPlan.from_gvecs(*toy["g_psi"].T, GRID), SphereBoxPlan.from_gvecs(*toy["g_z"].T, GRID)
+    pairs = object.__new__(btf.FilledPairs)
+    pairs.__dict__.update(
+        mesh=mesh, plan=plan, plan_z=plan_z, grid=GRID, ns=1, n_k=N_K, n_loc=N_MU // int(mesh.size), places=MOMENTS,
+        terms=toy["terms"], n_w=max(MOMENTS) + 1, _room=room, _put=put, psi=put(toy["psi"]), at=put(toy["at"]),
+        weights=put(toy["weights"]), index_k=put(np.stack([_compact(plan, toy["g_psi"])] * N_K)),
+        _index_q=np.stack([_compact(plan_z, toy["g_z"])] * 2), _target=np.stack([toy["target"]] * 2, axis=1).astype(np.int32),
+        _shift=np.stack([toy["shift"]] * 2, axis=1))
+    assert pairs._tile(False)[0] == (pairs.n_loc if room > 1.0 else 1)
+    got = np.asarray(pairs.rows(1, False))
+    scale = np.abs(toy["rows"]).max(axis=(1, 2), keepdims=True)
+    np.testing.assert_allclose(got / scale, toy["rows"] / scale, atol=1e-12)
+
+
+@pytest.mark.parametrize("mesh_name", ["1x1", "cpu_mesh_2x2"])
 def test_first_order_of_the_fitted_filled_pairs(request, mesh_name):
     """``X + X^+ - 2 M~`` from the overlaps with the fields equals ``sum w [(c - c~) c~^+ + c~ (c - c~)^+]`` over the pairs."""
     mesh = _mesh() if mesh_name == "1x1" else request.getfixturevalue(mesh_name)
