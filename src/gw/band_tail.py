@@ -1107,7 +1107,8 @@ def _finish_first_stage_group(
         from .band_tail_samples import samples_stage
         with_v = tail._v_screen_store is not None
         operands = [*closure_stage, *stored_ops, h_sub,
-                    *(([v_op() if (whole and not defer_set1) else v_op]) if with_v else []), *fourth_stage, *between]
+                    *(([v_op() if (whole and not defer_set1) else v_op]) if with_v else []), *fourth_stage,
+                    *((load() for load in between) if (whole and not defer_set1) else between)]
         between.clear()
         stage = samples_stage
         more = dict(nodes=tuple(float(u) / tail.edge_ry for u in tail.samples.nodes), with_v=with_v,
@@ -1276,9 +1277,12 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
     fourth = (*closure4, *(_cast_field(stored4.get_device(
         i * fields.n_q + rows.start, i * fields.n_q + rows.stop, consume=True), mesh, real=real) for i in range(n_sets))
     ) if five else ()
-    between = None if stored_x is None else [
-        _cast_field(stored_x.get_device(a * fields.n_q + rows.start, a * fields.n_q + rows.stop, consume=True),
-                    mesh, real=real) for a in range(len(tail.samples.nodes))]
+    def _load_between(a):
+        return _cast_field(stored_x.get_device(a * fields.n_q + rows.start, a * fields.n_q + rows.stop, consume=True),
+                           mesh, real=real)
+
+    # Read by the stage one at a time on faces: eight matrices per q that do not wait beside the closure.
+    between = None if stored_x is None else [partial(_load_between, a) for a in range(len(tail.samples.nodes))]
 
     def v_op():
         nonlocal v, v_fit

@@ -337,8 +337,9 @@ def samples_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge:
 
     ``operands``: closure moments and stored moments (set by set) and ``h_sub`` as there, with ``with_v`` the
     Coulomb matrix ``V`` or a function that returns it, with five moments the fifth ones of the closure and of
-    the stored bands (set by set), then the stored bands' ``X(i u_a)`` between centroids.  ``nodes``: the
-    frequencies over the edge; ``weights[p][a]``: ``C_pa``.  ``weak`` is ``D_1``, ``change`` the other
+    the stored bands (set by set), then the stored bands' ``X(i u_a)`` between centroids, or functions that
+    return them (on faces each is then read when its sample is formed, not held beside the closure).  ``nodes``:
+    the frequencies over the edge; ``weights[p][a]``: ``C_pa``.  ``weak`` is ``D_1``, ``change`` the other
     ``D_p = sum_a C_pa S(i u_a)`` (they take the places of the static stage's matrices between the stages, and
     the samples themselves are not kept); ``tail`` the size of the static response of the omitted
     bands of every q; ``v_screen`` (with ``with_v``) the Coulomb matrix
@@ -379,20 +380,26 @@ def samples_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge:
         hw = ops.mm(h_sub, screened(ops, k_tail[0]))
         v_screen = ops.herm(ops.mm(hw, h_sub, tb="C", alpha=-1.0, c=ops.lin((1.0, v() if callable(v) else v))))
         del hw, v
-    h_dag, samples = ops.adj(h_sub), []
+    h_dag, parts = ops.adj(h_sub), []
     for a in range(n):
-        xh = ops.mm(between[a], h_sub)
-        between[a] = None
+        x, between[a] = between[a], None
+        xh = ops.mm(x() if callable(x) else x, h_sub)
+        del x
         framed = ops.herm(ops.mm(h_dag, xh))
         del xh
         k = ops.lin((2.0 * g_s, framed), (1.0, k_tail[a]))
         k_tail[a] = None
         del framed
-        samples.append(screened(ops, k))
+        sample = screened(ops, k)
         del k
+        # D_p = sum_a C_pa S(i u_a) sample by sample: the D_p and one sample are held, not all samples beside them.
+        for p, row in enumerate(weights):
+            if a == 0:
+                parts.append(ops.lin((float(row[a]), sample)))
+            else:
+                parts[p] = ops.lin((1.0, parts[p]), (float(row[a]), sample))
+        del sample
     del h_dag
-    parts = [ops.lin(*zip(map(float, row), samples)) for row in weights]
-    del samples
     out = dict(weak=parts[0], change=parts[1:], tail=tail, window=[], trials=[], check=[])
     if with_v:
         out["v_screen"] = v_screen

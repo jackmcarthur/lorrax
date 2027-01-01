@@ -161,7 +161,7 @@ def test_samples_stage_inverts_the_sum_of_both_responses(monkeypatch):
     operands = [*([None] * 8), jax.numpy.asarray(h[None]), jax.numpy.asarray(v[None]), None, None,
                 *(jax.numpy.asarray(x[None]) for x in between)]
     one = tuple(tuple(float(x) for x in row) for row in np.eye(len(nodes)))
-    kept = list(operands)
+    kept, again = list(operands), list(operands)
     out = bts.samples_stage(local_ops(), operands, n_sets=1, g_s=g_s, edge=edge, first=1.0, nodes=nodes,
                             weights=one, with_v=True)
     for a in range(len(nodes)):
@@ -182,6 +182,14 @@ def test_samples_stage_inverts_the_sum_of_both_responses(monkeypatch):
     parts = np.stack([np.asarray(x[0]) for x in [fitted["weak"]] + fitted["change"]])
     exact = np.einsum("pa,amn->pmn", rule.weights, samples)
     assert parts.shape == exact.shape and np.abs(parts - exact).max() < 1.0e-10 * np.abs(exact).max()
+    # Functions in the place of the stored bands' matrices, each called once when its sample is formed, give the same.
+    called = []
+    again[-len(nodes):] = [(lambda x=x, a=a: called.append(a) or x) for a, x in enumerate(again[-len(nodes):])]
+    lazy = bts.samples_stage(local_ops(), again, n_sets=1, g_s=g_s, edge=edge, first=1.0, nodes=nodes,
+                             weights=one, with_v=True)
+    assert called == list(range(len(nodes)))
+    for x, y in zip([out["weak"]] + out["change"], [lazy["weak"]] + lazy["change"]):
+        assert np.abs(np.asarray(x) - np.asarray(y)).max() < 1.0e-13 * np.abs(np.asarray(x)).max()
 
 
 def _linear_case(n_low, n_moments, extra=(), run=None):
