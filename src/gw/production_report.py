@@ -442,7 +442,7 @@ def parameter_rows(config, *, compact: bool = False) -> list[ParameterRow]:
                 src("w_band_tail")))
         if bool(getattr(scr, "w_imaginary_samples", False)):
             rows.append(ParameterRow(
-                "W", "samples on the imaginary axis, no pole model", src("w_imaginary_samples")))
+                "W", "samples on the imaginary axis; Sigma_c on the band diagonal only", src("w_imaginary_samples")))
 
     occ_w = getattr(config, "occ_smearing_width_ry", None)
     if occ_w is not None:

@@ -1508,6 +1508,7 @@ def write_sigma_omega_h5(
 	band_axis=None,
 	on_shell=None,
 	omega_ev=None,
+	band_diagonal=False,
 	print_fn=None,
 ):
 	"""Write the on-shell dynamic Sigma_mnk (or, ``omega_ev``, Sigma_mnk(omega)) to HDF5.
@@ -1605,6 +1606,12 @@ def write_sigma_omega_h5(
 	    a consumer centring on those energies learns how many of them the
 	    cube cannot actually answer for — the Na semicore run wrote 41.3 %
 	    endpoint values as if they were Σ at the state's own energy.
+
+	``band_diagonal``
+	    Σ_c is known on the band diagonal only (``w_imaginary_samples``): the
+	    matrices ``sigma_total_kij_ev`` and ``sigma_c_kij_ev`` are not written,
+	    the on-shell diagonals are, and the dataset ``sigma_c_band_diagonal``
+	    says so to a reader.
 	"""
 	from .slab_io import SlabIO
 
@@ -1799,9 +1806,10 @@ def write_sigma_omega_h5(
 	# Assemble dataset manifest so ALL create_dataset calls execute before ANY
 	# write_slab call (eliminating 10 interleaved MPI-IO drains -> 1 drain).
 	ds_manifest = []
-	ds_manifest.append((name_total, storage_shape, np.complex128, _cube_attrs(name_total), total, "cube"))
+	if not band_diagonal:
+		ds_manifest.append((name_total, storage_shape, np.complex128, _cube_attrs(name_total), total, "cube"))
 	del total
-	if sigma_c_kij_ev is not None:
+	if sigma_c_kij_ev is not None and not band_diagonal:
 		ds_manifest.append((name_c, storage_shape, np.complex128, _cube_attrs(name_c), sigma_c_kij_ev, "cube"))
 	for name, arr in on_shell_extracted.items():
 		dtype = np.float64 if name.startswith("onshell_") else np.complex128
@@ -1859,6 +1867,8 @@ def write_sigma_omega_h5(
 		((OMEGA_DATASET, np.asarray(omega_ev, dtype=np.float64)) if on_shell is None
 		 else (SIGMA_EVALUATION_ATTR, np.asarray(b"on_shell"))),
 	]
+	if band_diagonal:
+		meta_datasets.append(("sigma_c_band_diagonal", np.asarray(1, dtype=np.int32)))
 	if star is not None:
 		meta_datasets.append((IRR_IDX_DATASET, np.asarray(compact_irr, dtype=np.int32)))
 		meta_datasets.append((SYM_IDX_DATASET, np.asarray(sym_idx_k, dtype=np.int32)))

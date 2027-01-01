@@ -768,6 +768,11 @@ def refuse_unsupported_band_tail(config) -> None:
     stored bands without a word.  Conditions on the WFN (time reversal, spin, the band
     edge) are refused when it is read.
     """
+    if config.screening.w_samples_without_poles and not config.screening.w_imaginary_samples:
+        raise ValueError(
+            "GATE w_samples_without_poles: got: w_samples_without_poles = true without w_imaginary_samples; "
+            "want: both, or neither; why: the key only says how the samples of W treat the lowest excitations, "
+            "and nothing else reads it; fix: set w_imaginary_samples = true, or remove the key.")
     if not config.screening.w_band_tail:      # GATE sigma_band_tail_needs_w covers the other key
         if config.screening.w_imaginary_samples:
             raise ValueError(
@@ -853,6 +858,14 @@ def refuse_unsupported_band_tail(config) -> None:
                         "the static W that a restart or a BSE reads would have to come from a W model, "
                         "which this form does not build",
                         f"set write_restart_tensors = false, {off}"))
+        for key, on in (("write_wfn_h5", config.debug.write_wfn_h5),
+                        ("write_qsgw_datasets", config.write_qsgw_datasets)):
+            if on:
+                bad.append(("w_imaginary_samples_diagonal", f"{key} = true", f"{key} = false",
+                            "Sigma_c of the stored internal states is formed for the band diagonal only, so the "
+                            "run has no quasiparticle Hamiltonian to diagonalize, no rotated states and no "
+                            "matrix of Sigma to write",
+                            f"set {key} = false, {off}"))
     if bad:
         raise ValueError("; ".join(
             f"GATE {gid}: got: {got}; want: {want}; why: {why}; fix: {fix}"
@@ -931,8 +944,9 @@ def refuse_unsupported_forces(config) -> None:
     if asked and more:
         raise ValueError(
             f"GATE band_tail_outside_forces: got: {', '.join(more)} with {' and '.join(asked)}; want: band_tail_moments = 4, "
-            "band_tail_outside = false, band_tail_exact = false; why: the force pass differentiates the closure of four moments "
-            "without these additions, so they would be ignored, and the W(0) of an exciton would come from another closure; "
+            "band_tail_outside = false, band_tail_exact = false, w_imaginary_samples = false; why: the force pass "
+            "differentiates the closure of four moments with the W model and without these additions, so they would be "
+            "ignored, and the W(0) of an exciton would come from another closure; "
             "fix: remove the keys (band_tail = true leaves them out by itself in a deck with forces), or drop the forces.")
     if not (group.rpa or has_density):
         if group.only:
@@ -3156,7 +3170,8 @@ def _assemble_input_config(
         _band_tail_note=str(params.get("_band_tail_note", "")),
         _band_tail_additions=tuple(
             f"{key} = {str(params[key]).lower()}" for key, plain in (
-                ("band_tail_outside", False), ("band_tail_moments", 4), ("band_tail_exact", False)) if params[key] != plain),
+                ("band_tail_outside", False), ("band_tail_moments", 4), ("band_tail_exact", False),
+                ("w_imaginary_samples", False)) if params[key] != plain),
         _exciton_weights=bool(str(params.get("exciton_weights") or "").strip()),
         restart_mode=_restart_mode,
         do_preprocessing=_do_preproc,

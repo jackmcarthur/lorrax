@@ -2330,6 +2330,22 @@ def _diagonalize_qp_hamiltonian(
         detail="A finite, well-conditioned pole set producing a non-finite "
                "Σ is a defect in the contraction or in what was handed to "
                "it, not a convergence problem.")
+    if bool(getattr(config.screening, "w_imaginary_samples", False)):
+        # Sigma_c from the samples of W is band-diagonal (gw.band_tail_samples), while Sigma_x and V_H are
+        # matrices: their sum is no Hamiltonian to diagonalize.  The energies are its band diagonal, those
+        # of eqp0.dat; no rotation is formed, and none is written.
+        E_diag = np.asarray(_batched_static_diags_to_host(
+            (qp_hamiltonian_sum(kin_ion, sigma_total, mesh_xy),), mesh_xy)[0]).real
+        sanity.refuse_nonfinite("E_qp (band diagonal of H_QP)", E_diag, print_fn=print0)
+        log.info(
+            "Sigma_c from the samples of W is band-diagonal: the quasiparticle Hamiltonian is not diagonalized",
+            extra=message(
+                "w_imaginary_samples_diagonal", kind="NOTE",
+                found=("written", "eqp0.dat, eqp1.dat, sigma_diag.dat and the band-diagonal data of sigma_mnk.h5"),
+                needs="not written: /qp_rotations, sigma_c_kij_ev and sigma_total_kij_ev of sigma_mnk.h5, WFN_qp.h5",
+                fix="set w_imaginary_samples = false for a run whose rotations or matrices of Sigma are read afterwards"))
+        stages.result("band-diagonal QP energies written")
+        return (E_diag, None, time.perf_counter())
     with timing.section("gw_jax.qp_eigh") as _sec_eigh:
         # All one-shot and QSGW QP solves route through canonical qp_eigh
         # (rank-0 LAPACK + broadcast for small stacks, distributed face above).
@@ -2679,7 +2695,7 @@ def _write_gw_results(
             degeneracy_policy=(
                 "disabled" if config.no_degen_averaging else "bgw_average"),
             degeneracy_tol_ry=float(config.degen_avg_tol_ry),
-            write_qp_rotations=not rotations_written,
+            write_qp_rotations=not rotations_written and results.U_qp is not None,
             qp_rotations_k_storage=config.qp_rotations_k_storage,
             qp_solver=qp_solver,
             bispinor=bool(config.bispinor),
@@ -2979,7 +2995,9 @@ def _report_file_rows_rank0(args, config, input_dir, report, sigma_omega_h5_path
         (EQP1_FILE_ROLE,
          "written" if os.path.exists(
             config.paths.eqp1_file) else "absent", config.paths.eqp1_file),
-        ("off-diagonal Sigma & QP rotations"
+        ("band-diagonal Sigma (no matrices of Sigma_c, no QP rotations)"
+         if bool(getattr(config.screening, "w_imaginary_samples", False))
+         else "off-diagonal Sigma & QP rotations"
          if _same_sig
          else (f"{QP_ROTATIONS_FILE_ROLE} (/qp_rotations)"
                if os.path.basename(_rot_display) == SIGMA_MNK_FILENAME else QP_ROTATIONS_FILE_ROLE),

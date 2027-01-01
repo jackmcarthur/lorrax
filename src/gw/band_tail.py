@@ -2007,7 +2007,8 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
             f"{samples.n_energy} energies on each side; stored bands from {receipt['sample_times']} times "
             f"(error {receipt['sample_time_error']:.1e}); "
             + ("no single poles" if samples.ceiling is None else
-               f"single poles of the W model below {samples.ceiling * ev:.2f} eV"))
+               f"single poles of the W model below {samples.ceiling * ev:.2f} eV")
+            + f"; lowest transition {samples.lowest * ev:.2f} eV")
     return tail
 
 

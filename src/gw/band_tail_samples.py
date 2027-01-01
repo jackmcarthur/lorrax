@@ -23,13 +23,17 @@ states, the products outside of the interpolation space and the exact product re
 the common poles of :mod:`gw.band_tail`.  No W model is fitted and nothing is integrated over time.
 
 The ``g_p`` begin 2.5 eV above the energy window of the wanted states, and excitations of W below them are
-not resolved one by one.  Where a wanted state can reach an excitation (a window wider than the lowest
-transition energy) the excitations below the lowest ``g_p`` are single poles of the W model of the run, which
-are taken out of the samples.  Theory: docs/theory/band-tail.md, section 5e.
+not resolved one by one.  Where a wanted state can come close to an excitation (the lowest transition energy
+less than :data:`_POLE_REACH_EV` above the half width of the window) the excitations below the lowest ``g_p``
+are single poles of the W model of the run, which are taken out of the samples.
+
+Sigma_c of the stored internal states is formed for the band diagonal only, so a run with the samples writes
+the band-diagonal quasiparticle energies and no matrix of Sigma_c, no rotation of the states and no
+``WFN_qp.h5``.  Theory: docs/theory/band-tail.md, section 5e.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import jax
@@ -60,6 +64,10 @@ _TIME_ERROR = 1.0e-6
 _WIDER = 30.0
 #: Occupations further than this from 0 and 1 belong to a metal.
 _WHOLE = 1.0e-6
+#: Single poles are taken when the lowest transition lies less than this (eV) above the half width of the
+#: window.  A state at the end of the window is then close to an excitation that the energies, which begin
+#: :data:`_MARGIN_EV` above the window, do not resolve.
+_POLE_REACH_EV = 2.5
 #: The trial functions of the single poles are interpolated between zero and the lowest three energies: the
 #: poles lie below all of them, and a polynomial through every energy up to the cutoff oscillates there.
 _POLE_TRIALS = 4
@@ -77,6 +85,7 @@ class SampleRule:
     window: float                       # range on each side of the gap that Sigma_c is fitted in
     n_energy: int                       # energies of that fit on each side
     ceiling: float | None = None        # excitations of W below it are single poles of a W model
+    lowest: float | None = None         # the lowest transition energy of the run
 
 
 def markov_energies(nodes, lowest: float, highest: float) -> np.ndarray:
@@ -145,10 +154,12 @@ def sample_rule(cutoff_ry: float, window_ev: float = WINDOW_EV, n: int | None = 
 def rule_for_run(wfns, wfn, meta, config, *, closures: bool) -> SampleRule:
     """The rule of a run; refuses what the samples do not describe.
 
-    A state farther from its band edge than the lowest excitation of W can emit it.  Where the window is wider
-    than the lowest transition energy, the excitations below the window half width plus 2.5 eV are therefore
-    taken as single poles from the W model of the run and subtracted from the samples
-    (``w_samples_without_poles`` leaves them out, for comparisons).  Metals refuse.
+    A state farther from its band edge than the lowest excitation of W can emit it, and one that comes close
+    to that is nearly resonant with excitations which the energies, beginning 2.5 eV above the window, do not
+    resolve.  Where the lowest transition energy lies less than :data:`_POLE_REACH_EV` above the half width of
+    the window, the excitations below the window half width plus 2.5 eV are therefore taken as single poles
+    from the W model of the run and subtracted from the samples (``w_samples_without_poles`` leaves them out,
+    for comparisons).  Metals refuse.
     """
     if not closures:
         raise ValueError(
@@ -160,8 +171,9 @@ def rule_for_run(wfns, wfn, meta, config, *, closures: bool) -> SampleRule:
     window = sigma.w_qp_window_ev if bool(getattr(sigma, "w_qp_window_given", False)) else (-WINDOW_EV, WINDOW_EV)
     window_ev = max(abs(float(e)) for e in window)
     lowest_ev = transitions(wfns, meta)[3] * RYD_TO_EV
-    poles = window_ev > lowest_ev and not bool(getattr(screening, "w_samples_without_poles", False))
-    return sample_rule(float(wfn.ecutwfc), window_ev, poles=poles)
+    poles = (lowest_ev < window_ev + _POLE_REACH_EV
+             and not bool(getattr(screening, "w_samples_without_poles", False)))
+    return replace(sample_rule(float(wfn.ecutwfc), window_ev, poles=poles), lowest=lowest_ev / RYD_TO_EV)
 
 
 def pole_weights(rule: SampleRule, x, filled, eta: float) -> np.ndarray:
