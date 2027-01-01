@@ -78,3 +78,26 @@ def test_report_takes_the_outside_term_out_of_the_closure_and_names_the_band_edg
     band_tail._report_indicators(tail, dict(spread=0.5 * (upper - lower)), 0.5 * (lower + upper), sym, str(path))
     assert all(set(row) == {"Eo", "sigC_omitted", "half_distance"} for row in _read(path).values())
     assert "outside_mev" not in tail.receipt["indicators"]["valence edge"]
+
+
+def test_deck_key_switches_the_indicators_off_and_is_on_by_default(tmp_path):
+    """``band_tail_indicators`` is read under ``[gw]``, defaults to true with ``sigma_band_tail`` and takes no string."""
+    import pytest
+    from common.deck_toml import read_lorrax_input
+    from gw.gw_config import LorraxConfig, band_tail_identity
+
+    def deck(line: str):
+        path = tmp_path / "tail.in"
+        path.write_text(
+            '[system]\ncoulomb_truncation = "none"\n[gw]\ncalculation = "g0w0"\nfrequency_dependence = "tangential"\n'
+            'number_bands = 60\nnval = 4\nncond = 4\nw_band_tail = true\nsigma_band_tail = true\n'
+            f'band_tail_outside = true\nband_tail_moments = 5\n{line}\n', encoding="utf-8")
+        return str(path)
+
+    on = LorraxConfig.from_input_file(deck(""), resolve_hardware=False, print_fn=lambda *a: None)
+    off = LorraxConfig.from_input_file(deck("band_tail_indicators = false"), resolve_hardware=False, print_fn=lambda *a: None)
+    assert on.sigma.band_tail_indicators is True and off.sigma.band_tail_indicators is False
+    assert read_lorrax_input(deck("band_tail_indicators = false"))["band_tail_indicators"] is False
+    assert band_tail_identity(on) == band_tail_identity(off)          # an output: no stored model depends on it
+    with pytest.raises(ValueError, match="GATE toml_invalid_value"):
+        read_lorrax_input(deck('band_tail_indicators = "no"'))

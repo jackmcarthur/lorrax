@@ -2033,6 +2033,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
         open_tangential_model, read_tangential_matrix, validate_tangential_model)
     from .v_source import VSource
     indicator_file = _indicator_path(config)
+    indicators = bool(getattr(getattr(config, "sigma", None), "band_tail_indicators", True))
     del config
     lap = Laps(tail.receipt["seconds"])
     n_q, n = int(tail.wedge.n_wedge), int(meta.mu_basis.n_packed)
@@ -2071,9 +2072,9 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                 return
             tail.crystal.to_device(mesh_xy)
             acc = tail.potentials.empty_pull(**({} if tail.outside is None else dict(with_local=True)))
-            if _five(tail.crystal):
+            if indicators and _five(tail.crystal):
                 acc_spread = tail.potentials.empty_pull(**({} if tail.outside is None else dict(with_local=True)))
-            if tail.outside is not None:
+            if indicators and tail.outside is not None:
                 acc_outside = tail.potentials.empty_pull(with_local=True)
             crystal_on_device = True
 
@@ -2124,7 +2125,8 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                         out = algebra.run_stage(
                             algebra.pole_stage, mesh_xy, operands, poles2,
                             whole=_group_whole(tail, group, n, mesh_xy), edge=tail.edge_ry,
-                            **(dict(first=float(tail.first), spread=True) if five else {}),
+                            **(dict(first=float(tail.first)) if five else {}),
+                            **(dict(spread=True) if five and indicators else {}),
                             **({} if exact is None else dict(reach=exact.reach)))
                         operands.clear()
                         _refuse_unsound(mesh_xy, out)
@@ -2403,13 +2405,13 @@ def add_band_tail_sigma(body, tail: BandTail, wfns, meta, mesh_xy, *, config, op
             f"{o['rank']:.0f} of {o['charges']:.0f} fields, pairs from {o['low_ha']:.2f} (space ends at "
             f"{o['nominal_ha']:.2f}) to {o['high_ha']:.2f} Ha, width {o['width_ha']:.2f} Ha, next order "
             f"{100.0 * o['next_order']:.1f} %, c = " + " ".join(f"{x:.4e}" for x in o["coefficients"]))))
-    for name, e in r.get("indicators", {}).items():
-        parts = [f"omitted internal states {e['closure_mev']:+.1f} meV"]
+    for name, e in r.get("indicators", {}).items():             # one line each: band_tail_indicators.dat has all states
+        parts = [f"closure {e['closure_mev']:+.1f}"]
         if "spread_mev" in e:
-            parts.append(f"half the distance of its two estimates {e['spread_mev']:+.2f} meV")
+            parts.append(f"half distance {e['spread_mev']:+.2f}")
         if "outside_mev" in e:
-            parts.append(f"outside term {e['outside_mev']:+.2f} meV")
-        details.append((name, f"k {e['k']} band {e['band']}: " + ", ".join(parts)))
+            parts.append(f"outside {e['outside_mev']:+.2f}")
+        details.append((name, f"k {e['k']} band {e['band']}: " + ", ".join(parts) + " meV"))
     emit_milestone(
         "Completed band-tail Sigma_c",
         elapsed_s=r.get("seconds", {}).get("Sigma_c"),
