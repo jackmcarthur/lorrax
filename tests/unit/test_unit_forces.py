@@ -2792,7 +2792,10 @@ def test_closing_stage_preserves_caller_operands_and_tiny_mbare_fd(cpu_mesh_2x2,
     hi_t, _ = _well_spread_measure(rng_t, n_mu, n_lines=18, lo=1.3, hi=7.0, scale=2.0)
     hi_t = [np.repeat(a, n_q, axis=0) for a in hi_t]
     tiny_scale = 1.0e-15
-    cl_base = [_dagger(h_t) @ st_t[k] @ h_t + (edge_t**k) * (tiny_scale * hi_t[k]) for k in range(4)]
+    cl_base = [
+        0.5 * (c + _dagger(c))
+        for c in (_dagger(h_t) @ st_t[k] @ h_t + (edge_t**k) * (tiny_scale * hi_t[k]) for k in range(4))
+    ]
     d_cl = [_hermitian(rng_t, n_q, n_mu, n_mu) * (1.0e-3 * np.abs(st_t[k]).max()) for k in range(4)]
     for q_i in range(n_q):
         if prep.real[q_i]:
@@ -2822,6 +2825,9 @@ def test_closing_stage_preserves_caller_operands_and_tiny_mbare_fd(cpu_mesh_2x2,
         _, kept_mask, pulls_arr = _run_screen_at(cl_base)
         assert np.all(kept_mask == 1.0), f"expected kept == kept_c == 1.0 on tiny m_bare, got {kept_mask}"
         ana_tiny = sum(float(np.trace((pulls_arr[k_i] @ d_cl[k_i]).sum(axis=0)).real) for k_i in range(4))
+        # _slope uses Richardson (h/2, h); at h=1e-6 the inner step h/2=5e-7 sits at the
+        # O(eps_mach / h) roundoff floor (rel=9.91e-7 even on unpacked device stacks),
+        # whereas h=2e-6 (inner step 1e-6) avoids cancellation and achieves rel ~ 3.3e-8.
         fd_tiny = _slope(lambda a: _run_screen_at(a)[0], cl_base, d_cl, h=2.0e-6)
         assert abs(fd_tiny) > 1.0e-6
         assert abs(ana_tiny - fd_tiny) / abs(fd_tiny) < 1.0e-6

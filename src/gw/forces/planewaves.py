@@ -583,6 +583,40 @@ class Orbitals:
         """True iff complex ``rows`` is stored directly on device (False when deduplicated)."""
         return self.__dict__.get("rows") is not None
 
+    def replace(self, **changes) -> "Orbitals":
+        """Return a modified copy without triggering lazy ``rows``/``split`` descriptors."""
+        raw_rows = self.raw_rows
+        data = {
+            "rows": raw_rows,
+            "points": self.points,
+            "energy": self.energy,
+            "first": self.first,
+            "count": self.count,
+            "split": self.raw_split,
+            "real_gamma": self.real_gamma,
+            "order": self.order,
+            "_partner": self._partner,
+            "_mesh": self._mesh,
+            "_parent": self._parent,
+            "_parent_local_rows": self._parent_local_rows,
+            "_rows_shape": self._rows_shape,
+        }
+        unknown = set(changes) - set(data)
+        if unknown:
+            raise TypeError(f"Orbitals.replace() got unexpected keyword argument(s): {sorted(unknown)}")
+        if "rows" in changes and changes["rows"] is not None:
+            new_rows = changes["rows"]
+            if "_rows_shape" not in changes and hasattr(new_rows, "shape"):
+                changes["_rows_shape"] = tuple(int(d) for d in new_rows.shape)
+            if "_parent" not in changes:
+                changes["_parent"] = None
+            if "_parent_local_rows" not in changes:
+                changes["_parent_local_rows"] = 0
+            if "split" not in changes and new_rows is not raw_rows:
+                changes["split"] = None
+        data.update(changes)
+        return Orbitals(**data)
+
     @property
     def rows_shape(self) -> tuple[int, int, int]:
         """Global ``(n_k, n_pad, spins * n_G)`` shape without triggering lazy row reconstruction."""
@@ -1067,7 +1101,9 @@ def apply_real_gamma_gauge(rows, gauge: RealGammaGauge, first: int, count: int, 
     )
 
 
-def make_real_gamma_orbitals(rows_rot, spheres: Spheres, energy, first: int, count: int, meta, mesh) -> Orbitals:
+def make_real_gamma_orbitals(
+    rows_rot, spheres: Spheres, energy, first: int, count: int, meta, mesh, *, consume: bool = True,
+) -> Orbitals:
     """Package already-rotated real-gauge Gamma scalar rows into :class:`Orbitals` (deduplicated float64 split only)."""
     from common.host_spill import safe_delete
     rows_shape = tuple(int(d) for d in rows_rot.shape)
@@ -1077,7 +1113,8 @@ def make_real_gamma_orbitals(rows_rot, spheres: Spheres, energy, first: int, cou
     sp = _real_rows_sharded_program(mesh, ROWS)(rows_rot)
     if spheres.partner is not None:
         partner_dev = everywhere(spheres.partner, mesh)
-        safe_delete(rows_rot)
+        if consume:
+            safe_delete(rows_rot)
         return Orbitals(
             None, pts, np.asarray(energy, float)[:, last], int(first), int(count), sp,
             real_gamma=True, _partner=partner_dev, _mesh=mesh, _rows_shape=rows_shape,

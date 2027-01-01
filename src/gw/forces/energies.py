@@ -16,7 +16,7 @@ inside, so :func:`_outer_slope` serves both.  Theory: docs/theory/rpa-forces.md,
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, is_dataclass, replace
 from functools import partial
 import inspect
@@ -709,7 +709,11 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
                 j_lo_dev = everywhere(np.int32(j_lo), mesh)
                 rows = _slice_rows_local_program(mesh, k_act)(rows, j_lo_dev)
                 on, e_act = (a.reshape(n_k, ranks, l_tot)[:, :, j_lo:j_hi].reshape(n_k, ranks * k_act) for a in (low, energy))
-                own = replace(bands, rows=rows, points=None, energy=e_act, split=None, order=None)
+                own = (
+                    bands.replace(rows=rows, points=None, energy=e_act, split=None, order=None)
+                    if hasattr(bands, "replace")
+                    else replace(bands, rows=rows, points=None, energy=e_act, split=None, order=None)
+                )
             chi, steps = _call_cg(
                 lambda x: outside(field.shifted(x, own)), -1.0 * outside(rows * everywhere((on * 1.0)[..., None], mesh)),
                 lambda r: outside(r * field.short_waves), mesh, what="mixing of the empty bands with the omitted ones",
@@ -847,20 +851,31 @@ def _following(work: Workspace, outer: Outer, back: Backward) -> jax.Array:
     room = memory.room_or_none(bucketed=True)
     room = eff if room is None else (min(float(room), eff) if eff > 0.0 else float(room))
     cg_stats: dict = {}
-    with _temp_rows_ctx(bands) as b_rows:
-        a = overlaps(b_rows, outer.open, mesh)
-        a = _energy_diff_program(mesh, "denominator")(a, *(everywhere(x, mesh) for x in (bands.energy, own.energy, others)))
-        chi = combine(collectives.transpose_xy(a, mesh), b_rows, mesh)
-        mir_bands = _maybe_mirror_rows(b_rows, mesh, room)
-        try:
-            above, steps = _call_cg(
-                lambda x: back.outside(work.field.shifted(x, own), mirrored_basis=mir_bands),
-                -1.0 * back.outside(outer.open, mirrored_basis=mir_bands),
-                lambda r: back.outside(r * work.field.short_waves, mirrored_basis=mir_bands), mesh,
-                what="mixing of the carriers with bands above the stored ones", stats=cg_stats)
-        finally:
+    mir_bands = None
+    try:
+        with ExitStack() as stack:
+            b_rows = stack.enter_context(_temp_rows_ctx(bands))
+            a = overlaps(b_rows, outer.open, mesh)
+            a = _energy_diff_program(mesh, "denominator")(a, *(everywhere(x, mesh) for x in (bands.energy, own.energy, others)))
+            chi = combine(collectives.transpose_xy(a, mesh), b_rows, mesh)
+            mir_bands = _maybe_mirror_rows(b_rows, mesh, room)
             if mir_bands is not None:
-                safe_delete(mir_bands)
+                stack.close()
+                b_rows = None
+            outside = partial(
+                project_out_rows,
+                basis=None if mir_bands is not None else b_rows,
+                mesh=mesh,
+                mirrored_basis=mir_bands,
+            )
+            above, steps = _call_cg(
+                lambda x: outside(work.field.shifted(x, own)),
+                -1.0 * outside(outer.open),
+                lambda r: outside(r * work.field.short_waves), mesh,
+                what="mixing of the carriers with bands above the stored ones", stats=cg_stats)
+    finally:
+        if mir_bands is not None:
+            safe_delete(mir_bands)
     work.prep.receipt.setdefault("steps_above", []).append(steps)
     work.prep.receipt.setdefault("above_residual", []).append(float(cg_stats.get("final_rel_residual", 0.0)))
     return (chi + above) * everywhere(np.asarray(live)[None, :, None], mesh)
@@ -1004,10 +1019,18 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
             # Free window points (and duplicate split only when complex rows are resident); keep backing for MeanField.force().
             if getattr(win, "has_resident_rows", True):
                 safe_delete(getattr(win, "points", None), _raw_split(win))
-                win_ret = replace(win, points=None, split=None) if is_dataclass(win) else win
+                win_ret = (
+                    win.replace(points=None, split=None)
+                    if hasattr(win, "replace")
+                    else (replace(win, points=None, split=None) if is_dataclass(win) else win)
+                )
             else:
                 safe_delete(getattr(win, "points", None))
-                win_ret = replace(win, points=None) if is_dataclass(win) else win
+                win_ret = (
+                    win.replace(points=None)
+                    if hasattr(win, "replace")
+                    else (replace(win, points=None) if is_dataclass(win) else win)
+                )
             of_window = (win_ret, of_window[1])
             win = None
         exchange = float((own * captured_y[n_line]).sum())

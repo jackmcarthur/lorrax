@@ -58,6 +58,16 @@ def _orb_rows_shape(orbitals) -> tuple[int, int, int]:
     return tuple(int(d) for d in orbitals.rows.shape)
 
 
+def _eff_budget(prep) -> float | None:
+    """Effective per-device HBM ceiling ``min(device_budget, dyson_target_bytes)`` (or ``None`` if unset)."""
+    dev = getattr(prep, "device_budget", None)
+    dyson = getattr(prep, "dyson_target_bytes", None)
+    vals = [float(v) for v in (dev, dyson) if v is not None and float(v) > 0.0]
+    if vals:
+        return min(vals)
+    return float(dev) if dev is not None else None
+
+
 def head_wanted(config) -> bool:
     """Whether the deck counts the cell around Gamma (``head_correction = full``), see :mod:`gw.forces.head`."""
     from ..gw_config import HeadCorrection
@@ -768,15 +778,11 @@ class MeanField:
             float(8 if self._real_gamma else 16) * float(n_k) * float(n_occ_pad)
             * float(spheres.spins) * float(n_r) / max(1, int(prep.mesh.size))
         )
-        dev_budget = getattr(prep, "device_budget", None)
-        if dev_budget is None or float(dev_budget) <= 0.0:
+        eff_target = _eff_budget(prep)
+        if eff_target is None or eff_target <= 0.0:
             keep_psi = True
         else:
-            eff_target = min(
-                float(dev_budget),
-                float(getattr(prep, "dyson_target_bytes", dev_budget) or dev_budget),
-            )
-            psi_cap = max(_OCC_PSI_GRID_SHARE * float(dev_budget), _OCC_PSI_CG_SHARE * eff_target)
+            psi_cap = _OCC_PSI_CG_SHARE * eff_target
             keep_psi = occ_psi_grid_bytes <= psi_cap
         self._psi_resident = keep_psi
         self._psi = None
@@ -829,8 +835,14 @@ class MeanField:
         if getattr(self, "_real_proj_checked", False):
             return None
         size = 8.0 * int(self.vnl_pack.total_R) * int(self.g.shape[1])
+        eff = _eff_budget(self.prep)
         room = memory.room_or_none(bucketed=True)
-        avail = getattr(self.prep, "device_budget", None) if room is None else room
+        if room is None:
+            avail = eff
+        elif eff is not None and eff > 0.0:
+            avail = min(float(room), eff)
+        else:
+            avail = room
         if avail is not None and size > 0.25 * float(avail):
             self._real_proj_checked = True
             return None
@@ -861,9 +873,14 @@ class MeanField:
             and g_arr is not None
             and getattr(g_arr, "ndim", 0) >= 2
         )
-        avail = memory.room_or_none(bucketed=True)
-        if avail is None:
-            avail = getattr(self.prep, "device_budget", None)
+        eff = _eff_budget(self.prep)
+        room = memory.room_or_none(bucketed=True)
+        if room is None:
+            avail = eff
+        elif eff is not None and eff > 0.0:
+            avail = min(float(room), eff)
+        else:
+            avail = room
         if not has_pack:
             can_dense = False
         else:
@@ -878,7 +895,7 @@ class MeanField:
                 can_dense = z_bytes <= min(int(0.08 * float(avail)), 4 << 30)
         cap = _quantize_vnl_stream_cap_bytes(
             room_bytes=avail,
-            budget_bytes=getattr(self.prep, "device_budget", None),
+            budget_bytes=eff,
         )
         self._vnl_stage_plan = (override, can_dense, cap)
         return can_dense, cap
@@ -1034,8 +1051,8 @@ class MeanField:
                 return _times_real_gamma_program(self.mesh, self.plan)(occ_psi, v_dev, self.index, self._partner)
             return self.times(occ_psi, v_dev, self.index)
         # Lazy/chunked grid path: avoids materializing full (n_k, n_b, spins, n_r) when self.psi is None
-        # or when an external orbital block exceeds _OCC_PSI_GRID_SHARE of the device budget.
-        dev_budget = getattr(self.prep, "device_budget", None)
+        # or when an external orbital block exceeds _OCC_PSI_GRID_SHARE of the effective HBM ceiling.
+        eff_budget = _eff_budget(self.prep)
         n_r = int(np.prod(self.grid))
         n_g = int(self.index.shape[1])
         orb_shape = _orb_rows_shape(orbitals)
@@ -1046,8 +1063,8 @@ class MeanField:
         )
         use_chunked = (
             (orbitals is self.occupied and occ_psi is None)
-            or (dev_budget is not None and float(dev_budget) > 0.0
-                and orb_grid_bytes > _OCC_PSI_GRID_SHARE * float(dev_budget))
+            or (eff_budget is not None and eff_budget > 0.0
+                and orb_grid_bytes > _OCC_PSI_GRID_SHARE * eff_budget)
         )
         with _temp_rows_ctx(orbitals) as orb_rows:
             if use_chunked:
@@ -1065,8 +1082,10 @@ class MeanField:
 
     def empty(self, x, *, mirrored_basis=None):
         """The part of rows outside the occupied states."""
+        if mirrored_basis is not None:
+            return project_out_rows(x, None, self.mesh, mirrored_basis=mirrored_basis)
         with _temp_rows_ctx(self.occupied) as occ_rows:
-            return project_out_rows(x, occ_rows, self.mesh, mirrored_basis=mirrored_basis)
+            return project_out_rows(x, occ_rows, self.mesh)
 
     def relax(self, rhs, local, xc, *, stats: dict | None = None) -> jax.Array:
         """The orbitals ``z_i`` that carry the response of the occupied ones."""
@@ -1150,8 +1169,12 @@ class MeanField:
         owned_temps: list = [chi for _, chi, owned in merged_slope if owned]
         z = None
         try:
+            # Run non-occupied densities while self._psi is None, then park bands before
+            # materializing self._psi for occupied densities and CG relax, freeing self._psi
+            # before restoring bands so bands and self._psi never coexist on GPU.
             for orbitals, chi, _ in merged_slope:
-                local = local + self.density(orbitals, chi)
+                if orbitals is not self.occupied:
+                    local = local + self.density(orbitals, chi)
             # L2: park bands (keeping occupied live) during CG so MeanField.psi stays resident at zero slowdown.
             stored = getattr(self, "stored", None)
             bands_cm = (
@@ -1160,11 +1183,18 @@ class MeanField:
                 else nullcontext()
             )
             with bands_cm:
-                z = self.relax(
-                    slope.rhs, local, np.zeros(n_r) + slope.xc,
-                    **({"stats": stats} if stats is not None else {}),
-                )
-            local = local + self.density(self.occupied, z)
+                try:
+                    for orbitals, chi, _ in merged_slope:
+                        if orbitals is self.occupied:
+                            local = local + self.density(orbitals, chi)
+                    z = self.relax(
+                        slope.rhs, local, np.zeros(n_r) + slope.xc,
+                        **({"stats": stats} if stats is not None else {}),
+                    )
+                    local = local + self.density(self.occupied, z)
+                finally:
+                    psi_tmp, self._psi = getattr(self, "_psi", None), None
+                    safe_delete(psi_tmp)
             merged_all = _merge_ket_pairs(
                 [(orb, chi) for orb, chi, _ in merged_slope] + [(self.occupied, z)],
                 occupied=self.occupied,

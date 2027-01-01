@@ -118,9 +118,13 @@ class Kernel:
             exciton_weights=self.exciton_weights,
         )
 
+    @staticmethod
+    def _orb_nb(orbitals: Orbitals) -> int:
+        return int(orbitals.rows_shape[1]) if hasattr(orbitals, "rows_shape") else int(orbitals.rows.shape[1])
+
     def virial_from_overlaps(self, orbitals: Orbitals, r_face, mesh) -> np.ndarray:
         """``Re <psi_old_n | opened_old_n>`` recovered from rotated ``r = <psi_new | opened_new>``."""
-        n_orb = int(orbitals.rows.shape[1])
+        n_orb = self._orb_nb(orbitals)
         m_pad = np.zeros((n_orb, n_orb), dtype=np.complex128)
         lo = self.first - orbitals.first
         hi = lo + int(self.gauge_m.shape[0])
@@ -131,7 +135,7 @@ class Kernel:
         """An axis of the window as an axis of rows of ``orbitals``, which hold the whole window."""
         before = self.first - orbitals.first
         pad = [(0, 0)] * np.ndim(values)
-        pad[axis] = (before, orbitals.rows.shape[1] - before - np.shape(values)[axis])
+        pad[axis] = (before, self._orb_nb(orbitals) - before - np.shape(values)[axis])
         return np.pad(values, pad)
 
     def rest(self, orbitals: Orbitals, weights, mesh):
@@ -162,7 +166,7 @@ class Kernel:
                     mesh,
                 )
                 rows = _slope_slab_to_rows_program(
-                    mesh, int(orbitals.rows.shape[1]), int(before), int(n_mu), has_gauge, has_k_order,
+                    mesh, self._orb_nb(orbitals), int(before), int(n_mu), has_gauge, has_k_order,
                 )(slab, k_ord_dev, gauge_dev)
             finally:
                 safe_delete(slab)

@@ -241,7 +241,7 @@ class ChunkedFieldsQStore(QStoreBase):
             if c + 1 < self._n_chunks and self.tier != "device":
                 self._inner.prefetch(base + c + 1)
             c_lo = c * self._chunk_loc
-            valid_loc = min(self._chunk_loc, self._n_loc - c_lo)
+            valid_loc = max(0, min(self._chunk_loc, self._n_loc - c_lo))
             ch = self.get_chunk_device(iq, c)
             yield c_lo, valid_loc, self._chunk_loc, ch
 
@@ -291,6 +291,16 @@ class ChunkedFieldsQStore(QStoreBase):
                 raise
         if consume:
             self.release_slot(q0_i, q1_i)
+        return out
+
+    def materialize_device(self, *, consume: bool = False) -> jax.Array:
+        if self._n_q_logical == 0:
+            if consume:
+                self._inner.release()
+            return jnp.zeros(self.shape, self.dtype, device=self.sharding)
+        out = self.get_device(0, self._n_q_logical, consume=consume)
+        if consume and self.tier == "device":
+            self._inner.release()
         return out
 
     def get_subtile(self, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out, *, q_rows=None, consume: bool = False):
@@ -763,24 +773,28 @@ class Stack:
         if rem:
             total_t = tuple(total)
             n_out = len(total_t)
+            store_raw = getattr(getattr(self, "store", None), "raw", None)
             for idx, l_idx in enumerate(rem):
                 if idx + 1 < len(rem):
                     self._prefetch_row(rem[idx + 1], rows)
                 x = self.get(l_idx, rows)
-                w_col = np.ascontiguousarray(w_np[:, l_idx])
-                res_dt = jnp.result_type(total_t[0].dtype, w_col.dtype, x.dtype)
-                can_donate = (
-                    len({id(t) for t in total_t}) == n_out
-                    and all(
-                        t.dtype == res_dt
-                        and t is not x
-                        and getattr(getattr(t, "sharding", None), "spec", None) == FACE
-                        for t in total_t
+                try:
+                    w_col = np.ascontiguousarray(w_np[:, l_idx])
+                    res_dt = jnp.result_type(total_t[0].dtype, w_col.dtype, x.dtype)
+                    can_donate = (
+                        len({id(t) for t in total_t}) == n_out
+                        and all(
+                            t.dtype == res_dt
+                            and t is not x
+                            and getattr(getattr(t, "sharding", None), "spec", None) == FACE
+                            for t in total_t
+                        )
                     )
-                )
-                total_t = _spread_program(self.prep.mesh, n_out, donate=can_donate)(
-                    total_t, everywhere(w_col, self.prep.mesh), x,
-                )
+                    total_t = _spread_program(self.prep.mesh, n_out, donate=can_donate)(
+                        total_t, everywhere(w_col, self.prep.mesh), x,
+                    )
+                finally:
+                    safe_delete_owned(x, store_raw)
             total = list(total_t)
         return total
 
@@ -814,6 +828,7 @@ class Stack:
             self.settle()
 
     def _add_now(self, w_np, rows, parts) -> None:
+        from common.q_store import AsyncQStoreWriter
         q, parts_t = self.prep.q_weight[rows.start:rows.stop], tuple(parts)
         n_parts = len(parts_t)
         packed_io = bool(
@@ -823,24 +838,27 @@ class Stack:
             and not np.iscomplexobj(w_np)
         )
         l_active = [int(l_idx) for l_idx in np.flatnonzero(np.any(w_np, axis=0))]
-        for idx, l_i in enumerate(l_active):
-            if idx + 1 < len(l_active):
-                self._prefetch_row(l_active[idx + 1], rows)
-            x = self._get_raw(l_i, rows) if packed_io else self.get(l_i, rows)
-            w_mat = np.ascontiguousarray(w_np[:, l_i, None] * q[None, :])
-            res_dt = jnp.result_type(x.dtype, w_mat.dtype, *(p.dtype for p in parts_t))
-            can_donate = (
-                x.dtype == res_dt
-                and not any(p is x for p in parts_t)
-                and getattr(getattr(x, "sharding", None), "spec", None) == FACE
-            )
-            out = _collect_program(self.prep.mesh, n_parts, donate=can_donate)(
-                x, everywhere(w_mat, self.prep.mesh), parts_t,
-            )
-            if packed_io:
-                self._put_raw(l_i, rows, out)
-            else:
-                self.put(l_i, rows, out)
+        if not l_active:
+            return
+        with AsyncQStoreWriter(self.store) as writer:
+            for idx, l_i in enumerate(l_active):
+                if idx + 1 < len(l_active):
+                    self._prefetch_row(l_active[idx + 1], rows)
+                x = self._get_raw(l_i, rows) if packed_io else self.get(l_i, rows)
+                w_mat = np.ascontiguousarray(w_np[:, l_i, None] * q[None, :])
+                res_dt = jnp.result_type(x.dtype, w_mat.dtype, *(p.dtype for p in parts_t))
+                can_donate = (
+                    x.dtype == res_dt
+                    and not any(p is x for p in parts_t)
+                    and getattr(getattr(x, "sharding", None), "spec", None) == FACE
+                )
+                out = _collect_program(self.prep.mesh, n_parts, donate=can_donate)(
+                    x, everywhere(w_mat, self.prep.mesh), parts_t,
+                )
+                if packed_io:
+                    self._put_raw(l_i, rows, out, writer=writer)
+                else:
+                    self.put(l_i, rows, out, writer=writer)
 
     def settle(self) -> None:
         """Mixes the parts that wait on the devices, as many at a time as there is room for, and adds them."""
@@ -1596,6 +1614,11 @@ class Preparation:
             return
         x = self.fields
         was_dev_store = is_q_store(x)
+        chunk_meta = (
+            (x._n_q_logical, x._n_mu, x._n_chunks, x.readonly_ok)
+            if isinstance(x, ChunkedFieldsQStore)
+            else None
+        )
         p_sz = max(1, int(self.mesh.size)) if getattr(self, "mesh", None) is not None else 1
         parked_bytes = (
             float(x.nbytes_total()) / float(p_sz) if was_dev_store else float(x.nbytes) / float(p_sz)
@@ -1610,14 +1633,29 @@ class Preparation:
         self.fields = None
         mesh_restore = getattr(x, "mesh_xy", None) or getattr(self, "mesh", None)
         arr_raw = x.raw if was_dev_store else x
-        del x
-        parked, host_parked = self._park_arrays((arr_raw,), tag="forces_fields_aside", kind="fields")
-        del arr_raw
+        try:
+            parked, host_parked = self._park_arrays((arr_raw,), tag="forces_fields_aside", kind="fields")
+        except BaseException:
+            if not (isinstance(arr_raw, jax.Array) and arr_raw.is_deleted()):
+                self.fields = x
+            raise
+        del x, arr_raw
         try:
             yield
         finally:
             restored = self._restore_arrays(parked, host_parked, kind="fields")[0]
-            self.fields = DeviceQStore(restored, mesh_xy=mesh_restore) if was_dev_store else restored
+            if chunk_meta is not None:
+                n_q_l, n_mu_l, n_ch_l, ro_ok = chunk_meta
+                inner = DeviceQStore(restored, mesh_xy=mesh_restore)
+                wrapped = ChunkedFieldsQStore(
+                    inner, n_q=n_q_l, n_mu=n_mu_l, n_chunks=n_ch_l, mesh_xy=mesh_restore,
+                )
+                wrapped.readonly_ok = ro_ok
+                self.fields = wrapped
+            elif was_dev_store:
+                self.fields = DeviceQStore(restored, mesh_xy=mesh_restore)
+            else:
+                self.fields = restored
 
     def run(self, stage, operands, *tables, **static):
         n_grp = int(operands[0].shape[0]) if (operands and getattr(operands[0], "ndim", 0) >= 1) else int(self.n_q)
@@ -2088,6 +2126,7 @@ class Preparation:
                                 )
                                 k_chunks = min(n_loc_f, max(2, int(math.ceil(fields_1q_bytes / chunk_cap))))
                                 chunk_loc = -(-n_loc_f // k_chunks)
+                                k_chunks = -(-n_loc_f // chunk_loc)
                                 inner_store = allocate_q_spill_output(
                                     (self.n_q * k_chunks, p_sz * chunk_loc, int(f.shape[2])),
                                     f.dtype, f.sharding,

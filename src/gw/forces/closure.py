@@ -308,21 +308,29 @@ class Closure:
         basis_arr, local_arr, b_arr = atoms.basis, self.local, self.b
         self.local = self.b = None
         self._aside_parked = True
-        if hasattr(prep, "_park_arrays"):
-            parked, host_parked = prep._park_arrays(
-                (basis_arr, local_arr, b_arr), tag="forces_closure_aside", kind="closure",
-            )
-            use_prep = True
-        else:
-            live_host = prep._live_host_bytes(exclude_closure=True) if hasattr(prep, "_live_host_bytes") else 0.0
-            parked = ParkedArraySet.park(
-                (basis_arr, local_arr, b_arr), mesh=getattr(prep, "mesh", None),
-                live_host_bytes=live_host, tag="forces_closure_aside", delete=True,
-            )
-            host_parked = float(parked.host_bytes)
-            use_prep = False
-            if host_parked > 0.0 and hasattr(prep, "_closure_aside_host_bytes"):
-                prep._closure_aside_host_bytes = float(getattr(prep, "_closure_aside_host_bytes", 0.0)) + host_parked
+        try:
+            if hasattr(prep, "_park_arrays"):
+                parked, host_parked = prep._park_arrays(
+                    (basis_arr, local_arr, b_arr), tag="forces_closure_aside", kind="closure",
+                )
+                use_prep = True
+            else:
+                live_host = prep._live_host_bytes(exclude_closure=True) if hasattr(prep, "_live_host_bytes") else 0.0
+                parked = ParkedArraySet.park(
+                    (basis_arr, local_arr, b_arr), mesh=getattr(prep, "mesh", None),
+                    live_host_bytes=live_host, tag="forces_closure_aside", delete=True,
+                )
+                host_parked = float(parked.host_bytes)
+                use_prep = False
+                if host_parked > 0.0 and hasattr(prep, "_closure_aside_host_bytes"):
+                    prep._closure_aside_host_bytes = float(getattr(prep, "_closure_aside_host_bytes", 0.0)) + host_parked
+        except BaseException:
+            self._aside_parked = False
+            if not (isinstance(local_arr, jax.Array) and local_arr.is_deleted()):
+                self.local = local_arr
+            if not (isinstance(b_arr, jax.Array) and b_arr.is_deleted()):
+                self.b = b_arr
+            raise
         del basis_arr, local_arr, b_arr
         try:
             yield
@@ -471,10 +479,7 @@ class Closure:
             acc = btf.empty_pull_for_crystal(mesh, replace(crystal, atoms=None)) if with_table else None
             fields_is_qs = is_q_store(prep.fields)
             fields_chunked = bool(hasattr(prep, "fields_is_chunked") and prep.fields_is_chunked())
-            stream_chunks = bool(
-                hasattr(prep, "fields_chunks")
-                and (fields_chunked or (fields_is_qs and not prep.fields.is_resident))
-            )
+            stream_chunks = bool(hasattr(prep, "fields_chunks") and fields_chunked)
             fields_own_slice = fields_is_qs or isinstance(prep.fields, jax.Array)
             fields_raw = getattr(prep.fields, "raw", None) if fields_is_qs else prep.fields
             for iq in range(prep.n_q):                                  # where q = -q two real fields share a transform

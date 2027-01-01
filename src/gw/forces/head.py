@@ -44,9 +44,10 @@ from vcoul import minibz_cell_nodes as cell_nodes
 
 from ..band_tail_crystal import everywhere, here
 from ..wave_rows import real_rows_sharded_program
+from .bands import _raw_rows, _rows_shape, _temp_rows_ctx, _temp_split_ctx
 from .planewaves import (
     FACE, REP, ROWS, _add_leading_rows_local_program, _compiled, _energy_diff_program, at_points, combine,
-    from_points, is_hybrid_occ_prefix, overlaps, project_out_rows, row_products)
+    from_points, is_hybrid_occ_prefix, join, overlaps, project_out_rows, row_products, split)
 
 
 def cell_slope(a, weight, dyads, logarithm: bool, xp=np) -> tuple:
@@ -309,30 +310,38 @@ class Cell:
         self._occ_mask = everywhere(
             np.asarray(stored.occupied.live & (stored.occupied.band_indices < prep.n_occ), dtype=bool), mesh,
         )
-        moved = self.velocity(stored.occupied.rows)
+        with _temp_rows_ctx(stored.occupied) as occ_rows:
+            moved = self.velocity(occ_rows)
         self._moved = moved
         if self._real_gamma:
             from common.host_spill import safe_delete
-            own_split = stored.bands.split is None
-            b_split = real_rows_sharded_program(mesh, ROWS)(stored.bands.rows) if own_split else stored.bands.split
             to_real_v = _real_imag_rows_program(mesh)
             v_real = []
-            try:
-                for x in moved:
-                    xr = to_real_v(x)
-                    try:
-                        v_real.append(overlaps(b_split, xr, mesh))
-                    finally:
-                        safe_delete(xr)
-            finally:
+            with _temp_split_ctx(stored.bands) as b_sp:
+                own_split = b_sp is None
                 if own_split:
-                    safe_delete(b_split)
+                    with _temp_rows_ctx(stored.bands) as b_rows_tmp:
+                        b_split = real_rows_sharded_program(mesh, ROWS)(b_rows_tmp)
+                else:
+                    b_split = b_sp
+                try:
+                    for x in moved:
+                        xr = to_real_v(x)
+                        try:
+                            v_real.append(overlaps(b_split, xr, mesh))
+                        finally:
+                            safe_delete(xr)
+                finally:
+                    if own_split:
+                        safe_delete(b_split)
             self.v = tuple(v_real)
+            self.far = tuple(self.outside(x) for x in moved)
         else:
-            self.v = tuple(overlaps(stored.bands.rows, x, mesh) for x in moved)
+            with _temp_rows_ctx(stored.bands) as b_rows:
+                self.v = tuple(overlaps(b_rows, x, mesh) for x in moved)
+                self.far = tuple(self.outside(x, basis=b_rows) for x in moved)
         # The omitted bands: |r_i>, (H - e_i)|r_i>, <r_a|r_b> and the mean energy of every occupied state.
         # Reuse MeanField's fast dense Z cache across the 3 shifted calls, then rest() before determinants.
-        self.far = tuple(self.outside(x) for x in moved)
         try:
             self.raised = tuple(field.shifted(x, stored.occupied) for x in self.far)
         finally:
@@ -416,9 +425,29 @@ class Cell:
             cap = min(int(0.08 * float(avail)), 2 << 30)
         return need_bytes <= cap
 
-    def outside(self, x):
+    def outside(self, x, *, basis=None):
         """The part of rows that no stored band has."""
-        return project_out_rows(x, self.stored.bands.rows, self.prep.mesh)
+        mesh = self.prep.mesh
+        if basis is not None:
+            return project_out_rows(x, basis, mesh)
+        bands = self.stored.bands
+        if getattr(self, "_real_gamma", False) and _raw_rows(bands) is None:
+            partner = getattr(bands, "_partner", None)
+            if partner is not None:
+                from common.host_spill import safe_delete
+                with _temp_split_ctx(bands) as b_sp:
+                    if b_sp is not None:
+                        x_sp = split(x, partner, mesh)
+                        try:
+                            y_sp = project_out_rows(x_sp, b_sp, mesh)
+                        finally:
+                            safe_delete(x_sp)
+                        try:
+                            return join(y_sp, partner, mesh)
+                        finally:
+                            safe_delete(y_sp)
+        with _temp_rows_ctx(bands) as b_rows:
+            return project_out_rows(x, b_rows, mesh)
 
     def _product(self, a, b, **turn):
         from distrib_la import matmul
@@ -597,70 +626,80 @@ class Cell:
             )
 
         opened, of_occupied = waves(at_empty), waves(at_occupied)
-        moved = self._moved if getattr(self, "_moved", None) is not None else self.velocity(occupied.rows)
-        self._moved = None
         energy_far = np.where(self.active_far, energy_far, 0.0)
         projector, per_norm = 0.0, np.where(self.active_far, energy_far / self.norm, 0.0)
         empty = everywhere((bands.live & (bands.band_indices >= prep.n_occ))[None, :, None] * 1.0, mesh)
         mean_dev = everywhere(self.mean[..., None], mesh)
         per_norm_dev = everywhere(per_norm[..., None], mesh)
         half_per_norm_dev = everywhere((0.5 * per_norm)[..., None], mesh)
-        g_axes = []
-        for a in range(3):
-            if real_follow:
-                opened = opened - 1.0j * combine(v_bar[a], moved[a], mesh)
-                far_w = 1.0j * waves(at_far[a])
+        n_b_pad = int(_rows_shape(bands)[1])
+        n_occ_pad = int(_rows_shape(occupied)[1])
+        with _temp_rows_ctx(occupied) as occ_rows, _temp_rows_ctx(bands) as b_rows:
+            moved = self._moved if getattr(self, "_moved", None) is not None else self.velocity(occ_rows)
+            self._moved = None
+            g_axes = []
+            for a in range(3):
+                if real_follow:
+                    opened = opened - 1.0j * combine(v_bar[a], moved[a], mesh)
+                    far_w = 1.0j * waves(at_far[a])
+                else:
+                    opened = opened + combine(v_bar[a], moved[a], mesh, conj=True)
+                    far_w = waves(at_far[a])
+                # What |r_i> has to follow: its own weights, the wings, and its mean energy.
+                far = sum(self.far[b] * everywhere(mix_far[a, b][..., None], mesh) for b in range(3))
+                far = far + self.outside(far_w, basis=b_rows)
+                if a in self._far_axes:
+                    far = far + (self.raised[a] - self.far[a] * mean_dev) * per_norm_dev
+                    far_orb = (
+                        occupied.replace(
+                            rows=self.far[a], split=None, points=None, _parent=None, _parent_local_rows=0,
+                            _rows_shape=tuple(int(d) for d in self.far[a].shape),
+                        )
+                        if hasattr(occupied, "replace")
+                        else replace(occupied, rows=self.far[a])
+                    )
+                    slope.pairs.append((far_orb, self.far[a] * half_per_norm_dev))
+                of_occupied = of_occupied - combine(overlaps(occ_rows, moved[a], mesh), far, mesh, conj=True)
+                of_occupied = of_occupied - combine(overlaps(occ_rows, far_w, mesh), self.far[a], mesh, conj=True)
+                if real_follow:
+                    opened = opened + 1.0j * combine(v_use[a], far, mesh) * empty
+                    g = far + 1.0j * combine(collectives.transpose_xy(v_bar[a], mesh), b_rows, mesh)
+                else:
+                    opened = opened - combine(v_use[a], far, mesh, conj=True) * empty
+                    g = far + combine(collectives.transpose_xy(v_bar[a], mesh), b_rows, mesh)
+                opened = opened - combine(overlaps(b_rows, far_w, mesh), self.far[a], mesh, conj=True) * empty
+                g_axes.append(g)
+            cap = _quantize_vnl_stream_cap_bytes(budget_bytes=getattr(prep, "device_budget", None))
+            try:
+                if type(self).velocity is Cell.velocity and "velocity" not in self.__dict__:
+                    nb_loc = max(1, n_occ_pad // max(1, int(mesh.size)))
+                    dense_1k = self._can_dense_follow_single_k(nb_loc, spheres.spins)
+                    delta_occ, proj_dev = vnl_follow_velocity_and_gradient_program(
+                        mesh, dense_single_k=dense_1k, cap_bytes=cap)(
+                        occ_rows, g_axes[0], g_axes[1], g_axes[2],
+                        field.g, self._k_crys, field.live, field.vnl_pack)
+                    try:
+                        of_occupied = of_occupied + delta_occ
+                        projector = np.asarray(here(proj_dev))
+                    finally:
+                        safe_delete(delta_occ)
+                else:
+                    for a in range(3):
+                        of_occupied = of_occupied + self.velocity(g_axes[a], axis=a)
+                        projector = projector + np.asarray(here(vnl_projector_gradient_streamed_program(
+                            mesh, mode="velocity", axis=a, cap_bytes=cap)(
+                            occ_rows, g_axes[a], field.g, self._k_crys, field.live, field.vnl_pack)))
+            finally:
+                safe_delete(*g_axes)
+            slope.projector = slope.projector + projector
+            back.open = back.open + opened
+            back.final = back.final + of_occupied
+            if is_hybrid_occ_prefix(bands, occupied, mesh):
+                opened = _add_leading_rows_local_program(mesh)(opened, of_occupied)
             else:
-                opened = opened + combine(v_bar[a], moved[a], mesh, conj=True)
-                far_w = waves(at_far[a])
-            # What |r_i> has to follow: its own weights, the wings, and its mean energy.
-            far = sum(self.far[b] * everywhere(mix_far[a, b][..., None], mesh) for b in range(3))
-            far = far + self.outside(far_w)
-            if a in self._far_axes:
-                far = far + (self.raised[a] - self.far[a] * mean_dev) * per_norm_dev
-                slope.pairs.append((replace(occupied, rows=self.far[a]),
-                                    self.far[a] * half_per_norm_dev))
-            of_occupied = of_occupied - combine(overlaps(occupied.rows, moved[a], mesh), far, mesh, conj=True)
-            of_occupied = of_occupied - combine(overlaps(occupied.rows, far_w, mesh), self.far[a], mesh, conj=True)
-            if real_follow:
-                opened = opened + 1.0j * combine(v_use[a], far, mesh) * empty
-                g = far + 1.0j * combine(collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
-            else:
-                opened = opened - combine(v_use[a], far, mesh, conj=True) * empty
-                g = far + combine(collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
-            opened = opened - combine(overlaps(bands.rows, far_w, mesh), self.far[a], mesh, conj=True) * empty
-            g_axes.append(g)
-        cap = _quantize_vnl_stream_cap_bytes(budget_bytes=getattr(prep, "device_budget", None))
-        try:
-            if type(self).velocity is Cell.velocity and "velocity" not in self.__dict__:
-                nb_loc = max(1, int(occupied.rows.shape[1]) // max(1, int(mesh.size)))
-                dense_1k = self._can_dense_follow_single_k(nb_loc, spheres.spins)
-                delta_occ, proj_dev = vnl_follow_velocity_and_gradient_program(
-                    mesh, dense_single_k=dense_1k, cap_bytes=cap)(
-                    occupied.rows, g_axes[0], g_axes[1], g_axes[2],
-                    field.g, self._k_crys, field.live, field.vnl_pack)
-                try:
-                    of_occupied = of_occupied + delta_occ
-                    projector = np.asarray(here(proj_dev))
-                finally:
-                    safe_delete(delta_occ)
-            else:
-                for a in range(3):
-                    of_occupied = of_occupied + self.velocity(g_axes[a], axis=a)
-                    projector = projector + np.asarray(here(vnl_projector_gradient_streamed_program(
-                        mesh, mode="velocity", axis=a, cap_bytes=cap)(
-                        occupied.rows, g_axes[a], field.g, self._k_crys, field.live, field.vnl_pack)))
-        finally:
-            safe_delete(*g_axes)
-        slope.projector = slope.projector + projector
-        back.open = back.open + opened
-        back.final = back.final + of_occupied
-        if is_hybrid_occ_prefix(bands, occupied, mesh):
-            opened = _add_leading_rows_local_program(mesh)(opened, of_occupied)
-        else:
-            opened = opened + combine(_select_program(
-                mesh, (self.n_k, bands.rows.shape[1], occupied.rows.shape[1]))(), of_occupied, mesh)
-        r = overlaps(bands.rows, opened, mesh)
+                opened = opened + combine(_select_program(
+                    mesh, (self.n_k, n_b_pad, n_occ_pad))(), of_occupied, mesh)
+            r = overlaps(b_rows, opened, mesh)
         row_s, col_s = (np.array(here(a)) for a in _band_slopes_parts_program(mesh)(e_bar))
         own = row_s
         occ_slots = bands.slots_of(occupied)

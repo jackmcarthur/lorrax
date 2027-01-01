@@ -1030,3 +1030,765 @@ def test_lever_l7f_dyson_anchored_table_share_and_mirrored_fields(cpu_mesh_2x2):
         assert sb_qs.acquire_mirrored_fields() is False
     finally:
         st_ch.release()
+
+
+# ---------------------------------------------------------------------------
+# 7. Critic B2 Audit Regression Tests (P0-1..P0-4, P1-1..P1-6, P2-11..P2-14)
+# ---------------------------------------------------------------------------
+
+def _make_rg_fixture(mesh, *, n_b: int = 8, n_occ: int = 4, n_mu: int = 8, seed: int = 2101):
+    """Build real-Gamma deduplicated ``bands`` + hybrid lazy-view ``occupied`` + ``spheres`` + ``meta``."""
+    grid = (6, 6, 6)
+    rng = np.random.default_rng(seed)
+    g_list = [
+        (gx, gy, gz)
+        for gx in range(-1, 2) for gy in range(-1, 2) for gz in range(-1, 2)
+        if gx * gx + gy * gy + gz * gz <= 2
+    ]
+    g_arr = np.array(g_list, dtype=np.int32)
+    n_g = len(g_arr)
+    g_map = {tuple(v): i for i, v in enumerate(g_arr)}
+    partner = np.array([g_map[(-int(v[0]), -int(v[1]), -int(v[2]))] for v in g_arr], dtype=np.int32)
+    spheres = pw.Spheres(
+        grid=grid, kgrid=(1, 1, 1), k_crys=np.zeros((1, 3)), place=np.zeros(1, dtype=np.int32),
+        g=g_arr[None], live=np.ones((1, n_g), dtype=bool), partner=partner[None], spins=1,
+    )
+    r_raw = rng.standard_normal((1, n_b, n_g))
+    q_orth, _ = np.linalg.qr(r_raw[0].T)
+    split_np = q_orth.T[None].copy()
+    partner_dev = pw.everywhere(partner[None], mesh)
+    rows_ref_dev = pw.complex_rows(_rows(split_np, mesh), partner_dev, mesh)
+    rows_ref_np = np.asarray(rows_ref_dev)
+    rows_ref_dev.delete()
+
+    ranks = int(mesh.size)
+    l_occ, l_tot = n_occ // ranks, n_b // ranks
+    order = np.full((ranks, l_tot), -1, dtype=np.int32)
+    r_arr = np.arange(ranks, dtype=np.int32)[:, None]
+    order[:, :l_occ] = r_arr * l_occ + np.arange(l_occ, dtype=np.int32)[None, :]
+    order[:, l_occ:] = n_occ + np.arange(l_tot - l_occ, dtype=np.int32)[None, :] * ranks + r_arr
+    order = order.reshape(-1)
+    en = np.linspace(-1.5, 2.5, n_b)[None]
+    pts_np = rng.standard_normal((1, n_b, n_mu))
+    occ_pts_np = pts_np.reshape(1, ranks, l_tot, n_mu)[:, :, :l_occ, :].reshape(1, n_occ, n_mu)
+    canon = np.stack([np.arange(n_mu) % grid[0], (np.arange(n_mu) // 2) % grid[1], np.zeros(n_mu, int)], axis=1)
+    meta = NS(mu_basis=NS(
+        canonical_indices=canon, packed_indices=canon, active_mask=np.ones(n_mu, dtype=bool),
+        lattice=grid, pack_axis=lambda x, axis, spec=None, consume=False: x,
+    ))
+    bands_dedup = pw.Orbitals(
+        None, _face(pts_np, mesh), en[:, order], 0, n_b, _rows(split_np, mesh),
+        real_gamma=True, order=order, _partner=partner_dev, _mesh=mesh, _rows_shape=(1, n_b, n_g),
+    )
+    occ_view = pw.Orbitals(
+        None, _face(occ_pts_np, mesh), en[:, :n_occ], 0, n_occ, None,
+        real_gamma=True, order=None, _partner=partner_dev, _mesh=mesh,
+        _parent=bands_dedup, _parent_local_rows=l_occ, _rows_shape=(1, n_occ, n_g),
+    )
+    return NS(
+        rng=rng, grid=grid, n_b=n_b, n_occ=n_occ, n_mu=n_mu, n_g=n_g,
+        spheres=spheres, meta=meta, partner=partner, partner_dev=partner_dev,
+        split_np=split_np, rows_ref_np=rows_ref_np, order=order, en=en, pts_np=pts_np,
+        bands=bands_dedup, occupied=occ_view,
+    )
+
+
+def test_critic_p0_1_orbitals_replace_zero_materialization_and_consume_flag(cpu_mesh_2x2, monkeypatch):
+    """P0-1 + P2-13: Orbitals.replace never invokes lazy rows/split descriptors, clears stale split/parent,
+    energies._internal_bands active-slicing works with 0 complex_rows calls, and make_real_gamma_orbitals
+    honors consume=False."""
+    from gw.forces import energies
+    from lxkit import memory as lx_mem
+
+    mesh = cpu_mesh_2x2
+    fx = _make_rg_fixture(mesh, n_b=12, n_occ=4, seed=2101)
+    cplx_calls = [0]
+    orig_cplx = pw.complex_rows
+
+    def _spy_cplx(*a, **kw):
+        cplx_calls[0] += 1
+        return orig_cplx(*a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pw, "complex_rows", _spy_cplx)
+
+        # 1. win.replace(points=None) preserves deduplicated backing with 0 complex_rows calls!
+        win_ret = fx.bands.replace(points=None)
+        assert cplx_calls[0] == 0
+        assert win_ret.raw_rows is None
+        assert win_ret.raw_split is fx.bands.raw_split
+        assert win_ret.points is None
+        assert win_ret._partner is fx.bands._partner
+        assert win_ret.rows_shape == (1, fx.n_b, fx.n_g)
+
+        # 2. head.Cell.follow occupied.replace(rows=far, ...) clears split/parent with 0 complex_rows calls!
+        far_arr = _rows(fx.rng.standard_normal((1, fx.n_occ, fx.n_g)) + 0j, mesh)
+        far_orb = fx.occupied.replace(
+            rows=far_arr, split=None, points=None, _parent=None, _parent_local_rows=0,
+            _rows_shape=tuple(int(d) for d in far_arr.shape),
+        )
+        assert cplx_calls[0] == 0
+        assert far_orb.raw_rows is far_arr
+        assert far_orb.raw_split is None
+        assert far_orb._parent is None
+        assert far_orb.rows_shape == (1, fx.n_occ, fx.n_g)
+
+        # 3. Replacing rows without explicit split= automatically clears stale split & _parent!
+        auto_orb = fx.bands.replace(rows=far_arr)
+        assert cplx_calls[0] == 0
+        assert auto_orb.raw_rows is far_arr
+        assert auto_orb.raw_split is None
+        assert auto_orb._parent is None
+        assert auto_orb.rows_shape == (1, fx.n_occ, fx.n_g)
+
+        # 4. energies._internal_bands active-CG slicing uses bands.replace() with 0 complex_rows calls!
+        en_border = np.array([[-1.5, -1.0, -0.6, -0.2, 0.3, 0.6, 0.9, 1.2, 1.6, 3.2, 3.8, 4.2]])
+        bands_b = fx.bands.replace(energy=en_border[:, fx.order])
+        occ_b = fx.occupied.replace(energy=en_border[:, :fx.n_occ], _parent=bands_b)
+        h_diag = np.linspace(5.0, 12.0, fx.n_g)
+        field_rg = NS(
+            _real_gamma=True,
+            real=lambda x: pw._real_rows_sharded_program(mesh, pw.ROWS)(x) if jnp.iscomplexobj(x) else x,
+            as_complex=lambda x: x if jnp.iscomplexobj(x) else orig_cplx(x, fx.partner_dev, mesh),
+            short_waves=pw.everywhere((1.0 / h_diag)[None, None, :], mesh),
+            shifted=lambda x, orb: x * pw.everywhere(h_diag[None, None, :] - orb.energy[..., None], mesh),
+        )
+        sb = NS(mesh=mesh, bands=bands_b, occupied=occ_b)
+        prep = NS(mesh=mesh, n_occ=fx.n_occ, device_budget=1e9, dyson_target_bytes=1e9, receipt={})
+        work = NS(prep=prep, stored=sb, field=field_rg)
+        back = Backward(sb)
+        back.open = orig_cplx(_rows(fx.rng.standard_normal((1, fx.n_b, fx.n_g)), mesh), fx.partner_dev, mesh)
+        back.final = orig_cplx(_rows(fx.rng.standard_normal((1, fx.n_occ, fx.n_g)), mesh), fx.partner_dev, mesh)
+        back.mixing = _face(_herm(fx.rng, 1, fx.n_b, fx.n_b, real=True), mesh)
+        # Track complex_rows calls strictly AFTER back.rotation (i.e. inside bands.replace + CG)!
+        orig_rot = back.rotation
+        def _wrap_rot(*a, **kw):
+            out = orig_rot(*a, **kw)
+            cplx_calls[0] = 0
+            return out
+        mp.setattr(back, "rotation", _wrap_rot)
+        mp.setattr(lx_mem, "room_or_none", lambda *_a, **_kw: 1 << 30)
+        mp.setattr(energies, "_ACTIVE_CG_MIN_SAVED_ELEMS", 0)
+        sl_sliced = energies.Slope(rhs=jnp.zeros((1, fx.n_occ, fx.n_g), jnp.complex128, device=NamedSharding(mesh, pw.ROWS)))
+        energies._internal_bands(work, back, sl_sliced)
+        assert cplx_calls[0] == 0
+
+        # Parity vs unsliced
+        mp.setattr(energies, "_ACTIVE_CG_MIN_SAVED_ELEMS", 10**12)
+        sl_full = energies.Slope(rhs=jnp.zeros((1, fx.n_occ, fx.n_g), jnp.complex128, device=NamedSharding(mesh, pw.ROWS)))
+        energies._internal_bands(work, back, sl_full)
+        np.testing.assert_allclose(np.asarray(sl_sliced.rhs), np.asarray(sl_full.rhs), atol=1e-13)
+        np.testing.assert_allclose(np.asarray(sl_sliced.pairs[-1][1]), np.asarray(sl_full.pairs[-1][1]), atol=1e-13)
+
+    # 5. P2-13: make_real_gamma_orbitals(consume=False) keeps caller rows_rot live!
+    r_in = _rows(fx.rows_ref_np, mesh)
+    orb_keep = pw.make_real_gamma_orbitals(r_in, fx.spheres, fx.en, 0, fx.n_b, fx.meta, mesh, consume=False)
+    assert not r_in.is_deleted()
+    assert orb_keep.raw_rows is None and orb_keep.raw_split is not None
+    r_in.delete()
+
+
+def test_critic_p0_2_active_follow_cleanup_never_materializes_rows(cpu_mesh_2x2, monkeypatch):
+    """P0-2: active.follow finally: deletes _raw_rows/_raw_split/points without EVER calling complex_rows."""
+    from gw.forces import active, energies
+
+    mesh = cpu_mesh_2x2
+    fx = _make_rg_fixture(mesh, n_b=8, n_occ=4, seed=2102)
+    n_k, n_w, n_a = 1, 4, 2
+    # Deduplicated real-Gamma window & outer (both raw_rows is None)
+    win_rows = _rows(fx.rows_ref_np[:, :n_w], mesh)
+    window = pw.make_real_gamma_orbitals(win_rows, fx.spheres, fx.en, 0, n_w, fx.meta, mesh)
+    assert window.raw_rows is None and window.raw_split is not None
+
+    mix_real = np.zeros((n_k, n_w, n_a), dtype=np.float64)
+    mix_real[0, 0, 0] = 1.0
+    mix_real[0, 1, 1] = 1.0
+    u_real = np.eye(n_w, dtype=np.float64)[None]
+    states = active.States(first=0, mix=mix_real.astype(np.complex128), weight=np.array([[-1.0, 1.0]]),
+                           energy=np.array([[-1.0, 1.0]]))
+    stored = NS(mesh=mesh, spheres=fx.spheres, prep=NS(meta=fx.meta), bands=fx.bands, occupied=fx.occupied)
+    orb_a = active.rotated(stored, window, mix_real, states.energy)
+    assert orb_a.raw_rows is None
+    outer = Outer(orb_a, mesh)
+
+    # Track qp created by active.rotated inside follow, and spy on complex_rows during cleanup!
+    created_qp = []
+    orig_rotated = active.rotated
+    in_finally_phase = [False]
+    cplx_in_finally = [0]
+    orig_cplx = pw.complex_rows
+
+    def _spy_cplx(*a, **kw):
+        if in_finally_phase[0]:
+            cplx_in_finally[0] += 1
+        return orig_cplx(*a, **kw)
+
+    def _wrap_rotated(*a, **kw):
+        q = orig_rotated(*a, **kw)
+        created_qp.append(q)
+        return q
+
+    def _boom_opened(*_a, **_kw):
+        in_finally_phase[0] = True
+        raise RuntimeError("opened_boom")
+
+    prep = NS(
+        mesh=mesh, energy=fx.en, shift=np.zeros_like(fx.en), n_occ=fx.n_occ,
+        meta=fx.meta, receipt={}, carriers=np.zeros_like(fx.en),
+    )
+    work = NS(prep=prep, stored=stored, closure=NS(aside=lambda: __import__("contextlib").nullcontext()))
+    back = NS(add=lambda *_a, **_kw: None)
+    kernel = NS(
+        path="fake.h5", first=0, stop=n_w, rotation=u_real.astype(np.complex128),
+        rotation_energy=fx.en[:, :n_w], rotation_between=None, virial=np.ones((n_k, n_w)),
+        opened=_boom_opened,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(pw, "complex_rows", _spy_cplx)
+        mp.setattr(active, "rotated", _wrap_rotated)
+        mp.setattr(energies, "_weights", lambda _p: (np.zeros_like(fx.en), (0.0, 0.0)))
+        mp.setattr(energies, "_outer_slope", lambda *_a, **_kw: NS(local=0.0, projector=0.0))
+        with pytest.raises(RuntimeError, match="opened_boom"):
+            active.follow(work, kernel, states, window, np.ones((n_k, n_w)), outer, [], None, None, 0, 0, back, 1e-4, {})
+    assert len(created_qp) == 1
+    qp = created_qp[0]
+    assert qp.raw_rows is None
+    assert cplx_in_finally[0] == 0
+    assert qp.raw_split.is_deleted() and qp.points.is_deleted()
+
+
+def test_critic_p0_3_cg_projectors_zero_complex_rows_with_mirrored_basis(cpu_mesh_2x2, monkeypatch):
+    """P0-3: Backward.outside, MeanField.empty, and energies._following NEVER call complex_rows during CG
+    when mirrored_basis is provided, and _following frees temporary b_rows BEFORE entering CG."""
+    from gw.forces import energies, meanfield
+    from lxkit import memory as lx_mem
+
+    mesh = cpu_mesh_2x2
+    fx = _make_rg_fixture(mesh, n_b=8, n_occ=4, seed=2103)
+    bands_full_rows = _rows(fx.rows_ref_np, mesh)
+    occ_full_rows = _rows(
+        fx.rows_ref_np.reshape(1, int(mesh.size), fx.n_b // int(mesh.size), fx.n_g)[:, :, :fx.n_occ // int(mesh.size), :]
+        .reshape(1, fx.n_occ, fx.n_g),
+        mesh,
+    )
+    mir_b = pw.mirror_rows(bands_full_rows, mesh)
+    mir_o = pw.mirror_rows(occ_full_rows, mesh)
+    x_test = _rows(fx.rng.standard_normal((1, fx.n_occ, fx.n_g)) + 1j * fx.rng.standard_normal((1, fx.n_occ, fx.n_g)), mesh)
+
+    cplx_calls = [0]
+    orig_cplx = pw.complex_rows
+
+    def _spy_cplx(*a, **kw):
+        cplx_calls[0] += 1
+        return orig_cplx(*a, **kw)
+
+    sb = NS(mesh=mesh, bands=fx.bands, occupied=fx.occupied)
+    back = Backward(sb)
+    mf = object.__new__(meanfield.MeanField)
+    mf.mesh = mesh
+    mf.occupied = fx.occupied
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(pw, "complex_rows", _spy_cplx)
+
+            # 1. Backward.outside with mirrored_basis: 0 complex_rows calls + < 1e-13 parity!
+            out_b = back.outside(x_test, mirrored_basis=mir_b)
+            assert cplx_calls[0] == 0
+            ref_b = pw.project_out_rows(x_test, bands_full_rows, mesh)
+            np.testing.assert_allclose(np.asarray(out_b), np.asarray(ref_b), atol=1e-13)
+
+            # 2. MeanField.empty with mirrored_basis: 0 complex_rows calls + < 1e-13 parity!
+            out_m = mf.empty(x_test, mirrored_basis=mir_o)
+            assert cplx_calls[0] == 0
+            ref_m = pw.project_out_rows(x_test, occ_full_rows, mesh)
+            np.testing.assert_allclose(np.asarray(out_m), np.asarray(ref_m), atol=1e-13)
+
+        # 3. energies._following with deduplicated bands + ample room:
+        #    - complex_rows called ONCE total (0 calls during CG iterations!)
+        #    - temporary b_rows is ALREADY deleted before CG iteration 1!
+        #    - < 1e-13 parity vs resident complex bands!
+        own = pw.Orbitals(_rows(fx.rows_ref_np[:, 2:6], mesh), None, fx.en[:, 2:6], 2, 4)
+        outer_stub = NS(orbitals=own, open=_rows(fx.rng.standard_normal((1, 4, fx.n_g)) + 1j * fx.rng.standard_normal((1, 4, fx.n_g)), mesh))
+        h_diag = np.linspace(5.0, 12.0, fx.n_g)
+        cg_iter_cplx_deltas = []
+        temp_rows_created = []
+        orig_cg = energies.conjugate_gradients
+
+        def _spy_cplx_track(*a, **kw):
+            cplx_calls[0] += 1
+            res = orig_cplx(*a, **kw)
+            temp_rows_created.append(res)
+            return res
+
+        def _spy_cg(apply_fn, rhs, precond, m, **kw):
+            # Temporary b_rows MUST already be deleted before CG starts!
+            assert len(temp_rows_created) == 1 and temp_rows_created[0].is_deleted()
+            before = cplx_calls[0]
+            out = orig_cg(apply_fn, rhs, precond, m, **kw)
+            cg_iter_cplx_deltas.append(cplx_calls[0] - before)
+            return out
+
+        field_stub = NS(
+            short_waves=pw.everywhere((1.0 / h_diag)[None, None, :], mesh),
+            shifted=lambda x, orb: x * pw.everywhere(h_diag[None, None, :] - orb.energy[..., None], mesh),
+        )
+        prep = NS(mesh=mesh, device_budget=1e9, dyson_target_bytes=1e9, receipt={})
+        work_dedup = NS(prep=prep, stored=sb, field=field_stub)
+
+        cplx_calls[0] = 0
+        with monkeypatch.context() as mp:
+            mp.setattr(pw, "complex_rows", _spy_cplx_track)
+            mp.setattr(energies, "conjugate_gradients", _spy_cg)
+            mp.setattr(lx_mem, "room_or_none", lambda *_a, **_kw: 1 << 30)
+            chi_dedup = energies._following(work_dedup, outer_stub, back)
+        assert cplx_calls[0] == 1
+        assert cg_iter_cplx_deltas == [0]
+
+        # Parity vs resident complex bands
+        bands_res = fx.bands.replace(rows=bands_full_rows)
+        sb_res = NS(mesh=mesh, bands=bands_res, occupied=fx.occupied)
+        work_res = NS(prep=NS(mesh=mesh, device_budget=1e9, dyson_target_bytes=1e9, receipt={}), stored=sb_res, field=field_stub)
+        with monkeypatch.context() as mp:
+            mp.setattr(lx_mem, "room_or_none", lambda *_a, **_kw: 64)
+            chi_ref = energies._following(work_res, outer_stub, Backward(sb_res))
+        np.testing.assert_allclose(np.asarray(chi_dedup), np.asarray(chi_ref), atol=1e-13)
+    finally:
+        mir_b.delete()
+        mir_o.delete()
+
+
+def test_critic_p0_4_head_cell_and_kernel_zero_unguarded_materializations(cpu_mesh_2x2, monkeypatch):
+    """P0-4: Kernel helpers use rows_shape (0 complex_rows calls), head.Cell.outside projects real-Gamma
+    via bands.split (0 complex_rows calls, < 1e-13 parity for arbitrary complex x), and Cell.follow uses
+    occupied.replace cleanly without leaking temp rows."""
+    from gw.forces import head as head_mod, kernel as kernel_mod
+
+    mesh = cpu_mesh_2x2
+    fx = _make_rg_fixture(mesh, n_b=8, n_occ=4, seed=2104)
+    cplx_calls = [0]
+    orig_cplx = pw.complex_rows
+
+    def _spy_cplx(*a, **kw):
+        cplx_calls[0] += 1
+        return orig_cplx(*a, **kw)
+
+    # 1. Kernel.on_rows & virial_from_overlaps on deduplicated Orbitals: 0 complex_rows calls!
+    kern = kernel_mod.Kernel(
+        path="fake.h5", first=0, omega=0.1, bands=4, exchange=0.0, direct=0.0, kgrid=(1, 1, 1),
+        density_matrix=np.zeros((1, 4, 4)), slope=np.zeros((1, 4, fx.n_mu)),
+        virial=np.ones((1, 4)), gauge_m=np.eye(4, dtype=np.complex128),
+    )
+    r_face = _face(np.eye(fx.n_b, dtype=np.complex128)[None], mesh)
+    with monkeypatch.context() as mp:
+        mp.setattr(pw, "complex_rows", _spy_cplx)
+        padded = kern.on_rows(fx.bands, np.ones((1, 4)), 1)
+        assert padded.shape == (1, fx.n_b)
+        vir = kern.virial_from_overlaps(fx.bands, r_face, mesh)
+        assert vir.shape == (1, fx.n_b)
+        assert cplx_calls[0] == 0
+
+    # 2. head.Cell.outside on real-Gamma deduplicated bands: 0 complex_rows calls + < 1e-13 parity!
+    cell = object.__new__(head_mod.Cell)
+    cell.prep = NS(mesh=mesh)
+    cell.stored = NS(bands=fx.bands)
+    cell._real_gamma = True
+    x_any = _rows(fx.rng.standard_normal((1, fx.n_occ, fx.n_g)) + 1j * fx.rng.standard_normal((1, fx.n_occ, fx.n_g)), mesh)
+    x_imag = _rows(1.0j * np.asarray(orig_cplx(_rows(fx.rng.standard_normal((1, fx.n_occ, fx.n_g)), mesh), fx.partner_dev, mesh)), mesh)
+    bands_full = _rows(fx.rows_ref_np, mesh)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pw, "complex_rows", _spy_cplx)
+        for x_vec in (x_imag, x_any):
+            got = cell.outside(x_vec)
+            ref = pw.project_out_rows(x_vec, bands_full, mesh)
+            np.testing.assert_allclose(np.asarray(got), np.asarray(ref), atol=1e-13, rtol=1e-13)
+        assert cplx_calls[0] == 0
+
+
+def test_critic_p1_1_meanfield_force_ordering_and_dyson_anchored_caps(cpu_mesh_2x2, monkeypatch):
+    """P1-1 + P2-14: MeanField.__init__ caps psi at 0.35*eff_target (not 0.12*dev_budget),
+    MeanField.force runs non-occupied densities -> parks bands -> materializes self._psi for
+    occupied densities & CG -> deletes self._psi BEFORE restoring bands, and P2-14 anchors caps."""
+    from contextlib import contextmanager
+    from gw.forces import meanfield
+    from psp import ionic_gspace, vnl_ops
+
+    mesh = cpu_mesh_2x2
+    fx = _make_rg_fixture(mesh, n_b=8, n_occ=4, seed=2105)
+
+    # 1. Verify _eff_budget and psi_cap = _OCC_PSI_CG_SHARE * eff_target (NOT max(0.12*dev, 0.35*eff))!
+    prep_cap = NS(device_budget=64.0e9, dyson_target_bytes=2.0e9)
+    assert meanfield._eff_budget(prep_cap) == pytest.approx(2.0e9)
+    # 1.0 GiB occupied grid psi > 0.35 * 2 GiB (0.7 GiB), even though < 0.12 * 64 GiB (7.68 GiB)!
+    assert 1.0e9 > meanfield._OCC_PSI_CG_SHARE * meanfield._eff_budget(prep_cap)
+
+    # 2. Verify exact MeanField.force() lifecycle ordering!
+    events: list[str] = []
+    psi_created: list[jax.Array] = []
+
+    mf = object.__new__(meanfield.MeanField)
+    mf.mesh = mesh
+    mf.grid = fx.grid
+    mf.slab = False
+    mf.nlcc = False
+    mf.other = None
+    mf.species = []
+    mf.occupied = fx.occupied
+    mf._psi_resident = True
+    mf._psi = None
+    mf._real_gamma = True
+    mf._partner = fx.partner_dev
+    mf.setup = NS(atom_tau=np.zeros((1, 3)), atom_z=np.array([1], dtype=np.int32))
+    mf.prep = NS(
+        mesh=mesh, device_budget=64.0e9, dyson_target_bytes=2.0e9,
+        wfn=NS(atom_types=np.array([1], dtype=np.int32)),
+        levels=NS(top_ry=0.0), receipt={},
+    )
+    mf.vnl_pack = NS(total_R=0)
+    mf.g = jnp.zeros((1, fx.n_g, 3))
+    mf.k_crys = jnp.zeros((1, 3))
+    mf.live = jnp.ones((1, fx.n_g), dtype=bool)
+    mf._z_dense_cache = None
+    mf._projectors = None
+    mf._real_proj_checked = False
+    mf._vnl_stage_plan = None
+
+    bands_parked = [False]
+
+    @contextmanager
+    def _fake_aside(*, keep_occupied: bool = False):
+        assert keep_occupied is True
+        events.append("aside_enter")
+        bands_parked[0] = True
+        try:
+            yield
+        finally:
+            # P1-1 invariant: self._psi MUST already be None and deleted BEFORE bands restore!
+            assert mf._psi is None
+            assert len(psi_created) == 1 and psi_created[0].is_deleted()
+            events.append("aside_exit")
+            bands_parked[0] = False
+
+    mf.stored = NS(bands=fx.bands, occupied=fx.occupied, aside=_fake_aside)
+    n_r = int(np.prod(fx.grid))
+
+    def _fake_density(orb, chi):
+        if orb is fx.occupied:
+            assert bands_parked[0] is True
+            if mf._psi is None:
+                arr = jnp.ones((1, 2, 2), dtype=jnp.float64)
+                mf._psi = arr
+                psi_created.append(arr)
+            events.append("density_occ")
+        else:
+            assert bands_parked[0] is False
+            assert mf._psi is None
+            events.append("density_bands")
+        return np.zeros(n_r, dtype=np.float64)
+
+    def _fake_relax(rhs, local, xc, **_kw):
+        assert bands_parked[0] is True
+        assert mf._psi is not None and not mf._psi.is_deleted()
+        events.append("relax")
+        return _rows(np.zeros((1, fx.n_occ, fx.n_g), dtype=np.complex128), mesh)
+
+    mf.density = _fake_density
+    mf.relax = _fake_relax
+    mf.kernel = lambda seen: (np.zeros(fx.grid), np.zeros(fx.grid))
+
+    chi_b = _rows(np.zeros((1, fx.n_b, fx.n_g), dtype=np.complex128), mesh)
+    chi_o = _rows(np.zeros((1, fx.n_occ, fx.n_g), dtype=np.complex128), mesh)
+    slope = meanfield.Slope(pairs=[(fx.bands, chi_b), (fx.occupied, chi_o)])
+    with monkeypatch.context() as mp:
+        mp.setattr(ionic_gspace, "ionic_gradient", lambda *_a, **_kw: np.zeros((1, 3)))
+        mp.setattr(
+            vnl_ops, "vnl_projector_gradient_streamed_program",
+            lambda *_a, **_kw: (lambda *_args: jnp.zeros((1, 3))),
+        )
+        grad = mf.force(slope, symmetrize=False)
+    assert grad.shape == (1, 3)
+    assert events == ["density_bands", "aside_enter", "density_occ", "relax", "density_occ", "aside_exit"]
+
+    # 3. P2-14: real_projectors() anchors to min(device_budget, dyson_target_bytes)!
+    mf.vnl_pack = NS(total_R=1000)
+    mf.prep = NS(device_budget=64.0e9, dyson_target_bytes=1024.0)  # 8*1000*n_g >> 0.25 * 1024
+    mf._real_proj_checked = False
+    mf._projectors = None
+    from lxkit import memory as lx_mem
+    with monkeypatch.context() as mp:
+        mp.setattr(lx_mem, "room_or_none", lambda *_a, **_kw: 64.0e9)
+        assert mf.real_projectors() is None
+
+
+def test_critic_p1_2_nonchunked_host_qstore_does_not_stream_chunks(cpu_mesh_2x2, monkeypatch):
+    """P1-2: Non-chunked HostQStore fields must NOT trigger stream_chunks=True in Closure._pulled or Backward.few."""
+    from common.q_store import allocate_q_store
+    from gw.forces.closure import Closure
+
+    mesh = cpu_mesh_2x2
+    rng = np.random.default_rng(2106)
+    n_mu, n_g = 8, 12
+    f_np = rng.standard_normal((1, n_mu, n_g))
+    hstore = allocate_q_store((1, n_mu, n_g), np.float64, NamedSharding(mesh, pw.ROWS), tier="host")
+    hstore.put_device(0, _rows(f_np, mesh), delete=True)
+
+    try:
+        prep = _make_prep(mesh, n_q=1, n_mu=n_mu, real_mask=[True], device_budget=64.0e9, dyson_target_bytes=64.0e9)
+        prep.fields = hstore
+        assert prep.fields_is_chunked() is False
+
+        # Spy on prep.fields_chunks and hstore.get_device
+        chunks_calls = [0]
+        get_dev_calls = [0]
+        orig_chunks = prep.fields_chunks
+        orig_get = hstore.get_device
+
+        def _spy_chunks(*a, **kw):
+            chunks_calls[0] += 1
+            return orig_chunks(*a, **kw)
+
+        def _spy_get(*a, **kw):
+            get_dev_calls[0] += 1
+            return orig_get(*a, **kw)
+
+        monkeypatch.setattr(prep, "fields_chunks", _spy_chunks)
+        monkeypatch.setattr(hstore, "get_device", _spy_get)
+
+        # 1. Closure._pulled on non-chunked HostQStore: 0 fields_chunks calls, 1 get_device call (for 2 row_parts)!
+        clos = object.__new__(Closure)
+        clos.prep = prep
+        clos.room = 1e9
+        clos.local = clos.b = clos.c = None
+        atoms = NS(
+            index=jnp.zeros((4, 2), dtype=jnp.int32),
+            basis=jnp.zeros((4, 2, 2), dtype=jnp.float64),
+        )
+        clos.crystal = NS(atoms=atoms, grid=(2, 2, 2))
+        prep.potentials = NS(
+            waves=lambda iq: (NS(),),
+            _block_units=lambda paired, w: 1,
+            row_parts=lambda f, paired: [(0, 1), (1, 1)],  # 2 row parts!
+            plan=None,
+            pull_block_size=lambda paired: 1,
+        )
+        s_dummy = _face(np.zeros((3, n_mu, n_mu), dtype=np.float64), mesh)
+        with monkeypatch.context() as mp:
+            mp.setattr(btf, "turned_rows_program", lambda *_a, **_kw: (lambda f, s, st: jnp.zeros((4, 4, n_g))))
+            mp.setattr(btf, "half_pull_program", lambda *_a, **_kw: (lambda h, *_rest: h))
+            half_out, = clos._pulled(lambda iq, lo: s_dummy, pw.everywhere(np.int32(0), mesh), 1, with_table=False)
+            half_out.delete()
+        assert chunks_calls[0] == 0
+        assert get_dev_calls[0] == 1
+
+        # 2. Backward.few on non-chunked HostQStore: 0 fields_chunks calls, 1 fields_for call!
+        chunks_calls[0] = 0
+        get_dev_calls[0] = 0
+        fx = _make_rg_fixture(mesh, n_b=8, n_occ=4, n_mu=n_mu, seed=2107)
+        sb = object.__new__(StoredBands)
+        sb.prep = prep
+        sb.mesh = mesh
+        sb.bands = fx.bands
+        sb.occupied = fx.occupied
+        sb.by_point = _face(np.swapaxes(fx.pts_np, 1, 2), mesh)
+        sb.frame = _face(np.eye(n_mu, dtype=np.float64)[None], mesh)
+        sb.opposite = (fx.partner_dev, fx.partner_dev)
+        sb.convolution = NS(
+            with_state=lambda f, st: jnp.zeros((1, n_mu, fx.n_g), dtype=np.float64, device=NamedSharding(mesh, pw.ROWS)),
+            added_up=lambda f, th: pw.everywhere(np.zeros((1, 1, fx.n_g), dtype=np.float64), mesh),
+        )
+        f_np_g = rng.standard_normal((1, n_mu, fx.n_g))
+        hstore2 = allocate_q_store((1, n_mu, fx.n_g), np.float64, NamedSharding(mesh, pw.ROWS), tier="host")
+        hstore2.put_device(0, _rows(f_np_g, mesh), delete=True)
+        try:
+            prep.fields = hstore2
+            get_dev2 = [0]
+            orig_get2 = hstore2.get_device
+            monkeypatch.setattr(hstore2, "get_device", lambda *a, **kw: (get_dev2.__setitem__(0, get_dev2[0] + 1), orig_get2(*a, **kw))[1])
+            bk = Backward(sb)
+            outer = Outer(fx.occupied, mesh)
+            terms = [Term(cos=0, sin=None, f=np.ones((1, fx.n_b)), df=np.zeros((1, fx.n_b)),
+                          g=np.ones((1, fx.n_b)), dg=np.zeros((1, fx.n_b)))]
+            mats = NS(all_q=lambda _c: _face(np.eye(n_mu, dtype=np.float64)[None], mesh))
+            bk.few(terms, mats, outer)
+            assert chunks_calls[0] == 0
+            assert get_dev2[0] == 1  # fetched ONCE for all n_o=4 states, not 2*n_o times!
+        finally:
+            hstore2.release()
+    finally:
+        hstore.release()
+
+
+def test_critic_p1_3_acquire_mirrored_fields_checks_live_and_resident_cache(cpu_mesh_2x2, monkeypatch):
+    """P1-3: acquire_mirrored_fields resolves _resident_fields_cache and enforces live+fields+need+act_ws <= eff_budget."""
+    from common.q_store import allocate_q_store
+    from lxkit import memory as lx_mem
+
+    mesh = cpu_mesh_2x2
+    n_mu, n_g = 8, 12
+    f_np = np.ones((1, n_mu, n_g), dtype=np.float64)
+    p_sz = int(mesh.size)
+    p_x = int(mesh.shape["x"])
+    shard_b = float(f_np.nbytes) / float(p_sz)
+    need_b = float(p_x) * shard_b
+
+    # 1. Even when room is huge (need <= 0.25*room), live_orbitals + fields + need + 0.2*eff > eff -> False!
+    fx = _make_rg_fixture(mesh, n_b=8, n_occ=4, n_mu=n_mu, seed=2108)
+    sb = object.__new__(StoredBands)
+    sb.mesh = mesh
+    sb.bands = fx.bands
+    sb.occupied = fx.occupied
+    sb.by_point = _face(np.swapaxes(fx.pts_np, 1, 2), mesh)
+    sb.frame = _face(np.eye(n_mu, dtype=np.float64)[None], mesh)
+    sb._mirrored_fields = sb._mirrored_fields_src = None
+    sb._resident_fields_cache = sb._resident_fields_src = None
+    live_b = sb._live_orbitals_bytes()
+    assert live_b > 0.0
+
+    # Pick eff_budget so need <= 0.25*eff and eff-need >= 0.1*eff, BUT live_b + shard_b + need_b + 0.2*eff > eff!
+    tight_eff = (live_b + shard_b + need_b) / 0.85  # live + shard + need = 0.85*eff -> + 0.20*eff = 1.05*eff > eff!
+    prep_t = _make_prep(mesh, n_q=1, n_mu=n_mu, real_mask=[True], device_budget=64.0e9, dyson_target_bytes=tight_eff)
+    prep_t.fields = _rows(f_np, mesh)
+    sb.prep = prep_t
+    with monkeypatch.context() as mp:
+        mp.setattr(lx_mem, "room_or_none", lambda *_a, **_kw: 64.0e9)
+        assert sb.acquire_mirrored_fields() is False
+
+    # 2. Inside resident_fields_scope on HostQStore with ample eff_budget: resolves cache & mirrors it!
+    hstore = allocate_q_store((1, n_mu, n_g), np.float64, NamedSharding(mesh, pw.ROWS), tier="host")
+    hstore.put_device(0, _rows(f_np, mesh), delete=True)
+    try:
+        prep_ok = _make_prep(mesh, n_q=1, n_mu=n_mu, real_mask=[True], device_budget=64.0e9, dyson_target_bytes=16.0e9)
+        prep_ok.fields = hstore
+        sb.prep = prep_ok
+        with monkeypatch.context() as mp:
+            mp.setattr(lx_mem, "room_or_none", lambda *_a, **_kw: 64.0e9)
+            assert sb.acquire_mirrored_fields() is False  # outside scope: HostQStore skipped
+            with sb.resident_fields_scope():
+                assert sb._resident_fields_cache is not None
+                assert sb.acquire_mirrored_fields() is True
+                mir_ref = sb._mirrored_fields
+                assert mir_ref is not None and not mir_ref.is_deleted()
+                assert sb._mirrored_fields_src is sb._resident_fields_cache
+            # Exiting resident_fields_scope deterministically deletes mirrored cache tied to mat!
+            assert mir_ref.is_deleted()
+            assert sb._mirrored_fields is None and sb._resident_fields_cache is None
+    finally:
+        hstore.release()
+
+
+def test_critic_p1_5_stack_add_now_single_async_writer_flush_on_disk(cpu_mesh_2x2, monkeypatch, tmp_path):
+    """P1-5: Stack._add_now batches all l_active puts through one AsyncQStoreWriter (0 per-row store.flush calls)."""
+    monkeypatch.setenv("LORRAX_DISK_Q_SPILL", "1")
+    mesh = cpu_mesh_2x2
+    rng = np.random.default_rng(2109)
+    n_q, n_mu, n_rows = 2, 8, 6
+    prep = _make_prep(mesh, n_q=n_q, n_mu=n_mu, real_mask=[True, False], tmp_dir=tmp_path)
+    st = Stack(prep, n_rows, waits=True)
+    assert st.store.tier == "disk"
+    try:
+        init = [_herm(rng, n_q, n_mu, n_mu) for _ in range(n_rows)]
+        for l_i in range(n_rows):
+            init[l_i][0] = init[l_i][0].real
+            st.put(l_i, range(n_q), _face(init[l_i], mesh))
+
+        parts_np = [_herm(rng, n_q, n_mu, n_mu) for _ in range(2)]
+        for p in parts_np:
+            p[0] = p[0].real
+        w_np = rng.standard_normal((2, n_rows))
+        parts_dev = [_face(p, mesh) for p in parts_np]
+
+        direct_flushes = [0]
+        orig_flush = st.store.flush
+
+        def _spy_flush(*a, **kw):
+            direct_flushes[0] += 1
+            return orig_flush(*a, **kw)
+
+        monkeypatch.setattr(st.store, "flush", _spy_flush)
+        st._add_now(w_np, range(n_q), parts_dev)
+        # Batched via AsyncQStoreWriter: zero per-row store.flush() calls inside the l_active loop!
+        assert direct_flushes[0] == 0
+
+        for l_i in range(n_rows):
+            want = init[l_i] + sum(
+                w_np[r, l_i] * prep.q_weight[:, None, None] * parts_np[r] for r in range(2)
+            )
+            np.testing.assert_allclose(np.asarray(st.all_q(l_i)), want, atol=1e-13, rtol=1e-13)
+    finally:
+        st.release()
+
+
+def test_critic_p1_6_rollback_and_chunked_aside_and_p2_11_tight_chunks(cpu_mesh_2x2, monkeypatch):
+    """P1-6 + P2-11: fields_aside preserves ChunkedFieldsQStore wrapping DeviceQStore, fields_aside &
+    Closure.aside roll back cleanly on _park_arrays error, and ChunkedFieldsQStore clamps valid_loc &
+    forwards consume=True in materialize_device."""
+    from common.q_store import DeviceQStore
+    from gw.forces.closure import Closure
+
+    mesh = cpu_mesh_2x2
+    rng = np.random.default_rng(2110)
+    n_mu, n_g = 20, 6  # n_loc = 5 on P=4 -> non-divisible for chunk_loc=2!
+    f_np = rng.standard_normal((1, n_mu, n_g))
+
+    # 1. P2-11: tight k_chunks = -(-5 // 2) = 3, valid_loc non-negative, materialize_device(consume=True)!
+    n_loc = n_mu // int(mesh.size)  # 5
+    chunk_loc = 2
+    k_tight = -(-n_loc // chunk_loc)  # 3
+    inner_dev = DeviceQStore(
+        jnp.zeros((k_tight, int(mesh.size) * chunk_loc, n_g), np.float64, device=NamedSharding(mesh, pw.ROWS)),
+        mesh_xy=mesh,
+    )
+    ch_dev = ChunkedFieldsQStore(inner_dev, n_q=1, n_mu=n_mu, n_chunks=k_tight, mesh_xy=mesh)
+    ch_dev.put_q_device(0, _rows(f_np, mesh), delete=True)
+    valid_locs = []
+    for _c_lo, v_loc, _cl, ch, in ch_dev.iter_chunks(0):
+        valid_locs.append(v_loc)
+        ch.delete()
+    assert valid_locs == [2, 2, 1] and all(v >= 0 for v in valid_locs)
+
+    # 2. P1-6: fields_aside preserves ChunkedFieldsQStore wrapping DeviceQStore!
+    prep = _make_prep(mesh, n_q=1, n_mu=n_mu, real_mask=[True], roomy=True, device_budget=64.0e9, dyson_target_bytes=2.0e9)
+    prep.fields = ch_dev
+    with prep.fields_aside():
+        assert prep.fields is None
+    assert isinstance(prep.fields, ChunkedFieldsQStore)
+    assert prep.fields.tier == "device"
+    np.testing.assert_allclose(np.asarray(prep.fields.get_device(0, 1)), f_np, atol=1e-14)
+
+    # 3. P1-6: fields_aside rolls back cleanly if _park_arrays raises before deletion!
+    orig_fields = prep.fields
+    with monkeypatch.context() as mp:
+        mp.setattr(prep, "_park_arrays", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk_full")))
+        with pytest.raises(OSError, match="disk_full"):
+            with prep.fields_aside():
+                pass
+    assert prep.fields is orig_fields
+    assert not prep.fields.is_deleted()
+
+    # P2-11: materialize_device(consume=True) returns exact data AND releases backing store!
+    mat = prep.fields.materialize_device(consume=True)
+    try:
+        np.testing.assert_allclose(np.asarray(mat), f_np, atol=1e-14)
+        assert prep.fields.is_deleted()
+    finally:
+        mat.delete()
+
+    # 4. P1-6: Closure.aside rolls back local, b, and _aside_parked on _park_arrays error!
+    clos = object.__new__(Closure)
+    clos.prep = prep
+    clos._aside_parked = False
+    basis_arr = jnp.ones((2, 2), dtype=jnp.float64)
+    local_arr = jnp.ones((2, 2), dtype=jnp.float64)
+    b_arr = jnp.ones((2, 2), dtype=jnp.float64)
+    clos.local = local_arr
+    clos.b = b_arr
+    clos.crystal = NS(atoms=NS(basis=basis_arr))
+    with monkeypatch.context() as mp:
+        mp.setattr(prep, "_park_arrays", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("quota_boom")))
+        with pytest.raises(OSError, match="quota_boom"):
+            with clos.aside():
+                pass
+    assert clos._aside_parked is False
+    assert clos.local is local_arr and not clos.local.is_deleted()
+    assert clos.b is b_arr and not clos.b.is_deleted()

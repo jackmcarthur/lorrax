@@ -661,15 +661,17 @@ class StoredBands:
 
     def _live_orbitals_bytes(self) -> float:
         p_sz = max(1, int(self.mesh.size))
+        bands = getattr(self, "bands", None)
+        occ = getattr(self, "occupied", None)
         seen: set[int] = set()
         total = 0.0
         for obj in (
-            getattr(self.bands, "raw_rows", None),
-            getattr(self.bands, "raw_split", None),
-            getattr(self.bands, "points", None),
-            getattr(self.occupied, "raw_rows", None),
-            getattr(self.occupied, "raw_split", None),
-            getattr(self.occupied, "points", None),
+            getattr(bands, "raw_rows", None),
+            getattr(bands, "raw_split", None),
+            getattr(bands, "points", None),
+            getattr(occ, "raw_rows", None),
+            getattr(occ, "raw_split", None),
+            getattr(occ, "points", None),
             getattr(self, "by_point", None),
             getattr(self, "frame", None),
         ):
@@ -707,6 +709,8 @@ class StoredBands:
         try:
             yield
         finally:
+            if getattr(self, "_mirrored_fields_src", None) is mat:
+                self.release_mirrored_fields()
             self._resident_fields_cache = None
             self._resident_fields_src = None
             safe_delete(mat)
@@ -742,6 +746,9 @@ class StoredBands:
         from lxkit import memory
         p = int(self.mesh.shape["x"])
         fields = getattr(self.prep, "fields", None)
+        cached = getattr(self, "_resident_fields_cache", None)
+        if cached is not None and not cached.is_deleted() and getattr(self, "_resident_fields_src", None) is fields:
+            fields = cached
         if p <= 1 or fields is None or hasattr(fields, "get_device"):
             return False
         cur = getattr(self, "_mirrored_fields", None)
@@ -769,6 +776,10 @@ class StoredBands:
             room_frac = _MIRRORED_FIELDS_ROOM_FRAC
             safety_floor = max(_MIRRORED_FIELDS_SAFETY_FLOOR_FRAC * budget, floor_min)
         if need > room_frac * room_f or room_f - need < safety_floor:
+            return False
+        live_b = self._live_orbitals_bytes() if hasattr(self, "_live_orbitals_bytes") else 0.0
+        act_ws = 0.2 * eff_budget
+        if eff_budget > 0.0 and (live_b + shard_bytes + need + act_ws > eff_budget):
             return False
         self._mirrored_fields = mirror_rows(fields, self.mesh)
         self._mirrored_fields_src = fields
@@ -883,12 +894,15 @@ class StoredBands:
                         bands_rows_once = bands.rows
                         owned_slices.append(bands_rows_once)
                 if need_t:
-                    raw_o = _raw_rows(outer.orbitals)
-                    if raw_o is not None:
-                        outer_rows_once = raw_o
+                    if outer.orbitals is bands and bands_rows_once is not None:
+                        outer_rows_once = bands_rows_once
                     else:
-                        outer_rows_once = outer.orbitals.rows
-                        owned_slices.append(outer_rows_once)
+                        raw_o = _raw_rows(outer.orbitals)
+                        if raw_o is not None:
+                            outer_rows_once = raw_o
+                        else:
+                            outer_rows_once = outer.orbitals.rows
+                            owned_slices.append(outer_rows_once)
             else:
                 if need_t or (ov_out is not None and outer_rg):
                     raw_os = _raw_split(outer.orbitals)
@@ -1053,7 +1067,9 @@ class StoredBands:
                 y_list = [(complex_rows if outer_rg else join)(x, self.opposite[0], mesh) for x in y_list]
         finally:
             if owned_slices:
-                safe_delete(*owned_slices)
+                seen_ids: set[int] = set()
+                uniq = [a for a in owned_slices if a is not None and not (id(a) in seen_ids or seen_ids.add(id(a)))]
+                safe_delete(*uniq)
 
         def results():
             """The complex rows of one ``g`` when they are asked for: all of them at once would not fit."""
@@ -1113,7 +1129,7 @@ class StoredBands:
                             )
                             chunk_iter = ((0, n_loc, n_loc, f_q_one, True),)
                         for c_lo, _valid_loc, chunk_loc, f_c, owned in chunk_iter:
-                            mats_c = None
+                            mats_c = part_out = None
                             try:
                                 if chunk_loc < n_loc:
                                     c_lo_dev = everywhere(np.int32(c_lo), mesh)
@@ -1123,10 +1139,16 @@ class StoredBands:
                                 else:
                                     part_out = combine_all(mats_base, f_c, mesh, conj=conj_flag)
                                 for idx, p_arr in enumerate(part_out):
-                                    acc_q[idx] = (
-                                        p_arr if acc_q[idx] is None else _add_into_program()(acc_q[idx], p_arr)
-                                    )
+                                    if acc_q[idx] is None:
+                                        acc_q[idx] = p_arr
+                                    else:
+                                        acc_q[idx] = _add_into_program()(acc_q[idx], p_arr)
+                                        safe_delete_owned(p_arr, acc_q[idx])
+                                part_out = None
                             finally:
+                                if part_out is not None:
+                                    owned_acc = {id(a) for a in acc_q if a is not None}
+                                    safe_delete(*(p for p in part_out if p is not None and id(p) not in owned_acc))
                                 if mats_c is not None:
                                     safe_delete(*mats_c)
                                 if owned:
@@ -1367,12 +1389,8 @@ class Backward:
         from .. import band_tail_algebra as algebra
         s, mesh, bands, o = self.stored, self.stored.mesh, self.stored.bands, outer.orbitals
         fields_obj = s.prep.fields
-        fields_is_qs = hasattr(fields_obj, "get_device")
         fields_chunked = bool(hasattr(s.prep, "fields_is_chunked") and s.prep.fields_is_chunked())
-        stream_chunks = bool(
-            hasattr(s.prep, "fields_chunks")
-            and (fields_chunked or (fields_is_qs and not getattr(fields_obj, "is_resident", False)))
-        )
+        stream_chunks = bool(hasattr(s.prep, "fields_chunks") and fields_chunked)
         fields_raw = getattr(fields_obj, "raw", fields_obj)
         fields = None if stream_chunks else (
             s.prep.fields_for(range(1)) if hasattr(s.prep, "fields_for") else fields_obj
@@ -1453,7 +1471,7 @@ class Backward:
                     opened_n = np.zeros((1, rows.shape[2]), dtype=np.float64)
                     try:
                         for c_lo, _valid_loc, chunk_loc, f_c, owned in s.prep.fields_chunks(0):
-                            phi_c = td_c = t_c = theta_c = None
+                            phi_c = td_c = more_delta = t_c = theta_c = None
                             try:
                                 c_lo_dev = everywhere(np.int32(c_lo), mesh)
                                 phi_c = s.convolution.with_state(f_c, state_n)
@@ -1462,7 +1480,12 @@ class Backward:
                                     more_delta = combine(td_c, phi_c, mesh)
                                 else:
                                     more_delta = combine(total_dag, phi_c, mesh)
-                                more_r = more_delta if more_r is None else _add_into_program()(more_r, more_delta)
+                                if more_r is None:
+                                    more_r, more_delta = more_delta, None
+                                else:
+                                    more_r = _add_into_program()(more_r, more_delta)
+                                    safe_delete_owned(more_delta, more_r)
+                                    more_delta = None
                                 safe_delete(phi_c, td_c)
                                 phi_c = td_c = None
                                 if chunk_loc < n_loc:
@@ -1472,7 +1495,7 @@ class Backward:
                                     theta_c = combine(total, bands.split, mesh)
                                 opened_n += np.asarray(here(s.convolution.added_up(f_c, theta_c)))[:, 0]
                             finally:
-                                safe_delete(phi_c, td_c, t_c, theta_c)
+                                safe_delete(phi_c, td_c, more_delta, t_c, theta_c)
                                 if owned:
                                     safe_delete_owned(f_c, fields_raw)
                         more = complex_rows(more_r, partner, mesh)
@@ -1507,10 +1530,16 @@ class Backward:
         mesh = self.stored.mesh
         if real_gamma_partner is not None:
             x_r = real_rows_sharded_program(mesh, ROWS)(x)
-            y_r = project_out_rows(x_r, self.stored.bands.split, mesh, mirrored_basis=mirrored_basis)
+            if mirrored_basis is not None:
+                y_r = project_out_rows(x_r, None, mesh, mirrored_basis=mirrored_basis)
+            else:
+                with _temp_split_ctx(self.stored.bands) as b_sp:
+                    y_r = project_out_rows(x_r, b_sp, mesh)
             return complex_rows(y_r, real_gamma_partner, mesh)
+        if mirrored_basis is not None:
+            return project_out_rows(x, None, mesh, mirrored_basis=mirrored_basis)
         with _temp_rows_ctx(self.stored.bands) as b_rows:
-            return project_out_rows(x, b_rows, mesh, mirrored_basis=mirrored_basis)
+            return project_out_rows(x, b_rows, mesh)
 
 
 def __getattr__(name: str):
