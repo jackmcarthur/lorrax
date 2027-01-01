@@ -83,8 +83,7 @@ def test_report_takes_the_outside_term_out_of_the_closure_and_names_the_band_edg
 def test_deck_key_switches_the_indicators_off_and_is_on_by_default(tmp_path):
     """``band_tail_indicators`` is read under ``[gw]``, defaults to true with ``sigma_band_tail`` and takes no string."""
     import pytest
-    from common.deck_toml import read_lorrax_input
-    from gw.gw_config import LorraxConfig, band_tail_identity
+    from gw.gw_config import LorraxConfig, band_tail_identity, read_lorrax_input
 
     def deck(line: str):
         path = tmp_path / "tail.in"
