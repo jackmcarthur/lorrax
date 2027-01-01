@@ -38,6 +38,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 from collections import deque
 from concurrent.futures import wait as _futures_wait
 from functools import lru_cache
@@ -49,6 +50,13 @@ import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.collectives import _parallel_copy_2d, agree_io_error, all_gather_processes
+from common.host_spill import (
+    _HOST_PROMISED,
+    _HOST_PROMISE_LOCK,
+    _release_host_promise_state,
+    adjust_host_promised,
+    safe_delete,
+)
 from common.log import get_logger
 from runtime.tiles import IO_STRIPE_BYTES
 from ._rank_local_scratch import (
@@ -63,6 +71,7 @@ from ._rank_local_scratch import (
     _cached_lfs_quota_room,
     _dev_of_path,
     _nvme_nodes_fit,
+    _register_shard_bucket_for_atexit,
     _should_evict_page_cache,
     acquire_shared_nvme_stripe_pool,
     acquire_shared_stripe_pool,
@@ -243,6 +252,7 @@ class _Store:
 
     def __init__(
         self, path, nbytes, kind, *, record_bytes: int | None = None, shared_fs: bool | None = None,
+        tmp_dir: str | None = None,
     ):
         self.path, self.host, self.view = Path(path), None, None
         self._scratch: RankLocalScratchFile | None = None
@@ -278,6 +288,7 @@ class _Store:
             unlink_on_open=True,
             direct=use_direct,
             use_fallocate=use_fallocate,
+            tmp_dir=tmp_dir,
             track_promised=False,
             check_free_space=False,
             collective_close=False,
@@ -503,6 +514,7 @@ class StreamedBank(CollectiveIOGuard):
         self._ahead, self._free, self._checks, self._read_error = {}, [], [], None
         self.digests = {d: np.zeros((self.n_out, len(self.shapes), self.q), np.uint64) for d in self.devices}
         self.written = np.zeros((self.n_out, len(self.shapes)), bool)
+        self._host_promise_committed = np.zeros((self.n_out, len(self.shapes)), bool)
         self.stores, self._inflight = {}, deque()
         self._write_bufs = []
         self._row_scratch_lock = threading.Lock()
@@ -541,6 +553,7 @@ class StreamedBank(CollectiveIOGuard):
                                     f"{node_promised} promised",
                                 )
                 os.makedirs(self._store_dir, exist_ok=True)
+                _register_shard_bucket_for_atexit(str(self._store_dir))
             for d in self.devices:
                 self.stores[d] = _Store(
                     self._store_dir / f"{label}.{d.id:05d}",
@@ -548,6 +561,7 @@ class StreamedBank(CollectiveIOGuard):
                     kind,
                     record_bytes=self.S,
                     shared_fs=shared_fs,
+                    tmp_dir=(root_str if root else None),
                 )
         except BaseException as exc:
             error = exc
@@ -584,6 +598,15 @@ class StreamedBank(CollectiveIOGuard):
                              if kind == "file" else 0)
             _PROMISED[0] += self.promised
             _adjust_dev_promised_locked(self._promised_dev, self.promised)
+        self._host_promise_state: list[int] | None = None
+        self._host_promise_finalizer = None
+        if self.fits and kind == "host" and self.nbytes > 0 and self.stores:
+            host_total = int(self.nbytes) * len(self.stores)
+            self._host_promise_state = [host_total]
+            adjust_host_promised(host_total)
+            self._host_promise_finalizer = weakref.finalize(
+                self, _release_host_promise_state, self._host_promise_state,
+            )
 
     @property
     def _error(self) -> BaseException | None:
@@ -765,8 +788,18 @@ class StreamedBank(CollectiveIOGuard):
             for d in self.devices:
                 for row, o in outputs:
                     self.digests[d][o, p] = digests[d][row]
-            for _, o in outputs:
+            unique_os = {o for _, o in outputs}
+            newly_committed = [o for o in unique_os if not self._host_promise_committed[o, p]]
+            for o in unique_os:
                 self.written[o, p] = True
+                self._host_promise_committed[o, p] = True
+            if newly_committed and self._host_promise_state is not None:
+                committed_b = len(newly_committed) * int(self.records[p]) * len(self.devices)
+                with _HOST_PROMISE_LOCK:
+                    dec = min(committed_b, int(self._host_promise_state[0]))
+                    if dec > 0:
+                        self._host_promise_state[0] -= dec
+                        _HOST_PROMISED[0] = max(0, _HOST_PROMISED[0] - dec)
 
     def _pieces(self, p, carry, outputs):
         """``[(compiled, row, o, a), ...]``: every piece of segment ``p`` and its program."""
@@ -933,6 +966,18 @@ class StreamedBank(CollectiveIOGuard):
                 self._write_bufs.append(buf)
         self.seconds["wait"] += time.monotonic() - started
 
+    def reset_group(self) -> None:
+        """Reset per-group write tracking (``written`` bitmask, digests, checks, and read-ahead) for multi-group reuse."""
+        while self._inflight:
+            self._retire()
+        self._drop_ahead()
+        checks, self._checks = self._checks, []
+        for _, _, dig in checks:
+            safe_delete(dig)
+        self.written[:] = False
+        for arr in self.digests.values():
+            arr.fill(0)
+
     def commit(self):
         while self._inflight:
             self._retire()
@@ -956,44 +1001,51 @@ class StreamedBank(CollectiveIOGuard):
         """Each ``(o0, o1)`` or ``(o0, o1, (qa, qb))`` of ``spans`` in turn as one device array
         ``[o1-o0, q, ...]`` (``q = qb - qa`` for a q span), verified and agreed on every rank.
 
-        When ``agree=True`` (default), agrees after every span (one control-store round per
-        span, with single-span retry on transient read errors). When ``agree=False``, latches
-        any local failure on intermediate spans and agrees once on the final span of the batch
-        (and on :meth:`agree_reads` / :meth:`release`), cutting per-span KV collectives.
-        ``run(program, *args)``, if given, runs each span's unpack program (the caller prices it)."""
+        Agrees read errors across all ranks BEFORE yielding every span so a single-rank read
+        fault can never yield silent rank-divergent zeros into downstream collective steps.
+        When ``agree=True`` (default), performs one agreed retry on transient read failure
+        before refusing. ``run(program, *args)``, if given, runs each span's unpack program."""
         spans = [(((int(s[0]), int(s[1])),), None if len(s) < 3 or s[2] is None
                   else (int(s[2][0]), int(s[2][1]))) for s in spans]
         n_spans = len(spans)
-        for i, (runs, q_span) in enumerate(spans):
-            started = time.monotonic()
-            value = self.read_runs(runs, q_span, then=spans[i + 1] if i + 1 < n_spans else None, run=run)
-            if agree:
+        try:
+            for i, (runs, q_span) in enumerate(spans):
+                started = time.monotonic()
+                value = self.read_runs(runs, q_span, then=spans[i + 1] if i + 1 < n_spans else None, run=run)
                 try:
-                    agree_io_error(self.check_reads(), path=self.dir, stage="streamed_bank.read")
-                except RuntimeError:
-                    # One agreed re-read, with no read-ahead, before refusing: a stale or
-                    # transient read recovers; bytes that never landed refuse again.
-                    self.rereads += 1
-                    self._drop_ahead()
-                    value = self.read_runs(runs, q_span, run=run)
-                    agree_io_error(self.check_reads(), path=self.dir, stage="streamed_bank.reread")
-            else:
-                local_err = self.check_reads()
-                if local_err is not None:
-                    self.record_io_error(local_err)
-                if i + 1 == n_spans:
-                    batch_err = self.current_io_error()
-                    try:
-                        agree_io_error(batch_err, path=self.dir, stage="streamed_bank.read")
-                    finally:
-                        if batch_err is not None:
-                            self.clear_io_error(batch_err)
-            self.seconds["read"] += time.monotonic() - started
-            # Handed over, not kept: a suspended frame holding ``value`` kept each span
-            # alive beside the caller's next phase (3.6 GB/rank of moments at N_mu 30k).
-            held = [value]
-            del value
-            yield held.pop()
+                    if agree:
+                        try:
+                            agree_io_error(self.check_reads(), path=self.dir, stage="streamed_bank.read")
+                        except RuntimeError:
+                            # One agreed re-read, with no read-ahead, before refusing: a stale or
+                            # transient read recovers; bytes that never landed refuse again.
+                            self.rereads += 1
+                            self._drop_ahead()
+                            safe_delete(value)
+                            value = None
+                            value = self.read_runs(runs, q_span, run=run)
+                            agree_io_error(self.check_reads(), path=self.dir, stage="streamed_bank.reread")
+                    else:
+                        local_err = self.check_reads()
+                        if local_err is not None:
+                            self.record_io_error(local_err)
+                        batch_err = self.current_io_error()
+                        try:
+                            agree_io_error(batch_err, path=self.dir, stage="streamed_bank.read")
+                        finally:
+                            if batch_err is not None:
+                                self.clear_io_error(batch_err)
+                except BaseException:
+                    safe_delete(value)
+                    raise
+                self.seconds["read"] += time.monotonic() - started
+                # Handed over, not kept: a suspended frame holding ``value`` kept each span
+                # alive beside the caller's next phase (3.6 GB/rank of moments at N_mu 30k).
+                held = [value]
+                del value
+                yield held.pop()
+        finally:
+            self._drop_ahead()
 
     def read_runs(self, runs, q_span=None, then=None, run=None):
         """Outputs of every run ``[(o0, o1), ...]`` as one device array ``[Σ(o1-o0), q, ...]``,
@@ -1290,6 +1342,12 @@ class StreamedBank(CollectiveIOGuard):
             _PROMISED[0] = max(0, _PROMISED[0] - rem)
             _adjust_dev_promised_locked(getattr(self, "_promised_dev", None), -rem)
             self.promised = 0
+        hp_state = getattr(self, "_host_promise_state", None)
+        if hp_state is not None:
+            _release_host_promise_state(hp_state)
+        hp_fin = getattr(self, "_host_promise_finalizer", None)
+        if hp_fin is not None:
+            hp_fin.detach()
         stores, self.stores = self.stores, {}
         for store in stores.values():
             store.close()

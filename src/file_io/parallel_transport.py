@@ -2409,20 +2409,13 @@ def _dagger(matrices):
 
 @lru_cache(maxsize=None)
 def _sharded_dagger_kernel(mesh, ndim: int, nb: int):
-    """Cached P2P ``ppermute`` conjugate-transpose for ``(..., nb, nb)`` on ``P(..., 'x', 'y')``."""
+    """Cached P2P conjugate-transpose for ``(..., nb, nb)`` on ``P(..., 'x', 'y')``."""
+    from distrib_la import adjoint_face
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     spec = P(*(None,) * (int(ndim) - 2), "x", "y")
     sharding = NamedSharding(mesh, spec)
     if px == py and int(nb) % px == 0:
-        perm = ([(y * px + x, x * px + y) for x in range(px) for y in range(px)]
-                if px > 1 else None)
-
-        def _dag(a_loc):
-            a_t = a_loc if perm is None else jax.lax.ppermute(a_loc, ("x", "y"), perm)
-            return jnp.swapaxes(jnp.conj(a_t), -1, -2)
-
-        return jax.jit(jax.shard_map(
-            _dag, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False))
+        return jax.jit(lambda a: adjoint_face(a, mesh=mesh), out_shardings=sharding)
     return jax.jit(_dagger, out_shardings=sharding)
 
 

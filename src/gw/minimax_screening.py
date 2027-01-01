@@ -2713,50 +2713,58 @@ def finalize_host_staged_gn_ppm_fit(
                 else:
                     # Opaque custom q_partner callable fallback: zero Omega/valid GPU restore,
                     # evaluates bool-only lower and upper masks sequentially (0.0625 * QM each).
+                    # Under disk tier, stream per-q masks directly to DiskQStore (0 B cand RAM);
+                    # under host tier, bitpack candidate bitplanes via np.packbits (4x smaller).
                     sh_3d = om_store.sharding
                     mask_tier = "disk" if om_store.tier == "disk" else "host"
                     if nq > 0:
                         om_store.prefetch(0)
                         val_store.prefetch(0)
-                    cand_all: list[dict] = []
                     info_all: list[dict | None] = []
-                    for q in range(nq):
-                        fq, info_q = _build_flags_1q(q)
-                        if q + 1 < nq:
-                            om_store.prefetch(q + 1)
-                            val_store.prefetch(q + 1)
-                        cand_all.append(fq)
-                        info_all.append(info_q)
+                    sp_lo_in = sp_hi_in = None
+                    cand_lo_packed: list[dict[object, tuple[np.ndarray, int, int]]] | None = None
+                    cand_hi_packed: list[dict[object, tuple[np.ndarray, int, int]]] | None = None
 
-                    def _run_bit_mask(bit_val: int):
-                        sp_b_store = q_store.allocate_q_store(
-                            om_store.shape, bool, sh_3d,
-                            tier=mask_tier,
-                            scratch_dir=om_store.scratch_dir,
-                            tag=f"gn_ppm_tail_bit{bit_val}",
-                        )
+                    def _extract_bit_slot(flags_slot: dict, bit_val: int) -> dict:
+                        slot_b = {}
+                        for d, a in flags_slot.items():
+                            m_loc_i, n_loc_i = int(a.shape[1]), int(a.shape[2])
+                            dst_b = np.empty((1, m_loc_i, n_loc_i), dtype=bool, order="C")
+                            rngs_i = _row_chunk_ranges(m_loc_i, n_loc_i, 1, _chunk_bytes)
+                            par_i = (workers > 1) and (m_loc_i * n_loc_i >= 2 * 1024 * 1024 or len(rngs_i) >= 4)
+
+                            def _extract_bit(r0: int, r1: int, _src=a[0], _dst=dst_b[0], _bv=bit_val):
+                                np.not_equal(_src[r0:r1] & _bv, 0, out=_dst[r0:r1])
+
+                            _map_host_chunks(_extract_bit, rngs_i, workers=workers, parallel=par_i)
+                            slot_b[d] = dst_b
+                        return slot_b
+
+                    def _pack_bit_slot(flags_slot: dict, bit_val: int) -> dict[object, tuple[np.ndarray, int, int]]:
+                        packed_slot: dict[object, tuple[np.ndarray, int, int]] = {}
+                        for d, a in flags_slot.items():
+                            m_loc_i, n_loc_i = int(a.shape[1]), int(a.shape[2])
+                            bits = np.not_equal(a[0] & bit_val, 0)
+                            packed_slot[d] = (np.packbits(bits.reshape(-1)), m_loc_i, n_loc_i)
+                        return packed_slot
+
+                    def _unpack_bit_slot(packed_slot: dict[object, tuple[np.ndarray, int, int]]) -> dict:
+                        slot_b = {}
+                        for d, (pbuf, m_loc_i, n_loc_i) in packed_slot.items():
+                            slot_b[d] = np.unpackbits(
+                                pbuf, count=m_loc_i * n_loc_i,
+                            ).astype(bool, copy=False).reshape(1, m_loc_i, n_loc_i)
+                        return slot_b
+
+                    def _run_bit_mask_from_store(sp_b_store, bit_val: int):
+                        inter_dev = None
+                        out_store = None
+                        m_dev = None
                         try:
-                            for q in range(nq):
-                                slot_b = {}
-                                for d, a in cand_all[q].items():
-                                    m_loc_i, n_loc_i = int(a.shape[1]), int(a.shape[2])
-                                    dst_b = np.empty((1, m_loc_i, n_loc_i), dtype=bool, order="C")
-                                    rngs_i = _row_chunk_ranges(m_loc_i, n_loc_i, 1, _chunk_bytes)
-                                    par_i = (workers > 1) and (m_loc_i * n_loc_i >= 2 * 1024 * 1024 or len(rngs_i) >= 4)
-
-                                    def _extract_bit(r0: int, r1: int, _src=a[0], _dst=dst_b[0], _bv=bit_val):
-                                        np.not_equal(_src[r0:r1] & _bv, 0, out=_dst[r0:r1])
-
-                                    _map_host_chunks(_extract_bit, rngs_i, workers=workers, parallel=par_i)
-                                    slot_b[d] = dst_b
-                                sp_b_store.put_host(q, slot_b)
-                            sp_b_store.flush(agree=True)
                             m_dev = sp_b_store.materialize_device(consume=True)
                         except BaseException:
                             sp_b_store.release()
                             raise
-                        inter_dev = None
-                        out_store = None
                         try:
                             inter_dev = _orbit_interior_bool_full(
                                 m_dev, xy_mesh=xy_mesh, q_partner=q_partner,
@@ -2782,9 +2790,68 @@ def finalize_host_staged_gn_ppm_fit(
 
                     lo_store = hi_store = None
                     try:
-                        lo_store = _run_bit_mask(1)
-                        hi_store = _run_bit_mask(2)
-                        del cand_all
+                        if mask_tier == "disk":
+                            sp_lo_in = q_store.allocate_q_store(
+                                om_store.shape, bool, sh_3d,
+                                tier="disk",
+                                scratch_dir=om_store.scratch_dir,
+                                tag="gn_ppm_tail_bit1",
+                            )
+                            sp_hi_in = q_store.allocate_q_store(
+                                om_store.shape, bool, sh_3d,
+                                tier="disk",
+                                scratch_dir=om_store.scratch_dir,
+                                tag="gn_ppm_tail_bit2",
+                            )
+                            for q in range(nq):
+                                fq, info_q = _build_flags_1q(q)
+                                if q + 1 < nq:
+                                    om_store.prefetch(q + 1)
+                                    val_store.prefetch(q + 1)
+                                sp_lo_in.put_host(q, _extract_bit_slot(fq, 1))
+                                sp_hi_in.put_host(q, _extract_bit_slot(fq, 2))
+                                del fq
+                                info_all.append(info_q)
+                            sp_lo_in.flush(agree=True)
+                            sp_hi_in.flush(agree=True)
+                            lo_in, sp_lo_in = sp_lo_in, None
+                            lo_store = _run_bit_mask_from_store(lo_in, 1)
+                            hi_in, sp_hi_in = sp_hi_in, None
+                            hi_store = _run_bit_mask_from_store(hi_in, 2)
+                        else:
+                            cand_lo_packed = []
+                            cand_hi_packed = []
+                            for q in range(nq):
+                                fq, info_q = _build_flags_1q(q)
+                                if q + 1 < nq:
+                                    om_store.prefetch(q + 1)
+                                    val_store.prefetch(q + 1)
+                                cand_lo_packed.append(_pack_bit_slot(fq, 1))
+                                cand_hi_packed.append(_pack_bit_slot(fq, 2))
+                                del fq
+                                info_all.append(info_q)
+
+                            def _run_packed_bit_mask(packed_list, bit_val: int):
+                                sp_b_store = q_store.allocate_q_store(
+                                    om_store.shape, bool, sh_3d,
+                                    tier="host",
+                                    scratch_dir=om_store.scratch_dir,
+                                    tag=f"gn_ppm_tail_bit{bit_val}",
+                                )
+                                try:
+                                    for q in range(nq):
+                                        sp_b_store.put_host(q, _unpack_bit_slot(packed_list[q]))
+                                        packed_list[q] = {}
+                                    sp_b_store.flush(agree=True)
+                                except BaseException:
+                                    sp_b_store.release()
+                                    raise
+                                return _run_bit_mask_from_store(sp_b_store, bit_val)
+
+                            lo_store = _run_packed_bit_mask(cand_lo_packed, 1)
+                            cand_lo_packed = None
+                            hi_store = _run_packed_bit_mask(cand_hi_packed, 2)
+                            cand_hi_packed = None
                         for q, (lo_slot, hi_slot) in q_store.iter_q_store_slots(
                             lo_store, hi_store, flush_in=True, agree=True,
                         ):
@@ -2806,6 +2873,10 @@ def finalize_host_staged_gn_ppm_fit(
                             lo_store.release_slot(q, q + 1)
                             hi_store.release_slot(q, q + 1)
                     finally:
+                        if sp_lo_in is not None:
+                            sp_lo_in.release()
+                        if sp_hi_in is not None:
+                            sp_hi_in.release()
                         if lo_store is not None:
                             lo_store.release()
                         if hi_store is not None:

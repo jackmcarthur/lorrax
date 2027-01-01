@@ -984,21 +984,480 @@ def _project_on_little_groups(inputs, H_loop, ks):
     return out, moved
 
 
+def _pad_index_array(idx: np.ndarray, ng_pad: int) -> np.ndarray:
+    """Pad 1-D G-index vector with ``-1`` sentinels to ``ng_pad``."""
+    arr = np.asarray(idx, dtype=np.int32).reshape(-1)
+    if arr.size > int(ng_pad):
+        raise ValueError(
+            f"G-index length {arr.size} exceeds padded extent ng_pad={ng_pad}.")
+    if arr.size == int(ng_pad):
+        return np.ascontiguousarray(arr, dtype=np.int32)
+    out = np.full(int(ng_pad), -1, dtype=np.int32)
+    out[:arr.size] = arr
+    return out
+
+
+@_functools.lru_cache(maxsize=32)
+def _gather_and_alltoall_2d_kernel(
+    mesh: Mesh,
+    ng_pad: int,
+    nspinor: int,
+    do_conj: bool,
+):
+    """Gather common G-vectors locally and transpose to ``P(None, 'x', 'y')``.
+
+    Transforms ``(1, nb_pad, ns, ngkmax)`` at ``P(None, ('x', 'y'), None, None)``
+    into ``(1, nb_pad, ns * ng_pad)`` at ``P(None, 'x', 'y')`` with ``-1`` pad
+    slots mapped to exact zeros and optional conjugation folded in-register.
+    """
+    from jax import shard_map
+
+    py = int(mesh.shape["y"])
+    ng_p = int(ng_pad)
+    ns = int(nspinor)
+    ng_sub = ng_p // py
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+
+    def _local(psi_loc, idx_pad):
+        m_loc = int(psi_loc.shape[1])
+        ng_oob = jnp.int32(psi_loc.shape[3])
+        idx_safe = jnp.where(idx_pad >= 0, idx_pad, ng_oob)
+        gathered = jnp.take(
+            psi_loc, idx_safe, axis=3, mode="fill", fill_value=0,
+        ).astype(jnp.complex128)
+        if do_conj:
+            gathered = jnp.conj(gathered)
+        if py == 1:
+            return gathered.reshape((1, m_loc, ns * ng_p))
+        x = gathered.reshape((1, m_loc, ns, py, ng_sub))
+        if ns > 1:
+            x = jnp.transpose(x, (0, 1, 3, 2, 4))
+        x = x.reshape((1, m_loc, py * ns * ng_sub))
+        from lxkit import all_to_all as lx_all_to_all
+        return lx_all_to_all(
+            x, axis_name="y", split_axis=2, concat_axis=1, tiled=True,
+        )
+
+    sm = shard_map(
+        _local,
+        mesh=mesh,
+        in_specs=(P(None, ("x", "y"), None, None), P()),
+        out_specs=P(None, "x", "y"),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=face_sh)
+
+
+def _slice_lead_square(arr, *, nb: int):
+    return arr[:, :nb, :nb]
+
+
+def _slice_carry_2d(arr, nb: int, mesh: Mesh, out_sh: NamedSharding):
+    """Slice padded ``(nk, nb_pad, nb_pad)`` to ``(nk, nb, nb)`` at ``out_sh`` (0 all-gather)."""
+    from common.host_spill import safe_delete
+    from distrib_la import on_face
+
+    nb_i = int(nb)
+    if (int(arr.shape[1]) == nb_i and int(arr.shape[2]) == nb_i
+            and getattr(arr, "sharding", None) == out_sh):
+        return arr
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if tuple(out_sh.spec) == (None, "x", "y") and (px > 1 or py > 1):
+        if nb_i % px != 0 or nb_i % py != 0:
+            raise ValueError(
+                f"_slice_carry_2d: nb={nb_i} must be divisible by "
+                f"(px, py)=({px}, {py}) for P(None, 'x', 'y') carry layout."
+            )
+        from common.staged_reshard import permute_sharded_axis
+        idx = np.arange(nb_i, dtype=np.int32)
+        spec = P(None, "x", "y")
+        idx_dev = None
+        mid = None
+        try:
+            if isinstance(arr, jax.core.Tracer):
+                src_map = jnp.asarray(idx, dtype=jnp.int32)
+            else:
+                idx_dev = device_put_process_local(idx, NamedSharding(mesh, P()))
+                src_map = idx_dev
+            mid = permute_sharded_axis(arr, axis=1, source_map=src_map, mesh=mesh, spec=spec)
+            return permute_sharded_axis(mid, axis=2, source_map=src_map, mesh=mesh, spec=spec)
+        finally:
+            safe_delete(mid, idx_dev)
+    return on_face(_slice_lead_square, out_sh, arr, nb=nb_i)
+
+
+def _face_max_abs_diff(a, b):
+    return jnp.max(jnp.abs(a - b))
+
+
+def _pad_host_face_to_device(arr_host: np.ndarray, target_side: int, mesh: Mesh) -> jax.Array:
+    """Place ``(nk, m, n)`` host array into ``(nk, target_side, target_side)`` on ``P(None, 'x', 'y')``."""
+    from common.collectives import put_local_device_shards
+
+    arr_np = np.asarray(arr_host, dtype=np.complex128)
+    nk, nb_r, nb_c = (int(s) for s in arr_np.shape)
+    t_side = int(target_side)
+    if nb_r > t_side or nb_c > t_side:
+        raise ValueError(
+            f"_pad_host_face_to_device: source ({nb_r}, {nb_c}) exceeds target_side={t_side}"
+        )
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    if nb_r == t_side and nb_c == t_side:
+        return device_put_process_local(arr_np, face_sh)
+    idx_map = face_sh.devices_indices_map((nk, t_side, t_side))
+    local_shards = []
+    for dev in face_sh.addressable_devices:
+        _, sr, sc = idx_map[dev]
+        r0, r1, _ = sr.indices(t_side)
+        c0, c1, _ = sc.indices(t_side)
+        tile = np.zeros((nk, r1 - r0, c1 - c0), dtype=np.complex128)
+        rm = max(0, min(nb_r - r0, r1 - r0))
+        cm = max(0, min(nb_c - c0, c1 - c0))
+        if rm > 0 and cm > 0:
+            tile[:, :rm, :cm] = arr_np[:, r0:r0 + rm, c0:c0 + cm]
+        local_shards.append((dev, tile))
+    return put_local_device_shards((nk, t_side, t_side), face_sh, local_shards)
+
+
+def project_hamiltonian_on_little_groups_2d(
+    wfn,
+    H_pad_stack: jax.Array,
+    ks,
+    *,
+    band_start: int,
+    band_stop: int,
+    nb_pad: int,
+    mesh: Mesh,
+    panel_bytes: int,
+) -> tuple[jax.Array, float]:
+    """Symmetrize ``H_pad_stack`` over each kept k-point's little group on ``P(None, 'x', 'y')``.
+
+    Derives spatial-operation count, IBZ parents, and antiunitary frame flags
+    from ``wfn.symmetry()`` (never a possibly-trivial ``inputs.sym``).  Skips
+    immediately with zero reads and ``moved = 0.0`` when every kept k-point has
+    a trivial little group.
+    """
+    from ffi import _services
+    _services.ensure_on_path()
+    from distrib_la import hermitian_part_checked, on_face, panel_matmul
+    from common import q_store
+    from common.host_spill import safe_delete
+    from file_io.qp_wfn import (
+        ORPHAN_GAUGE_UNITARITY_TOL,
+        _fill_unitary_pad_diag_kernel,
+        _stored_g_order,
+        _unitarity_check_2d_kernel,
+    )
+    from runtime.padding import padded_axis
+    from wfn_loader import IBZRows
+
+    zeros_sharded = q_store.zeros_sharded
+    nk_loop = int(H_pad_stack.shape[0])
+    nb_new = int(band_stop) - int(band_start)
+    nb_p = int(nb_pad)
+    file_sym = wfn.symmetry()
+    n_spatial = int(np.asarray(file_sym.sym_matrices).shape[0])
+    rows = (
+        np.asarray(ks.rows, dtype=np.int32)
+        if (ks is not None and not ks.is_identity)
+        else np.arange(nk_loop, dtype=np.int32)
+    )
+    parents = np.asarray(file_sym.irr_idx_k, dtype=np.int32)[rows]
+    frame = np.asarray(file_sym.sym_idx_k, dtype=np.int32)[rows] >= n_spatial
+
+    unique_parents = list(dict.fromkeys(int(p) for p in parents.tolist()))
+    groups = {p: [int(r) for r in wfn.little_group_rows(p)] for p in unique_parents}
+    nontrivial_parents = [p for p in unique_parents if len(groups[p]) > 1]
+    if not nontrivial_parents:
+        return H_pad_stack, 0.0
+
+    parent_to_iks: dict[int, list[int]] = {p: [] for p in nontrivial_parents}
+    for ik, p in enumerate(parents.tolist()):
+        if p in parent_to_iks:
+            parent_to_iks[p].append(ik)
+
+    wfn.adopt_mesh(mesh)
+    py = int(mesh.shape["y"])
+    ns = int(wfn.nspinor)
+    ngk_by_parent = {
+        p: int(wfn.ngk_valid(k=IBZRows((p,)), cache=False)[0])
+        for p in nontrivial_parents
+    }
+    ng_lg_pad = int(padded_axis(max(ngk_by_parent.values()), py, name="sc_lg_proj.ng").carrier)
+
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    rep_sh = NamedSharding(mesh, P())
+    wfn_spec = P(None, ("x", "y"), None, None)
+    gather_conj = _gather_and_alltoall_2d_kernel(mesh, ng_lg_pad, ns, True)
+    gather_plain = _gather_and_alltoall_2d_kernel(mesh, ng_lg_pad, ns, False)
+    fill_pad = _fill_unitary_pad_diag_kernel(mesh, nb_new, nb_p)
+    check_u = _unitarity_check_2d_kernel(mesh, nb_p, int(panel_bytes))
+
+    worst_moved = 0.0
+    out_stack = H_pad_stack
+
+    def _build_rep_d(psi_p, g_parent, idx_p_dev, ngk_p: int, p: int, row: int):
+        child = idx_c_dev = a_2d = b_2d = d_raw = d_1k = d_fin = d_err = None
+        try:
+            child, g_child = wfn.unfold_parent_by_row(psi_p, parent=p, row=row)
+            perm = _stored_g_order(
+                g_parent, np.asarray(g_child[:ngk_p], dtype=np.int32), ngk_p, row=p,
+            )
+            idx_c_dev = device_put_process_local(
+                _pad_index_array(perm[:ngk_p], ng_lg_pad), rep_sh,
+            )
+            a_2d = gather_conj(psi_p, idx_p_dev)
+            b_2d = gather_plain(child, idx_c_dev)
+            safe_delete(idx_c_dev, child)
+            idx_c_dev = child = None
+
+            d_raw = panel_matmul(
+                a_2d, b_2d, mesh=mesh, panel_bytes=int(panel_bytes),
+                transa="N", transb="T",
+            )
+            safe_delete(a_2d, b_2d)
+            a_2d = b_2d = None
+
+            d_1k = fill_pad(d_raw)
+            if d_1k is not d_raw:
+                safe_delete(d_raw)
+            d_raw = None
+
+            d_fin, d_err = check_u(d_1k)
+            fin_ok = bool(jax.device_get(d_fin))
+            err_val = float(jax.device_get(d_err))
+            safe_delete(d_fin, d_err)
+            d_fin = d_err = None
+            if not (fin_ok and err_val <= ORPHAN_GAUGE_UNITARITY_TOL):
+                raise ValueError(
+                    "GATE little_group_band_representation: parent "
+                    f"{p}, operation row {row}: the overlap of bands "
+                    f"[{band_start},{band_stop}) with their image is not unitary "
+                    f"(max|DᴴD − 1| = {err_val:.2e} > {ORPHAN_GAUGE_UNITARITY_TOL:.0e}): "
+                    "the band window cuts a multiplet."
+                )
+            res = d_1k
+            d_1k = None
+            return res
+        finally:
+            safe_delete(child, idx_c_dev, a_2d, b_2d, d_raw, d_1k, d_fin, d_err)
+
+    try:
+        for p in nontrivial_parents:
+            ngk_p = ngk_by_parent[p]
+            g_parent = np.asarray(
+                wfn.gvecs(k=IBZRows((p,)), cache=False)[0, :ngk_p], dtype=np.int32,
+            )
+            iks = parent_to_iks[p]
+            group_rows = groups[p]
+            psi_p = idx_p_dev = inv_size = None
+            proj_raw = proj_h = fin_h = asym_h = moved_dev = None
+            h_orig_by_ik: dict[int, jax.Array | None] = {}
+            acc_by_ik: dict[int, jax.Array | None] = {}
+            try:
+                psi_p = wfn.load(
+                    bands=(int(band_start), int(band_stop)),
+                    k=IBZRows((p,)),
+                    sharding=wfn_spec,
+                    bispinor=False,
+                )
+                idx_p_dev = device_put_process_local(
+                    _pad_index_array(np.arange(ngk_p, dtype=np.int32), ng_lg_pad), rep_sh,
+                )
+                h_orig_by_ik = {
+                    ik: q_store.slice_q_span(out_stack, ik, 1, mesh) for ik in iks
+                }
+                acc_by_ik = {
+                    ik: zeros_sharded((1, nb_p, nb_p), np.complex128, face_sh) for ik in iks
+                }
+                for row in group_rows:
+                    d_1k = _build_rep_d(psi_p, g_parent, idx_p_dev, ngk_p, p, row)
+                    d_conj = None
+                    antiunitary = int(row) >= n_spatial
+                    try:
+                        for ik in iks:
+                            if bool(frame[ik]):
+                                if d_conj is None:
+                                    d_conj = on_face(jnp.conj, face_sh, d_1k)
+                                d_use = d_conj
+                            else:
+                                d_use = d_1k
+                            hd = panel_matmul(
+                                h_orig_by_ik[ik], d_use, mesh=mesh,
+                                panel_bytes=int(panel_bytes),
+                            )
+                            try:
+                                term = panel_matmul(
+                                    d_use, hd, mesh=mesh,
+                                    panel_bytes=int(panel_bytes), transa="C",
+                                )
+                            finally:
+                                safe_delete(hd)
+                            if antiunitary:
+                                term_c = on_face(jnp.conj, face_sh, term)
+                                safe_delete(term)
+                                term = term_c
+                            old_acc = acc_by_ik[ik]
+                            acc_by_ik[ik] = on_face(jnp.add, face_sh, old_acc, term)
+                            safe_delete(old_acc, term)
+                    finally:
+                        safe_delete(d_conj, d_1k)
+
+                safe_delete(psi_p, idx_p_dev)
+                psi_p = idx_p_dev = None
+                inv_size = device_put_process_local(
+                    np.float64(1.0 / float(len(group_rows))), rep_sh,
+                )
+                for ik in iks:
+                    proj_raw = on_face(jnp.multiply, face_sh, acc_by_ik[ik], inv_size)
+                    safe_delete(acc_by_ik[ik])
+                    acc_by_ik[ik] = None
+                    proj_h, fin_h, asym_h = hermitian_part_checked(proj_raw, mesh=mesh)
+                    if proj_h is not proj_raw:
+                        safe_delete(proj_raw)
+                    proj_raw = None
+                    fin_ok = bool(jax.device_get(fin_h))
+                    safe_delete(fin_h, asym_h)
+                    fin_h = asym_h = None
+                    moved_dev = on_face(_face_max_abs_diff, rep_sh, proj_h, h_orig_by_ik[ik])
+                    moved_val = float(jax.device_get(moved_dev))
+                    safe_delete(moved_dev, h_orig_by_ik[ik])
+                    moved_dev = None
+                    h_orig_by_ik[ik] = None
+                    if not (fin_ok and np.isfinite(moved_val)):
+                        raise ValueError(
+                            "GATE sc_little_group_projection_nonfinite: non-finite Hamiltonian "
+                            "encountered during 2D little-group symmetrization.\n"
+                            f"  got:  ik={ik} (parent={p}), finite={fin_ok}, max|dH|={moved_val}\n"
+                            "  want: finite projected Hamiltonian and finite max|dH|\n"
+                            "  why:  a NaN/Inf in H_pad_stack or its projection would silently "
+                            "bypass max(0.0, nan) == 0.0 and poison the SC seed.\n"
+                            "  fix:  inspect the seed Hamiltonian and WFN.h5 for non-finite values."
+                        )
+                    worst_moved = max(worst_moved, moved_val)
+                    out_stack = q_store.update_q_span(out_stack, proj_h, ik, mesh)
+                    safe_delete(proj_h)
+                    proj_h = None
+            finally:
+                safe_delete(
+                    psi_p, idx_p_dev, inv_size,
+                    proj_raw, proj_h, fin_h, asym_h, moved_dev,
+                    *h_orig_by_ik.values(), *acc_by_ik.values(),
+                )
+    except BaseException:
+        if out_stack is not H_pad_stack:
+            safe_delete(out_stack)
+        raise
+
+    return out_stack, worst_moved
+
+
+def _finalize_seeded_sc_state(
+    inputs: SCInputs,
+    H_pad_stack: jax.Array,
+    *,
+    nb: int,
+    nb_pad: int,
+    ks,
+    precomputed_eu: tuple[np.ndarray, np.ndarray] | None = None,
+) -> SCState:
+    """Diagonalize/classify a 2D-sharded seed Hamiltonian and slice to carry sharding.
+
+    Consumes ``H_pad_stack`` (deleted on completion or error unless returned directly
+    as ``H_carry``).  Shared by :func:`make_initial_state_from_qp_rotations` and
+    :mod:`gw.sc_seed_transfer`.
+    """
+    from common.host_spill import safe_delete
+    from .qsgw_density import _eigh_pad_sentinel_kernel
+
+    mesh = inputs.mesh_xy
+    nb_i, nb_p = int(nb), int(nb_pad)
+    nk_loop = int(H_pad_stack.shape[0])
+    h_for_eigh = e_pad_dev = u_pad_dev = H_carry = None
+    try:
+        if precomputed_eu is not None:
+            E_loop, u_for_part = precomputed_eu
+            E_loop = np.asarray(E_loop, dtype=np.float64)
+        else:
+            if nb_i < nb_p:
+                h_for_eigh = _eigh_pad_sentinel_kernel(mesh, nb_i, donate=False)(H_pad_stack)
+                h_eigh_arg = h_for_eigh
+            else:
+                h_eigh_arg = H_pad_stack
+            eigh_kind = _resolve_sc_eigh(
+                nb_p, mesh, inputs.config, print_fn=inputs.print_fn, nk=nk_loop,
+            )
+            e_pad_dev, u_pad_dev = _sc_eigh_bands(
+                h_eigh_arg, kind=eigh_kind, mesh_xy=mesh, config=inputs.config,
+            )
+            safe_delete(h_for_eigh)
+            h_for_eigh = None
+            E_loop = np.asarray(jax.device_get(e_pad_dev), dtype=np.float64)[:, :nb_i]
+            safe_delete(e_pad_dev)
+            e_pad_dev = None
+            u_for_part = u_pad_dev
+
+        E_full = (
+            E_loop if (ks is None or ks.is_identity)
+            else np.asarray(ks.broadcast(E_loop), dtype=np.float64)
+        )
+        seed_enk = jnp.asarray(inputs.wfns_dft.enk).at[
+            :, inputs.band_slices.sigma].set(
+                jnp.asarray(E_full, dtype=inputs.wfns_dft.enk.dtype))
+        occ_state, head_surface_weight_kn = _solve_head_occupations(inputs, seed_enk)
+        seed_mu_ry = (
+            float(occ_state.mu_ry) if occ_state is not None
+            else float(_midgap_efermi(jnp.asarray(E_full), int(inputs.meta.nelec)))
+        )
+        partition, _, _, _ = _classify_sc_partition(
+            E_loop, u_for_part, occ_state, previous_partition=None, iteration=0,
+            inputs=inputs, current_mu_ry=seed_mu_ry,
+        )
+        safe_delete(u_pad_dev)
+        u_pad_dev = None
+
+        carry_sh = _carry_sharding(nb_i, mesh)
+        H_carry = _slice_carry_2d(H_pad_stack, nb_i, mesh, carry_sh)
+        if H_carry is not H_pad_stack:
+            safe_delete(H_pad_stack)
+        H_pad_stack = None
+
+        state = SCState(
+            H_qp_dft=H_carry,
+            iteration=0,
+            partition=partition,
+            occupation_state=occ_state,
+            head_surface_weight_kn=head_surface_weight_kn,
+        )
+        H_carry = None
+        return state
+    except BaseException:
+        safe_delete(h_for_eigh, e_pad_dev, u_pad_dev, H_carry, H_pad_stack)
+        raise
+
+
 def make_initial_state_from_qp_rotations(
     inputs: SCInputs,
     artifact_path: str,
 ) -> SCState:
     """Seed an SC run from a compact QP eigensystem in the DFT basis.
 
-    The active Hamiltonian ``U diag(E) U^H`` is imported.  The selected
+    The active Hamiltonian ``U diag(E) U^H`` is imported, symmetrized over each
+    kept k-point's little group on the 2-D sharded ``P(None, 'x', 'y')`` face,
+    and finalized through :func:`_finalize_seeded_sc_state`.  The selected
     mean-field WFN, pristine kinetic/ionic operator, current occupation solve,
     sum-band-tail refit, fixed quadrature session and Anderson history remain
     owned by this run, unless a checkpoint beside the seed continues another
     one (:func:`_read_sc_checkpoint`).
     """
-    from file_io.qp_wfn import authenticate_qp_rotations_source_wfn
+    from common.host_spill import safe_delete
+    from file_io.qp_wfn import (
+        _admit_qp_rotation_panel_bytes,
+        authenticate_qp_rotations_source_wfn,
+    )
     from file_io.restart_bundle import (
         read_qp_rotations_artifact, validate_qp_rotations_frame)
+    from runtime.padding import padded_axis
 
     artifact = read_qp_rotations_artifact(artifact_path)
     authenticate_qp_rotations_source_wfn(
@@ -1015,54 +1474,6 @@ def make_initial_state_from_qp_rotations(
         raise ValueError(
             "SC QP seed band range differs from this run: "
             f"artifact={artifact_range}, run={expected_range}.")
-    H_full = np.einsum(
-        "kmn,kn,kln->kml", U_full, E_full, np.conj(U_full), optimize=True)
-
-    H_loop = H_full
-    U_loop = U_full
-    E_loop = E_full
-    ks = getattr(inputs, "kstar", None)
-    if ks is not None and not ks.is_identity:
-        H_loop = np.asarray(ks.select(H_full), dtype=np.complex128)
-        U_loop = np.asarray(ks.select(U_full), dtype=np.complex128)
-        E_loop = np.asarray(ks.select(E_full), dtype=np.float64)
-    # A seed written by another run (or another code version) need not respect
-    # this run's symmetry; its H is averaged over each kept k's little group, so
-    # the run never starts from a symmetry-broken state.
-    from common.collectives import broadcast_from_process
-    H_loop, moved = _project_on_little_groups(inputs, np.asarray(H_loop, dtype=np.complex128), ks)
-    moved = float(broadcast_from_process(np.float64(moved), src_rank=0, mesh=inputs.mesh_xy))
-    if moved > 0:
-        H_loop = np.asarray(
-            broadcast_from_process(
-                np.asarray(H_loop, dtype=np.complex128),
-                src_rank=0, mesh=inputs.mesh_xy),
-            dtype=np.complex128)
-        E_loop, U_loop = np.linalg.eigh(H_loop)
-        E_loop = np.asarray(
-            broadcast_from_process(
-                np.asarray(E_loop, dtype=np.float64),
-                src_rank=0, mesh=inputs.mesh_xy),
-            dtype=np.float64)
-        U_loop = np.asarray(
-            broadcast_from_process(
-                np.asarray(U_loop, dtype=np.complex128),
-                src_rank=0, mesh=inputs.mesh_xy),
-            dtype=np.complex128)
-    carry_sh = _carry_sharding(int(H_loop.shape[1]), inputs.mesh_xy)
-
-    # Seed the SAME occupation owner the first map calls, on the new run's
-    # active spectrum plus its original DFT tail.  The table is diagnostic
-    # initial state only; gw_iteration_map re-solves it from its own entry
-    # ladder before G/chi/W/Sigma consume anything.
-    seed_enk = jnp.asarray(inputs.wfns_dft.enk).at[
-        :, inputs.band_slices.sigma].set(
-            jnp.asarray(E_full, dtype=inputs.wfns_dft.enk.dtype))
-    occ_state, head_surface_weight_kn = _solve_head_occupations(
-        inputs, seed_enk)
-    seed_mu_ry = (
-        float(occ_state.mu_ry) if occ_state is not None else
-        float(_midgap_efermi(jnp.asarray(E_full), int(inputs.meta.nelec))))
     seed_policy = artifact.get("sc_seed_policy")
     if seed_policy is not None and (
             seed_policy["active_scissor"] is not None
@@ -1074,9 +1485,52 @@ def make_initial_state_from_qp_rotations(
             "identity keeps its full Sigma (owner rule 2026-09-22) and "
             "nothing reads a seeded law. Seed from a run written after that "
             "rule.")
-    partition, _, _, _ = _classify_sc_partition(
-        E_loop, U_loop, occ_state, previous_partition=None, iteration=0,
-        inputs=inputs, current_mu_ry=seed_mu_ry)
+
+    ks = getattr(inputs, "kstar", None)
+    if ks is not None and not ks.is_identity:
+        U_loop = np.asarray(ks.select(U_full), dtype=np.complex128)
+        E_loop = np.asarray(ks.select(E_full), dtype=np.float64)
+    else:
+        U_loop = U_full
+        E_loop = E_full
+    H_loop = np.einsum(
+        "kmn,kn,kln->kml", U_loop, E_loop, np.conj(U_loop), optimize=True)
+
+    mesh = inputs.mesh_xy
+    b0, b1 = expected_range
+    nb = b1 - b0
+    p_dev = int(mesh.shape["x"]) * int(mesh.shape["y"])
+    nb_pad = int(padded_axis(nb, p_dev, name="sc_seed.nb").carrier)
+    pb = _admit_qp_rotation_panel_bytes(
+        mesh,
+        u_bytes_per_rank=float(nb_pad * nb_pad * 16) / float(max(1, p_dev)),
+        slab_bytes_per_rank=min(
+            float(256 << 20),
+            float(nb_pad * int(inputs.wfn.nspinor) * int(inputs.wfn.ngkmax) * 16)
+            / float(max(1, p_dev)),
+        ),
+    )
+
+    H_pad_stack = _pad_host_face_to_device(H_loop, nb_pad, mesh)
+    try:
+        H_pad_stack, moved = project_hamiltonian_on_little_groups_2d(
+            inputs.wfn, H_pad_stack, ks,
+            band_start=b0, band_stop=b1, nb_pad=nb_pad,
+            mesh=mesh, panel_bytes=pb,
+        )
+        if not np.isfinite(moved):
+            raise ValueError(
+                "GATE sc_little_group_projection_nonfinite: non-finite max|dH|="
+                f"{moved} returned from 2D little-group symmetrization."
+            )
+    except BaseException:
+        safe_delete(H_pad_stack)
+        raise
+
+    state = _finalize_seeded_sc_state(
+        inputs, H_pad_stack, nb=nb, nb_pad=nb_pad, ks=ks,
+        precomputed_eu=(None if moved > 0.0 else (E_loop, U_loop)),
+    )
     _record_sc(
         inputs,
         "  SC initial Hamiltonian: external compact QP seed "
@@ -1086,13 +1540,7 @@ def make_initial_state_from_qp_rotations(
         "history are this run's unless an SC resume line follows.")
     sc_report.emit_row("SC seed", f"external QP seed {artifact_path} "
                                   f"(max |dH| {moved * RYD_TO_EV:.3e} eV from its symmetrization)")
-    return SCState(
-        H_qp_dft=device_put_process_local(H_loop, carry_sh),
-        iteration=0,
-        partition=partition,
-        occupation_state=occ_state,
-        head_surface_weight_kn=head_surface_weight_kn,
-    )
+    return state
 
 
 def _declared_smearing_family(config):

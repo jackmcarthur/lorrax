@@ -889,7 +889,7 @@ def test_gpu_4_slabio_real_phdf5_contig_suspend_resume_and_read_multi(
     gc.collect()
     trim_host_heap()
 
-    _rtc_fd_tokens = ("nvrtc-include", "nvidia/mathdx/", ".cubin", ".hsaco")
+    _rtc_fd_tokens = ("nvrtc-include", "nvidia/cu13/include/", "nvidia/mathdx/", ".cubin", ".hsaco")
 
     def _non_rtc_fds() -> dict[int, str]:
         return {

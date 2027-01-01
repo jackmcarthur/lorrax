@@ -1038,11 +1038,7 @@ def _get_q_conjugate_pair_stats_jit(
         return _tile_max_and_nan(w_q, mirror_q)
 
     if (not (pair_transpose and trs_used)) or (Px == Py):
-        trans_perm = (
-            [(a * Py + b, b * Py + a) for a in range(Px) for b in range(Py)]
-            if (pair_transpose and trs_used)
-            else None
-        )
+        use_transpose = bool(pair_transpose and trs_used)
 
         @partial(jax.shard_map, mesh=mesh_xy,
                  in_specs=(_P(None, "x", "y"), table_specs),
@@ -1055,9 +1051,9 @@ def _get_q_conjugate_pair_stats_jit(
                 max_d, max_s, nan_d_acc, nan_s_acc = carry
                 w_q = jax.lax.dynamic_slice_in_dim(V_local, i, 1, axis=0)
                 src_q = jax.lax.dynamic_slice_in_dim(V_local, idx_j[i], 1, axis=0)
-                if trans_perm is not None:
+                if use_transpose:
                     src_t = jnp.swapaxes(
-                        jax.lax.ppermute(src_q, ("x", "y"), trans_perm), -2, -1
+                        lxkit.to_transpose_partner(src_q, Px), -2, -1
                     )
                     src_q = jnp.where(trs_j[i], src_t, src_q)
                 d_q, s_q, nan_d, nan_s = _one_q_local(w_q, src_q, i, q_tables)

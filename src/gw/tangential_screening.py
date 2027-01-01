@@ -971,202 +971,223 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
         tables = _tangential_tables(meta, sym, centroid_indices, meta.mu_basis.lattice)
     if resume_constructor == "committed":
         coulomb = None
-    with timing.section("spole.bank_setup"):
-        resident, residence = (None, dict(residence="file", reason=(
-            "committed model reused" if resume_constructor == "committed" else "authenticated resume")))
-        if not resume_constructor:
-            resident, residence = _bank_residence(
-                meta, config, mesh_xy=mesh_xy, sym=sym, root=root, label=label,
-                photon=photon_layout if photon else None, mu_bases=mu_bases,
-                room_bytes=(int(stage_plan.entry_room_bytes) if stage_plan is not None else room_bytes),
-                host_budget_bytes=(int(stage_plan.host_budget_bytes) * max(1, len(mesh_xy.local_devices)) if stage_plan is not None else None),
-            )
-        log.debug(f"tangential bank residence: {residence['residence']}; "
-                 f"{residence['payload_bytes_per_rank'] / 2**30:.3f} GiB/rank, "
-                 f"{residence['payload_bytes_total'] / 2**30:.2f} GiB total; {residence['reason']}"
-                 if 'payload_bytes_per_rank' in residence else
-                 f"tangential bank residence: file; {residence['reason']}")
-        if "stage" in residence:
-            ledger.live_stages = (residence["stage"],)
-        bank = dict(path=str(root / "bank.h5") if resident is None else resident,
-                    identity=identity, tables=tables, coulomb=coulomb, root=str(root),
-                    host_staging_plan=host_staging_plan, wfns=wfns,
-                    residence_bytes_per_rank=int(residence.get("residence_bytes_per_rank", 0)))
-        if photon:
-            bank.update(photon_layout=photon_layout, mu_bases=mu_bases,
-                        bispinor_v_q_path=bispinor_v_q_path,
-                        sector_tables=(tables, _tangential_tables(
-                            meta, sym, mu_bases[1].canonical_indices, mu_bases[1].lattice)))
-        if not resume_constructor:
-            initialize_tangential_bank(bank["path"], meta=meta, tables=tables,
-                recipe=recipe, identity=identity, mesh_xy=mesh_xy,
-                **(dict(photon_layout=photon_layout, mu_bases=mu_bases) if photon else {}))
-            if not getattr(bank["path"], "fits", True):
-                # The per-rank files could not reserve their bytes on some rank
-                # (agreed on every rank): the shared scratch file, as before.
-                bank["path"].release()
-                bank["path"], resident = str(root / "bank.h5"), None
-                residence = dict(residence, residence="file", reason="per-rank files refused "
-                                 "by the filesystem (capacity); shared scratch file")
-                log.debug(f"tangential bank residence: file; {residence['reason']}")
+    resident = None
+    try:
+        with timing.section("spole.bank_setup"):
+            resident, residence = (None, dict(residence="file", reason=(
+                "committed model reused" if resume_constructor == "committed" else "authenticated resume")))
+            if not resume_constructor:
+                resident, residence = _bank_residence(
+                    meta, config, mesh_xy=mesh_xy, sym=sym, root=root, label=label,
+                    photon=photon_layout if photon else None, mu_bases=mu_bases,
+                    room_bytes=(int(stage_plan.entry_room_bytes) if stage_plan is not None else room_bytes),
+                    host_budget_bytes=(int(stage_plan.host_budget_bytes) * max(1, len(mesh_xy.local_devices)) if stage_plan is not None else None),
+                )
+            log.debug(f"tangential bank residence: {residence['residence']}; "
+                     f"{residence['payload_bytes_per_rank'] / 2**30:.3f} GiB/rank, "
+                     f"{residence['payload_bytes_total'] / 2**30:.2f} GiB total; {residence['reason']}"
+                     if 'payload_bytes_per_rank' in residence else
+                     f"tangential bank residence: file; {residence['reason']}")
+            if "stage" in residence:
+                ledger.live_stages = (residence["stage"],)
+            bank = dict(path=str(root / "bank.h5") if resident is None else resident,
+                        identity=identity, tables=tables, coulomb=coulomb, root=str(root),
+                        host_staging_plan=host_staging_plan, wfns=wfns,
+                        residence_bytes_per_rank=int(residence.get("residence_bytes_per_rank", 0)))
+            if photon:
+                bank.update(photon_layout=photon_layout, mu_bases=mu_bases,
+                            bispinor_v_q_path=bispinor_v_q_path,
+                            sector_tables=(tables, _tangential_tables(
+                                meta, sym, mu_bases[1].canonical_indices, mu_bases[1].lattice)))
+            if not resume_constructor:
                 initialize_tangential_bank(bank["path"], meta=meta, tables=tables,
                     recipe=recipe, identity=identity, mesh_xy=mesh_xy,
                     **(dict(photon_layout=photon_layout, mu_bases=mu_bases) if photon else {}))
-        receipts = dict(identity=identity)
-        if resume_constructor is True:
-            receipts['bank'] = json.loads((root / 'bank_receipt.json').read_text())
-            if not photon:
-                receipts['moments'] = json.loads((root / 'moments_receipt.json').read_text())
-            receipts['constructor_resume'] = dict(
-                status='AUTHENTICATED_COMPLETE_BANK', source=str(root / 'bank.h5'))
-        recorded = set()
+                if not getattr(bank["path"], "fits", True):
+                    # The per-rank files could not reserve their bytes on some rank
+                    # (agreed on every rank): the shared scratch file, as before.
+                    _unfit_res = bank["path"]
+                    resident = None
+                    _unfit_res.release()
+                    bank["path"] = str(root / "bank.h5")
+                    residence = dict(residence, residence="file", reason="per-rank files refused "
+                                     "by the filesystem (capacity); shared scratch file")
+                    log.debug(f"tangential bank residence: file; {residence['reason']}")
+                    initialize_tangential_bank(bank["path"], meta=meta, tables=tables,
+                        recipe=recipe, identity=identity, mesh_xy=mesh_xy,
+                        **(dict(photon_layout=photon_layout, mu_bases=mu_bases) if photon else {}))
+            receipts = dict(identity=identity)
+            if resume_constructor is True:
+                receipts['bank'] = json.loads((root / 'bank_receipt.json').read_text())
+                if not photon:
+                    receipts['moments'] = json.loads((root / 'moments_receipt.json').read_text())
+                receipts['constructor_resume'] = dict(
+                    status='AUTHENTICATED_COMPLETE_BANK', source=str(root / 'bank.h5'))
+            recorded = set()
 
-        def record(stage, receipt):
-            # EVERY RANK LEAVES THIS CALL THE SAME WAY.  A bare
-            # ``process_index() == 0`` write raises on rank 0 alone (quota,
-            # EIO on purge-eligible scratch) while ranks 1..P-1 walk into
-            # the next collective and hang to walltime (INVARIANTS 21).
-            # ``rank0_transaction`` does the same serial write and
-            # broadcasts its verdict, exactly as the sibling write above.
-            receipts[stage] = receipt
-            recorded.add(stage)
-            _record_receipt(root, stage, receipt)
-    with timing.section("spole.bank"):
-        if resume_constructor:
-            log.debug('tangential bank: not produced; '
-                     + ('committed model reused' if resume_constructor == 'committed'
-                        else 'authenticated complete producer artifact reused'))
-        elif bank_source is not None:
-            sample_receipt, moment_receipt = bank_source["bank"](bank)
-            record("bank", sample_receipt)
-            record("moments", moment_receipt)
+            def record(stage, receipt):
+                # EVERY RANK LEAVES THIS CALL THE SAME WAY.  A bare
+                # ``process_index() == 0`` write raises on rank 0 alone (quota,
+                # EIO on purge-eligible scratch) while ranks 1..P-1 walk into
+                # the next collective and hang to walltime (INVARIANTS 21).
+                # ``rank0_transaction`` does the same serial write and
+                # broadcasts its verdict, exactly as the sibling write above.
+                receipts[stage] = receipt
+                recorded.add(stage)
+                _record_receipt(root, stage, receipt)
+        with timing.section("spole.bank"):
+            if resume_constructor:
+                log.debug('tangential bank: not produced; '
+                         + ('committed model reused' if resume_constructor == 'committed'
+                            else 'authenticated complete producer artifact reused'))
+            elif bank_source is not None:
+                sample_receipt, moment_receipt = bank_source["bank"](bank)
+                record("bank", sample_receipt)
+                record("moments", moment_receipt)
+            elif photon:
+                from .response_bank import compute_photon_bank
+                record("bank", compute_photon_bank(wfns, wfns_transverse, meta, config,
+                    mesh_xy=mesh_xy, sym=sym, mu_bases=mu_bases, layout=photon_layout,
+                    occupation_state=occupation_state, sample_plan=recipe, bank_io=bank,
+                    wfn=wfn, photon_g0_vectors=photon_g0_vectors,
+                    wfn_fingerprint_binding=wfn_fingerprint_binding,
+                    photon_head_cache=photon_head_cache,
+                    photon_head_state=photon_head_state, print_fn=print_fn))
+            else:
+                record("bank", produce_w_bank(wfns, meta, config, mesh_xy=mesh_xy,
+                    sym=sym, sample_plan=recipe, bank_io=bank, print_fn=print_fn))
+        if not photon and not resume_constructor and bank_source is None:
+            with timing.section("spole.moments", announce=True,
+                                label="tangential response moments"):
+                record("moments", compute_response_moments(wfns, meta, config,
+                    mesh_xy=mesh_xy, sym=sym, bank_io=bank))
+            moments_seconds = receipts["moments"].get("seconds", {})
+            log.debug(f"Response quadrature: moments {receipts['moments'].get('correlation_count', 0)} "
+                     f"correlations in {len(receipts['moments'].get('q_batches', ()))} q batch(es) "
+                     f"of <= {receipts['moments'].get('q_width', 0)} parents; "
+                     f"{moments_seconds.get('total', 0.0):.2f} s ("
+                     + " ".join(f"{name}={moments_seconds[name]:.2f}" for name in
+                                ("correlations", "coulomb", "dyson", "diagnostics", "io")
+                                if name in moments_seconds) + ")")
+        # The constructor owns scratch reads, actual pencil planning and the
+        # final writer. It must query its own native workspace at the actual R.
+        # W/dW and M1/M3 are distinct keyed datasets in the same scratch file.
+        if resume_constructor == "committed":
+            from file_io.tangential_store import validate_tangential_model
+            model_path = root / "model.h5"
+            result = dict(model=str(model_path), status="COMMITTED_MODEL_REUSED",
+                          model_header=validate_tangential_model(
+                              model_path, expected_identity=identity, mesh_xy=mesh_xy,
+                              capacity=ledger),
+                          model_residence=dict(residence="file", reason="committed model reused"))
         elif photon:
-            from .response_bank import compute_photon_bank
-            record("bank", compute_photon_bank(wfns, wfns_transverse, meta, config,
-                mesh_xy=mesh_xy, sym=sym, mu_bases=mu_bases, layout=photon_layout,
-                occupation_state=occupation_state, sample_plan=recipe, bank_io=bank,
-                wfn=wfn, photon_g0_vectors=photon_g0_vectors,
-                wfn_fingerprint_binding=wfn_fingerprint_binding,
-                photon_head_cache=photon_head_cache,
-                photon_head_state=photon_head_state, print_fn=print_fn))
-        else:
-            record("bank", produce_w_bank(wfns, meta, config, mesh_xy=mesh_xy,
-                sym=sym, sample_plan=recipe, bank_io=bank, print_fn=print_fn))
-    if not photon and not resume_constructor and bank_source is None:
-        with timing.section("spole.moments", announce=True,
-                            label="tangential response moments"):
-            record("moments", compute_response_moments(wfns, meta, config,
-                mesh_xy=mesh_xy, sym=sym, bank_io=bank))
-        moments_seconds = receipts["moments"].get("seconds", {})
-        log.debug(f"Response quadrature: moments {receipts['moments'].get('correlation_count', 0)} "
-                 f"correlations in {len(receipts['moments'].get('q_batches', ()))} q batch(es) "
-                 f"of <= {receipts['moments'].get('q_width', 0)} parents; "
-                 f"{moments_seconds.get('total', 0.0):.2f} s ("
-                 + " ".join(f"{name}={moments_seconds[name]:.2f}" for name in
-                            ("correlations", "coulomb", "dyson", "diagnostics", "io")
-                            if name in moments_seconds) + ")")
-    # The constructor owns scratch reads, actual pencil planning and the
-    # final writer. It must query its own native workspace at the actual R.
-    # W/dW and M1/M3 are distinct keyed datasets in the same scratch file.
-    if resume_constructor == "committed":
-        from file_io.tangential_store import validate_tangential_model
-        model_path = root / "model.h5"
-        result = dict(model=str(model_path), status="COMMITTED_MODEL_REUSED",
-                      model_header=validate_tangential_model(
-                          model_path, expected_identity=identity, mesh_xy=mesh_xy,
-                          capacity=ledger),
-                      model_residence=dict(residence="file", reason="committed model reused"))
-    elif photon:
-        from contextlib import ExitStack
-        from .screening import vacate_psi_faces_for_class2
-        from .tangential_sectors import construct_sector_poles
-        est_s4_with_f = _tangential_stage4_peak_with_f(
-            wfns, meta, mesh_xy, wfns_extra=wfns_transverse, mu_bases=mu_bases,
-        )
-        with ExitStack() as _vac_stack:
-            _vac_stack.enter_context(vacate_psi_faces_for_class2(
-                wfns, mesh_xy,
-                estimated_peak_with_f=est_s4_with_f,
-                stage_label="tangential Stage 4 bispinor pole fit (charge)",
-            ))
-            if wfns_transverse is not None and wfns_transverse is not wfns:
-                _vac_stack.enter_context(vacate_psi_faces_for_class2(
-                    wfns_transverse, mesh_xy,
-                    estimated_peak_with_f=est_s4_with_f,
-                    stage_label="tangential Stage 4 bispinor pole fit (transverse)",
-                ))
-            result = construct_sector_poles(bank, meta, config,
-                mesh_xy=mesh_xy, output=str(root / "model.h5"), print_fn=print_fn)
-        from lxkit import memory
-        from .tangential_execution import route_summary
-        rows = result.get("execution") or ()
-        if rows:
-            routes = [(row["sector"], row) for row in rows] + [("CT", rows[0]["joint"])]
-            for name, row in routes:
-                memory.record_route(f"tangential sector constructor {name}", row["mode"],
-                                    route_summary(row["mode"], row), warning=row.get("warning"))
-            _print_eigh_stack_routes(print_fn)
-    else:
-        # Keep the scalar model on the devices when it fits unless an export
-        # (write_w, write_poles) or a one-shot restart-tensor registration
-        # requires model.h5 on disk. On the bank's file tier the model is
-        # persisted too so a rerun reuses it instead of the released bank.
-        from .gw_output import restart_tensor_writes_enabled
-        need_restart_member = (
-            tensors_filename is not None and not sc_scratch
-            and restart_tensor_writes_enabled(config, tensors_filename))
-        model_rule = None
-        if (resident is not None
-                and residence.get("residence") == "device"
-                and not (config.debug.write_w or config.write_poles)
-                and (sc_scratch or not need_restart_member)):
-            model_rule = partial(_scalar_model_residence, meta, mesh_xy=mesh_xy,
-                                 root=root, identity=identity)
-        with timing.section("spole.constructor", announce=True,
-                            label="tangential constructor"):
+            from contextlib import ExitStack
             from .screening import vacate_psi_faces_for_class2
-            for field in ("trim_input_gauge", "trim_coulomb_root_gauge"):
-                bank[field] = receipts.get("bank", {}).get(field)
-            if (recipe.get("tail_compression") or {}).get("physical_support"):
-                # Also restored from the authenticated, matching producer on a
-                # constructor-only resume. A stale recipe cannot supply this bound.
-                bank["physical_support"] = receipts["moments"].get("physical_support")
-            est_s4_with_f = _tangential_stage4_peak_with_f(wfns, meta, mesh_xy)
-            with vacate_psi_faces_for_class2(
-                wfns, mesh_xy,
-                estimated_peak_with_f=est_s4_with_f,
-                stage_label="tangential Stage 4 pole fit",
-            ):
-                result = construct_tangential_poles(bank, bank, meta, config,
-                    mesh_xy=mesh_xy, output=str(root / "model.h5"), residence=model_rule)
-        walls = dict(result.get("seconds", {}))
-        rounds = walls.pop("rounds", 0)
-        from lxkit import memory
-        from .tangential_execution import route_summary
-        route = result.get("execution")
-        if route is not None:
-            memory.record_route("tangential constructor", route["mode"],
-                                route_summary(route["mode"], route),
-                                warning=route.get("warning"))
-        log.debug("Tangential constructor: "
-                 + f"{rounds} round(s); seconds "
-                 + " ".join(f"{name}={value:.2f}" for name, value in
-                            sorted(walls.items(), key=lambda item: -item[1])),
-                  extra=sidecar_record("tangential.constructor", rounds=rounds,
-                                       seconds=dict(walls)))
-        _print_eigh_stack_routes(print_fn)
-    if resident is not None:
-        # The model is committed; the constructor was the bank's last reader.
-        resident.release()
-        ledger.live_stages = ()
-    elif not photon and not config.debug.write_w:
-        # The file tier likewise: model.h5 is committed, and only a write_w
-        # export (and the photon Sigma's constant) would read the bank again.
-        released = _release_bank_file(root / "bank.h5")
-        if released is not None:
-            residence = dict(residence, released=released)
-            log.debug(f"tangential bank: scratch file released after the constructor "
-                     f"({released['bytes'] / 2**30:.2f} GiB, {released['links']} link(s))")
+            from .tangential_sectors import construct_sector_poles
+            est_s4_with_f = _tangential_stage4_peak_with_f(
+                wfns, meta, mesh_xy, wfns_extra=wfns_transverse, mu_bases=mu_bases,
+            )
+            with ExitStack() as _vac_stack:
+                _vac_stack.enter_context(vacate_psi_faces_for_class2(
+                    wfns, mesh_xy,
+                    estimated_peak_with_f=est_s4_with_f,
+                    stage_label="tangential Stage 4 bispinor pole fit (charge)",
+                ))
+                if wfns_transverse is not None and wfns_transverse is not wfns:
+                    _vac_stack.enter_context(vacate_psi_faces_for_class2(
+                        wfns_transverse, mesh_xy,
+                        estimated_peak_with_f=est_s4_with_f,
+                        stage_label="tangential Stage 4 bispinor pole fit (transverse)",
+                    ))
+                result = construct_sector_poles(bank, meta, config,
+                    mesh_xy=mesh_xy, output=str(root / "model.h5"), print_fn=print_fn)
+            from lxkit import memory
+            from .tangential_execution import route_summary
+            rows = result.get("execution") or ()
+            if rows:
+                routes = [(row["sector"], row) for row in rows] + [("CT", rows[0]["joint"])]
+                for name, row in routes:
+                    memory.record_route(f"tangential sector constructor {name}", row["mode"],
+                                        route_summary(row["mode"], row), warning=row.get("warning"))
+                _print_eigh_stack_routes(print_fn)
+        else:
+            # Keep the scalar model on the devices when it fits unless an export
+            # (write_w, write_poles) or a one-shot restart-tensor registration
+            # requires model.h5 on disk. On the bank's file tier the model is
+            # persisted too so a rerun reuses it instead of the released bank.
+            from .gw_output import restart_tensor_writes_enabled
+            need_restart_member = (
+                tensors_filename is not None and not sc_scratch
+                and restart_tensor_writes_enabled(config, tensors_filename))
+            model_rule = None
+            if (resident is not None
+                    and residence.get("residence") == "device"
+                    and not (config.debug.write_w or config.write_poles)
+                    and (sc_scratch or not need_restart_member)):
+                model_rule = partial(_scalar_model_residence, meta, mesh_xy=mesh_xy,
+                                     root=root, identity=identity)
+            with timing.section("spole.constructor", announce=True,
+                                label="tangential constructor"):
+                from .screening import vacate_psi_faces_for_class2
+                for field in ("trim_input_gauge", "trim_coulomb_root_gauge"):
+                    bank[field] = receipts.get("bank", {}).get(field)
+                if (recipe.get("tail_compression") or {}).get("physical_support"):
+                    # Also restored from the authenticated, matching producer on a
+                    # constructor-only resume. A stale recipe cannot supply this bound.
+                    bank["physical_support"] = receipts["moments"].get("physical_support")
+                est_s4_with_f = _tangential_stage4_peak_with_f(wfns, meta, mesh_xy)
+                with vacate_psi_faces_for_class2(
+                    wfns, mesh_xy,
+                    estimated_peak_with_f=est_s4_with_f,
+                    stage_label="tangential Stage 4 pole fit",
+                ):
+                    result = construct_tangential_poles(bank, bank, meta, config,
+                        mesh_xy=mesh_xy, output=str(root / "model.h5"), residence=model_rule)
+            walls = dict(result.get("seconds", {}))
+            rounds = walls.pop("rounds", 0)
+            from lxkit import memory
+            from .tangential_execution import route_summary
+            route = result.get("execution")
+            if route is not None:
+                memory.record_route("tangential constructor", route["mode"],
+                                    route_summary(route["mode"], route),
+                                    warning=route.get("warning"))
+            log.debug("Tangential constructor: "
+                     + f"{rounds} round(s); seconds "
+                     + " ".join(f"{name}={value:.2f}" for name, value in
+                                sorted(walls.items(), key=lambda item: -item[1])),
+                      extra=sidecar_record("tangential.constructor", rounds=rounds,
+                                           seconds=dict(walls)))
+            _print_eigh_stack_routes(print_fn)
+        if resident is not None:
+            # The model is committed; the constructor was the bank's last reader.
+            _res_done = resident
+            resident = None
+            _res_done.release()
+            ledger.live_stages = ()
+        elif not photon and not config.debug.write_w:
+            # The file tier likewise: model.h5 is committed, and only a write_w
+            # export (and the photon Sigma's constant) would read the bank again.
+            released = _release_bank_file(root / "bank.h5")
+            if released is not None:
+                residence = dict(residence, released=released)
+                log.debug(f"tangential bank: scratch file released after the constructor "
+                         f"({released['bytes'] / 2**30:.2f} GiB, {released['links']} link(s))")
+    finally:
+        if resident is not None:
+            import sys as _sys_rel
+            _unwinding = (_sys_rel.exc_info()[1] is not None)
+            _res_leak = resident
+            resident = None
+            try:
+                _res_leak.release()
+            except BaseException as rel_exc:
+                if not _unwinding:
+                    raise
+                log.warning(
+                    f"tangential bank: suppressed secondary release error while unwinding: {rel_exc}"
+                )
+            ledger.live_stages = ()
     receipts["bank_residence"] = residence
     with timing.section("spole.screening_finalize", announce=True,
                         label="tangential receipts and head"):
