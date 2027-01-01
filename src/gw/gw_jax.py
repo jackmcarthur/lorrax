@@ -1482,9 +1482,12 @@ def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, m
             handoff.release()
     try:
         _close_hl_zeta_source(isdf)                                     # if the tail had no use for it
-        W_by_role = screen(V_q_scr=tail.v_screen)
+        # With samples of W on the imaginary axis (gw.band_tail_samples) a W model is built only for the
+        # single poles below the ceiling of the window, if there are any.
+        W_by_role = {} if tail.v_screen is None else screen(V_q_scr=tail.v_screen)
+        model = None if tail.v_screen is None else W_by_role["tangential"]
         W_by_role.update(_band_tail=tail, _band_tail_finish=partial(
-            finish_band_tail, tail, W_by_role["tangential"], wfns, meta, config, sym=sym,
+            finish_band_tail, tail, model, wfns, meta, config, sym=sym,
             mesh_xy=mesh_xy, V_q=V_q))
     except BaseException:
         tail.release_all()
@@ -1645,6 +1648,10 @@ def _screening_result(W_by_role, V_q, config, mode):
 	"""The Screening stage's ``=>`` line."""
 	if not mode.needs_screening:
 		return "no screened W (bare exchange)"
+	if getattr(W_by_role.get("_band_tail"), "samples", None) is not None:
+		return (f"W(q, i u) sampled at {len(W_by_role['_band_tail'].samples.nodes)} imaginary frequencies "
+		        "with the band tail" + (" (no W model)" if "tangential" not in W_by_role else
+		                                "; tangential model for the single poles below the window's ceiling"))
 	if mode is ComputeMode.TANGENTIAL or "tangential" in W_by_role:
 		head = " + q->0 head" if config.head.correction is HeadCorrection.FULL else ""
 		return f"W(q, omega) tangential model{head} ready"
@@ -2323,6 +2330,22 @@ def _diagonalize_qp_hamiltonian(
         detail="A finite, well-conditioned pole set producing a non-finite "
                "Σ is a defect in the contraction or in what was handed to "
                "it, not a convergence problem.")
+    if bool(getattr(config.screening, "w_imaginary_samples", False)):
+        # Sigma_c from the samples of W is band-diagonal (gw.band_tail_samples), while Sigma_x and V_H are
+        # matrices: their sum is no Hamiltonian to diagonalize.  The energies are its band diagonal, those
+        # of eqp0.dat; no rotation is formed, and none is written.
+        E_diag = np.asarray(_batched_static_diags_to_host(
+            (qp_hamiltonian_sum(kin_ion, sigma_total, mesh_xy),), mesh_xy)[0]).real
+        sanity.refuse_nonfinite("E_qp (band diagonal of H_QP)", E_diag, print_fn=print0)
+        log.info(
+            "Sigma_c from the samples of W is band-diagonal: the quasiparticle Hamiltonian is not diagonalized",
+            extra=message(
+                "w_imaginary_samples_diagonal", kind="NOTE",
+                found=("written", "eqp0.dat, eqp1.dat, sigma_diag.dat and the band-diagonal data of sigma_mnk.h5"),
+                needs="not written: /qp_rotations, sigma_c_kij_ev and sigma_total_kij_ev of sigma_mnk.h5, WFN_qp.h5",
+                fix="set w_imaginary_samples = false for a run whose rotations or matrices of Sigma are read afterwards"))
+        stages.result("band-diagonal QP energies written")
+        return (E_diag, None, time.perf_counter())
     with timing.section("gw_jax.qp_eigh") as _sec_eigh:
         # All one-shot and QSGW QP solves route through canonical qp_eigh
         # (rank-0 LAPACK + broadcast for small stacks, distributed face above).
@@ -2672,12 +2695,20 @@ def _write_gw_results(
             degeneracy_policy=(
                 "disabled" if config.no_degen_averaging else "bgw_average"),
             degeneracy_tol_ry=float(config.degen_avg_tol_ry),
-            write_qp_rotations=not rotations_written,
+            write_qp_rotations=not rotations_written and results.U_qp is not None,
             qp_rotations_k_storage=config.qp_rotations_k_storage,
             qp_solver=qp_solver,
             bispinor=bool(config.bispinor),
             print_fn=print0,
         )
+        if (one_shot and bool(getattr(config.screening, "w_imaginary_samples", False))
+                and results.sigma_omega_h5_path):
+            # Band-diagonal Sigma_c (gw.band_tail_samples): its matrix and that of the total Sigma leave
+            # the file, after the receipt of the eqp files has read its k tables from them.
+            from file_io.sigma_output import drop_sigma_matrices_h5
+            _dropped = drop_sigma_matrices_h5(results.sigma_omega_h5_path)
+            log.info("  %s: %s removed, Sigma_c is known on the band diagonal only",
+                     os.path.basename(results.sigma_omega_h5_path), " and ".join(_dropped) or "no matrix")
         timing.record("gw_jax.output", time.perf_counter() - _t_out)
 
     rank0_transaction(
@@ -2972,7 +3003,9 @@ def _report_file_rows_rank0(args, config, input_dir, report, sigma_omega_h5_path
         (EQP1_FILE_ROLE,
          "written" if os.path.exists(
             config.paths.eqp1_file) else "absent", config.paths.eqp1_file),
-        ("off-diagonal Sigma & QP rotations"
+        ("band-diagonal Sigma (no matrices of Sigma_c, no QP rotations)"
+         if bool(getattr(config.screening, "w_imaginary_samples", False))
+         else "off-diagonal Sigma & QP rotations"
          if _same_sig
          else (f"{QP_ROTATIONS_FILE_ROLE} (/qp_rotations)"
                if os.path.basename(_rot_display) == SIGMA_MNK_FILENAME else QP_ROTATIONS_FILE_ROLE),

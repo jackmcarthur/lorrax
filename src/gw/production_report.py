@@ -203,7 +203,9 @@ def method_rows(config) -> list[tuple[str, str]]:
                     "gn_ppm": f"GN-PPM; z = 0, i {omega_p:.2f} eV",
                     "hl_ppm": "HL-PPM",
                     "cohsex": "static z = 0",
-                    "tangential": "tangential pole model" + (
+                    "tangential": ("samples of W on the imaginary axis"
+                                   if getattr(config.screening, "w_imaginary_samples", False)
+                                   else "tangential pole model") + (
                         " + band tail (W + sigma_band_tail)"
                         if (getattr(config.screening, "w_band_tail", False)
                             and getattr(getattr(config, "sigma", None), "band_tail", False))
@@ -438,6 +440,9 @@ def parameter_rows(config, *, compact: bool = False) -> list[ParameterRow]:
             rows.append(ParameterRow(
                 "band tail", "W and Sigma_c" if bool(getattr(sig, "band_tail", False)) else "W",
                 src("w_band_tail")))
+        if bool(getattr(scr, "w_imaginary_samples", False)):
+            rows.append(ParameterRow(
+                "W", "samples on the imaginary axis; Sigma_c on the band diagonal only", src("w_imaginary_samples")))
 
     occ_w = getattr(config, "occ_smearing_width_ry", None)
     if occ_w is not None:
@@ -3966,6 +3971,7 @@ def gw_output_descriptions_lines(rows, *, directory: str) -> list[str]:
     """BerkeleyGW-style concise descriptions of written GW output files (<= WIDTH cols)."""
     from common.report_blocks import display_path
     written_by_base: dict[str, str] = {}
+    diagonal = set()                    # files of a run whose Sigma_c is band-diagonal (w_imaginary_samples)
     for _role, state, path in rows:
         if state != "written" or not path:
             continue
@@ -3973,9 +3979,15 @@ def gw_output_descriptions_lines(rows, *, directory: str) -> list[str]:
         base = os.path.basename(str(path))
         if base not in written_by_base:
             written_by_base[base] = rel
+        if str(_role).startswith("band-diagonal Sigma"):
+            diagonal.add(base)
     items: list[tuple[str, str]] = []
     for base, desc in _GW_OUTPUT_GUIDE:
         if base in written_by_base:
+            if base in diagonal:
+                desc = ("Matrices of Sigma_x and V_H, and Sigma_c on the band diagonal (on-shell values and "
+                        "slope).  No matrix of Sigma_c or of the total Sigma and no /qp_rotations: "
+                        "w_imaginary_samples forms Sigma_c for the band diagonal only.")
             items.append((written_by_base[base], desc))
     if not items:
         return []

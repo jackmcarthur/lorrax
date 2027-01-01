@@ -64,6 +64,7 @@ rest of `runtime` (including `runtime.tiles`) is L3.
 | `band_tail_fields.py` | Potentials of the interpolation vectors against the band tail's orbital tables, one q at a time: the moment matrices, and the transpose that turns matrices into tables. |
 | `band_tail_moments.py` | What the band tail's closure moments need that does not depend on q: orbital tables on the FFT grid and per-atom nonlocal kernels. |
 | `band_tail_orbitals.py` | The band tail's orbitals split over the ranks: density, tables, and the values of single states. |
+| `band_tail_samples.py` | W from eight complete samples on the imaginary axis with the band tail in them (`w_imaginary_samples`): fixed frequencies and energies, the stored bands' response from exponential sums, the two stages of the algebra, Σ_c of the stored internal states as weighted exchange sums ([theory](theory/band-tail.md#samples)). |
 | `_bank_quadrature.py` | Response quadrature rules, frequency stream binding, SubTile2D selection, and group integration extracted from `response_bank.py`. |
 | `_screening_io.py` | 1-q host/disk screening I/O, SlabIO/SlabPrefetcher pooling, and operator staging helpers extracted from `screening.py`. |
 | `_screening_plan.py` | Automatic host-staging planner, memory peak estimators, and Class II ψ-face vacation extracted from `screening.py`. |

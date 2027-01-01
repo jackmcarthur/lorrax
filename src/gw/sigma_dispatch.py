@@ -1633,7 +1633,13 @@ def _compute_mpa_sigma(
     from .ppm_windows import sigma_regularization_for_config
     sigma_w_model = getattr(config.sigma, "w_model", "tangential")
     cd_handle = W_by_role.get("cd_stream")
-    if cd_handle is not None:
+    # W from samples on the imaginary axis (gw.band_tail_samples): no fitted model, and Sigma_c is the
+    # band-diagonal term of the band tail alone.
+    w_samples = getattr(W_by_role.get("_band_tail"), "samples", None)
+    if w_samples is not None and w_samples.ceiling is None:
+        fit_path = head_fit_path = fit_identity = fit_digest = None
+        log.debug("  Sigma frequency integration: none (samples of W on the imaginary axis)")
+    elif cd_handle is not None:
         # Contour deformation (gw.cd.sigma is the body kernel below): no fitted
         # model and no body-bound head; head_correction = off is enforced at
         # parse (GATE cd_head_unimplemented).  Everything else on this seam --
@@ -1759,7 +1765,8 @@ def _compute_mpa_sigma(
         body_options.update(band_brackets=plan.sweep_bounds, band_counts=plan.sweep_counts)
         if plan.checkpoints is not None:
             body_options.update(band_matrix_counts=plan.sweep_matrix_counts)
-    checkpoint = _sweep_checkpoint(
+    # With samples of W the sweep holds the lowest poles alone, which a checkpoint's identity does not know.
+    checkpoint = None if w_samples is not None else _sweep_checkpoint(
         config, input_dir, fit_identity, fit_digest, head, lorentz_output,
         e_qp_ev=e_qp_ev, body_options=body_options, band_slices=band_slices,
         efermi_ry=sigma_efermi_ry, request=request)
@@ -1860,6 +1867,15 @@ def _compute_mpa_sigma(
             sigma_lorentz = sigma_lorentz.at[1].add(ct_shell).at[2].add(tt_shell)
         else:
             body = sector_result
+    elif w_samples is not None and not int(band_tail.receipt.get("low_poles", 0)):
+        from .band_tail_samples import empty_body
+        body = empty_body(wfns, request, mesh_xy, n_k=int(sym.nk_tot))
+    elif w_samples is not None:
+        # The excitations of W below the ceiling, one by one; the samples hold all others.
+        body = compute_sigma_c_mpa_omega_grid(
+            wfns, fit_path, meta, mesh_xy, sigma_w_model=sigma_w_model,
+            fit_identity=fit_identity, fit_digest=fit_digest,
+            pole_ceiling_ry=float(w_samples.ceiling), **body_options)
     elif cd_handle is not None:
         from .cd.sigma import compute_sigma_c_cd_omega_grid
         # The CD body takes an explicit frequency axis: the on-shell request's

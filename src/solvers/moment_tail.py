@@ -1624,7 +1624,7 @@ def _lin_acc(ops: DenseOps, *terms):
 
 
 def stationary_moments(ops: DenseOps, trials, nodes, *, vectors, energies, residues,
-                       residue_nodes=None):
+                       residue_nodes=None, vector_trials: int | None = None):
     """Four matrices ``S_l`` that evaluate a pole interaction on ANY measure from its moments.
 
     For a positive measure ``dnu(x)`` with moments ``N_0..N_3`` (energies over the edge)
@@ -1643,14 +1643,27 @@ def stationary_moments(ops: DenseOps, trials, nodes, *, vectors, energies, resid
     the trial is interpolated in ``w / (1 + w)``.  ``residue_nodes`` (default: the trailing
     ``len(residues)`` entries of ``nodes``, matching :data:`TRIAL_NODES` -> :data:`COMMON_POLES`)
     gives the energies ``g_k`` of ``residues`` ``D_k``.  ``vectors`` ``(b, n, m)``,
-    ``energies`` ``(b, m)`` (0: empty column).
+    ``energies`` ``(b, m)`` (0: empty column); ``vectors = None``: an interaction of the ``D_k`` alone.
+    ``vector_trials``: the trial of a vector is interpolated between the first so many nodes only.  With
+    many nodes up to high energies, which all lie close to 1 in ``w / (1 + w)``, the polynomial through all
+    of them oscillates for vectors of low energy.
     """
+    res_nodes = tuple(nodes[-len(residues):]) if residue_nodes is None else tuple(residue_nodes)
+    if vectors is None:
+        out = None
+        for (t0, t1), g, d in zip(_match_residue_trials(ops, trials, nodes, res_nodes), res_nodes, residues):
+            dp = pull(ops, d, (t0, t1), shift=g, symmetrize=False)
+            out = ([ops.lin((0.5 * g, x)) for x in dp] if out is None
+                   else [_lin_acc(ops, (1.0, x), (0.5 * g, y)) for x, y in zip(out, dp)])
+            del dp
+        return [ops.herm(x) for x in out]
     live = energies > 0.0
     w = jnp.where(live, energies, 1.0)
     weight = jnp.where(live, 0.5 / w, 0.0)
-    lag = _interpolation(nodes, w)
+    few = len(nodes) if vector_trials is None else min(int(vector_trials), len(nodes))
+    lag = _interpolation(tuple(nodes)[:few], w)
     u0 = u1 = None
-    for k, (t0, t1) in enumerate(trials):
+    for k, (t0, t1) in enumerate(trials[:few]):
         v = ops.col_scale(vectors, lag[k])
         u0, u1 = ops.mm(t0, v, c=u0), ops.mm(t1, v, c=u1)
         del v
@@ -1674,7 +1687,6 @@ def stationary_moments(ops: DenseOps, trials, nodes, *, vectors, energies, resid
     del rhs2
     s3 = ops.mm(u1w, u1, tb="C", alpha=-0.5)
     del u1, u1w
-    res_nodes = tuple(nodes[-len(residues):]) if residue_nodes is None else tuple(residue_nodes)
     res_trials = _match_residue_trials(ops, trials, nodes, res_nodes)
     s_list = [s0, s1, s2, s3]
     del s0, s1, s2, s3

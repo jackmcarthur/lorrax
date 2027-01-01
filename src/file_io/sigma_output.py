@@ -2281,6 +2281,28 @@ def append_eqp_assembly_receipt_h5(
 
 
 
+def drop_sigma_matrices_h5(filepath) -> tuple:
+	"""Take the matrices of Σ_c and of the total Σ out of a finished ``sigma_mnk.h5`` (rank 0).
+
+	For a run whose Σ_c is known on the band diagonal only (``w_imaginary_samples``): the file keeps Σ_x,
+	V_H, the on-shell diagonals and the receipt of the eqp files, and the dataset ``sigma_c_band_diagonal``
+	says why the two matrices are missing.  Called last, because the receipt reads its k tables from them; a
+	later reader that needs a matrix finds none.  HDF5 does not give the space back.
+	"""
+	abs_path = os.path.abspath(filepath)
+	removed = []
+	with open_scope(abs_path, STACK_H5PY, "a", where="drop_sigma_matrices_h5"), \
+			open_h5_settled(abs_path, "r+") as h5:
+		for name in ("sigma_total_kij_ev", "sigma_c_kij_ev"):
+			if name in h5:
+				del h5[name]
+				removed.append(name)
+		if "sigma_c_band_diagonal" not in h5:
+			h5.create_dataset("sigma_c_band_diagonal", data=np.asarray(1, dtype=np.int32))
+		h5.flush()
+	return tuple(removed)
+
+
 def _read_sigma_append_meta(h5, abs_path: str, where: str):
 	"""Inspect an open ``sigma_mnk.h5`` to learn its cube geometry and star map."""
 	present = [n for n in SIGMA_CUBE_DATASETS if n in h5]

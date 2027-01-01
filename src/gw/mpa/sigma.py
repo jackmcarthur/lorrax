@@ -1945,6 +1945,18 @@ def _note_sc_fixed_quadrature(geometry, reasons) -> None:
                                       f"{geometry['n_windows']} windows rebuilt")
 
 
+def poles_below(poles2, counts, ceiling_ry: float) -> np.ndarray:
+    """How many poles of every q lie below ``ceiling_ry``: ``poles2 < ceiling_ry**2``, a prefix of the stored ones.
+
+    The poles of a q are stored in rising order (``counts`` of them), so the lowest ones are the leading
+    columns.  The bound is the one :func:`gw.band_tail_samples.linear_stage` subtracts with: a pole at the
+    ceiling itself stays in the samples of W.
+    """
+    poles2 = np.asarray(poles2)
+    return np.asarray([np.searchsorted(poles2[q, :int(k)], float(ceiling_ry) ** 2, side="left")
+                       for q, k in enumerate(np.asarray(counts))], dtype=np.int64)
+
+
 def compute_sigma_c_mpa_omega_grid(
     wfns,
     fit_src,
@@ -1980,12 +1992,16 @@ def compute_sigma_c_mpa_omega_grid(
     keep_branches=False,
     print_fn=print,
     consume_source=False,
+    pole_ceiling_ry: float | None = None,
     _force_pole_slabs: int | None = None,
     _force_subtile_2d: tuple[int, int] | None = None,
     stage_plan=None,
     room_bytes: int | None = None,
 ):
     """Read a fitted MPA store, derive its windows, and compute Sigma_c.
+
+    ``pole_ceiling_ry`` (tangential model): only its poles below this energy enter, the lowest
+    columns of every q; :mod:`gw.band_tail_samples` reads all other excitations from samples of W.
 
     ``omega_eta_ry``/``omega_group``/``group_fixed``: the SC coarse windows'
     per-frequency broadening and window labels (``sigma_box_plan.plan_sigma_windows``).
@@ -2134,6 +2150,9 @@ def compute_sigma_c_mpa_omega_grid(
                     reader, header=ledger, capacity=meta.tangential_capacity)
                 poles2, counts = map(np.asarray, jax.device_get((poles_device, counts_device)))
                 del poles_device, counts_device
+                if pole_ceiling_ry is not None:
+                    # The census is what the windows and the synthesis select columns from.
+                    counts = poles_below(poles2, counts, pole_ceiling_ry)
                 # A sector call scopes its rules by the map's union census
                 # (compute_sector_sigma), so sectors reuse each other's fits.
                 scope = (sector_context or {}).get("rule_census")

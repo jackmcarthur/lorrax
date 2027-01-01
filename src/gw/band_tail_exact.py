@@ -71,17 +71,22 @@ def interactions(ops, h, v, energies, residues, nodes, pull, *, edge: float, fil
     ``v`` and ``energies`` the W model over the edge, ``residues`` at ``nodes`` (over the edge) the common
     poles, ``pull`` the matrices ``S_l`` of the closures; ``filled``, ``empty``: largest ``|x|`` over the edge.
     What belongs to ``x^t``: ``-V`` for exchange; ``B`` minus nothing for filled bands, ``-B`` for empty ones, and
-    ``S_t`` for both, because the closures count all bands.
+    ``S_t`` for both, because the closures count all bands.  ``v = None``: the common poles alone.
     """
-    live = energies > 0.0
-    w = jnp.where(live, energies, 1.0)
+    if v is not None:
+        live = energies > 0.0
+        w = jnp.where(live, energies, 1.0)
     out, dressed = [ops.mm(h, h, tb="C", alpha=-1.0)], [ops.lin((-1.0, h))]
     for reach, sign in ((filled, 1.0), (empty, -1.0)):
-        a = polynomial(w, reach)
+        a = None if v is None else polynomial(w, reach)
         g = [polynomial(float(x), reach) for x in nodes]
         for t in range(N_POWER):
-            k = ops.herm(ops.mm(ops.col_scale(v, jnp.where(live, 0.5 / w * a[t], 0.0)), v, tb="C"))
-            k = ops.lin((1.0, k), *((0.5 * x * float(g[i][t]), d) for i, (x, d) in enumerate(zip(nodes, residues))))
+            common = tuple((0.5 * x * float(g[i][t]), d) for i, (x, d) in enumerate(zip(nodes, residues)))
+            if v is None:
+                k = ops.lin(*common)
+            else:
+                k = ops.herm(ops.mm(ops.col_scale(v, jnp.where(live, 0.5 / w * a[t], 0.0)), v, tb="C"))
+                k = ops.lin((1.0, k), *common)
             # x = -|x| for filled bands.
             k = ops.lin((sign * (-1.0) ** (t if sign > 0 else 0) * edge**-t, k), (1.0, pull[t]))
             hk = ops.mm(h, k)
