@@ -128,12 +128,16 @@ import types
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # blocks
+    "add_face_diagonal": ("distrib_la.blocks", "add_face_diagonal"),
     "adjoint_face": ("distrib_la.blocks", "adjoint_face"),
+    "all_finite_face": ("distrib_la.blocks", "all_finite_face"),
+    "col_scale_face": ("distrib_la.blocks", "col_scale_face"),
     "diagonal_like": ("distrib_la.blocks", "diagonal_like"),
     "face_diagonal_mask": ("distrib_la.blocks", "face_diagonal_mask"),
     "face_sharding": ("distrib_la.blocks", "face_sharding"),
     "hermitian_block": ("distrib_la.blocks", "hermitian_block"),
     "hermitian_part": ("distrib_la.blocks", "hermitian_part"),
+    "hermitian_part_checked": ("distrib_la.blocks", "hermitian_part_checked"),
     "join_columns": ("distrib_la.blocks", "join_columns"),
     "on_face": ("distrib_la.blocks", "on_face"),
     # block recursion & blocked 2D face Cholesky/TRSM
@@ -359,7 +363,9 @@ __all__ = [
     "LocalSubspacePlan", "plan_local_subspace", "plan_subspace",
     "plan_orthogonalization", "subspace_route", "SUBSPACE_ROUTE",
     # face-pinned block glue for stacked [b, R, R] operators
-    "face_sharding", "face_diagonal_mask", "on_face", "hermitian_part", "adjoint_face", "hermitian_block",
+    "face_sharding", "face_diagonal_mask", "on_face", "hermitian_part",
+    "hermitian_part_checked", "adjoint_face", "col_scale_face",
+    "add_face_diagonal", "all_finite_face", "hermitian_block",
     "join_columns", "diagonal_like",
     # plan & unified analytic byte-driven routing
     "Plan", "plan", "StackRoute", "RouteDecision", "RoutingDecision",

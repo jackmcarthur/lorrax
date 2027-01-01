@@ -799,19 +799,11 @@ def _leading_subspace_face_kernel(
         a, b, mesh=mesh, backend="distributed", batched_route="auto", **kw
     )
 
-    across = tuple((x * px + y, y * px + x) for x in range(px) for y in range(px))
-
     def _prepare_face_local(a_loc, sign):
         # Fuse adjoint ppermute, optional Hermitian projection, finite/Hermiticity checks,
         # and invalid-row masking into one shard_map so a_h and h_mat never materialize
         # as separate full-face buffers outside the shard_map (saves 2x full face).
-        ah_loc = jnp.conj(
-            jnp.swapaxes(
-                a_loc if px == 1 else jax.lax.ppermute(a_loc, ("x", "y"), perm=across),
-                -1,
-                -2,
-            )
-        )
+        ah_loc = jnp.conj(jnp.swapaxes(to_transpose_partner(a_loc, px), -1, -2))
         a_fin = _rsvd_face_finite_local(a_loc)
         a_scale = jax.lax.pmax(jnp.max(jnp.abs(a_loc), axis=(-2, -1)), ("x", "y"))
         defect = jax.lax.pmax(jnp.max(jnp.abs(a_loc - ah_loc), axis=(-2, -1)), ("x", "y"))

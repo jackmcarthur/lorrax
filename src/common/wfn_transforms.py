@@ -1913,13 +1913,16 @@ def _centroid_face_kernels(
     conjugate ``X`` face is formed.
     """
     from jax import shard_map
+    from lxkit import to_transpose_partner
     from common.staged_reshard import _band_to_product_r_body
     mesh = out_Y.mesh
     p_x, p_y = int(mesh.shape['x']), int(mesh.shape['y'])
     band_owner = NamedSharding(mesh, band_sphere_spec())
-    perm = [(x*p_y+y, y*p_x+x) for x in range(p_x) for y in range(p_y)
-            if x*p_y+y != y*p_x+x]
     cand_only = out_X is None
+    if (not cand_only) and p_x > 1 and p_y > 1 and p_x != p_y:
+        raise ValueError(
+            f"_centroid_face_kernels requires a square or 1D ('x','y') mesh, got {p_x}x{p_y}"
+        )
 
     def _faces(a):
         product = _band_to_product_r_body(a, ('x', 'y'), (p_x, p_y))
@@ -1934,10 +1937,8 @@ def _centroid_face_kernels(
         product = jax.lax.dynamic_slice_in_dim(
             jax.lax.optimization_barrier(y),
             jax.lax.axis_index('x') * local_mu, local_mu, axis=3)
-        if perm:
-            moved = jax.lax.ppermute(product, ('x', 'y'), perm)
-            x, yy = jax.lax.axis_index('x'), jax.lax.axis_index('y')
-            product = jnp.where(x*p_y+yy == yy*p_x+x, product, moved)
+        if p_x > 1 and p_y > 1:
+            product = to_transpose_partner(product, p_x)
         x = (jax.lax.all_gather(product, 'y', axis=3, tiled=True)
              if p_y > 1 else product)
         return y, jnp.conj(x.transpose(0, 3, 1, 2))

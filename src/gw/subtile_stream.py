@@ -52,6 +52,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
+from lxkit import to_transpose_partner
 
 
 # The bank's programs, layout metadata and compiled futures share the placed
@@ -376,11 +377,10 @@ def _nmu_to_mun_face_program(mesh, input_layout: str):
     p = _require_square_mesh(mesh, "nmu_to_mun_face")
     in_spec = P(None, "x", None, "y") if input_layout == "face" else P(None, None, None, "y")
     out_spec = P(None, None, "x", "y") if input_layout == "face" else P(None, None, "x", None)
-    across = _transpose_partner_perm(p)
 
     def _local(x):
         xt = jnp.transpose(x, (0, 2, 3, 1))
-        return xt if p == 1 else jax.lax.ppermute(xt, ("x", "y"), perm=across)
+        return to_transpose_partner(xt, p)
 
     return jax.jit(jax.shard_map(
         _local, mesh=mesh, in_specs=in_spec, out_specs=out_spec, check_vma=False,
@@ -402,14 +402,13 @@ def _window_mun_rows_from_nmu_program(mesh, R_i: int, input_layout: str):
     p = _require_square_mesh(mesh, "window_mun_rows_from_nmu")
     in_spec = P(None, "x", None, "y") if input_layout == "face" else P(None, None, None, "y")
     out_spec = P(None, None, "x", "y") if input_layout == "face" else P(None, None, "x", None)
-    across = _transpose_partner_perm(p)
 
     def _cut(t, s_in):
         from jax.experimental.layout import Layout, with_layout_constraint
         t = with_layout_constraint(t, Layout(major_to_minor=(0, 1, 2, 3)))
         sl = jax.lax.dynamic_slice_in_dim(t, s_in, R_i, axis=3)
         xt = jnp.transpose(sl, (0, 2, 3, 1))
-        return xt if p == 1 else jax.lax.ppermute(xt, ("x", "y"), perm=across)
+        return to_transpose_partner(xt, p)
 
     return jax.jit(jax.shard_map(
         _cut, mesh=mesh, in_specs=(in_spec, P()), out_specs=out_spec, check_vma=False,
@@ -538,7 +537,7 @@ def _chunked_band_gather_to_ns_mu_b(
                 )
                 xt = jnp.transpose(xk, (3, 0, 1, 2))
             if do_ppermute:
-                xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
+                xt = to_transpose_partner(xt, p_gather)
             g = jax.lax.all_gather(xt, gather_axis_name, axis=0, tiled=True)
             return jnp.transpose(g, (1, 2, 3, 0))
 
@@ -555,13 +554,14 @@ def _chunked_band_gather_to_ns_mu_b(
         )
         return out
 
+    del across
     sl = (
         x if (int(x.shape[spatial_axis]) == S_i and isinstance(start_idx, int) and start_idx == 0)
         else jax.lax.dynamic_slice_in_dim(x, start_idx, S_i, axis=spatial_axis)
     )
     xt = jnp.transpose(sl, (1, 0, 2, 3)) if band_axis == 1 else jnp.transpose(sl, (3, 0, 1, 2))
     if do_ppermute:
-        xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
+        xt = to_transpose_partner(xt, p_gather)
     if p_gather > 1:
         xt = jax.lax.all_gather(xt, gather_axis_name, axis=0, tiled=True)
     return jnp.transpose(xt, (1, 2, 3, 0))
@@ -599,7 +599,7 @@ def _chunked_band_gather_to_b_ns_mu(
             )
             xt = jnp.transpose(xk, (1, 0, 2, 3))
             if do_ppermute:
-                xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
+                xt = to_transpose_partner(xt, p_gather)
             g = jax.lax.all_gather(xt, gather_axis_name, axis=0, tiled=True)
             return jnp.transpose(g, (1, 0, 2, 3))
 
@@ -616,13 +616,14 @@ def _chunked_band_gather_to_b_ns_mu(
         )
         return out
 
+    del across
     sl = (
         x if (mu_tot == S_i and isinstance(start_idx, int) and start_idx == 0)
         else jax.lax.dynamic_slice_in_dim(x, start_idx, S_i, axis=3)
     )
     xt = jnp.transpose(sl, (1, 0, 2, 3))
     if do_ppermute:
-        xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
+        xt = to_transpose_partner(xt, p_gather)
     if p_gather > 1:
         xt = jax.lax.all_gather(xt, gather_axis_name, axis=0, tiled=True)
     return jnp.transpose(xt, (1, 0, 2, 3))
@@ -631,7 +632,6 @@ def _chunked_band_gather_to_b_ns_mu(
 @lru_cache(maxsize=None)
 def _band_complete_left_nmu_program(mesh, is_face: bool, temp_cap_bytes: int | None = None):
     p = _require_square_mesh(mesh, "band_complete")
-    across = _transpose_partner_perm(p)
     in_spec = P(None, "x", None, "y") if is_face else P(None, None, None, "y")
     cap_b = int(_slab_gather_temp_cap_bytes() if temp_cap_bytes is None else temp_cap_bytes)
 
@@ -639,11 +639,11 @@ def _band_complete_left_nmu_program(mesh, is_face: bool, temp_cap_bytes: int | N
         if is_face:
             return _chunked_band_gather_to_ns_mu_b(
                 x, 0, S_i=int(x.shape[3]), spatial_axis=3, band_axis=1,
-                gather_axis_name="y", p_gather=p, across=across,
+                gather_axis_name="y", p_gather=p,
                 do_ppermute=(p > 1), temp_cap_bytes=cap_b,
             )
         xt = jnp.transpose(x, (0, 2, 3, 1))
-        return xt if p == 1 else jax.lax.ppermute(xt, ("x", "y"), perm=across)
+        return to_transpose_partner(xt, p)
 
     return jax.jit(jax.shard_map(
         _left_from_nmu, mesh=mesh, in_specs=in_spec,
@@ -685,7 +685,6 @@ def band_complete(psi_mun, psi_nmu, mesh, *, input_layout: str | None = None,
 @lru_cache(maxsize=None)
 def _projection_complete_1x_program(mesh, is_face: bool, temp_cap_bytes: int | None = None):
     p = _require_square_mesh(mesh, "projection_complete")
-    across = _transpose_partner_perm(p)
     in_spec = P(None, "x", None, "y") if is_face else P(None, None, None, "y")
     cap_b = int(_slab_gather_temp_cap_bytes() if temp_cap_bytes is None else temp_cap_bytes)
 
@@ -693,7 +692,7 @@ def _projection_complete_1x_program(mesh, is_face: bool, temp_cap_bytes: int | N
         if is_face:
             left_ax = _chunked_band_gather_to_b_ns_mu(
                 x, 0, S_i=int(x.shape[3]), gather_axis_name="y", p_gather=p,
-                across=across, do_ppermute=(p > 1),
+                do_ppermute=(p > 1),
                 temp_cap_bytes=cap_b,
             )
             right_ax = _chunked_band_gather_to_ns_mu_b(
@@ -702,7 +701,7 @@ def _projection_complete_1x_program(mesh, is_face: bool, temp_cap_bytes: int | N
                 temp_cap_bytes=cap_b,
             )
             return left_ax, right_ax
-        left_ax = x if p == 1 else jax.lax.ppermute(x, ("x", "y"), perm=across)
+        left_ax = to_transpose_partner(x, p)
         right_ax = jnp.transpose(x, (0, 2, 3, 1))
         return left_ax, right_ax
 
@@ -805,7 +804,7 @@ def _green_operand_program_impl(
             else:
                 def _gather_left_nmu_ax(x):
                     xt = jnp.transpose(x, (0, 3, 2, 1))
-                    return xt if p == 1 else jax.lax.ppermute(xt, ("x", "y"), perm=across)
+                    return to_transpose_partner(xt, p)
                 left_out = jax.shard_map(
                     _gather_left_nmu_ax, mesh=mesh,
                     in_specs=P(None, None, None, "y"), out_specs=GREEN_ROWS_SPEC,
@@ -1006,10 +1005,11 @@ def _col_slab_local(
 
 
 def _row_slab_local(
-    x, r0, *, S_mu_i: int, px: int, py: int, across: tuple,
+    x, r0, *, S_mu_i: int, px: int, py: int, across: tuple = (),
     left_is_nmu: bool, input_layout: str, temp_cap_bytes: int,
 ):
     """Local shard_map body for row-slab gather with bounded XLA temp bytes."""
+    del across
     if input_layout == "face" and py > 1:
         n_par = int(x.shape[0])
         if left_is_nmu:
@@ -1048,7 +1048,7 @@ def _row_slab_local(
                     )
                     xt = jnp.transpose(xk, (1, 0, 3, 2))
                     if px > 1:
-                        xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
+                        xt = to_transpose_partner(xt, px)
                     g = jax.lax.all_gather(xt, "y", axis=0, tiled=True)
                     g = jnp.transpose(g, (1, 2, 3, 0))
                 else:
@@ -1074,12 +1074,12 @@ def _row_slab_local(
         if input_layout == "face" and py > 1:
             xt = jnp.transpose(sl, (1, 0, 3, 2))
             if px > 1:
-                xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
+                xt = to_transpose_partner(xt, px)
             g = jax.lax.all_gather(xt, "y", axis=0, tiled=True)
             return jnp.transpose(g, (1, 2, 3, 0))
         xt = jnp.transpose(sl, (0, 3, 2, 1))
         if px > 1:
-            xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
+            xt = to_transpose_partner(xt, px)
         return xt
 
     sl = jax.lax.dynamic_slice_in_dim(x, r0, S_mu_i, axis=2)

@@ -23,12 +23,15 @@ from functools import lru_cache, partial
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
-from lxkit import to_transpose_partner
+from lxkit import device_put_process_local, to_transpose_partner
 
 __all__ = ["face_sharding", "face_diagonal_mask", "on_face", "hermitian_part",
-           "adjoint_face", "hermitian_block", "join_columns", "diagonal_like"]
+           "hermitian_part_checked", "adjoint_face", "col_scale_face",
+           "add_face_diagonal", "all_finite_face", "hermitian_block",
+           "join_columns", "diagonal_like"]
 
 
 def face_diagonal_mask(rows: int, cols: int):
@@ -76,6 +79,45 @@ def _hermitian(a):
     return (a + _adjoint(a)) * 0.5
 
 
+def _hermitian_checked(a):
+    adj = _adjoint(a)
+    h = (a + adj) * 0.5
+    fin = jnp.all(jnp.isfinite(a)) & jnp.all(jnp.isfinite(adj))
+    asym = jnp.zeros((), dtype=a.real.dtype) if a.size == 0 else jnp.max(jnp.abs(a - adj))
+    return h, fin, asym
+
+
+def _match_scalar_dtype(val, ref):
+    """Match scalar/vector ``val`` dtype to ``ref`` without promoting real->complex."""
+    if not jnp.iscomplexobj(val):
+        return val.astype(ref.real.dtype if jnp.iscomplexobj(ref) else ref.dtype)
+    if jnp.iscomplexobj(ref):
+        return val.astype(ref.dtype)
+    return val.astype(jnp.result_type(ref.dtype, val.dtype))
+
+
+def _col_scale_plain(a, vec):
+    return a * _match_scalar_dtype(jnp.expand_dims(vec, axis=-2), a)
+
+
+def _add_diag_plain(a, diag, *, nb_logical):
+    m, n = int(a.shape[-2]), int(a.shape[-1])
+    r_idx = jnp.arange(m, dtype=jnp.int32)
+    c_idx = jnp.arange(n, dtype=jnp.int32)
+    is_diag = r_idx[:, None] == c_idx[None, :]
+    if nb_logical is not None:
+        nb_l = int(nb_logical)
+        in_log = (r_idx[:, None] < nb_l) & (c_idx[None, :] < nb_l)
+        is_diag = is_diag & (r_idx[:, None] < nb_l)
+        a = jnp.where(in_log, a, jnp.zeros((), dtype=a.dtype))
+    d_b = _match_scalar_dtype(jnp.expand_dims(diag, axis=-1), a)
+    return jnp.where(is_diag, a + d_b, a)
+
+
+def _all_finite_plain(a):
+    return jnp.all(jnp.isfinite(a))
+
+
 def _hermitian_block(block, off, corner):
     return jnp.concatenate((jnp.concatenate((block, _adjoint(off)), axis=-1),
                             jnp.concatenate((off, corner), axis=-1)), axis=-2)
@@ -89,41 +131,67 @@ def _diagonal(values, *, n, dtype):
     return jnp.eye(n, dtype=dtype)[None] * values[:, None, :]
 
 
-def _square_face_sharding(array):
-    """Return ``(mesh, spec)`` if ``array`` is a concrete square-mesh ``(..., 'x', 'y')`` face."""
-    if isinstance(array, jax.core.Tracer) or int(getattr(array, "ndim", 0)) < 2:
+def _xy_face_sharding(array, mesh=None):
+    """Return ``(mesh, spec)`` if ``array`` is tiled on ``('x', 'y')`` over its last 2 axes."""
+    if int(getattr(array, "ndim", 0)) < 2:
+        return None
+    if mesh is not None:
+        if "x" not in mesh.axis_names or "y" not in mesh.axis_names:
+            return None
+        px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+        if int(array.shape[-2]) % px or int(array.shape[-1]) % py:
+            return None
+        return mesh, P(*((None,) * (int(array.ndim) - 2)), "x", "y")
+    if isinstance(array, jax.core.Tracer):
         return None
     sh = getattr(array, "sharding", None)
     if not isinstance(sh, NamedSharding):
         return None
-    mesh = sh.mesh
-    if "x" not in mesh.axis_names or "y" not in mesh.axis_names:
+    m = sh.mesh
+    if "x" not in m.axis_names or "y" not in m.axis_names:
         return None
-    p = int(mesh.shape["x"])
-    if int(mesh.shape["y"]) != p:
-        return None
+    px, py = int(m.shape["x"]), int(m.shape["y"])
     spec = tuple(sh.spec) + (None,) * (array.ndim - len(sh.spec))
     if spec[-2:] != ("x", "y"):
         return None
     if any(ax in ("x", "y") for s in spec[:-2] for ax in (s if isinstance(s, tuple) else (s,))):
         return None
-    if int(array.shape[-2]) % p or int(array.shape[-1]) % p:
+    if int(array.shape[-2]) % px or int(array.shape[-1]) % py:
         return None
-    return mesh, P(*spec)
+    return m, P(*spec)
+
+
+def _place_replicated(arr, mesh, ndim: int):
+    """Return ``arr`` placed replicated on ``mesh`` (zero copy if already placed or traced)."""
+    if isinstance(arr, jax.core.Tracer):
+        return arr
+    if isinstance(arr, jax.Array):
+        sh = getattr(arr, "sharding", None)
+        if isinstance(sh, NamedSharding) and sh.mesh == mesh and sh.is_fully_replicated:
+            return arr
+    return device_put_process_local(np.asarray(arr), NamedSharding(mesh, P(*((None,) * ndim))))
+
+
+def _square_face_sharding(array):
+    """Return ``(mesh, spec)`` if ``array`` is a concrete square-mesh ``(..., 'x', 'y')`` face."""
+    face = _xy_face_sharding(array, None)
+    if face is None:
+        return None
+    mesh, spec = face
+    if int(mesh.shape["x"]) != int(mesh.shape["y"]):
+        return None
+    return mesh, spec
 
 
 def _explicit_square_face(array, mesh):
     """Return ``(mesh, P(..., 'x', 'y'))`` when an explicit square ``('x', 'y')`` mesh tiles ``array``."""
-    if mesh is None or int(getattr(array, "ndim", 0)) < 2:
+    face = _xy_face_sharding(array, mesh)
+    if face is None:
         return None
-    if "x" not in mesh.axis_names or "y" not in mesh.axis_names:
+    m, spec = face
+    if int(m.shape["x"]) != int(m.shape["y"]):
         return None
-    p = int(mesh.shape["x"])
-    if int(mesh.shape["y"]) != p:
-        return None
-    if int(array.shape[-2]) % p or int(array.shape[-1]) % p:
-        return None
-    return mesh, P(*((None,) * (int(array.ndim) - 2)), "x", "y")
+    return m, spec
 
 
 @lru_cache(maxsize=16)
@@ -140,6 +208,105 @@ def _face_transpose_program(mesh, spec: P, hermitian: bool):
     )
 
 
+@lru_cache(maxsize=16)
+def _hermitian_part_checked_program(mesh, spec: P):
+    p = int(mesh.shape["x"])
+    rep = NamedSharding(mesh, P())
+
+    def local(a_loc):
+        adj = to_transpose_partner(_adjoint(a_loc), p)
+        h_loc = 0.5 * (a_loc + adj)
+        ok = (jnp.all(jnp.isfinite(a_loc)) & jnp.all(jnp.isfinite(adj))).astype(jnp.int32)
+        diff = (
+            jnp.zeros((), dtype=a_loc.real.dtype)
+            if a_loc.size == 0
+            else jnp.max(jnp.abs(a_loc - adj))
+        )
+        if p == 1:
+            return h_loc, ok != 0, diff
+        return (
+            h_loc,
+            jax.lax.pmin(ok, ("x", "y")) != 0,
+            jax.lax.pmax(diff, ("x", "y")),
+        )
+
+    return jax.jit(
+        shard_map(local, mesh=mesh, in_specs=spec, out_specs=(spec, P(), P()), check_vma=False),
+        out_shardings=(NamedSharding(mesh, spec), rep, rep),
+    )
+
+
+@lru_cache(maxsize=32)
+def _col_scale_face_program(mesh, a_spec: P, v_spec: P):
+    py = int(mesh.shape["y"])
+
+    def local(a_loc, v_loc):
+        nl = int(a_loc.shape[-1])
+        v_sl = (
+            v_loc if py == 1
+            else jax.lax.dynamic_slice_in_dim(v_loc, jax.lax.axis_index("y") * nl, nl, axis=-1)
+        )
+        return a_loc * _match_scalar_dtype(jnp.expand_dims(v_sl, axis=-2), a_loc)
+
+    return jax.jit(
+        shard_map(local, mesh=mesh, in_specs=(a_spec, v_spec), out_specs=a_spec, check_vma=False),
+        out_shardings=NamedSharding(mesh, a_spec),
+    )
+
+
+@lru_cache(maxsize=64)
+def _add_face_diagonal_program(mesh, a_spec: P, d_spec: P, nb_logical: int | None):
+    px = int(mesh.shape["x"])
+    py = int(mesh.shape["y"])
+    nb_l = None if nb_logical is None else int(nb_logical)
+
+    def local(a_loc, d_loc):
+        ml, nl = int(a_loc.shape[-2]), int(a_loc.shape[-1])
+        d_sl = (
+            d_loc if px == 1
+            else jax.lax.dynamic_slice_in_dim(d_loc, jax.lax.axis_index("x") * ml, ml, axis=-1)
+        )
+        is_diag = face_diagonal_mask(ml, nl)
+        if nb_l is not None:
+            r_idx = (
+                jnp.arange(ml, dtype=jnp.int32)
+                if px == 1
+                else jax.lax.axis_index("x") * ml + jnp.arange(ml, dtype=jnp.int32)
+            )
+            c_idx = (
+                jnp.arange(nl, dtype=jnp.int32)
+                if py == 1
+                else jax.lax.axis_index("y") * nl + jnp.arange(nl, dtype=jnp.int32)
+            )
+            in_log = (r_idx[:, None] < nb_l) & (c_idx[None, :] < nb_l)
+            is_diag = is_diag & (r_idx[:, None] < nb_l)
+            a_loc = jnp.where(in_log, a_loc, jnp.zeros((), dtype=a_loc.dtype))
+        d_b = _match_scalar_dtype(jnp.expand_dims(d_sl, axis=-1), a_loc)
+        return jnp.where(is_diag, a_loc + d_b, a_loc)
+
+    return jax.jit(
+        shard_map(local, mesh=mesh, in_specs=(a_spec, d_spec), out_specs=a_spec, check_vma=False),
+        out_shardings=NamedSharding(mesh, a_spec),
+    )
+
+
+@lru_cache(maxsize=32)
+def _all_finite_face_program(mesh, spec: P):
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    rep = NamedSharding(mesh, P())
+
+    def local(a_loc):
+        ok = jnp.all(jnp.isfinite(a_loc)).astype(jnp.int32)
+        if px == 1 and py == 1:
+            return ok != 0
+        return jax.lax.pmin(ok, ("x", "y")) != 0
+
+    return jax.jit(
+        shard_map(local, mesh=mesh, in_specs=spec, out_specs=P(), check_vma=False),
+        out_shardings=rep,
+    )
+
+
 def hermitian_part(a, *, mesh=None):
     """``(a + a^H)/2`` on ``a``'s face via ``to_transpose_partner`` (2D or stacked)."""
     face = _explicit_square_face(a, mesh) if mesh is not None else _square_face_sharding(a)
@@ -148,12 +315,76 @@ def hermitian_part(a, *, mesh=None):
     return on_face(_hermitian, face_sharding(a), a)
 
 
+def hermitian_part_checked(a, *, mesh=None):
+    """Return ``((a + a^H)/2, all_finite, max|a - a^H|)`` using one ``to_transpose_partner``."""
+    face = _explicit_square_face(a, mesh) if mesh is not None else _square_face_sharding(a)
+    if face is not None:
+        return _hermitian_part_checked_program(face[0], face[1])(a)
+    sh = face_sharding(a)
+    if sh is not None:
+        rep = NamedSharding(sh.mesh, P())
+        return on_face(_hermitian_checked, (sh, rep, rep), a)
+    return _hermitian_checked(a)
+
+
 def adjoint_face(a, *, mesh=None):
     """``a^H`` on ``a``'s face via ``to_transpose_partner`` (2D or stacked)."""
     face = _explicit_square_face(a, mesh) if mesh is not None else _square_face_sharding(a)
     if face is not None:
         return _face_transpose_program(face[0], face[1], False)(a)
     return on_face(_adjoint, face_sharding(a), a)
+
+
+def col_scale_face(a, vec, *, mesh=None):
+    """Scale columns of 2D/stacked face ``(..., m, n)`` by ``vec`` ``(..., n)`` with zero all-gather."""
+    v_ndim = int(getattr(vec, "ndim", np.ndim(vec)))
+    if int(a.ndim) < 2 or v_ndim < 1 or v_ndim > int(a.ndim) - 1:
+        raise ValueError(
+            f"col_scale_face: incompatible shapes a={tuple(a.shape)}, vec={tuple(np.shape(vec))}"
+        )
+    if int(np.shape(vec)[-1]) != int(a.shape[-1]):
+        raise ValueError(
+            f"col_scale_face: column mismatch a.shape[-1]={a.shape[-1]} vs vec.shape[-1]={np.shape(vec)[-1]}"
+        )
+    face = _xy_face_sharding(a, mesh)
+    if face is not None:
+        m, a_spec = face
+        v_spec = P(*((None,) * v_ndim))
+        v_dev = _place_replicated(vec, m, v_ndim)
+        return _col_scale_face_program(m, a_spec, v_spec)(a, v_dev)
+    return on_face(_col_scale_plain, face_sharding(a), a, vec)
+
+
+def add_face_diagonal(a, diag, *, nb_logical=None, mesh=None):
+    """Add ``diag`` ``(..., m)`` onto the diagonal of face ``(..., m, n)``, optionally zeroing pad >= ``nb_logical``."""
+    d_ndim = int(getattr(diag, "ndim", np.ndim(diag)))
+    if int(a.ndim) < 2 or d_ndim < 1 or d_ndim > int(a.ndim) - 1:
+        raise ValueError(
+            f"add_face_diagonal: incompatible shapes a={tuple(a.shape)}, diag={tuple(np.shape(diag))}"
+        )
+    if int(np.shape(diag)[-1]) != int(a.shape[-2]):
+        raise ValueError(
+            f"add_face_diagonal: row mismatch a.shape[-2]={a.shape[-2]} vs diag.shape[-1]={np.shape(diag)[-1]}"
+        )
+    nb_l = None if nb_logical is None else int(nb_logical)
+    face = _xy_face_sharding(a, mesh)
+    if face is not None:
+        m, a_spec = face
+        d_spec = P(*((None,) * d_ndim))
+        d_dev = _place_replicated(diag, m, d_ndim)
+        return _add_face_diagonal_program(m, a_spec, d_spec, nb_l)(a, d_dev)
+    return on_face(_add_diag_plain, face_sharding(a), a, diag, nb_logical=nb_l)
+
+
+def all_finite_face(a, *, mesh=None):
+    """Return scalar boolean ``jnp.all(jnp.isfinite(a))`` over a sharded face (zero all-gather)."""
+    face = _xy_face_sharding(a, mesh)
+    if face is not None:
+        return _all_finite_face_program(face[0], face[1])(a)
+    sh = face_sharding(a)
+    if sh is not None:
+        return on_face(_all_finite_plain, NamedSharding(sh.mesh, P()), a)
+    return _all_finite_plain(a)
 
 
 def hermitian_block(block, off, corner):

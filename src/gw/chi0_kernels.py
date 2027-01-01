@@ -2947,7 +2947,7 @@ def _fractional_pair_scan_face(
     psi_mun, psi_nmu, kmq_rows, energies, occupations, z_values, *,
     nb_full, occ_lo, occ_hi, unocc_lo, unocc_hi, tile,
     unfold_x=None, unfold_y=None, k_unfold_plan=None, ordered=False,
-    left_is_nmu=False, across_perm=None,
+    left_is_nmu=False, transpose_p=None,
 ):
     """Exact active-sliced band-pair response ``(f_a - f_b) / (e_a - e_b + z)`` over all q rows.
 
@@ -2994,9 +2994,9 @@ def _fractional_pair_scan_face(
 
     def _gather_xy(g_lo):
         if left_is_nmu:
+            from lxkit import to_transpose_partner
             y_tile = _gather_nmu(g_lo)
-            x_tile = (y_tile if across_perm is None
-                      else jax.lax.ppermute(y_tile, ("x", "y"), perm=across_perm))
+            x_tile = y_tile if transpose_p is None else to_transpose_partner(y_tile, transpose_p)
             return _children(x_tile, unfold_x), _children(y_tile, unfold_y)
         return _children(_gather_mun(g_lo), unfold_x), _children(_gather_nmu(g_lo), unfold_y)
 
@@ -3115,7 +3115,7 @@ def _get_chi_fractional_q_kernel_face(
     """Cached active-sliced, q-vectorized fractional-occupation response kernel."""
     from jax import shard_map
     from common.wfn_layout import psi_specs
-    from .subtile_stream import _require_square_mesh, _transpose_partner_perm
+    from .subtile_stream import _require_square_mesh
     PSI_NMU_SPEC, PSI_MUN_SPEC = psi_specs(layout)
 
     tile = int(pair_tile)
@@ -3131,11 +3131,9 @@ def _get_chi_fractional_q_kernel_face(
         if hit is not None:
             return hit
 
-    across_perm = None
+    transpose_p = None
     if left_is_nmu:
-        p = _require_square_mesh(mesh_xy, "_get_chi_fractional_q_kernel_face")
-        if p > 1:
-            across_perm = _transpose_partner_perm(p)
+        transpose_p = _require_square_mesh(mesh_xy, "_get_chi_fractional_q_kernel_face")
 
     n_sym_spatial = 0 if k_unfold_plan is None else int(k_unfold_plan.n_sym_spatial)
 
@@ -3149,7 +3147,7 @@ def _get_chi_fractional_q_kernel_face(
             unocc_lo=unocc_lo, unocc_hi=unocc_hi, tile=tile,
             unfold_x=unfold_x, unfold_y=unfold_y,
             k_unfold_plan=k_unfold_plan, ordered=ordered,
-            left_is_nmu=left_is_nmu, across_perm=across_perm)
+            left_is_nmu=left_is_nmu, transpose_p=transpose_p)
 
     from distrib_la import cuda_lhs_jit
     in_specs = (PSI_NMU_SPEC if left_is_nmu else PSI_MUN_SPEC, PSI_NMU_SPEC,

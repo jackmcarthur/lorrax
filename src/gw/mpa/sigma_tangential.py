@@ -106,17 +106,17 @@ def _tangential_omega0_weights(poles2, intervals, E_ref_B, t_node):
 #   transpose, 5.1 vs 1.5 ms per node at P16, ~7% of a node (2958).
 @lru_cache(maxsize=16)
 def _raw_partner_move_fn(mesh_xy):
-    """Cached ``jit(shard_map(ppermute))`` moving raw partner tiles to transpose ranks."""
+    """Cached ``jit(shard_map(to_transpose_partner))`` moving raw partner tiles to transpose ranks."""
     from jax import shard_map
+    from lxkit import to_transpose_partner
     p = int(mesh_xy.shape["x"])
     if int(mesh_xy.shape["y"]) != p:
         raise ValueError(f"raw_partner requires a square mesh, got {dict(mesh_xy.shape)}")
-    perm = [(i * p + j, j * p + i) for i in range(p) for j in range(p) if i != j]
     spec = P(None, "x", "y")
     sharding = NamedSharding(mesh_xy, spec)
 
     def _move_raw_partner(t):
-        return jax.lax.ppermute(t, ("x", "y"), perm)
+        return to_transpose_partner(t, p)
 
     return jax.jit(
         shard_map(_move_raw_partner, mesh=mesh_xy, in_specs=spec, out_specs=spec,
