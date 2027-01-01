@@ -15,8 +15,6 @@ from solvers.moment_tail import local_ops                        # noqa: E402
 EV = 1.0 / RYD_TO_EV
 #: Largest error of the closure of the omitted internal states in the dense model below (mean of two bounds).
 CLOSURE_ERROR = 2.0e-3
-#: The same with four moments, the lower bound alone.
-LOWER_BOUND_ERROR = 5.0e-2
 
 
 def test_frequencies_and_energies_are_the_fixed_ones():
@@ -189,9 +187,8 @@ def test_samples_stage_inverts_the_sum_of_both_responses(monkeypatch):
 
 @pytest.mark.parametrize("n_low,n_moments", [(0, 5), (3, 5), (0, 4)])
 def test_linear_stage_against_the_sum_over_excitations(n_low, n_moments):
-    """Residues are the samples between centroids; the closure of the omitted internal states is 0.2 % of the exact sum.
-
-    With four moments of the window it is the lower bound alone, which is off by more."""
+    """Residues are the D_p between centroids; the closure of the omitted internal states is 0.2 % of the exact sum,
+    with five moments of the window (mean of two bounds) and with four (one bound; 0.06 % in this model)."""
     rng = np.random.default_rng(5)
     rule = bts.sample_rule(80.0, poles=n_low > 0)
     n, edge, first = 6, 2.5, 1.2
@@ -236,9 +233,7 @@ def test_linear_stage_against_the_sum_over_excitations(n_low, n_moments):
     every, energies = np.concatenate([y, y_low]), np.concatenate([w, w_low])
     exact = np.einsum("im,jm,j,ij,jn,in->", c.conj(), every, 0.5 * energies, 1.0 / (x[:, None] + energies[None]),
                       every.conj(), c).real
-    assert abs(got / exact - 1.0) < (CLOSURE_ERROR if n_moments == 5 else LOWER_BOUND_ERROR), (got, exact, got / exact - 1.0)
-    if n_moments == 4:                                              # the two bounds differ: the mean is not the lower one
-        assert abs(got / exact - 1.0) > CLOSURE_ERROR
+    assert abs(got / exact - 1.0) < CLOSURE_ERROR, (got, exact, got / exact - 1.0)
     for s, low in zip(out["pull"], out["low"]):
         assert np.abs(np.asarray(low[0]) - h @ np.asarray(s[0]) @ h.conj().T).max() < 1.0e-9 * np.abs(np.asarray(low[0])).max()
 
