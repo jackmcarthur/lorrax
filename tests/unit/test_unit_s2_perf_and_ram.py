@@ -337,7 +337,7 @@ def test_stack_hermitian_packing_host_and_disk_full_parity(
     p_dev = _make_prep(mesh, n_q=n_q, n_mu=n_mu, real_mask=real_mask, roomy=True)
     p_off = _make_prep(mesh, n_q=n_q, n_mu=n_mu, real_mask=real_mask, roomy=False)
 
-    s_dev = Stack(p_dev, n_rows)
+    s_dev = Stack(p_dev, n_rows, waits=False)
     s_off = Stack(p_off, n_rows, readonly_ok=True, waits=True)
     assert s_dev.store.tier == "device" and s_dev._packed is False
     expected_tier = "disk" if disk_tier else "host"
@@ -387,7 +387,7 @@ def test_stack_hermitian_packing_host_and_disk_full_parity(
     np.testing.assert_allclose(np.asarray(got_j[0]), np.asarray(ref_j[0]), atol=1e-13, rtol=1e-13)
 
     # 3. Exact add() + settle() parity (with waits=True and tight room chunking) + ZERO unpack during settle!
-    acc_dev = Stack(p_dev, n_rows)
+    acc_dev = Stack(p_dev, n_rows, waits=False)
     acc_off = Stack(p_off, n_rows, waits=True)
     w1 = rng.standard_normal((2, n_rows))
     w2 = rng.standard_normal((2, n_rows))

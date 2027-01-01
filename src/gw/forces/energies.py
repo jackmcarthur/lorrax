@@ -33,14 +33,15 @@ from .. import band_tail_algebra as algebra
 from . import matrices, quadrature
 from .active import follow, rotated
 from .bands import (
-    Backward, Outer, StoredBands, carrier_terms, exchange_term, power_terms, response_terms)
+    Backward, Outer, StoredBands, _eff_target, _raw_rows, _raw_split, _rows_shape, _temp_rows_ctx, _temp_split_ctx,
+    carrier_terms, exchange_term, power_terms, response_terms)
 from .closure import Closure
 from .head import Cell
 from .kernel import Kernel
 from .meanfield import MeanField, Slope, conjugate_gradients, dots, head_wanted
 from .planewaves import (
-    _embed_rows_local_program, _energy_diff_program, _slice_rows_local_program, combine, everywhere, overlaps,
-    project_out_rows, row_products)
+    ROWS, _embed_rows_local_program, _energy_diff_program, _slice_rows_local_program, combine, everywhere, overlaps,
+    project_out_rows, row_products, zeros)
 from .preparation import Joined, Preparation, Stack
 from .quadrature import N_POWERS
 
@@ -627,9 +628,11 @@ def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer
                 clos.local = old_local
                 safe_delete(tmp_local)
     # <m|A(e_n)|n> is linear in e_n, with the same weight its slope mixes two states, else its difference.
-    r = overlaps(orbitals.rows, opened, mesh)
+    with _temp_rows_ctx(orbitals) as orb_rows:
+        r = overlaps(orb_rows, opened, mesh)
+        slope_ov = overlaps(orb_rows, slope, mesh)
     outer.mixing = outer.mixing + _energy_diff_program(mesh, "mixing")(
-        r, adjoint_face(r, mesh=mesh), overlaps(orbitals.rows, slope, mesh),
+        r, adjoint_face(r, mesh=mesh), slope_ov,
         everywhere(orbitals.energy, mesh), everywhere(weight, mesh))
     outer.open = outer.open + opened
     work.prep.lap("omitted bands", outer.open)
@@ -676,44 +679,47 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
     low = live & (place >= work.prep.n_occ) & (energy < e_border)
     if not np.any(low):
         slope.rhs = slope.rhs + back.outside(back.final)
-        slope.pairs.append((bands, jnp.zeros_like(bands.rows)))
+        slope.pairs.append((bands, zeros(_rows_shape(bands), ROWS, mesh)))
         work.prep.receipt.setdefault("steps_border", []).append(0)
         work.prep.receipt.setdefault("border_residuals", []).append(0.0)
         return
+    eff = _eff_target(work.prep)
     room = memory.room_or_none(bucketed=True)
-    if room is None:
-        room = getattr(work.prep, "device_budget", None)
+    room = eff if room is None else (min(float(room), eff) if eff > 0.0 else float(room))
     field, real = work.field, bool(bands.real_gamma and work.stored.occupied.real_gamma and work.field._real_gamma)
-    as_rows, basis = (field.real, bands.split) if real else ((lambda x: x), bands.rows)
-    mir_bands = _maybe_mirror_rows(basis, mesh, room)
-    outside = partial(project_out_rows, basis=basis, mesh=mesh, mirrored_basis=mir_bands)
+    as_rows = field.real if real else (lambda x: x)
+    basis_ctx = _temp_split_ctx(bands) if real else _temp_rows_ctx(bands)
     cg_stats: dict = {}
-    try:
-        slope.rhs = slope.rhs + field.as_complex(outside(as_rows(back.final)))
-        ranks = int(mesh.size)
-        n_k, nb_pad, n_g = len(energy), int(bands.rows.shape[1]), int(bands.rows.shape[2])
-        l_tot = nb_pad // ranks
-        active_j = np.any(low.reshape(n_k, ranks, l_tot), axis=(0, 1))
-        nz = np.flatnonzero(active_j)
-        j_lo, j_hi = int(nz[0]), int(nz[-1]) + 1
-        k_act = j_hi - j_lo
-        rows, own, on = as_rows(back.open), bands, low
-        sliced = 0 < k_act <= 0.80 * l_tot and n_k * (l_tot - k_act) * n_g >= _ACTIVE_CG_MIN_SAVED_ELEMS
-        if sliced:                                                  # the bands of every rank that have something to do
-            j_lo_dev = everywhere(np.int32(j_lo), mesh)
-            rows = _slice_rows_local_program(mesh, k_act)(rows, j_lo_dev)
-            on, e_act = (a.reshape(n_k, ranks, l_tot)[:, :, j_lo:j_hi].reshape(n_k, ranks * k_act) for a in (low, energy))
-            own = replace(bands, rows=rows, points=None, energy=e_act, split=None, order=None)
-        chi, steps = _call_cg(
-            lambda x: outside(field.shifted(x, own)), -1.0 * outside(rows * everywhere((on * 1.0)[..., None], mesh)),
-            lambda r: outside(r * field.short_waves), mesh, what="mixing of the empty bands with the omitted ones",
-            stats=cg_stats)
-        if sliced:
-            chi = _embed_rows_local_program(mesh, l_tot)(chi, j_lo_dev)
-        chi = field.as_complex(chi)
-    finally:
-        if mir_bands is not None:
-            safe_delete(mir_bands)
+    with basis_ctx as basis:
+        mir_bands = _maybe_mirror_rows(basis, mesh, room)
+        outside = partial(project_out_rows, basis=basis, mesh=mesh, mirrored_basis=mir_bands)
+        try:
+            slope.rhs = slope.rhs + field.as_complex(outside(as_rows(back.final)))
+            ranks = int(mesh.size)
+            b_sh = _rows_shape(bands)
+            n_k, nb_pad, n_g = len(energy), int(b_sh[1]), int(b_sh[2])
+            l_tot = nb_pad // ranks
+            active_j = np.any(low.reshape(n_k, ranks, l_tot), axis=(0, 1))
+            nz = np.flatnonzero(active_j)
+            j_lo, j_hi = int(nz[0]), int(nz[-1]) + 1
+            k_act = j_hi - j_lo
+            rows, own, on = as_rows(back.open), bands, low
+            sliced = 0 < k_act <= 0.80 * l_tot and n_k * (l_tot - k_act) * n_g >= _ACTIVE_CG_MIN_SAVED_ELEMS
+            if sliced:                                                  # the bands of every rank that have something to do
+                j_lo_dev = everywhere(np.int32(j_lo), mesh)
+                rows = _slice_rows_local_program(mesh, k_act)(rows, j_lo_dev)
+                on, e_act = (a.reshape(n_k, ranks, l_tot)[:, :, j_lo:j_hi].reshape(n_k, ranks * k_act) for a in (low, energy))
+                own = replace(bands, rows=rows, points=None, energy=e_act, split=None, order=None)
+            chi, steps = _call_cg(
+                lambda x: outside(field.shifted(x, own)), -1.0 * outside(rows * everywhere((on * 1.0)[..., None], mesh)),
+                lambda r: outside(r * field.short_waves), mesh, what="mixing of the empty bands with the omitted ones",
+                stats=cg_stats)
+            if sliced:
+                chi = _embed_rows_local_program(mesh, l_tot)(chi, j_lo_dev)
+            chi = field.as_complex(chi)
+        finally:
+            if mir_bands is not None:
+                safe_delete(mir_bands)
     slope.pairs.append((bands, chi))
     work.prep.receipt.setdefault("steps_border", []).append(steps)
     work.prep.receipt.setdefault("border_residuals", []).append(float(cg_stats.get("final_rel_residual", 0.0)))
@@ -754,7 +760,7 @@ def rpa_correlation(work: Workspace, *, release_forward: bool = False) -> tuple:
     with timing.section("forces.rpa", announce=True, label="Forces: RPA correlation"):
         try:
             cell = Cell(work, work.rule.nu, work.rule.weight) if head_wanted(work.prep.config) else None
-            with _fields_aside(work.prep), _aside(work.closure):
+            with _fields_aside(work.prep), _aside(work.closure), _aside(work.stored):
                 energy, z, _, pulls = _screen(
                     work, work.chi, work.rule.c, cell=cell, release_forward=release_forward)
             out = _finish_rpa(work, energy, z, pulls, cell)
@@ -779,38 +785,42 @@ def exchange_minus_xc(work: Workspace) -> tuple:
     half = stored.frame * everywhere(-np.asarray(prep.q_weight, dtype=float)[:, None, None], prep.mesh)
     own_cache = False
     mir_occ = None
-    try:
-        if hasattr(stored, "acquire_mirrored_fields") and getattr(stored, "_mirrored_fields", None) is None:
-            own_cache = True
-            stored.acquire_mirrored_fields()
-        if (
-            not jnp.iscomplexobj(half)
-            and getattr(stored, "opposite", None) is not None
-            and getattr(occupied, "split", None) is not None
-        ):
-            room = memory.room_or_none(bucketed=True)
-            if room is None:
-                room = getattr(prep, "device_budget", None)
-            mir_occ = _maybe_mirror_rows(occupied.split, prep.mesh, room)
-        mir_b = mir_occ if occupied is stored.bands else None
-        y = stored.act(
-            [half], outer, [term.f], [term.g], ((0, 0, 0, 1.0),),
-            trs_spinor_ok=True,
-            mirrored_bands=mir_b,
-            mirrored_outer=mir_occ,
-            need_t=False,
-        )[1][0]
-    finally:
-        if mir_occ is not None:
-            safe_delete(mir_occ)
-        if own_cache and hasattr(stored, "release_mirrored_fields"):
-            stored.release_mirrored_fields()
+    res_ctx = stored.resident_fields_scope() if hasattr(stored, "resident_fields_scope") else nullcontext()
+    with res_ctx:
+        try:
+            if hasattr(stored, "acquire_mirrored_fields") and getattr(stored, "_mirrored_fields", None) is None:
+                own_cache = True
+                stored.acquire_mirrored_fields()
+            if (
+                not jnp.iscomplexobj(half)
+                and getattr(stored, "opposite", None) is not None
+            ):
+                eff = _eff_target(prep)
+                room = memory.room_or_none(bucketed=True)
+                room = eff if room is None else (min(float(room), eff) if eff > 0.0 else float(room))
+                with _temp_split_ctx(occupied) as occ_sp:
+                    if occ_sp is not None:
+                        mir_occ = _maybe_mirror_rows(occ_sp, prep.mesh, room)
+            mir_b = mir_occ if occupied is stored.bands else None
+            y = stored.act(
+                [half], outer, [term.f], [term.g], ((0, 0, 0, 1.0),),
+                trs_spinor_ok=True,
+                mirrored_bands=mir_b,
+                mirrored_outer=mir_occ,
+                need_t=False,
+            )[1][0]
+        finally:
+            if mir_occ is not None:
+                safe_delete(mir_occ)
+            if own_cache and hasattr(stored, "release_mirrored_fields"):
+                stored.release_mirrored_fields()
     v_xc, per_k = field.v_xc(), prep.g_s / len(prep.energy)
     density = field.ground[0].reshape(-1) * field.volume_element
     live_np = (occupied.live * 1.0)[None, :, None]
     live = everywhere(live_np, prep.mesh)
     per_k_live = everywhere(per_k * live_np, prep.mesh)
-    energy = 0.5 * per_k * float(dots(prep.mesh, (occupied.rows, y * live))[0])
+    with _temp_rows_ctx(occupied) as occ_rows:
+        energy = 0.5 * per_k * float(dots(prep.mesh, (occ_rows, y * live))[0])
     prep.lap("exact exchange")
     prep.receipt["start_ev"] = float(np.sum(density * field.missing)) * RYD_TO_EV
     return energy, Slope(rhs=per_k_live * (y - field.on(field.replaced(), occupied)),
@@ -831,25 +841,26 @@ def _following(work: Workspace, outer: Outer, back: Backward) -> jax.Array:
     from .bands import _maybe_mirror_rows
     stored, mesh, own = work.stored, work.prep.mesh, outer.orbitals
     bands, live = stored.bands, own.live * 1.0
-    a = overlaps(bands.rows, outer.open, mesh)
     place = bands.band_indices
     others = bands.live & ~((place >= own.first) & (place < own.first + own.count))
-    a = _energy_diff_program(mesh, "denominator")(a, *(everywhere(x, mesh) for x in (bands.energy, own.energy, others)))
-    chi = combine(collectives.transpose_xy(a, mesh), bands.rows, mesh)
+    eff = _eff_target(work.prep)
     room = memory.room_or_none(bucketed=True)
-    if room is None:
-        room = getattr(work.prep, "device_budget", None)
-    mir_bands = _maybe_mirror_rows(bands.rows, mesh, room)
+    room = eff if room is None else (min(float(room), eff) if eff > 0.0 else float(room))
     cg_stats: dict = {}
-    try:
-        above, steps = _call_cg(
-            lambda x: back.outside(work.field.shifted(x, own), mirrored_basis=mir_bands),
-            -1.0 * back.outside(outer.open, mirrored_basis=mir_bands),
-            lambda r: back.outside(r * work.field.short_waves, mirrored_basis=mir_bands), mesh,
-            what="mixing of the carriers with bands above the stored ones", stats=cg_stats)
-    finally:
-        if mir_bands is not None:
-            safe_delete(mir_bands)
+    with _temp_rows_ctx(bands) as b_rows:
+        a = overlaps(b_rows, outer.open, mesh)
+        a = _energy_diff_program(mesh, "denominator")(a, *(everywhere(x, mesh) for x in (bands.energy, own.energy, others)))
+        chi = combine(collectives.transpose_xy(a, mesh), b_rows, mesh)
+        mir_bands = _maybe_mirror_rows(b_rows, mesh, room)
+        try:
+            above, steps = _call_cg(
+                lambda x: back.outside(work.field.shifted(x, own), mirrored_basis=mir_bands),
+                -1.0 * back.outside(outer.open, mirrored_basis=mir_bands),
+                lambda r: back.outside(r * work.field.short_waves, mirrored_basis=mir_bands), mesh,
+                what="mixing of the carriers with bands above the stored ones", stats=cg_stats)
+        finally:
+            if mir_bands is not None:
+                safe_delete(mir_bands)
     work.prep.receipt.setdefault("steps_above", []).append(steps)
     work.prep.receipt.setdefault("above_residual", []).append(float(cg_stats.get("final_rel_residual", 0.0)))
     return (chi + above) * everywhere(np.asarray(live)[None, :, None], mesh)
@@ -865,13 +876,14 @@ def _follow_kernel(work: Workspace, kernel: Kernel, outer: Outer, own) -> None:
     from distrib_la import adjoint_face
     mesh, orbitals, basis = work.prep.mesh, outer.orbitals, work.prep.meta.mu_basis
     opened = kernel.opened(orbitals, work.stored.spheres, basis, mesh)
-    r = overlaps(orbitals.rows, opened, mesh)
     expected = kernel.on_rows(orbitals, kernel.virial, 1)
-    got_virial = (
-        kernel.virial_from_overlaps(orbitals, r, mesh)
-        if getattr(kernel, "gauge_m", None) is not None
-        else row_products(orbitals.rows, opened, mesh)
-    )
+    with _temp_rows_ctx(orbitals) as orb_rows:
+        r = overlaps(orb_rows, opened, mesh)
+        got_virial = (
+            kernel.virial_from_overlaps(orbitals, r, mesh)
+            if getattr(kernel, "gauge_m", None) is not None
+            else row_products(orb_rows, opened, mesh)
+        )
     error = np.abs(got_virial - expected).max() / max(float(np.abs(expected).max()), 1.0e-30)
     if not error < _SAME_ORBITALS:
         raise ValueError(
@@ -989,9 +1001,13 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
             mine, chi_states, of_window = follow(
                 work, kernel, states, win, phase, outer, terms, z, pulls, 4, n_line + 1, back,
                 _SAME_ORBITALS, captured_y)
-            # Free window points/split once follow consumes them; keep rows alive for slope.pairs -> MeanField.force().
-            safe_delete(getattr(win, "points", None), getattr(win, "split", None))
-            win_ret = replace(win, points=None, split=None) if is_dataclass(win) else win
+            # Free window points (and duplicate split only when complex rows are resident); keep backing for MeanField.force().
+            if getattr(win, "has_resident_rows", True):
+                safe_delete(getattr(win, "points", None), _raw_split(win))
+                win_ret = replace(win, points=None, split=None) if is_dataclass(win) else win
+            else:
+                safe_delete(getattr(win, "points", None))
+                win_ret = replace(win, points=None) if is_dataclass(win) else win
             of_window = (win_ret, of_window[1])
             win = None
         exchange = float((own * captured_y[n_line]).sum())
@@ -1005,7 +1021,8 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
         _internal_bands(work, back, slope)
         back.open = None                                            # as large as all stored bands, and done
         work.prep.lap("border mixing", slope.rhs, slope.pairs[-1][1])
-        half = orbitals.rows * everywhere(np.asarray(0.5 * own)[..., None], prep.mesh)
+        with _temp_rows_ctx(orbitals) as orb_rows:
+            half = orb_rows * everywhere(np.asarray(0.5 * own)[..., None], prep.mesh)
         density = field.density(orbitals, half)
         # e_n itself follows H; so do the states, among themselves and with all others.
         chi_n = half + (back.rotation(orbitals, outer.mixing) + _following(work, outer, back)
@@ -1016,9 +1033,9 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
         prep.lap("carriers follow", chi_n)
     except BaseException:
         if win is not None:
-            safe_delete(getattr(win, "rows", None), getattr(win, "points", None), getattr(win, "split", None))
+            safe_delete(_raw_rows(win), getattr(win, "points", None), _raw_split(win))
         if win_ret is not None:
-            safe_delete(getattr(win_ret, "rows", None))
+            safe_delete(_raw_rows(win_ret), _raw_split(win_ret))
         raise
     finally:
         _release(z_chi, z, pulls)
@@ -1034,7 +1051,8 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
     # The slope is that of <H> with the potential of this program.  Where there is little charge the levels of the WFN can be
     # others: QE cuts the core charge at its density cutoff, and the ripples lower a level in an empty cage by 0.27 eV.
     if hasattr(field, "hamiltonian") and getattr(prep, "levels", None) is not None:
-        own_h = row_products(orbitals.rows, field.hamiltonian(orbitals.rows), prep.mesh) - prep.levels.top_ry
+        with _temp_rows_ctx(orbitals) as orb_rows:
+            own_h = row_products(orb_rows, field.hamiltonian(orb_rows), prep.mesh) - prep.levels.top_ry
         parts["H - levels"] = float((own * own_h).sum()) - parts["e_DFT"] - parts.get("levels - start", 0.0)
     if kernel is not None:
         parts |= {"exchange": kernel.exchange, "attraction": direct}
@@ -1058,7 +1076,7 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
             work, broadening, kernel)
         try:
             try:
-                with _fields_aside(prep), _aside(work.closure):
+                with _fields_aside(prep), _aside(work.closure), _aside(work.stored):
                     energy_parts, z_chi, z, pulls = _screen(
                         work, chi, c, line, rule.c, rule, pairs, cell,
                         release_on_last=(near, line, pairs), release_forward=release_forward)

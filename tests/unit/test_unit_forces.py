@@ -521,8 +521,8 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
     prep.blocks = lambda n, rows, held: [np.arange(i, min(i + 2, n)) for i in range(0, n, 2)]
     prep.meta = NS(mu_basis=None)
 
-    # Populate real frame, closure, and stored moment Stacks with positive definite data.
-    prep.frame = Stack(prep, 1)
+    # Populate real frame (non-Hermitian), closure, and stored moment Stacks with positive definite data.
+    prep.frame = Stack(prep, 1, hermitian=False)
     prep.closure = Stack(prep, 8)
     prep.stored = Stack(prep, 8)
     for iq in range(n_q):
@@ -1089,7 +1089,7 @@ def test_matrices_that_wait(cpu_mesh_2x2, roomy):
     prep.mesh, prep.n_q, prep.n_mu, prep.real, prep.q_weight = mesh, 3, n, np.zeros(3, bool), np.array([0.5, 0.3, 0.2])
     prep.receipt, prep.stacks, prep.roomy = {}, set(), lambda size=0.0: roomy
     x, w, every_q = _hermitian(rng, 3, 3, n, n), rng.normal(size=(2, 3)), range(3)
-    two, one = Stack(prep, 2), Stack(prep, 1)
+    two, one = Stack(prep, 2, waits=False), Stack(prep, 1, waits=False)
     assert two.store.tier == ("device" if roomy else "host") and not np.asarray(two.get(1, every_q)).any()
     for rows in (range(0, 2), range(2, 3)):                         # two groups of q
         for row, (stack, at) in enumerate(((two, 0), (two, 1), (one, 0))):
@@ -1100,7 +1100,7 @@ def test_matrices_that_wait(cpu_mesh_2x2, roomy):
     p_shape = hermitian_pack_shape(n, mesh)
     size = 3 * (float(np.prod(p_shape)) if p_shape is not None else float(n * n)) * 16.0 / mesh.size
     assert (two.promised, two.host_bytes, one.host_bytes) == ((0.0, 0.0, 0.0) if roomy else (0.0, 2 * size, size))
-    assert Stack(prep, 1).promised == (0.0 if roomy else size) and len(prep.stacks) == 3
+    assert Stack(prep, 1, waits=False).promised == (0.0 if roomy else size) and len(prep.stacks) == 3
     for _ in range(2):                                              # a stack of one row is all of its array
         one.add(w[:, :1], every_q, [_face(x[0], mesh), _face(x[1], mesh)])
     found = x[2] + 2.0 * prep.q_weight[:, None, None] * (w[0, 0] * x[0] + w[1, 0] * x[1])
@@ -2822,7 +2822,7 @@ def test_closing_stage_preserves_caller_operands_and_tiny_mbare_fd(cpu_mesh_2x2,
         _, kept_mask, pulls_arr = _run_screen_at(cl_base)
         assert np.all(kept_mask == 1.0), f"expected kept == kept_c == 1.0 on tiny m_bare, got {kept_mask}"
         ana_tiny = sum(float(np.trace((pulls_arr[k_i] @ d_cl[k_i]).sum(axis=0)).real) for k_i in range(4))
-        fd_tiny = _slope(lambda a: _run_screen_at(a)[0], cl_base, d_cl, h=1.0e-6)
+        fd_tiny = _slope(lambda a: _run_screen_at(a)[0], cl_base, d_cl, h=2.0e-6)
         assert abs(fd_tiny) > 1.0e-6
         assert abs(ana_tiny - fd_tiny) / abs(fd_tiny) < 1.0e-6
 

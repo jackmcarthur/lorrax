@@ -21,7 +21,8 @@ into real ones of their real and imaginary parts in turn, :func:`join` puts them
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from functools import lru_cache, partial
 
 import jax
@@ -388,6 +389,64 @@ def _slice_face_rows_local_program(mesh, count: int):
     return _part_program(mesh, 1, count, spin_up=False)
 
 
+@lru_cache(maxsize=16)
+def _part_padded_program(mesh, axis: int, count: int):
+    """Zero-comm rank-local ``FACE`` slice ``[start : start + count)`` along ``axis``, zero-filled past ``n_loc``."""
+    p = int(mesh.shape["x" if axis == 1 else "y"])
+
+    def _pw_part_padded(a, start):
+        n = int(a.shape[axis]) // p
+        x = a.reshape(*a.shape[:axis], p, n, *a.shape[axis + 1:])
+        idx = start + jnp.arange(count, dtype=jnp.int32)
+        x = jnp.take(x, idx, axis=axis + 1, mode="fill", fill_value=0)
+        return x.reshape(*a.shape[:axis], p * count, *a.shape[axis + 1:])
+
+    return _compiled(mesh, _pw_part_padded, (FACE, REP), FACE)
+
+
+@lru_cache(maxsize=16)
+def _scatter_face_cols_program(mesh, count: int):
+    """Zero-comm donated scatter of a ``FACE`` column chunk ``(k, m_x, p * count)`` at local offset ``c_lo``."""
+    p = int(mesh.shape["y"])
+
+    def _pw_scatter_face_cols(dst, src, c_lo):
+        n_loc = int(dst.shape[2]) // p
+        dst_4 = dst.reshape(dst.shape[0], dst.shape[1], p, n_loc)
+        src_4 = src.reshape(src.shape[0], src.shape[1], p, count)
+        col = jnp.arange(n_loc, dtype=jnp.int32)
+        rel = col - c_lo
+        in_rng = (rel >= 0) & (rel < count)
+        vals = jnp.take(src_4, jnp.where(in_rng, rel, jnp.int32(0)), axis=3)
+        out_4 = jnp.where(in_rng[None, None, None, :], vals, dst_4)
+        return out_4.reshape(dst.shape)
+
+    return _compiled(mesh, _pw_scatter_face_cols, (FACE, FACE, REP), FACE, donate_argnums=(0,))
+
+
+@lru_cache(maxsize=16)
+def _slice_rows_padded_program(mesh, count: int):
+    """Zero-comm rank-local ``ROWS`` slice ``[start : start + count)`` zero-filled past ``n_loc``."""
+    def _pw_slice_rows_padded(rows, start):
+        idx = start + jnp.arange(count, dtype=jnp.int32)
+        return jnp.take(rows, idx, axis=1, mode="fill", fill_value=0)
+
+    return _compiled(mesh, _pw_slice_rows_padded, (ROWS, REP), ROWS)
+
+
+@lru_cache(maxsize=16)
+def _scatter_rows_local_program(mesh, count: int):
+    """Zero-comm donated scatter of a ``ROWS`` chunk ``(q, count, n_G)`` at local row offset ``c_lo``."""
+    def _pw_scatter_rows_local(dst, src, c_lo):
+        n_loc = int(dst.shape[1])
+        row = jnp.arange(n_loc, dtype=jnp.int32)
+        rel = row - c_lo
+        in_rng = (rel >= 0) & (rel < count)
+        vals = jnp.take(src, jnp.where(in_rng, rel, jnp.int32(0)), axis=1)
+        return jnp.where(in_rng[None, :, None], vals, dst)
+
+    return _compiled(mesh, _pw_scatter_rows_local, (ROWS, ROWS, REP), ROWS, donate_argnums=(0,))
+
+
 @lru_cache(maxsize=4)
 def _add_leading_rows_local_program(mesh):
     """Zero-comm ``dst[:, :n_src, :] += src`` on rank-local ``ROWS`` shards."""
@@ -461,11 +520,41 @@ class Spheres:
     spins: int = 1                      # components of an orbital
 
 
+class _LazyRows:
+    """Data descriptor preserving ``Orbitals.rows`` while reconstructing deduplicated rows on demand."""
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        val = obj.__dict__.get("rows")
+        if val is not None:
+            return val
+        return obj._materialize_rows()
+
+    def __set__(self, obj, value):
+        obj.__dict__["rows"] = value
+
+
+class _LazySplit:
+    """Data descriptor preserving ``Orbitals.split`` while slicing leading occupied prefix on demand."""
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        val = obj.__dict__.get("split")
+        if val is not None:
+            return val
+        return obj._materialize_split()
+
+    def __set__(self, obj, value):
+        obj.__dict__["split"] = value
+
+
 @dataclass(frozen=True)
 class Orbitals:
     """Bands ``first .. first + count - 1`` of every k, padded to a multiple of the ranks."""
 
-    rows: jax.Array                     # (n_k, n, n_G), n_G of all components
+    rows: jax.Array | None              # (n_k, n, n_G), n_G of all components (None when deduplicated real_gamma/view)
     points: jax.Array                   # (n_k, n, mu): values at the interpolation points (float64 when real_gamma)
     energy: np.ndarray                  # (n_k, n) Ry from the top of the valence bands
     first: int
@@ -473,18 +562,117 @@ class Orbitals:
     split: jax.Array | None = None      # (n_k, n or 2 n, n_G) real rows, if every k is its own opposite
     real_gamma: bool = False            # True iff Gamma scalar orbitals are in real gauge (psi(-G) = psi*(G))
     order: np.ndarray | None = None     # (n,) int32 logical offset from ``first`` per slot, ``-1`` on pad (None = contiguous)
+    _partner: jax.Array | None = field(default=None, repr=False, compare=False)
+    _mesh: object = field(default=None, repr=False, compare=False)
+    _parent: object = field(default=None, repr=False, compare=False)
+    _parent_local_rows: int = field(default=0, repr=False, compare=False)
+    _rows_shape: tuple[int, int, int] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def raw_rows(self) -> jax.Array | None:
+        """Backing resident ``rows`` array without triggering lazy reconstruction."""
+        return self.__dict__.get("rows")
+
+    @property
+    def raw_split(self) -> jax.Array | None:
+        """Backing resident ``split`` array without triggering lazy slicing."""
+        return self.__dict__.get("split")
+
+    @property
+    def has_resident_rows(self) -> bool:
+        """True iff complex ``rows`` is stored directly on device (False when deduplicated)."""
+        return self.__dict__.get("rows") is not None
+
+    @property
+    def rows_shape(self) -> tuple[int, int, int]:
+        """Global ``(n_k, n_pad, spins * n_G)`` shape without triggering lazy row reconstruction."""
+        raw = self.__dict__.get("rows")
+        if raw is not None:
+            return tuple(int(d) for d in raw.shape)
+        sp = self.__dict__.get("split")
+        if sp is not None:
+            s = sp.shape
+            return (int(s[0]), int(s[1]) if self.real_gamma else int(s[1]) // 2, int(s[2]))
+        if self._rows_shape is not None:
+            return tuple(int(d) for d in self._rows_shape)
+        if self._parent is not None and self._mesh is not None and self._parent_local_rows > 0:
+            ps = self._parent.rows_shape
+            return (int(ps[0]), int(self._mesh.size) * int(self._parent_local_rows), int(ps[2]))
+        return (int(self.energy.shape[0]), int(self.energy.shape[1]), 0)
+
+    def _materialize_split(self):
+        parent = self._parent
+        if parent is not None and self._parent_local_rows > 0 and self._mesh is not None:
+            p_sp = parent.raw_split
+            if p_sp is not None:
+                l_s = self._parent_local_rows if parent.real_gamma else 2 * self._parent_local_rows
+                return _slice_rows_local_program(self._mesh, l_s)(p_sp, everywhere(np.int32(0), self._mesh))
+        return None
+
+    def _materialize_rows(self):
+        from common.host_spill import safe_delete
+        if self.real_gamma and self._partner is not None and self._mesh is not None:
+            sp = self.raw_split
+            own_sp = False
+            if sp is None:
+                sp = self._materialize_split()
+                own_sp = sp is not None
+            if sp is not None:
+                try:
+                    return complex_rows(sp, self._partner, self._mesh)
+                finally:
+                    if own_sp:
+                        safe_delete(sp)
+        parent = self._parent
+        if parent is not None and self._parent_local_rows > 0 and self._mesh is not None:
+            p_r = parent.raw_rows
+            if p_r is not None:
+                return _slice_rows_local_program(self._mesh, self._parent_local_rows)(
+                    p_r, everywhere(np.int32(0), self._mesh),
+                )
+        return None
+
+    @contextmanager
+    def temp_rows(self):
+        """Yield complex ``rows`` and immediately delete any temporarily reconstructed buffer on exit."""
+        from common.host_spill import safe_delete
+        raw = self.raw_rows
+        if raw is not None:
+            yield raw
+            return
+        arr = self._materialize_rows()
+        try:
+            yield arr
+        finally:
+            if arr is not None:
+                safe_delete(arr)
+
+    @contextmanager
+    def temp_split(self):
+        """Yield real ``split`` and immediately delete any temporarily sliced buffer on exit."""
+        from common.host_spill import safe_delete
+        raw = self.raw_split
+        if raw is not None:
+            yield raw
+            return
+        arr = self._materialize_split()
+        try:
+            yield arr
+        finally:
+            if arr is not None:
+                safe_delete(arr)
 
     @property
     def live(self) -> np.ndarray:
         if self.order is not None:
             return np.asarray(self.order, dtype=np.int32) >= 0
-        return np.arange(self.rows.shape[1]) < self.count
+        return np.arange(self.rows_shape[1]) < self.count
 
     @property
     def band_indices(self) -> np.ndarray:
         """Logical global band index per slot (``first + offset``), or ``-1`` on padding."""
         if self.order is None:
-            idx = np.arange(self.rows.shape[1], dtype=np.int32)
+            idx = np.arange(self.rows_shape[1], dtype=np.int32)
             return np.where(idx < self.count, np.int32(self.first) + idx, np.int32(-1))
         o = np.asarray(self.order, dtype=np.int32)
         return np.where(o >= 0, np.int32(self.first) + o, np.int32(-1))
@@ -519,6 +707,10 @@ class Orbitals:
         return out
 
 
+Orbitals.rows = _LazyRows()
+Orbitals.split = _LazySplit()
+
+
 def is_hybrid_occ_prefix(bands: Orbitals, occupied: Orbitals, mesh) -> bool:
     """True iff rank-local slots ``0 .. L_occ - 1`` of ``bands`` match ``occupied`` slot-for-slot."""
     if bands is occupied:
@@ -526,8 +718,8 @@ def is_hybrid_occ_prefix(bands: Orbitals, occupied: Orbitals, mesh) -> bool:
     if bands.order is None or occupied.order is not None:
         return False
     ranks = int(mesh.size)
-    l_b = int(bands.rows.shape[1]) // ranks
-    l_o = int(occupied.rows.shape[1]) // ranks
+    l_b = int(bands.rows_shape[1]) // ranks
+    l_o = int(occupied.rows_shape[1]) // ranks
     if l_o > l_b:
         return False
     b_idx = bands.band_indices.reshape(ranks, l_b)[:, :l_o].reshape(-1)
@@ -876,12 +1068,24 @@ def apply_real_gamma_gauge(rows, gauge: RealGammaGauge, first: int, count: int, 
 
 
 def make_real_gamma_orbitals(rows_rot, spheres: Spheres, energy, first: int, count: int, meta, mesh) -> Orbitals:
-    """Package already-rotated real-gauge Gamma scalar rows into :class:`Orbitals` (float64 points, n real rows)."""
-    nb_padded = int(rows_rot.shape[1])
+    """Package already-rotated real-gauge Gamma scalar rows into :class:`Orbitals` (deduplicated float64 split only)."""
+    from common.host_spill import safe_delete
+    rows_shape = tuple(int(d) for d in rows_rot.shape)
+    nb_padded = rows_shape[1]
     last = int(first) + np.minimum(np.arange(nb_padded), int(count) - 1)
     pts = at_points(rows_rot, spheres, meta, mesh, real_gamma=True)
     sp = _real_rows_sharded_program(mesh, ROWS)(rows_rot)
-    return Orbitals(rows_rot, pts, np.asarray(energy, float)[:, last], int(first), int(count), sp, real_gamma=True)
+    if spheres.partner is not None:
+        partner_dev = everywhere(spheres.partner, mesh)
+        safe_delete(rows_rot)
+        return Orbitals(
+            None, pts, np.asarray(energy, float)[:, last], int(first), int(count), sp,
+            real_gamma=True, _partner=partner_dev, _mesh=mesh, _rows_shape=rows_shape,
+        )
+    return Orbitals(
+        rows_rot, pts, np.asarray(energy, float)[:, last], int(first), int(count), sp,
+        real_gamma=True, _mesh=mesh, _rows_shape=rows_shape,
+    )
 
 
 def grid_place(k_crys, kgrid) -> np.ndarray:

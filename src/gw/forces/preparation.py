@@ -11,20 +11,20 @@ from contextlib import contextmanager
 from dataclasses import replace
 from functools import lru_cache
 from itertools import groupby
+import math
 import weakref
 from weakref import WeakSet
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import shard_map
+from jax import lax
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common import timing
 from common.gpu_utils import device_budget_bytes
 from common.hermitian_pack import (
     hermitian_pack_shape,
-    pack_hermitian_face_program,
     unpack_hermitian_face_program,
 )
 from common.log import get_logger
@@ -35,7 +35,14 @@ from .. import band_tail as bt, band_tail_algebra as algebra, band_tail_moments 
 from ..band_tail_crystal import _KERNEL_TOL, build_crystal, everywhere, read_levels
 from ..stage_inventory import FORCES_FREE, FORCES_RESERVE
 from ..wave_rows import compiled as _compiled, real_rows_sharded_program
-from .planewaves import FACE, REP, ROWS, complex_rows
+from .planewaves import (
+    FACE,
+    REP,
+    ROWS,
+    _scatter_rows_local_program,
+    _slice_rows_padded_program,
+    complex_rows,
+)
 
 log = get_logger(__name__)
 #: Steps longer than this (s) are reported.
@@ -43,195 +50,100 @@ _LONG = 20.0
 #: Share of the device budget the matrices of a few samples may take, and the matrices that a stage works on
 #: beside them, the sums over the samples included: :meth:`Preparation.blocks`.
 _BLOCK, _WORK = 0.2, 30
-#: Maximum share of per-device HBM ``prep.fields`` may occupy when ``n_q > 1`` before QStore backing.
+#: Maximum share of effective HBM target ``prep.fields`` may occupy before QStore backing.
 _FIELDS_QSTORE_SHARE = 0.12
+#: Per-q fields threshold (fraction of Dyson target) that triggers row-chunked QStore backing (for all n_q >= 1).
+_FIELDS_CHUNK_TRIGGER_FRAC = 0.25
+#: Upper bound on one row-chunk slot of ``ChunkedFieldsQStore`` (bytes per rank).
+_FIELDS_CHUNK_MAX_BYTES = float(2 * 1024**3)
+#: Floor on per-device GW Dyson ceiling (bytes) so small unit tests and tiny cells keep fast residency.
+_DYSON_FLOOR_BYTES = float(2 * 1024**3)
+#: Maximum simultaneous waiting disk-backed ``Stack`` blocks before auto-settling to bound open FDs.
+_MAX_WAITING_DISK_BLOCKS = 4
 
 
-class _SliceableFieldsMixin:
-    """Mixin adding ``fields[q0:q1]`` support to QStore-backed ``Preparation.fields``."""
-
-    def __getitem__(self, key):
-        if isinstance(key, slice):
-            start, stop, step = key.indices(self.n_q)
-            if step != 1:
-                raise IndexError(f"fields QStore slicing requires step=1, got {step}")
-            return self.get_device(start, stop, copy_if_resident=False)
-        if isinstance(key, (int, np.integer)):
-            idx = int(key)
-            if idx < 0:
-                idx += self.n_q
-            return self.get_device(idx, idx + 1, copy_if_resident=False)[0]
-        raise TypeError(f"Unsupported fields QStore index type: {type(key).__name__}")
+def __getattr__(name: str):
+    """Legacy identity shim: ``QStoreBase.__getitem__`` natively supports ``fields[q0:q1]``."""
+    if name == "_wrap_fields_qstore":
+        return lambda store, *, mesh_xy=None: store
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-@lru_cache(maxsize=1)
-def _sliceable_qstore_types():
-    from common.q_store import DeviceQStore, DiskQStore, HostQStore
-
-    class _SliceableDeviceQStore(_SliceableFieldsMixin, DeviceQStore):
-        pass
-
-    class _SliceableHostQStore(_SliceableFieldsMixin, HostQStore):
-        pass
-
-    class _SliceableDiskQStore(_SliceableFieldsMixin, DiskQStore):
-        pass
-
-    return _SliceableDeviceQStore, _SliceableHostQStore, _SliceableDiskQStore
-
-
-def _wrap_fields_qstore(store, *, mesh_xy=None):
-    """Attach ``__getitem__`` slicing to a ``QStoreBase`` without copying buffers or breaking ``isinstance``."""
-    from common.q_store import DeviceQStore, DiskQStore, HostQStore, QStoreBase
-
-    if not isinstance(store, QStoreBase) or isinstance(store, _SliceableFieldsMixin):
-        return store
-    dev_cls, host_cls, disk_cls = _sliceable_qstore_types()
-    m = mesh_xy if mesh_xy is not None else getattr(store, "mesh_xy", None)
-    if isinstance(store, DeviceQStore):
-        return dev_cls(store.raw, mesh_xy=m)
-    if isinstance(store, HostQStore):
-        return host_cls(store._read_target(), mesh_xy=m, readonly_ok=store.readonly_ok)
-    if isinstance(store, DiskQStore):
-        return disk_cls(store.raw, mesh_xy=m)
-    return store
+def _prep_scratch_dir(prep) -> str | None:
+    """Resolve scratch directory from ``prep.config`` / ``prep.meta`` for disk-backed QStores."""
+    cfg = getattr(prep, "config", None)
+    for attr in ("tmp_dir", "scratch_dir", "run_dir"):
+        val = getattr(cfg, attr, None)
+        if val:
+            return str(val)
+    meta = getattr(prep, "meta", None)
+    for attr in ("tmp_dir", "scratch_dir"):
+        val = getattr(meta, attr, None)
+        if val:
+            return str(val)
+    return None
 
 
-@lru_cache(maxsize=16)
-def _lead_axis0_program(mesh, spec: P, expand: bool):
-    """Donated zero-copy expand ``(1, *shape)`` or squeeze ``shape`` along leading unsharded axis 0."""
-    if expand:
-        out_spec = P(None, *spec)
-        return jax.jit(
-            shard_map(lambda a: a[None, ...], mesh=mesh, in_specs=spec, out_specs=out_spec, check_vma=False),
-            out_shardings=NamedSharding(mesh, out_spec),
-            donate_argnums=(0,),
-        )
-    in_spec = P(None, *spec)
-    return jax.jit(
-        shard_map(lambda a: a[0], mesh=mesh, in_specs=in_spec, out_specs=spec, check_vma=False),
-        out_shardings=NamedSharding(mesh, spec),
-        donate_argnums=(0,),
-    )
+def dyson_ceiling_bytes(n_mu: int, n_q: int, mesh_size: int, device_budget: float) -> float:
+    """Per-device GW Dyson HBM ceiling ``min(budget, max(23 M_c128, 12 n_q M_c128, 2 GiB))``."""
+    budget = max(0.0, float(device_budget))
+    if budget <= 0.0:
+        return 0.0
+    m_c128 = 16.0 * float(int(n_mu) ** 2) / float(max(1, int(mesh_size)))
+    target = max(23.0 * m_c128, 12.0 * float(max(1, int(n_q))) * m_c128, _DYSON_FLOOR_BYTES)
+    return min(budget, target)
 
 
 def spill_aside_arrays(arrays, *, prep, live_host_bytes: float, tag: str):
-    """Park sharded GPU ``arrays`` to host RAM or scratch disk via ``allocate_q_spill_output``.
-
-    Decides host-vs-disk ONCE across all ranks using the combined per-device byte footprint of
-    ``arrays`` so every parked array lands on the same agreed tier (``"host"`` or ``"disk"``),
-    automatically spilling to ``RankLocalScratchFile`` (``QDiskSpill``) when host headroom
-    (``host_bytes_per_process(0.75)``) is tight.  Arrays whose leading axis is sharded (such as
-    ``P(('x','y'), None, None)`` atom buffers) are donated-expanded to ``(1, *shape)`` with an
-    unsharded leading axis 0 so ``QHostSpill`` / ``QDiskSpill`` handle them uniformly.
-    """
-    from common.host_spill import safe_delete, spill_to_host
-    from common.q_sweep import allocate_q_spill_output
-
-    mesh = getattr(prep, "mesh", None)
-    p_sz = max(1, int(mesh.size)) if mesh is not None else 1
-    arrs = list(arrays)
-    if not arrs:
-        return [], "host", 0.0
-    total_bytes = sum(float(a.nbytes) / float(p_sz) for a in arrs)
-    entries: list[tuple] = []
-    chosen_tier: str | None = None
-    try:
-        for arr in arrs:
-            sh = getattr(arr, "sharding", None)
-            if mesh is None or not isinstance(sh, NamedSharding):
-                held = spill_to_host(arr, delete=True)
-                entries.append((held, None, False, True))
-                if chosen_tier is None:
-                    chosen_tier = "host"
-                continue
-            spec = P(*sh.spec)
-            needs_expand = bool(len(spec) > 0 and spec[0] is not None)
-            store_shape = (1, *arr.shape) if needs_expand else arr.shape
-            sh_store = NamedSharding(mesh, P(None, *spec)) if needs_expand else sh
-            store = allocate_q_spill_output(
-                store_shape, arr.dtype, sh_store,
-                qm_bytes=total_bytes if chosen_tier is None else None,
-                live_host_bytes=float(live_host_bytes),
-                tag=tag, as_q_store=True, tier=chosen_tier,
-            )
-            if chosen_tier is None:
-                chosen_tier = str(store.tier)
-            if store.tier == "host" and hasattr(store, "readonly_ok"):
-                store.readonly_ok = True
-            entries.append((store, spec, needs_expand, False))
-            arr_use = _lead_axis0_program(mesh, spec, True)(arr) if needs_expand else arr
-            try:
-                store.put_device(0, arr_use, delete=True)
-            except BaseException:
-                if needs_expand:
-                    safe_delete(arr_use)
-                raise
-    except BaseException:
-        from common.host_spill import release_spill_tree
-        for obj, _spec, _exp, is_legacy in entries:
-            if is_legacy:
-                release_spill_tree(obj)
-            else:
-                obj.release()
-        raise
-    tier_out = chosen_tier or "host"
-    host_bytes = total_bytes if tier_out == "host" else 0.0
-    return entries, tier_out, host_bytes
+    """Backward-compat wrapper delegating to :class:`common.q_sweep.ParkedArraySet`."""
+    from common.q_sweep import ParkedArraySet
+    parked = ParkedArraySet.park(
+        arrays, mesh=getattr(prep, "mesh", None), live_host_bytes=float(live_host_bytes),
+        tag=tag, scratch_dir=_prep_scratch_dir(prep), delete=True,
+    )
+    return parked._entries, parked.tier, parked.host_bytes
 
 
 def restore_aside_arrays(entries, *, mesh) -> list:
-    """Restore arrays parked by :func:`spill_aside_arrays` and deterministically release all stores."""
-    from common.host_spill import release_spill_tree, restore_from_host, safe_delete
-    out = []
-    try:
-        for idx, (obj, spec, needs_expand, is_legacy) in enumerate(entries):
-            if is_legacy:
-                out.append(restore_from_host(obj, consume=True))
-                entries[idx] = (None, spec, needs_expand, is_legacy)
-            else:
-                arr = obj.materialize_device(consume=True)
-                obj.release()
-                entries[idx] = (None, spec, needs_expand, is_legacy)
-                if needs_expand:
-                    try:
-                        arr = _lead_axis0_program(mesh, spec, False)(arr)
-                    except BaseException:
-                        safe_delete(arr)
-                        raise
-                out.append(arr)
-    except BaseException:
-        safe_delete(*out)
-        raise
-    finally:
-        for obj, _spec, _exp, is_legacy in entries:
-            if obj is not None:
-                if is_legacy:
-                    release_spill_tree(obj)
-                else:
-                    obj.release()
-    return out
+    """Backward-compat wrapper restoring entries produced by :func:`spill_aside_arrays`."""
+    from common.q_sweep import ParkedArraySet
+    return ParkedArraySet(entries=entries, mesh=mesh, tier="host", host_bytes=0.0).restore(consume=True)
 
 
-class _PackedHermitianQStore(QStoreBase):
-    """Read-only ``QStore`` view that unpacks mirror-half Hermitian faces on ``get_device``.
+class ChunkedFieldsQStore(QStoreBase):
+    """Row-chunked ``QStore`` storing each ``q``-point's fields ``(1, n_mu, n_G)`` in ``K`` uniform ``mu``-row chunks.
 
-    Allows :meth:`Preparation.extract_handoff` to transfer Hermitian-packed host/disk stores to
-    :class:`gw.band_tail.BandTailHandoff` at half host RAM while exposing standard unpacked
-    ``(n_q, n_mu, n_mu)`` faces to ``gw.band_tail`` consumers.
+    Backing slots are indexed ``slot = iq * K + c`` with shape ``(n_q * K, P * chunk_loc, n_G)`` on
+    ``P(None, ('x', 'y'), None)`` so streaming consumers read ``<= 2 GiB`` per chunk with one compiled
+    XLA kernel while ``get_device`` / ``__getitem__`` transparently reassemble full ``q``-points.
     """
 
-    writable: bool = False
+    writable: bool = True
 
-    def __init__(self, inner: QStoreBase, *, n_mu: int, mesh_xy) -> None:
+    def __init__(self, inner: QStoreBase, *, n_q: int, n_mu: int, n_chunks: int, mesh_xy) -> None:
         self._inner = inner
+        self._n_q_logical = int(n_q)
+        self._n_mu = int(n_mu)
+        self._n_chunks = int(n_chunks)
+        p_sz = max(1, int(mesh_xy.size))
+        self._n_loc = self._n_mu // p_sz
+        self._chunk_loc = int(inner.shape[1]) // p_sz
         self.tier = inner.tier
+        self.writable = bool(inner.writable)
         self._init_meta(
-            (int(inner.n_q), int(n_mu), int(n_mu)),
+            (self._n_q_logical, self._n_mu, int(inner.shape[2])),
             inner.dtype,
-            NamedSharding(mesh_xy, FACE),
+            NamedSharding(mesh_xy, ROWS),
             mesh_xy=mesh_xy,
         )
+
+    @property
+    def n_chunks(self) -> int:
+        return self._n_chunks
+
+    @property
+    def chunk_loc(self) -> int:
+        return self._chunk_loc
 
     @property
     def raw(self):
@@ -241,6 +153,15 @@ class _PackedHermitianQStore(QStoreBase):
     def scratch_dir(self):
         return self._inner.scratch_dir
 
+    @property
+    def readonly_ok(self) -> bool:
+        return bool(getattr(self._inner, "readonly_ok", False))
+
+    @readonly_ok.setter
+    def readonly_ok(self, value: bool) -> None:
+        if hasattr(self._inner, "readonly_ok"):
+            self._inner.readonly_ok = bool(value)
+
     def is_deleted(self) -> bool:
         return bool(self._inner.is_deleted())
 
@@ -248,7 +169,8 @@ class _PackedHermitianQStore(QStoreBase):
         self._inner.release()
 
     def release_slot(self, q0: int, q1: int | None = None) -> None:
-        self._inner.release_slot(q0, q1)
+        q1_i = int(q0) + 1 if q1 is None else int(q1)
+        self._inner.release_slot(int(q0) * self._n_chunks, q1_i * self._n_chunks)
 
     def flush(self, *, agree: bool = False) -> None:
         self._inner.flush(agree=agree)
@@ -257,26 +179,118 @@ class _PackedHermitianQStore(QStoreBase):
         self._inner.check_errors(agree=agree, stage=stage)
 
     def prefetch(self, q) -> None:
-        self._inner.prefetch(q)
-
-    def open_session(self, q_order=None):
-        return self._inner.open_session(q_order=q_order)
+        if isinstance(q, (int, np.integer)):
+            iq = int(q)
+            if 0 <= iq < self._n_q_logical:
+                self._inner.prefetch(list(range(iq * self._n_chunks, (iq + 1) * self._n_chunks)))
+        else:
+            slots = [
+                int(iq) * self._n_chunks + c
+                for iq in q if 0 <= int(iq) < self._n_q_logical
+                for c in range(self._n_chunks)
+            ]
+            if slots:
+                self._inner.prefetch(slots)
 
     def host_resident_bytes(self) -> int:
         return int(self._inner.host_resident_bytes())
 
+    def put_q_device(self, iq: int, f_1q: jax.Array, *, delete: bool = True, writer=None) -> None:
+        """Split ``f_1q`` ``(1, n_mu, n_G)`` into ``K`` uniform row chunks and store under ``iq``."""
+        from common.host_spill import safe_delete
+        mesh = self._mesh_xy
+        slicer = _slice_rows_padded_program(mesh, self._chunk_loc)
+        base = int(iq) * self._n_chunks
+        try:
+            for c in range(self._n_chunks):
+                ch = slicer(f_1q, everywhere(np.int32(c * self._chunk_loc), mesh))
+                if writer is not None:
+                    self._inner.put_device(base + c, ch, delete=True, writer=writer)
+                else:
+                    self._inner.put_device(base + c, ch, delete=True)
+        finally:
+            if delete:
+                safe_delete(f_1q)
+
+    def put_device(self, q0: int, arr: jax.Array, *, delete: bool = True, writer=None, overlap: bool = True) -> None:
+        del overlap
+        from common.host_spill import safe_delete
+        from common.q_store import slice_q_span
+        n_in = int(arr.shape[0])
+        if n_in == 1:
+            self.put_q_device(int(q0), arr, delete=delete, writer=writer)
+            return
+        try:
+            for i in range(n_in):
+                one = slice_q_span(arr, i, 1, self._mesh_xy)
+                self.put_q_device(int(q0) + i, one, delete=True, writer=writer)
+        finally:
+            if delete:
+                safe_delete(arr)
+
+    def get_chunk_device(self, iq: int, c: int, *, agree: bool | None = None) -> jax.Array:
+        """Read chunk ``c`` of ``q``-point ``iq`` with shape ``(1, P * chunk_loc, n_G)``."""
+        slot = int(iq) * self._n_chunks + int(c)
+        eff_agree = (self.tier == "disk") if agree is None else bool(agree)
+        return self._inner.get_device(slot, slot + 1, mesh_xy=self._mesh_xy, copy_if_resident=True, agree=eff_agree)
+
+    def iter_chunks(self, iq: int):
+        """Yield ``(c_lo, valid_loc, chunk_loc, chunk_arr)`` across ``c = 0..K-1`` with lookahead prefetch."""
+        base = int(iq) * self._n_chunks
+        for c in range(self._n_chunks):
+            if c + 1 < self._n_chunks and self.tier != "device":
+                self._inner.prefetch(base + c + 1)
+            c_lo = c * self._chunk_loc
+            valid_loc = min(self._chunk_loc, self._n_loc - c_lo)
+            ch = self.get_chunk_device(iq, c)
+            yield c_lo, valid_loc, self._chunk_loc, ch
+
+    def _reassemble_1q(self, iq: int, *, mesh, agree: bool) -> jax.Array:
+        from common.host_spill import safe_delete
+        out = jnp.zeros((1, self._n_mu, int(self.shape[2])), self.dtype, device=NamedSharding(mesh, ROWS))
+        scatter = _scatter_rows_local_program(mesh, self._chunk_loc)
+        base = int(iq) * self._n_chunks
+        try:
+            for c in range(self._n_chunks):
+                if c + 1 < self._n_chunks and self.tier != "device":
+                    self._inner.prefetch(base + c + 1)
+                ch = self._inner.get_device(base + c, base + c + 1, mesh_xy=mesh, copy_if_resident=True, agree=agree)
+                try:
+                    out = scatter(out, ch, everywhere(np.int32(c * self._chunk_loc), mesh))
+                finally:
+                    safe_delete(ch)
+        except BaseException:
+            safe_delete(out)
+            raise
+        return out
+
     def get_device(
         self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False,
-        copy_if_resident: bool = False, agree: bool = False,
-    ):
-        from common.host_spill import safe_delete_owned
+        copy_if_resident: bool = False, agree: bool | None = None,
+    ) -> jax.Array:
+        del copy_if_resident
+        from common.host_spill import safe_delete
+        from common.q_store import update_q_span
+        q0_i = int(q0)
+        q1_i = q0_i + 1 if q1 is None else int(q1)
         mesh = self._mesh_xy if mesh_xy is None else mesh_xy
-        packed = self._inner.get_device(
-            q0, q1, mesh_xy=mesh, consume=consume,
-            copy_if_resident=copy_if_resident, agree=agree,
-        )
-        out = unpack_hermitian_face_program(mesh)(packed)
-        safe_delete_owned(packed, out)
+        eff_agree = (self.tier == "disk") if agree is None else bool(agree)
+        if q1_i - q0_i == 1:
+            out = self._reassemble_1q(q0_i, mesh=mesh, agree=eff_agree)
+        else:
+            out = jnp.zeros((q1_i - q0_i, self._n_mu, int(self.shape[2])), self.dtype, device=NamedSharding(mesh, ROWS))
+            try:
+                for idx, iq in enumerate(range(q0_i, q1_i)):
+                    one = self._reassemble_1q(iq, mesh=mesh, agree=eff_agree)
+                    try:
+                        out = update_q_span(out, one, idx, mesh)
+                    finally:
+                        safe_delete(one)
+            except BaseException:
+                safe_delete(out)
+                raise
+        if consume:
+            self.release_slot(q0_i, q1_i)
         return out
 
     def get_subtile(self, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out, *, q_rows=None, consume: bool = False):
@@ -289,98 +303,72 @@ class _PackedHermitianQStore(QStoreBase):
             safe_delete(full)
 
 
-def _append_states_along_band(arr_loc, mix_win, *, first: int, n_win: int, band_dim: int,
-                              band_axis: str | None, p_band: int):
-    """Append ``sum_{i=first}^{first+n_win-1} mix_win[k, i-first, a] * arr[..., i, ...]`` without replication.
-
-    On a sharded band axis (``layout == "face"``), contracts only the local overlap with
-    ``[first, first + n_win)`` of width ``min(nb_loc, n_win)``, reduces the small ``more``-state
-    output via ``ordered_psum(..., band_axis)``, and realigns ``nb_full + more`` using bounded
-    left-shift ``lax.ppermute`` hops of width ``<= more`` (zero full-band ``all_gather``).
-    """
-    from jax import lax
+@lru_cache(maxsize=16)
+def _mix_window_program(mesh, spec: P, band_dim: int, first: int, n_win: int):
+    """Contract ``sum_{i=first}^{first+n_win-1} mix[k, i-first, a] * arr[..., i, ...]`` into sharding ``spec``."""
     from lxkit import ordered_psum
 
-    nb_loc = int(arr_loc.shape[band_dim])
-    more = int(mix_win.shape[2])
-    if band_axis is None or p_band <= 1:
-        sub = lax.slice_in_dim(arr_loc, first, first + n_win, axis=band_dim)
-        new_all = (
-            jnp.einsum("kia,kism->kasm", mix_win, sub)
+    band_axis = spec[band_dim] if band_dim < len(spec) else None
+    if band_axis is not None and not isinstance(band_axis, str):
+        raise ValueError(f"_mix_window_program: unsupported band sharding {band_axis!r} on axis {band_dim}")
+    p_band = int(mesh.shape[band_axis]) if isinstance(band_axis, str) else 1
+
+    def _forces_mix_window(arr_loc, mix_win):
+        nb_loc = int(arr_loc.shape[band_dim])
+        more = int(mix_win.shape[2])
+        if band_axis is None or p_band <= 1:
+            sub = lax.slice_in_dim(arr_loc, first, first + n_win, axis=band_dim)
+            return (
+                jnp.einsum("kia,kism->kasm", mix_win, sub)
+                if band_dim == 1
+                else jnp.einsum("kia,ksmi->ksma", mix_win, sub)
+            )
+        r = lax.axis_index(band_axis)
+        g_lo = r * nb_loc
+        w_loc = min(nb_loc, n_win)
+        ov_lo = jnp.maximum(g_lo, jnp.int32(first))
+        r_start = jnp.clip(ov_lo - g_lo, jnp.int32(0), jnp.int32(nb_loc - w_loc))
+        sub = lax.dynamic_slice_in_dim(arr_loc, r_start, w_loc, axis=band_dim)
+        g_sub = g_lo + r_start + jnp.arange(w_loc, dtype=jnp.int32)
+        rel = g_sub - jnp.int32(first)
+        in_win = (rel >= 0) & (rel < n_win)
+        mix_sub = jnp.take(mix_win, jnp.where(in_win, rel, jnp.int32(n_win)), axis=1, mode="fill", fill_value=0.0)
+        part = (
+            jnp.einsum("kia,kism->kasm", mix_sub, sub)
             if band_dim == 1
-            else jnp.einsum("kia,ksmi->ksma", mix_win, sub)
+            else jnp.einsum("kia,ksmi->ksma", mix_sub, sub)
         )
-        return jnp.concatenate([arr_loc, new_all], axis=band_dim)
+        new_all = ordered_psum(part, band_axis)
+        more_loc = more // p_band
+        return lax.dynamic_slice_in_dim(new_all, r * more_loc, more_loc, axis=band_dim)
 
-    r = lax.axis_index(band_axis)
-    g_lo = r * nb_loc
-    w_loc = min(nb_loc, n_win)
-    ov_lo = jnp.maximum(g_lo, jnp.int32(first))
-    r_start = jnp.clip(ov_lo - g_lo, jnp.int32(0), jnp.int32(nb_loc - w_loc))
-    sub = lax.dynamic_slice_in_dim(arr_loc, r_start, w_loc, axis=band_dim)
-    g_sub = g_lo + r_start + jnp.arange(w_loc, dtype=jnp.int32)
-    rel = g_sub - jnp.int32(first)
-    in_win = (rel >= 0) & (rel < n_win)
-    mix_sub = jnp.take(mix_win, jnp.where(in_win, rel, jnp.int32(n_win)), axis=1, mode="fill", fill_value=0.0)
-    part = (
-        jnp.einsum("kia,kism->kasm", mix_sub, sub)
-        if band_dim == 1
-        else jnp.einsum("kia,ksmi->ksma", mix_sub, sub)
-    )
-    new_all = ordered_psum(part, band_axis)
-
-    nb_full = p_band * nb_loc
-    more_loc = more // p_band
-    l_new = nb_loc + more_loc
-    g_out = r * l_new + jnp.arange(l_new, dtype=jnp.int32)
-    bcast = (None, slice(None), None, None) if band_dim == 1 else (None, None, None, slice(None))
-
-    in_new = g_out >= nb_full
-    new_idx = jnp.where(in_new, g_out - nb_full, jnp.int32(0))
-    out = jnp.where(in_new[bcast], jnp.take(new_all, new_idx, axis=band_dim), jnp.zeros((), dtype=arr_loc.dtype))
-
-    loc_0 = g_out - g_lo
-    in_0 = (loc_0 >= 0) & (loc_0 < nb_loc)
-    out = jnp.where(in_0[bcast], jnp.take(arr_loc, jnp.where(in_0, loc_0, jnp.int32(0)), axis=band_dim), out)
-
-    max_shift = (p_band - 1) * more_loc
-    max_hops = min(p_band - 1, -(-max_shift // nb_loc)) if max_shift > 0 else 0
-    perm = [(i, (i - 1) % p_band) for i in range(p_band)]
-    cur = None
-    for hop in range(1, max_hops + 1):
-        m_k = min(nb_loc, max_shift - (hop - 1) * nb_loc)
-        src_slice = lax.slice_in_dim(arr_loc if cur is None else cur, 0, m_k, axis=band_dim)
-        cur = lax.ppermute(src_slice, axis_name=band_axis, perm=perm)
-        loc_k = g_out - (r + hop) * nb_loc
-        in_k = ((r + hop) < p_band) & (loc_k >= 0) & (loc_k < m_k)
-        out = jnp.where(in_k[bcast], jnp.take(cur, jnp.where(in_k, loc_k, jnp.int32(0)), axis=band_dim), out)
-    return out
+    return _compiled(mesh, _forces_mix_window, (spec, REP), spec)
 
 
 @lru_cache(maxsize=8)
 def _behind_program(mesh, by_band, by_point, both: bool, first: int, n_win: int):
     """The orbitals at the points, by band and (``both``) by point, with ``sum_i mix[i, a] psi_i`` behind them."""
-    band_ax_rows = by_band[1] if len(by_band) > 1 else None
-    band_ax_cols = by_point[3] if (both and len(by_point) > 3) else None
-    if band_ax_rows is not None and not isinstance(band_ax_rows, str):
-        raise ValueError(f"_behind_program: unsupported band sharding {band_ax_rows!r} on psi_nmu")
-    if band_ax_cols is not None and not isinstance(band_ax_cols, str):
-        raise ValueError(f"_behind_program: unsupported band sharding {band_ax_cols!r} on psi_mun")
-    p_rows = int(mesh.shape[band_ax_rows]) if isinstance(band_ax_rows, str) else 1
-    p_cols = int(mesh.shape[band_ax_cols]) if isinstance(band_ax_cols, str) else 1
+    from common.staged_reshard import concatenate_sharded_axis
+
+    mix_rows = _mix_window_program(mesh, by_band, 1, first, n_win)
+    mix_cols = _mix_window_program(mesh, by_point, 3, first, n_win) if both else None
+    sh_band = NamedSharding(mesh, by_band)
     if both:
+        sh_point = NamedSharding(mesh, by_point)
+
         def forces_append_states_both(rows, columns, mix):
-            r_out = _append_states_along_band(
-                rows, mix, first=first, n_win=n_win, band_dim=1, band_axis=band_ax_rows, p_band=p_rows)
-            c_out = _append_states_along_band(
-                columns, mix, first=first, n_win=n_win, band_dim=3, band_axis=band_ax_cols, p_band=p_cols)
-            return r_out, c_out
-        return _compiled(mesh, forces_append_states_both, (by_band, by_point, REP), (by_band, by_point))
+            r_new = mix_rows(rows, mix)
+            c_new = mix_cols(columns, mix)
+            return (
+                concatenate_sharded_axis((rows, r_new), 1, mesh, by_band),
+                concatenate_sharded_axis((columns, c_new), 3, mesh, by_point),
+            )
+        return jax.jit(forces_append_states_both, out_shardings=(sh_band, sh_point))
 
     def forces_append_states_rows(rows, mix):
-        return _append_states_along_band(
-            rows, mix, first=first, n_win=n_win, band_dim=1, band_axis=band_ax_rows, p_band=p_rows)
-    fn = _compiled(mesh, forces_append_states_rows, (by_band, REP), by_band)
+        r_new = mix_rows(rows, mix)
+        return concatenate_sharded_axis((rows, r_new), 1, mesh, by_band)
+    fn = jax.jit(forces_append_states_rows, out_shardings=sh_band)
     return lambda rows, _columns, mix: (fn(rows, mix), None)
 
 
@@ -508,39 +496,36 @@ def _empty(prep: "Preparation", rows, dtype=None):
 class Stack:
     """``n`` matrices per q, distributed, that wait between the stages; zero until written.
 
-    On the devices where that leaves every stage its room, else on the host, and on disk where that is full too.
-    Non-device Hermitian stacks (``hermitian=True``, the default) mirror-half pack each face on square meshes
-    (``px == py``, local tile ``B >= 2``) via :mod:`common.hermitian_pack`, halving host RAM, scratch disk, and
-    PCIe/CPU transfer volume while keeping device-tier stacks unpacked and zero-copy.
-    LorraX judges the host by the memory that is available now, so it is told of what other stacks were promised
-    and have not written yet.  ``waits``: never on the devices, for what is read a few times in the whole pass: the largest
-    arrays come after it.  ``rows``: the only q that will be written.
+    Defaults to off-device ``waits=True`` mirror-half :class:`common.q_store.PackedHermitianQStore`
+    (host RAM or scratch disk when host RAM is tight), freeing 15–22 GB/GPU on production supercells.
+    Compactly sizes the backing store to ``n * len(rows)`` when ``rows`` is given, bounds simultaneous
+    waiting disk-spill file descriptors in :meth:`add`, and handles partial-written multi-q spans safely.
     """
 
     waiting = ()                                                    # (weights, q, stack of parts) that are not mixed yet
 
     def __init__(
         self, prep: "Preparation", n: int, *,
-        readonly_ok: bool = False, waits: bool = False, rows=None, hermitian: bool = True,
+        readonly_ok: bool = False, waits: bool = True, rows=None, hermitian: bool = True,
     ):
         from common.q_sweep import allocate_q_spill_output
         self.prep, self.n, self.written, self.waiting = prep, int(n), set(), []
         self.real = bool(prep.real.all())
         self.hermitian = bool(hermitian)
         kind = np.float64 if self.real else np.complex128
-        self.slots = self.n * (prep.n_q if rows is None else len(rows))
+        self._row_offset = 0 if rows is None else int(rows.start)
+        self._row_stride = int(prep.n_q) if rows is None else len(rows)
+        self.slots = self.n * self._row_stride
         itemsize = np.dtype(kind).itemsize
         full_size = float(self.slots) * prep.n_mu**2 * itemsize / prep.mesh.size
         dev_tier = (not waits) and prep.roomy(full_size)
-        pack_shape = hermitian_pack_shape(prep.n_mu, prep.mesh) if (self.hermitian and not dev_tier) else None
-        self._packed = pack_shape is not None
-        self._pack_shape = pack_shape
-        if self._packed:
-            shape = (self.n * prep.n_q, pack_shape[0], pack_shape[1])
+        want_pack = bool(self.hermitian and not dev_tier)
+        pack_shape = hermitian_pack_shape(prep.n_mu, prep.mesh) if want_pack else None
+        if pack_shape is not None:
             size = float(self.slots) * float(pack_shape[0]) * float(pack_shape[1]) * itemsize / prep.mesh.size
         else:
-            shape = (self.n * prep.n_q, prep.n_mu, prep.n_mu)
             size = full_size
+        shape = (self.slots, prep.n_mu, prep.n_mu)
         live_host = (
             0.0
             if dev_tier
@@ -552,7 +537,9 @@ class Stack:
         )
         self.store = allocate_q_spill_output(
             shape, kind, NamedSharding(prep.mesh, FACE), tag="forces", as_q_store=True, qm_bytes=size,
-            live_host_bytes=live_host, tier="device" if dev_tier else None)
+            live_host_bytes=live_host, scratch_dir=_prep_scratch_dir(prep),
+            tier="device" if dev_tier else None, hermitian_pack=want_pack,
+        )
         if readonly_ok and self.store.tier == "host" and hasattr(self.store, "readonly_ok"):
             self.store.readonly_ok = True
         self.host_bytes = size if self.store.tier == "host" else 0.0
@@ -566,21 +553,39 @@ class Stack:
         ), 3)
 
     @property
+    def _packed(self) -> bool:
+        return bool(self.store is not None and getattr(self.store, "is_packed", False))
+
+    @property
+    def _pack_shape(self) -> tuple[int, int] | None:
+        return self.store.pack_shape if self._packed else None
+
+    @property
     def promised(self) -> float:
         """Bytes per device of host memory that are not written yet."""
         if self.prep is None or self.store.tier != "host":
             return 0.0
         return self.host_bytes * (1.0 - len(self.written) / max(1, self.slots))
 
+    def _slot(self, row: int, iq: int) -> int:
+        rel = int(iq) - self._row_offset
+        if rel < 0 or rel >= self._row_stride:
+            raise IndexError(
+                f"Stack q-index {iq} outside allocated window "
+                f"[{self._row_offset}, {self._row_offset + self._row_stride})"
+            )
+        return int(row) * self._row_stride + rel
+
     def _row_pack_shape(self, row: int) -> tuple[int, int] | None:
         del row
-        return self._pack_shape if self._packed else None
+        return self._pack_shape
 
     def _slot_matrix_bytes(self, rows) -> float:
         """Bytes per device of one stored slot (packed or unpacked) for ``rows``."""
         elem = 8.0 if self.real else 16.0
-        if self._packed:
-            return elem * len(rows) * float(self._pack_shape[0]) * float(self._pack_shape[1]) / self.prep.mesh.size
+        ps = self._pack_shape
+        if ps is not None:
+            return elem * len(rows) * float(ps[0]) * float(ps[1]) / self.prep.mesh.size
         return self.prep.matrix(rows)
 
     def _host_slot_ref(self, row: int, iq: int):
@@ -589,59 +594,91 @@ class Stack:
             return False
         if (row, iq) not in self.written:
             return None
-        return self.store, row * self.prep.n_q + iq
+        return self.store, self._slot(row, iq)
+
+    def _prefetch_row(self, row: int, rows) -> None:
+        """Lookahead prefetch of all written slots of ``row`` in ``rows`` on non-device stores."""
+        if self.store is None or self.store.tier == "device":
+            return
+        slots = [self._slot(row, iq) for iq in rows if (row, iq) in self.written]
+        if slots:
+            self.store.prefetch(slots if len(slots) > 1 else slots[0])
+
+    def _read_rows(self, row: int, rows, *, packed: bool):
+        """Read ``rows`` of ``row`` handling all-unwritten, all-written, and partially-written spans safely."""
+        from common.host_spill import safe_delete_owned
+        from common.q_store import update_q_span
+        prep = self.prep
+        use_packed = bool(packed and self._packed)
+        tail = self._pack_shape if use_packed else (prep.n_mu, prep.n_mu)
+        dt = np.float64 if self.real else np.complex128
+        flags = [(row, iq) in self.written for iq in rows]
+        if not any(flags):
+            return jnp.zeros((len(rows), *tail), dt, device=NamedSharding(prep.mesh, FACE))
+        agree = bool(self.store.tier == "disk")
+        reader = self.store.get_packed_device if use_packed else self.store.get_device
+        if all(flags):
+            s0 = self._slot(row, rows.start)
+            return reader(s0, s0 + len(rows), copy_if_resident=True, agree=agree)
+        out = jnp.zeros((len(rows), *tail), dt, device=NamedSharding(prep.mesh, FACE))
+        n_r, i = len(flags), 0
+        while i < n_r:
+            if not flags[i]:
+                i += 1
+                continue
+            j = i + 1
+            while j < n_r and flags[j]:
+                j += 1
+            s0 = self._slot(row, rows.start + i)
+            part = reader(s0, s0 + (j - i), copy_if_resident=True, agree=agree)
+            try:
+                out = update_q_span(out, part, i, prep.mesh)
+            finally:
+                safe_delete_owned(part, self.store.raw)
+            i = j
+        return out
 
     def _get_raw(self, row: int, rows):
         """Read raw stored ``(len(rows), p_h, p_w)`` (packed) or ``(len(rows), n_mu, n_mu)`` on ``store.dtype``."""
-        prep, first = self.prep, row * self.prep.n_q
-        if (row, rows.start) not in self.written:
-            tail = self._pack_shape if self._packed else (prep.n_mu, prep.n_mu)
-            dt = np.float64 if self.real else np.complex128
-            return jnp.zeros((len(rows), *tail), dt, device=NamedSharding(prep.mesh, FACE))
-        return self.store.get_device(first + rows.start, first + rows.stop, copy_if_resident=True)
+        return self._read_rows(row, rows, packed=True)
 
     def _put_raw(self, row: int, rows, x, *, writer=None) -> None:
         """Write raw packed (or unpacked) device tensor ``x`` directly into ``self.store``."""
+        slot0 = self._slot(row, rows.start)
+        put_fn = self.store.put_packed_device if self._packed else self.store.put_device
         if writer is not None:
-            self.store.put_device(row * self.prep.n_q + rows.start, x, delete=True, writer=writer)
+            put_fn(slot0, x, delete=True, writer=writer)
         else:
-            self.store.put_device(row * self.prep.n_q + rows.start, x, delete=True)
+            put_fn(slot0, x, delete=True)
+            if self.store.tier == "disk":
+                self.store.flush(agree=True)
         self.written.update((row, iq) for iq in rows)
 
     def put(self, row: int, rows, x, weight=None, *, keep: bool = False, writer=None) -> None:
         """``x`` ``(q, n, n)`` for the q in ``rows``; times ``weight[iq]``.  It is gone then, unless the caller ``keep``s it."""
-        from common.host_spill import safe_delete_owned
         self.settle()
         given, x = x, algebra.in_field(x, self.prep.mesh, real=self.real)
         if weight is not None:
             w = everywhere(np.asarray(weight)[rows.start:rows.stop, None, None], self.prep.mesh)
             x = x * w
-        if self._packed:
-            x_packed = pack_hermitian_face_program(self.prep.mesh)(x)
-            if not (keep and x is given):
-                safe_delete_owned(x, x_packed)
-            x = x_packed
-            delete = True
-        else:
-            delete = not (keep and x is given)
+        delete = not (keep and x is given)
+        slot0 = self._slot(row, rows.start)
         if writer is not None:
-            self.store.put_device(row * self.prep.n_q + rows.start, x, delete=delete, writer=writer)
+            self.store.put_device(slot0, x, delete=delete, writer=writer)
         else:
-            self.store.put_device(row * self.prep.n_q + rows.start, x, delete=delete)
+            self.store.put_device(slot0, x, delete=delete)
+            if self.store.tier == "disk":
+                self.store.flush(agree=True)
         self.written.update((row, iq) for iq in rows)
 
     def get(self, row: int, rows):
         """The same, real where all these q equal their opposites."""
-        from common.host_spill import safe_delete, safe_delete_owned
+        from common.host_spill import safe_delete
         self.settle()
-        prep, first = self.prep, row * self.prep.n_q
-        if (row, rows.start) not in self.written:
+        prep = self.prep
+        if not any((row, iq) in self.written for iq in rows):
             return _empty(prep, rows)
-        raw = self.store.get_device(first + rows.start, first + rows.stop, copy_if_resident=True)
-        if self._packed:
-            unpacked = unpack_hermitian_face_program(prep.mesh)(raw)
-            safe_delete_owned(raw, unpacked)
-            raw = unpacked
+        raw = self._read_rows(row, rows, packed=False)
         out = algebra.in_field(raw, prep.mesh, real=bool(prep.real[rows.start:rows.stop].all()))
         if out is not raw:
             safe_delete(raw)
@@ -688,7 +725,12 @@ class Stack:
                         row_slots.append(None)
                     else:
                         store_l, slot_idx = ref
-                        row_slots.append(store_l.get_host(slot_idx, agree=False))
+                        slot_map = (
+                            store_l.get_packed_host(slot_idx, agree=False)
+                            if getattr(store_l, "is_packed", False)
+                            else store_l.get_host(slot_idx, agree=False)
+                        )
+                        row_slots.append(slot_map)
                         any_written = True
                 slot_maps_by_q.append(row_slots)
             if any_written:
@@ -721,7 +763,9 @@ class Stack:
         if rem:
             total_t = tuple(total)
             n_out = len(total_t)
-            for l_idx in rem:
+            for idx, l_idx in enumerate(rem):
+                if idx + 1 < len(rem):
+                    self._prefetch_row(rem[idx + 1], rows)
                 x = self.get(l_idx, rows)
                 w_col = np.ascontiguousarray(w_np[:, l_idx])
                 res_dt = jnp.result_type(total_t[0].dtype, w_col.dtype, x.dtype)
@@ -745,7 +789,9 @@ class Stack:
 
         On the host the parts wait for :meth:`settle`: the times and powers of a stack would each go through memory for every
         frequency, 27 matrices of 0.8 GB on each of four devices with 368 atoms, while the devices are idle.
+        On disk tier, auto-settles once ``_MAX_WAITING_DISK_BLOCKS`` waiting blocks accumulate to bound open FDs.
         """
+        from common.q_store import AsyncQStoreWriter
         w_np = np.asarray(weights)
         if not (w_np.any() and parts):
             return
@@ -754,12 +800,18 @@ class Stack:
             return
         held = Stack(self.prep, len(parts), readonly_ok=True, waits=True, rows=rows, hermitian=self.hermitian)
         try:
-            for r, x in enumerate(parts):
-                held.put(r, rows, x, keep=True)
+            with AsyncQStoreWriter(held.store) as writer:
+                for r, x in enumerate(parts):
+                    held.put(r, rows, x, keep=True, writer=writer)
         except BaseException:
             held.release()
             raise
         self.waiting.append((w_np, rows, held))
+        disk_waiting = sum(
+            1 for *_, h in self.waiting if getattr(getattr(h, "store", None), "tier", None) == "disk"
+        )
+        if disk_waiting >= _MAX_WAITING_DISK_BLOCKS:
+            self.settle()
 
     def _add_now(self, w_np, rows, parts) -> None:
         q, parts_t = self.prep.q_weight[rows.start:rows.stop], tuple(parts)
@@ -770,7 +822,10 @@ class Stack:
             and tuple(int(d) for d in parts_t[0].shape[1:]) == self._pack_shape
             and not np.iscomplexobj(w_np)
         )
-        for l_i in (int(l_idx) for l_idx in np.flatnonzero(np.any(w_np, axis=0))):
+        l_active = [int(l_idx) for l_idx in np.flatnonzero(np.any(w_np, axis=0))]
+        for idx, l_i in enumerate(l_active):
+            if idx + 1 < len(l_active):
+                self._prefetch_row(l_active[idx + 1], rows)
             x = self._get_raw(l_i, rows) if packed_io else self.get(l_i, rows)
             w_mat = np.ascontiguousarray(w_np[:, l_i, None] * q[None, :])
             res_dt = jnp.result_type(x.dtype, w_mat.dtype, *(p.dtype for p in parts_t))
@@ -811,6 +866,9 @@ class Stack:
                     rem_uses[id(held)] = rem_uses.get(id(held), 0) + 1
                 for i in range(0, len(parts), most):
                     some = parts[i:i + most]
+                    nxt = parts[i + most:i + 2 * most]
+                    for _, held_n, r_n in nxt:
+                        held_n._prefetch_row(r_n, rows)
                     p_batch = [
                         held._get_raw(r, rows) if all_packed else held.get(r, rows)
                         for _, held, r in some
@@ -825,6 +883,8 @@ class Stack:
                         if rem_uses[hid] == 0 and hid not in released:
                             held.release()
                             released.add(hid)
+            if self.store is not None and self.store.tier == "disk":
+                self.store.flush(agree=True)
         finally:
             for *_, held in waiting:
                 if id(held) not in released:
@@ -860,6 +920,13 @@ class Joined(Stack):
     def _host_slot_ref(self, row: int, iq: int):
         a, b = self.parts
         return a._host_slot_ref(row, iq) if row < a.n else b._host_slot_ref(row - a.n, iq)
+
+    def _prefetch_row(self, row: int, rows) -> None:
+        a, b = self.parts
+        if row < a.n:
+            a._prefetch_row(row, rows)
+        else:
+            b._prefetch_row(row - a.n, rows)
 
     def get(self, row: int, rows):
         a, b = self.parts
@@ -938,13 +1005,16 @@ class Preparation:
         self._atoms_set1 = None
         self._local_functions_set0 = None
         self._local_functions_set1 = None
+        self._dyson_target_bytes = None
         self._fields_aside_host_bytes = 0.0
         self._closure_aside_host_bytes = 0.0
+        self._other_aside_host_bytes = 0.0
         self._closure_ref = None
         self._has_bt_window = False
         self._bt_n_external = 0
         self._bt_n_internal = 0
         self._odd_part = 0.0
+        self.real = np.zeros(self.n_q, bool)
         self._fixed_q = np.zeros(self.n_q, bool)
         self._frame_real = np.zeros(self.n_q, bool)
         self.crystal = self.potentials = self.fields = self.frame = self.closure = self.stored = None
@@ -1013,6 +1083,8 @@ class Preparation:
         from common.collectives import is_host_spill
         from common.host_spill import safe_delete, spill_tree_to_host
         stored = reader = None
+        local_parked = None
+        local_host_b = 0.0
         try:
             reader = bt._zeta_reader(zeta_source, meta, mesh_xy)
             with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
@@ -1042,6 +1114,16 @@ class Preparation:
                         "alias_free": bool(btf.is_alias_free_wfn_grid(self.crystal.blocks.index, self.crystal.grid)),
                     }
                 self.lap("orbital tables")
+            # L3-f: park local_functions before _stored_moments & _fields (untouched until Closure.__init__).
+            if isinstance(self.local_functions, jax.Array) and not self.local_functions.is_deleted():
+                loc_arr = self.local_functions
+                self.local_functions = None
+                self._local_functions_set0 = None
+                self._local_functions_set1 = None
+                local_parked, local_host_b = self._park_arrays(
+                    (loc_arr,), tag="forces_local_functions", kind="other",
+                )
+                del loc_arr
             with _bind_live_stages(meta):
                 with timing.section("forces.moments", announce=True, label="Forces: moments"):
                     from common.q_store import AsyncQStoreWriter
@@ -1052,7 +1134,9 @@ class Preparation:
                     reader = None
                     if self.n_q > 0 and hasattr(self.potentials, "prefetch"):
                         self.potentials.prefetch(0)
-                    stored = bt._stored_moments(wfns, meta, config, levels, self.qids, mesh_xy)
+                    stored = bt._stored_moments(
+                        wfns, meta, config, levels, self.qids, mesh_xy, available_device_bytes=0.0,
+                    )
                     self.lap("stored moments", *([stored.raw] if getattr(stored, "is_resident", False) else []))
                     self.real = np.zeros(self.n_q, bool)                    # q = -q, and so are its matrices (under TRS)
                     self._fields(V_q)
@@ -1072,12 +1156,23 @@ class Preparation:
             self.crystal = self.potentials.crystal = replace(self.crystal, sets=[])
             if old_sets:
                 safe_delete(*(a for s in old_sets for a in (s.theta, s.constant, s.kernel)))
+            if local_parked is not None:
+                parked_tmp, local_parked = local_parked, None
+                restored_loc = self._restore_arrays(parked_tmp, local_host_b, kind="other")[0]
+                local_host_b = 0.0
+                self.local_functions = restored_loc
+                self._local_functions_set0 = restored_loc
+                self._local_functions_set1 = restored_loc
             #: Whether time reversal holds AND q and -q are both in the sum (or all q are TRIM):
             #: then time reversal maps every term at (k, q) to its conjugate at (-k, -q).
             all_trim = all(int(row) == int(self.q_neg[int(row)]) for row in self.qids)
             self.even = bool(self.trs_holds) and ((bool(self.real.all()) and all_trim) or self.n_q == int(sym.nk_tot)) and (
                 carriers is None or uneven_in_time(wfn, carriers, energy=self.energy) < 1.0e-6)
         except BaseException as exc:
+            if local_parked is not None:
+                self._discard_parked(local_parked, local_host_b, kind="other")
+                local_parked = None
+                local_host_b = 0.0
             if stored is not None:
                 stored.release()
             if reader is not None:
@@ -1095,7 +1190,6 @@ class Preparation:
         if stack is None:
             return None
         stack.settle()
-        was_packed = bool(getattr(stack, "_packed", False))
         setattr(self, attr, None)
         self.stacks.discard(stack)
         stack.prep = None
@@ -1111,8 +1205,6 @@ class Preparation:
                 return DeviceQStore(sub, mesh_xy=self.mesh)
             if hasattr(store, "release_slot"):
                 store.release_slot(n_keep, int(store.n_q))
-        if was_packed and store.tier != "device":
-            return _PackedHermitianQStore(store, n_mu=self.n_mu, mesh_xy=self.mesh)
         return store
 
     def extract_handoff(self, *, need_electrons: bool | None = None) -> bt.BandTailHandoff:
@@ -1174,6 +1266,107 @@ class Preparation:
             all_fixed_trim=all_fixed_trim,
         )
 
+    @property
+    def dyson_target_bytes(self) -> float:
+        """Per-device GW Dyson HBM ceiling (bytes) governing parking, chunking, and tile caps."""
+        override = getattr(self, "_dyson_target_bytes", None)
+        if override is not None:
+            return float(override)
+        budget = float(getattr(self, "device_budget", 0.0) or 0.0)
+        mesh = getattr(self, "mesh", None)
+        p_sz = max(1, int(mesh.size)) if mesh is not None else 1
+        return dyson_ceiling_bytes(
+            int(getattr(self, "n_mu", 0) or 0),
+            int(getattr(self, "n_q", 1) or 1),
+            p_sz,
+            budget,
+        )
+
+    @dyson_target_bytes.setter
+    def dyson_target_bytes(self, value: float | None) -> None:
+        self._dyson_target_bytes = None if value is None else float(value)
+
+    def aside_needed(self) -> bool:
+        """Whether ``aside()`` parking must engage (never short-circuited by ``roomy()`` under large budgets)."""
+        budget = float(getattr(self, "device_budget", 0.0) or 0.0)
+        target = float(self.dyson_target_bytes)
+        if budget > 0.0 and target < budget - 1.0:
+            return True
+        roomy_fn = getattr(self, "roomy", None)
+        return not (callable(roomy_fn) and roomy_fn())
+
+    def _aside_counter_attr(self, kind: str) -> str:
+        if kind == "fields":
+            return "_fields_aside_host_bytes"
+        if kind == "closure":
+            return "_closure_aside_host_bytes"
+        return "_other_aside_host_bytes"
+
+    def _record_host_peak(self) -> None:
+        receipt = getattr(self, "receipt", None)
+        if isinstance(receipt, dict):
+            stacks_h = sum(s.host_bytes for s in getattr(self, "stacks", ()))
+            receipt["host_gb_per_rank"] = round(max(
+                receipt.get("host_gb_per_rank", 0.0),
+                (stacks_h + self._aside_host_bytes()) / 1e9,
+            ), 3)
+
+    def _park_arrays(
+        self, arrays, *, tag: str, kind: str = "other", live_host_bytes: float | None = None,
+    ):
+        """Park ``arrays`` via :class:`common.q_sweep.ParkedArraySet` with unified host-RAM accounting."""
+        from common.q_sweep import ParkedArraySet
+        live_host = (
+            float(live_host_bytes)
+            if live_host_bytes is not None
+            else self._live_host_bytes(
+                exclude_fields=(kind == "fields"),
+                exclude_closure=(kind == "closure"),
+            )
+        )
+        parked = ParkedArraySet.park(
+            arrays,
+            mesh=getattr(self, "mesh", None),
+            live_host_bytes=live_host,
+            tag=tag,
+            scratch_dir=_prep_scratch_dir(self),
+            delete=True,
+        )
+        host_b = float(parked.host_bytes)
+        if host_b > 0.0:
+            attr = self._aside_counter_attr(kind)
+            setattr(self, attr, float(getattr(self, attr, 0.0)) + host_b)
+            self._record_host_peak()
+        return parked, host_b
+
+    def _restore_arrays(self, parked, host_bytes: float, *, kind: str = "other") -> list:
+        """Restore a :class:`ParkedArraySet` created by :meth:`_park_arrays` and release its host-RAM credit."""
+        if host_bytes > 0.0:
+            attr = self._aside_counter_attr(kind)
+            setattr(self, attr, max(0.0, float(getattr(self, attr, 0.0)) - float(host_bytes)))
+        return parked.restore(consume=True)
+
+    def _discard_parked(self, parked, host_bytes: float, *, kind: str = "other") -> None:
+        """Release a :class:`ParkedArraySet` without restoring (error cleanup path)."""
+        if host_bytes > 0.0:
+            attr = self._aside_counter_attr(kind)
+            setattr(self, attr, max(0.0, float(getattr(self, attr, 0.0)) - float(host_bytes)))
+        parked.release()
+
+    @contextmanager
+    def park_aside(self, arrays, *, tag: str, kind: str = "other", live_host_bytes: float | None = None):
+        """Park ``arrays`` off GPU for the body and restore them into a mutable ``restored`` list on exit."""
+        arrs = list(arrays)
+        if not arrs:
+            yield []
+            return
+        parked, host_b = self._park_arrays(arrs, tag=tag, kind=kind, live_host_bytes=live_host_bytes)
+        restored: list = []
+        try:
+            yield restored
+        finally:
+            restored.extend(self._restore_arrays(parked, host_b, kind=kind))
+
     def _register_closure(self, closure) -> None:
         """Track the active :class:`Closure` weakly for unparked ``aside`` host-RAM reserve accounting."""
         self._closure_ref = weakref.ref(closure)
@@ -1195,21 +1388,23 @@ class Preparation:
         return fields_h + float(getattr(self, "_fields_aside_host_bytes", 0.0))
 
     def _aside_host_bytes(self) -> float:
-        """Per-device host RAM bytes currently held by ``fields`` and ``Closure.aside``."""
-        return self._fields_host_bytes() + float(getattr(self, "_closure_aside_host_bytes", 0.0))
+        """Per-device host RAM bytes currently held by ``fields``, ``Closure.aside``, and other parked pools."""
+        return (
+            self._fields_host_bytes()
+            + float(getattr(self, "_closure_aside_host_bytes", 0.0))
+            + float(getattr(self, "_other_aside_host_bytes", 0.0))
+        )
 
     def _unparked_aside_reserve_bytes(
         self, *, exclude_fields: bool = False, exclude_closure: bool = False,
     ) -> float:
         """Per-device bytes of currently GPU-resident ``fields`` + ``closure`` atoms that will park to host.
 
-        Returns ``0.0`` when ``self.roomy()`` (no ``aside`` parking will occur) and excludes any buffer
-        already parked or spilled off GPU so already-committed host pages are never double-subtracted
-        from ``MemAvailable``.
+        Returns ``0.0`` when ``not self.aside_needed()`` and excludes any buffer already parked or spilled
+        off GPU so already-committed host pages are never double-subtracted from ``MemAvailable``.
         """
         from common.q_store import is_q_store
-        roomy_fn = getattr(self, "roomy", None)
-        if callable(roomy_fn) and roomy_fn():
+        if not self.aside_needed():
             return 0.0
         p_sz = max(1, int(self.mesh.size)) if getattr(self, "mesh", None) is not None else 1
         reserve = 0.0
@@ -1257,6 +1452,48 @@ class Preparation:
             )
         )
 
+    def fields_is_chunked(self) -> bool:
+        """True iff ``self.fields`` is stored as a row-chunked :class:`ChunkedFieldsQStore`."""
+        return isinstance(getattr(self, "fields", None), ChunkedFieldsQStore)
+
+    def fields_1q_shape(self) -> tuple[int, int, int]:
+        """Logical ``(1, n_mu, n_G)`` shape of one ``q``-point of ``self.fields`` without device H2D."""
+        f = getattr(self, "fields", None)
+        if f is None:
+            return (1, int(self.n_mu), 0)
+        return (1, int(f.shape[1]), int(f.shape[2]))
+
+    def get_fields_1q(self, iq: int, *, copy_if_resident: bool = False) -> tuple:
+        """Return ``(f_1q, owned)`` for ``q``-point ``iq`` (array, QStore, or ChunkedFieldsQStore)."""
+        from common.q_store import is_q_store, slice_q_span
+        f = getattr(self, "fields", None)
+        if f is None:
+            return None, False
+        if is_q_store(f):
+            arr = f.get_device(
+                int(iq), int(iq) + 1, mesh_xy=self.mesh,
+                copy_if_resident=copy_if_resident, agree=(f.tier == "disk"),
+            )
+            owned = bool(copy_if_resident or (not f.is_resident) or (arr is not getattr(f, "raw", None)))
+            return arr, owned
+        if (not copy_if_resident) and int(f.shape[0]) == 1 and int(iq) == 0:
+            return f, False
+        arr = slice_q_span(f, int(iq), 1, self.mesh)
+        return arr, (arr is not f)
+
+    def fields_chunks(self, iq: int):
+        """Yield ``(c_lo, valid_loc, chunk_loc, chunk_arr, owned)`` across ``mu``-row chunks of ``q=iq``."""
+        f = getattr(self, "fields", None)
+        if f is None:
+            return
+        if isinstance(f, ChunkedFieldsQStore):
+            for c_lo, valid_loc, chunk_loc, ch in f.iter_chunks(int(iq)):
+                yield c_lo, valid_loc, chunk_loc, ch, True
+            return
+        arr, owned = self.get_fields_1q(int(iq), copy_if_resident=False)
+        n_loc = int(arr.shape[1]) // max(1, int(self.mesh.size))
+        yield 0, n_loc, n_loc, arr, owned
+
     def fields_for(self, rows):
         """Return device slice ``(len(rows), nu, n_G)`` for ``q`` in ``rows`` (array or QStore)."""
         from common.q_store import is_q_store
@@ -1264,7 +1501,9 @@ class Preparation:
         if f is None:
             return None
         if is_q_store(f):
-            return f.get_device(rows.start, rows.stop, copy_if_resident=True)
+            return f.get_device(
+                rows.start, rows.stop, copy_if_resident=True, agree=(f.tier == "disk"),
+            )
         return f[rows.start:rows.stop]
 
     def release(self) -> None:
@@ -1283,6 +1522,7 @@ class Preparation:
         release_spill_tree(fields)
         self._fields_aside_host_bytes = 0.0
         self._closure_aside_host_bytes = 0.0
+        self._other_aside_host_bytes = 0.0
         self._closure_ref = None
         atoms_s1, self._atoms_set1 = getattr(self, "_atoms_set1", None), None
         atoms_s0, self._atoms_set0 = getattr(self, "_atoms_set0", None), None
@@ -1348,10 +1588,10 @@ class Preparation:
     def fields_aside(self, least: float = 0.0):
         """The fields, the largest array on the devices, wait on host RAM (or scratch disk if tight) if another stage needs room.
 
-        ``least``: the part of the budget that they must take, for short stages where the way costs more than it saves.
+        ``least``: the part of the effective HBM ceiling that they must take, for short stages where the way costs more than it saves.
         """
         from common.q_store import DeviceQStore, is_q_store
-        if self.fields is None or (is_q_store(self.fields) and not self.fields.is_resident) or self.roomy():
+        if self.fields is None or (is_q_store(self.fields) and not self.fields.is_resident) or not self.aside_needed():
             yield
             return
         x = self.fields
@@ -1360,36 +1600,24 @@ class Preparation:
         parked_bytes = (
             float(x.nbytes_total()) / float(p_sz) if was_dev_store else float(x.nbytes) / float(p_sz)
         )
-        if parked_bytes < float(least) * self.device_budget:
+        eff_target = min(
+            float(getattr(self, "device_budget", 0.0) or 0.0),
+            float(self.dyson_target_bytes),
+        )
+        if parked_bytes < float(least) * eff_target:
             yield
             return
-        live_host = self._live_host_bytes(exclude_fields=True)
         self.fields = None
         mesh_restore = getattr(x, "mesh_xy", None) or getattr(self, "mesh", None)
         arr_raw = x.raw if was_dev_store else x
         del x
-        entries, _tier, host_parked = spill_aside_arrays(
-            (arr_raw,), prep=self, live_host_bytes=live_host, tag="forces_fields_aside",
-        )
+        parked, host_parked = self._park_arrays((arr_raw,), tag="forces_fields_aside", kind="fields")
         del arr_raw
-        if host_parked > 0.0:
-            self._fields_aside_host_bytes = float(getattr(self, "_fields_aside_host_bytes", 0.0)) + host_parked
-            self.receipt["host_gb_per_rank"] = round(max(
-                self.receipt.get("host_gb_per_rank", 0.0),
-                (sum(s.host_bytes for s in self.stacks) + self._aside_host_bytes()) / 1e9,
-            ), 3)
         try:
             yield
         finally:
-            if host_parked > 0.0:
-                self._fields_aside_host_bytes = max(
-                    0.0, float(getattr(self, "_fields_aside_host_bytes", 0.0)) - host_parked,
-                )
-            restored = restore_aside_arrays(entries, mesh=mesh_restore)[0]
-            self.fields = (
-                _wrap_fields_qstore(DeviceQStore(restored, mesh_xy=mesh_restore), mesh_xy=mesh_restore)
-                if was_dev_store else restored
-            )
+            restored = self._restore_arrays(parked, host_parked, kind="fields")[0]
+            self.fields = DeviceQStore(restored, mesh_xy=mesh_restore) if was_dev_store else restored
 
     def run(self, stage, operands, *tables, **static):
         n_grp = int(operands[0].shape[0]) if (operands and getattr(operands[0], "ndim", 0) >= 1) else int(self.n_q)
@@ -1701,7 +1929,8 @@ class Preparation:
                         safe_delete_owned(f_iq, fields_raw)
             with _bind_live_stages(self.meta):
                 stored1 = bt._stored_moments(
-                    self.wfns, self.meta, self.config, self.levels, self.qids, self.mesh, only_set1=True,
+                    self.wfns, self.meta, self.config, self.levels, self.qids, self.mesh,
+                    available_device_bytes=0.0, only_set1=True,
                 )
                 try:
                     with AsyncQStoreWriter(self.stored.store) as writer:
@@ -1834,40 +2063,68 @@ class Preparation:
                                     )
                         if not (keep_real_fields and not jnp.iscomplexobj(f)):
                             f = f if jnp.iscomplexobj(f) else complex_rows(f, waves.partner, mesh)
-                        if self.n_q == 1:
-                            self.fields = f
-                        else:
-                            if self.fields is None:                     # filled in place: a second copy may not fit
-                                total_fields_bytes = (
-                                    float(self.n_q) * float(np.prod(f.shape[1:], dtype=float))
-                                    * float(np.dtype(f.dtype).itemsize) / max(1, int(mesh.size))
+                        if self.fields is None:                         # allocate once for ALL n_q >= 1 (no Gamma bypass)
+                            p_sz = max(1, int(mesh.size))
+                            n_mu_f = int(f.shape[1])
+                            n_loc_f = n_mu_f // p_sz
+                            fields_1q_bytes = (
+                                float(np.prod(f.shape[1:], dtype=float))
+                                * float(np.dtype(f.dtype).itemsize) / float(p_sz)
+                            )
+                            total_fields_bytes = float(self.n_q) * fields_1q_bytes
+                            eff_target = float(self.dyson_target_bytes)
+                            if eff_target <= 0.0:
+                                eff_target = float(getattr(self, "device_budget", 0.0) or 0.0)
+                            need_chunked = (
+                                eff_target > 0.0
+                                and fields_1q_bytes > _FIELDS_CHUNK_TRIGGER_FRAC * eff_target
+                                and n_loc_f > 1
+                            )
+                            if need_chunked:
+                                from common.q_sweep import allocate_q_spill_output
+                                chunk_cap = min(
+                                    _FIELDS_CHUNK_MAX_BYTES,
+                                    max(1.0, _FIELDS_CHUNK_TRIGGER_FRAC * eff_target),
                                 )
-                                budget = float(getattr(self, "device_budget", 0.0) or 0.0)
-                                if budget > 0.0 and total_fields_bytes > _FIELDS_QSTORE_SHARE * budget:
-                                    from common.q_sweep import allocate_q_spill_output
-                                    self.fields = _wrap_fields_qstore(
-                                        allocate_q_spill_output(
-                                            (self.n_q, *f.shape[1:]), f.dtype, f.sharding,
-                                            tag="forces_fields", as_q_store=True,
-                                            live_host_bytes=self._live_host_bytes(), tier=None,
-                                        ),
-                                        mesh_xy=mesh,
-                                    )
-                                    if self.fields.tier == "host" and hasattr(self.fields, "readonly_ok"):
-                                        self.fields.readonly_ok = True
-                                    self.receipt["host_gb_per_rank"] = round(max(
-                                        self.receipt.get("host_gb_per_rank", 0.0),
-                                        (sum(s.host_bytes for s in self.stacks) + self._fields_host_bytes()) / 1e9,
-                                    ), 3)
-                                else:
-                                    self.fields = jnp.zeros((self.n_q, *f.shape[1:]), f.dtype, device=f.sharding)
-                            if is_q_store(self.fields):
-                                self.fields.put_device(iq, f, delete=True)
+                                k_chunks = min(n_loc_f, max(2, int(math.ceil(fields_1q_bytes / chunk_cap))))
+                                chunk_loc = -(-n_loc_f // k_chunks)
+                                inner_store = allocate_q_spill_output(
+                                    (self.n_q * k_chunks, p_sz * chunk_loc, int(f.shape[2])),
+                                    f.dtype, f.sharding,
+                                    tag="forces_fields", as_q_store=True,
+                                    live_host_bytes=self._live_host_bytes(),
+                                    scratch_dir=_prep_scratch_dir(self), tier=None,
+                                )
+                                self.fields = ChunkedFieldsQStore(
+                                    inner_store, n_q=self.n_q, n_mu=n_mu_f, n_chunks=k_chunks, mesh_xy=mesh,
+                                )
+                                if self.fields.tier == "host" and hasattr(self.fields, "readonly_ok"):
+                                    self.fields.readonly_ok = True
+                                self._record_host_peak()
+                            elif eff_target > 0.0 and total_fields_bytes > _FIELDS_QSTORE_SHARE * eff_target:
+                                from common.q_sweep import allocate_q_spill_output
+                                self.fields = allocate_q_spill_output(
+                                    (self.n_q, *f.shape[1:]), f.dtype, f.sharding,
+                                    tag="forces_fields", as_q_store=True,
+                                    live_host_bytes=self._live_host_bytes(),
+                                    scratch_dir=_prep_scratch_dir(self), tier=None,
+                                )
+                                if self.fields.tier == "host" and hasattr(self.fields, "readonly_ok"):
+                                    self.fields.readonly_ok = True
+                                self._record_host_peak()
+                            elif self.n_q == 1:
+                                self.fields = f
                             else:
-                                self.fields = update_q_span(self.fields, f, iq, mesh)
+                                self.fields = jnp.zeros((self.n_q, *f.shape[1:]), f.dtype, device=f.sharding)
+                        if is_q_store(self.fields):
+                            self.fields.put_device(iq, f, delete=True)
+                        elif self.fields is not f:
+                            self.fields = update_q_span(self.fields, f, iq, mesh)
                     self.frame.put(0, rows, frame["h_sub"], writer=writer)
                     if getattr(self, "_frame_h_inv", None) is not None:
                         self._frame_h_inv.put(0, rows, frame["h_inv"], writer=writer)
+            if is_q_store(self.fields) and self.fields.tier == "disk":
+                self.fields.flush(agree=True)
         finally:
             for cv in cached_v.values():
                 safe_delete_owned(cv, coulomb.raw)

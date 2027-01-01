@@ -21,6 +21,7 @@ The physics is LorraX's: ``H`` is :func:`psp.dft_operators.apply_H_k_streamed`, 
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from pathlib import Path
@@ -38,9 +39,23 @@ from .planewaves import (
     REP, ROWS, Orbitals, _compiled, _slice_rows_local_program, complex_rows, project_out_rows)
 
 #: Maximum share of the per-device budget that resident grid-space occupied ``MeanField.psi`` may occupy.
-#: Above this share (e.g. 500-1000 atom ``nk=4`` systems), ``self.psi`` stays ``None`` (0 B persistent HBM)
-#: and ``density`` / ``on`` / ``relax`` / ``force`` transform ``self.occupied.rows`` in bounded chunks on-the-fly.
 _OCC_PSI_GRID_SHARE = 0.12
+#: Share of Dyson target allowed for ``MeanField.psi`` during CG once bands/fields/atoms/Stacks are parked.
+_OCC_PSI_CG_SHARE = 0.35
+
+
+def _temp_rows_ctx(orbitals):
+    return orbitals.temp_rows() if hasattr(orbitals, "temp_rows") else nullcontext(orbitals.rows)
+
+
+def _temp_split_ctx(orbitals):
+    return orbitals.temp_split() if hasattr(orbitals, "temp_split") else nullcontext(getattr(orbitals, "split", None))
+
+
+def _orb_rows_shape(orbitals) -> tuple[int, int, int]:
+    if hasattr(orbitals, "rows_shape"):
+        return tuple(int(d) for d in orbitals.rows_shape)
+    return tuple(int(d) for d in orbitals.rows.shape)
 
 
 def head_wanted(config) -> bool:
@@ -252,7 +267,11 @@ def _merge_ket_pairs(pairs, occupied=None) -> list[tuple]:
     order: list[tuple[int, tuple]] = []
     groups: dict[tuple[int, tuple], list] = {}
     for orb, chi in pairs:
-        key = (id(orb.rows), tuple(int(s) for s in np.shape(chi)))
+        backing = orb.raw_rows if hasattr(orb, "raw_rows") else getattr(orb, "rows", None)
+        if backing is None:
+            backing = orb.raw_split if hasattr(orb, "raw_split") else getattr(orb, "split", None)
+        orb_key = id(backing) if backing is not None else id(orb)
+        key = (orb_key, tuple(int(s) for s in np.shape(chi)))
         if key not in groups:
             order.append(key)
             groups[key] = [orb, chi, False]
@@ -338,6 +357,22 @@ def _to_grid_real_gamma_program(mesh, plan):
         return unpack_real_pairs(r, int(c.shape[0]))[None]
 
     return _compiled(mesh, _mf_to_grid_real_gamma, (ROWS, REP), ROWS)
+
+
+@lru_cache(maxsize=2)
+def _to_grid_real_gamma_split_program(mesh, plan):
+    """Transform real-gauge Gamma ``split`` rows directly to real ``float64`` grid values (2-for-1 IFFTs)."""
+    n_r = int(np.prod(plan.fft_grid))
+
+    def _mf_to_grid_real_gamma_split(split_rows, index, partner):
+        s, ix, part = split_rows[0], index[0], partner[0]
+        n = int(s.shape[0])
+        pad = n % 2
+        s_in = jnp.pad(s, ((0, pad), (0, 0))) if pad else s
+        z = plan.to_rbox(pair_real_rows(s_in, part), ix, norm="ortho", compact_index=True).reshape(-1, n_r)
+        return unpack_real_pairs(z, n)[None]
+
+    return _compiled(mesh, _mf_to_grid_real_gamma_split, (ROWS, REP, REP), ROWS)
 
 
 @lru_cache(maxsize=2)
@@ -724,35 +759,51 @@ class MeanField:
         #: A weight ``w`` of a plain sum over points as a density: ``dn = scale w`` for one orbital per k.
         self.scale = prep.g_s * n_r / (n_k * float(wfn.cell_volume))
         self.volume_element = float(wfn.cell_volume) / n_r
+        self.stored = stored
         self._real_gamma = bool(getattr(self.occupied, "real_gamma", False) and spheres.partner is not None)
         self._partner = put(spheres.partner) if self._real_gamma else None
-        # Wall #2B Fix F2: keep grid-space occupied psi resident only when <= 12% of per-device budget.
-        n_occ_pad = int(self.occupied.rows.shape[1])
+        # Guardrail #3: keep grid-space occupied psi resident during CG once bands/fields/atoms/Stacks are parked.
+        n_occ_pad = int(_orb_rows_shape(self.occupied)[1])
         occ_psi_grid_bytes = (
             float(8 if self._real_gamma else 16) * float(n_k) * float(n_occ_pad)
             * float(spheres.spins) * float(n_r) / max(1, int(prep.mesh.size))
         )
         dev_budget = getattr(prep, "device_budget", None)
-        keep_psi = (
-            dev_budget is None
-            or float(dev_budget) <= 0.0
-            or occ_psi_grid_bytes <= _OCC_PSI_GRID_SHARE * float(dev_budget)
-        )
+        if dev_budget is None or float(dev_budget) <= 0.0:
+            keep_psi = True
+        else:
+            eff_target = min(
+                float(dev_budget),
+                float(getattr(prep, "dyson_target_bytes", dev_budget) or dev_budget),
+            )
+            psi_cap = max(_OCC_PSI_GRID_SHARE * float(dev_budget), _OCC_PSI_CG_SHARE * eff_target)
+            keep_psi = occ_psi_grid_bytes <= psi_cap
         self._psi_resident = keep_psi
         self._psi = None
-        self.inverse = _inverse_program(prep.mesh)(self.occupied.rows, self.kinetic, self.live)
+        with _temp_rows_ctx(self.occupied) as occ_rows:
+            self.inverse = _inverse_program(prep.mesh)(occ_rows, self.kinetic, self.live)
         self._projectors = None
         self._real_proj_checked = False
 
     @property
     def psi(self):
-        """The occupied orbitals on the grid, until :meth:`rest` (``None`` when above ``_OCC_PSI_GRID_SHARE``)."""
+        """The occupied orbitals on the grid, until :meth:`rest` (``None`` when above the resident cap)."""
         if not getattr(self, "_psi_resident", True):
             return None
         cached = getattr(self, "_psi", None)
         if cached is None or (isinstance(cached, jax.Array) and cached.is_deleted()):
-            to_grid = _to_grid_real_gamma_program(self.mesh, self.plan) if self._real_gamma else self.to_grid
-            self._psi = to_grid(self.occupied.rows, self.index)
+            if self._real_gamma and self._partner is not None:
+                with _temp_split_ctx(self.occupied) as occ_sp:
+                    if occ_sp is not None:
+                        self._psi = _to_grid_real_gamma_split_program(self.mesh, self.plan)(
+                            occ_sp, self.index, self._partner,
+                        )
+                    else:
+                        with _temp_rows_ctx(self.occupied) as occ_r:
+                            self._psi = _to_grid_real_gamma_program(self.mesh, self.plan)(occ_r, self.index)
+            else:
+                with _temp_rows_ctx(self.occupied) as occ_r:
+                    self._psi = self.to_grid(occ_r, self.index)
         return self._psi
 
     @psi.setter
@@ -904,14 +955,17 @@ class MeanField:
             if not jnp.iscomplexobj(chi):
                 if psi is not None:
                     return _real_programs(self.mesh, self.plan)[2](psi, chi, self.index, self._partner)
-                if occ_real is None:
-                    occ_real = getattr(self.occupied, "split", None)
-                    if occ_real is None:
-                        occ_real = self.real(self.occupied.rows)
-                return _real_density_rows_program(self.mesh, self.plan)(occ_real, chi, self.index, self._partner)
+                if occ_real is not None:
+                    return _real_density_rows_program(self.mesh, self.plan)(occ_real, chi, self.index, self._partner)
+                with _temp_split_ctx(self.occupied) as occ_sp:
+                    if occ_sp is not None:
+                        return _real_density_rows_program(self.mesh, self.plan)(occ_sp, chi, self.index, self._partner)
+                with _temp_rows_ctx(self.occupied) as occ_r:
+                    return _real_density_rows_program(self.mesh, self.plan)(self.real(occ_r), chi, self.index, self._partner)
             if psi is not None:
                 return self._density(psi, chi, self.index)
-        return _density_rows_program(self.mesh, self.plan)(orbitals.rows, chi, self.index)
+        with _temp_rows_ctx(orbitals) as orb_rows:
+            return _density_rows_program(self.mesh, self.plan)(orb_rows, chi, self.index)
 
     def density(self, orbitals: Orbitals, chi) -> np.ndarray:
         return np.asarray(here(self._density_dev(orbitals, chi)))
@@ -984,9 +1038,10 @@ class MeanField:
         dev_budget = getattr(self.prep, "device_budget", None)
         n_r = int(np.prod(self.grid))
         n_g = int(self.index.shape[1])
-        spins = max(1, int(orbitals.rows.shape[2]) // max(1, n_g))
+        orb_shape = _orb_rows_shape(orbitals)
+        spins = max(1, int(orb_shape[2]) // max(1, n_g))
         orb_grid_bytes = (
-            float(8 if use_rg else 16) * float(orbitals.rows.shape[0]) * float(orbitals.rows.shape[1])
+            float(8 if use_rg else 16) * float(orb_shape[0]) * float(orb_shape[1])
             * float(spins) * float(n_r) / max(1, int(self.mesh.size))
         )
         use_chunked = (
@@ -994,22 +1049,24 @@ class MeanField:
             or (dev_budget is not None and float(dev_budget) > 0.0
                 and orb_grid_bytes > _OCC_PSI_GRID_SHARE * float(dev_budget))
         )
-        if use_chunked:
+        with _temp_rows_ctx(orbitals) as orb_rows:
+            if use_chunked:
+                if use_rg:
+                    return _times_rows_real_gamma_chunked_program(self.mesh, self.plan)(
+                        orb_rows, v_dev, self.index, self._partner)
+                return _times_rows_chunked_program(self.mesh, self.plan)(orb_rows, v_dev, self.index)
             if use_rg:
-                return _times_rows_real_gamma_chunked_program(self.mesh, self.plan)(
-                    orbitals.rows, v_dev, self.index, self._partner)
-            return _times_rows_chunked_program(self.mesh, self.plan)(orbitals.rows, v_dev, self.index)
-        if use_rg:
-            psi = _to_grid_real_gamma_program(self.mesh, self.plan)(orbitals.rows, self.index)
-            return _times_real_gamma_program(self.mesh, self.plan)(psi, v_dev, self.index, self._partner)
-        psi = self.to_grid(orbitals.rows, self.index)
-        return self.times(psi, v_dev, self.index)
+                psi = _to_grid_real_gamma_program(self.mesh, self.plan)(orb_rows, self.index)
+                return _times_real_gamma_program(self.mesh, self.plan)(psi, v_dev, self.index, self._partner)
+            psi = self.to_grid(orb_rows, self.index)
+            return self.times(psi, v_dev, self.index)
 
     # -- The response -----------------------------------------------------------
 
     def empty(self, x, *, mirrored_basis=None):
         """The part of rows outside the occupied states."""
-        return project_out_rows(x, self.occupied.rows, self.mesh, mirrored_basis=mirrored_basis)
+        with _temp_rows_ctx(self.occupied) as occ_rows:
+            return project_out_rows(x, occ_rows, self.mesh, mirrored_basis=mirrored_basis)
 
     def relax(self, rhs, local, xc, *, stats: dict | None = None) -> jax.Array:
         """The orbitals ``z_i`` that carry the response of the occupied ones."""
@@ -1017,61 +1074,62 @@ class MeanField:
         from common.collectives import device_put_process_local_cached
         from common.host_spill import safe_delete
         from lxkit import memory
-        from .bands import _maybe_mirror_rows
+        from .bands import _eff_target, _maybe_mirror_rows
 
         real_gamma = bool(getattr(self, "_real_gamma", False))
-        own_basis = False
-        if real_gamma:
-            basis = getattr(self.occupied, "split", None)
-            if basis is None:
-                basis = self.real(self.occupied.rows)
-                own_basis = basis is not self.occupied.rows
-        else:
-            basis = self.occupied.rows
-
-        def feedback(weight, extra=0.0):
-            hartree, exchange = self.kernel(weight)
-            has_extra = isinstance(extra, jax.Array) or bool(np.any(extra))
-            if has_extra:
-                more = self.kernel(extra, self.replaced_density)[1] if self.nlcc else self.kernel(extra)[1]
-                pot = hartree + exchange + more
+        basis_ctx = _temp_split_ctx(self.occupied) if real_gamma else _temp_rows_ctx(self.occupied)
+        with basis_ctx as basis_cand:
+            own_basis = False
+            if real_gamma and basis_cand is None:
+                with _temp_rows_ctx(self.occupied) as occ_r:
+                    basis = self.real(occ_r)
+                    own_basis = basis is not occ_r
             else:
-                pot = hartree + exchange
-            v = self.scale * pot
-            if not real_gamma:
-                return self.on(v, self.occupied)
-            v_dev = self._v_to_rep(v, cast_real=True)
-            if self.psi is not None:
-                return _real_programs(self.mesh, self.plan)[1](self.psi, v_dev, self.index, self._partner)
-            return _real_times_rows_chunked_program(self.mesh, self.plan)(basis, v_dev, self.index, self._partner)
+                basis = basis_cand
 
-        occ_energy = np.asarray(self.occupied.energy, float) + self.prep.levels.top_ry
-        e_dev = device_put_process_local_cached(occ_energy[..., None], NamedSharding(self.mesh, REP))
-        room = memory.room_or_none(bucketed=True)
-        if room is None:
-            room = getattr(self.prep, "device_budget", None)
-        mir_occ = _maybe_mirror_rows(basis, self.mesh, room)
-        empty = partial(project_out_rows, basis=basis, mesh=self.mesh, mirrored_basis=mir_occ)
-        cg_stats = stats if stats is not None else {}
-        try:
-            def apply(x):
-                return empty(
-                    self.shifted(x, self.occupied, energy_dev=e_dev)
-                    + feedback(self._density_dev(self.occupied, x, occ_real=basis if real_gamma else None))
-                )
-            source = feedback(local, xc)
-            z_raw, steps = conjugate_gradients(
-                apply, -1.0 * empty(source if rhs is None else self.real(rhs) + source),
-                lambda r: empty(r * self.inverse), self.mesh,
-                what="response of the occupied orbitals", stats=cg_stats)
-            z = self.as_complex(z_raw)
-            if z is not z_raw:
-                safe_delete(z_raw)
-        finally:
-            if mir_occ is not None:
-                safe_delete(mir_occ)
-            if own_basis:
-                safe_delete(basis)
+            def feedback(weight, extra=0.0):
+                hartree, exchange = self.kernel(weight)
+                has_extra = isinstance(extra, jax.Array) or bool(np.any(extra))
+                if has_extra:
+                    more = self.kernel(extra, self.replaced_density)[1] if self.nlcc else self.kernel(extra)[1]
+                    pot = hartree + exchange + more
+                else:
+                    pot = hartree + exchange
+                v = self.scale * pot
+                if not real_gamma:
+                    return self.on(v, self.occupied)
+                v_dev = self._v_to_rep(v, cast_real=True)
+                if self.psi is not None:
+                    return _real_programs(self.mesh, self.plan)[1](self.psi, v_dev, self.index, self._partner)
+                return _real_times_rows_chunked_program(self.mesh, self.plan)(basis, v_dev, self.index, self._partner)
+
+            occ_energy = np.asarray(self.occupied.energy, float) + self.prep.levels.top_ry
+            e_dev = device_put_process_local_cached(occ_energy[..., None], NamedSharding(self.mesh, REP))
+            eff = _eff_target(self.prep)
+            room = memory.room_or_none(bucketed=True)
+            room = eff if room is None else (min(float(room), eff) if eff > 0.0 else float(room))
+            mir_occ = _maybe_mirror_rows(basis, self.mesh, room)
+            empty = partial(project_out_rows, basis=basis, mesh=self.mesh, mirrored_basis=mir_occ)
+            cg_stats = stats if stats is not None else {}
+            try:
+                def apply(x):
+                    return empty(
+                        self.shifted(x, self.occupied, energy_dev=e_dev)
+                        + feedback(self._density_dev(self.occupied, x, occ_real=basis if real_gamma else None))
+                    )
+                source = feedback(local, xc)
+                z_raw, steps = conjugate_gradients(
+                    apply, -1.0 * empty(source if rhs is None else self.real(rhs) + source),
+                    lambda r: empty(r * self.inverse), self.mesh,
+                    what="response of the occupied orbitals", stats=cg_stats)
+                z = self.as_complex(z_raw)
+                if z is not z_raw:
+                    safe_delete(z_raw)
+            finally:
+                if mir_occ is not None:
+                    safe_delete(mir_occ)
+                if own_basis:
+                    safe_delete(basis)
         self.prep.receipt.setdefault("response_steps", []).append(steps)
         self.prep.receipt.setdefault("response_residuals", []).append(float(cg_stats.get("final_rel_residual", 0.0)))
         return z
@@ -1094,10 +1152,18 @@ class MeanField:
         try:
             for orbitals, chi, _ in merged_slope:
                 local = local + self.density(orbitals, chi)
-            z = self.relax(
-                slope.rhs, local, np.zeros(n_r) + slope.xc,
-                **({"stats": stats} if stats is not None else {}),
+            # L2: park bands (keeping occupied live) during CG so MeanField.psi stays resident at zero slowdown.
+            stored = getattr(self, "stored", None)
+            bands_cm = (
+                stored.aside(keep_occupied=True)
+                if (stored is not None and hasattr(stored, "aside"))
+                else nullcontext()
             )
+            with bands_cm:
+                z = self.relax(
+                    slope.rhs, local, np.zeros(n_r) + slope.xc,
+                    **({"stats": stats} if stats is not None else {}),
+                )
             local = local + self.density(self.occupied, z)
             merged_all = _merge_ket_pairs(
                 [(orb, chi) for orb, chi, _ in merged_slope] + [(self.occupied, z)],
@@ -1128,20 +1194,22 @@ class MeanField:
                 from psp.vnl_ops import vnl_projector_gradient_dense_pack_program
                 grad_dense = vnl_projector_gradient_dense_pack_program(self.mesh)
                 for orbitals, chi, _ in merged_all:
-                    nonlocal_sp = nonlocal_sp + np.asarray(here(grad_dense(
-                        orbitals.rows, chi, z_dense, self.g, self.k_crys, self.vnl_pack)))
+                    with _temp_rows_ctx(orbitals) as orb_rows:
+                        nonlocal_sp = nonlocal_sp + np.asarray(here(grad_dense(
+                            orb_rows, chi, z_dense, self.g, self.k_crys, self.vnl_pack)))
             else:
                 from psp.vnl_ops import vnl_projector_gradient_streamed_program
                 _, cap = self._resolve_vnl_stage_plan()
                 grad_vnl = vnl_projector_gradient_streamed_program(self.mesh, mode="vnl", cap_bytes=cap)
                 for orbitals, chi, _ in merged_all:
-                    for left, right in _rows_in_parts(self.mesh, orbitals.rows, chi):
-                        try:
-                            nonlocal_sp = nonlocal_sp + np.asarray(here(grad_vnl(
-                                left, right, self.g, self.k_crys, self.live, self.vnl_pack)))
-                        finally:
-                            safe_delete_owned(left, orbitals.rows)
-                            safe_delete_owned(right, chi)
+                    with _temp_rows_ctx(orbitals) as orb_rows:
+                        for left, right in _rows_in_parts(self.mesh, orb_rows, chi):
+                            try:
+                                nonlocal_sp = nonlocal_sp + np.asarray(here(grad_vnl(
+                                    left, right, self.g, self.k_crys, self.live, self.vnl_pack)))
+                            finally:
+                                safe_delete_owned(left, orb_rows)
+                                safe_delete_owned(right, chi)
             # Projector tables run by species, inside a species as the WFN.
             nonlocal_grad = np.zeros_like(local_grad)
             nonlocal_explicit_grad = np.zeros_like(local_grad)
