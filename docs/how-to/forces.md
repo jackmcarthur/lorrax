@@ -62,6 +62,11 @@ forces_only = true
 restart     = true
 ```
 
+`rpa_forces_outside = true` adds to $E_c$ and to its force the pairs of transitions into omitted bands whose products the interpolation vectors do not
+span ([equations and numbers](../theory/rpa-forces.md#outside)). Without it $E_c$ changes by 110 to 400 meV per two atoms between 50 and 200 points per occupied
+band, with it by 30 meV or less, and the $E_c$ force on atoms with a hard shell (O, Na, Ga) hardly depends on the point set: with 100 points and six stored bands
+per occupied band two sets differ by 0.0001 to 0.001 eV/Å instead of 0.003 to 0.010. It is off by default and changes nothing for carriers and excitons.
+
 With `head_correction = "full"`, the default, the forces hold the [cell of the k grid around Γ](../theory/rpa-forces.md#head). It falls as one over the
 number of k points, but on a coarse grid it can be the largest part of the correction, and with a small gap at Γ it means nothing
 there. Check the forces on two grids. Excitons do not contain it, single electrons and holes do.

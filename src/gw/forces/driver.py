@@ -734,6 +734,8 @@ class ForceSession:
         }
         if e_xc is not None:                                        # what E_x and E_c replace in the energy of the DFT run
             en_ry["e_xc"] = float(e_xc)
+        if getattr(self.prep, "exterior", None) is not None:        # the part of e_c outside of the interpolation space
+            en_ry["e_c_outside"] = float(self.prep.exterior.energy)
         if "cell_energy_ev" in receipt:
             en_ry["cell"] = float(receipt["cell_energy_ev"]) / RYD_TO_EV
         if "start_ev" in receipt and getattr(self.work.field, "other", None) is not None:

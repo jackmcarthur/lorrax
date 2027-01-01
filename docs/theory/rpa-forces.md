@@ -409,6 +409,114 @@ their k are left out, because the first omitted one may lie right above it. The 
 4.5 % there with 400 instead of 240 stored bands. Without it the error grows with the number of bands. With few stored bands those near the border count as well: in
 CO with bands to 35 eV, 34 of the 55 empty ones lie in the last 1 Ry, and without them the $E_c$ force on O is 3.7 instead of 1.7 % off.
 
+### Pairs outside of the interpolation space {#outside}
+
+`rpa_forces_outside = true`. $K$ of (RF 2) is taken between the interpolation vectors. The product of an occupied and an omitted
+state is not fitted, and a part of it lies outside of the space $\mathcal P$ that the $F_\mu$ span among the $N_G$ plane waves of the
+interaction. Two such products interact there as well, and (RF 1) has them neither in the energy nor in the slope: $E_c$ per two
+atoms is then up to 620 meV too high, by an amount that changes with the number of interpolation points. Beyond $\mathcal P$ the
+screening is a few per cent, so the second order in the interaction is enough. With $d\mu(x)$ the measure of all transitions
+[(BT 1)](band-tail.md#band-tail) between Coulomb-normalized plane waves, $-\tfrac12{\rm Tr}K^2$ and (RF 5) give
+
+$$
+E_c^{\rm out}=-\frac{g_s^2}{2N_k}\sum_q\iint\frac{{\rm Tr}[d\mu(x)\,d\mu(x')]-{\rm Tr}[\mathcal P\,d\mu(x)\,\mathcal P\,d\mu(x')]}{x+x'} ,
+\tag{RF 23}
+$$
+
+the direct second-order energy of all pairs of transitions minus that of the pairs inside $\mathcal P$. The numerator is zero
+where one of the two products is fitted, so the sums run over all states, stored or not, and nothing is subtracted for the stored
+bands. Completeness leaves the moments of the pair energy $s=x+x'$,
+
+$$
+E_c^{\rm out}=-\frac{g_s^2}{2}\,\frac{c_0t_0+c_1t_1+c_2t_2}{1+r},\qquad
+t_p=\frac1{N_k}\sum_q\sum_{l+m=p}\binom pl\bigl\{{\rm Tr}[C_lC_m]-{\rm Tr}[\mathcal P\,C_l\,\mathcal P\,C_m]\bigr\},
+\tag{RF 24}
+$$
+
+with the closures $C_l=\frac1{N_k}\sum_i\langle F\psi_i\vert(H-\varepsilon_i)^l\vert F\psi_i\rangle$ of the occupied states for the local part of
+the Hamiltonian: $C_0$, $C_1$, $C_2$ contain the density $\rho$ and the kinetic-energy density
+$\tau_{ab}={\rm Re}\sum_i\partial_a\psi_i^*\partial_b\psi_i$ alone. This is the term [(BT 12, 13)](band-tail.md#outside) of the
+self-energy with the occupied states in the place of the external one, $E_c^{\rm out}=\tfrac{g_s}2\frac1{N_k}\sum_i\Sigma^{\rm out}_i$, and its
+routines make it: the full traces are convolutions of $\rho$ and $\tau$ with kernels on the FFT grid, summed over q once
+(`gw.band_tail_outside`), the traces inside $\mathcal P$ come from the closure moments of the local Hamiltonian, which the loop over the
+fields returns with 5 more products per field (`gw.band_tail_fields.moment_program`). $c_0+c_1s+c_2s^2$ has the mean of $1/s$ for pair
+energies distributed as $q^{-3/2}$ between the boundary of the space, $(t_1/2t_0)^2$ over the largest pair energy of the fields, and that
+largest energy. Three things differ from the self-energy. Both electrons start in occupied orbitals, so each pair energy $q$ is broadened
+by the variance $\tfrac23(T+T)\,q$ with $T=\tfrac12\int\rho\,\tau_{aa}/\int\rho^2$, the kinetic energy of an occupied orbital where two
+of them meet. The density that the next order sees is $g_s\int\rho^3/(\Omega\int\rho^2)$. And the next order itself counts 2/3 as
+much: for one pole the third order of $\ln(1+K)-K$ is $\tfrac12K(0)$ of the second, that of $K/(1+K)$ in $\Sigma_c$ is $\tfrac34K(0)$. $r$ is
+0.001 (Si) to 0.03 (NaCl) with the interaction up to 60 Ry. Nothing is fitted (`gw.forces.exterior.closed_form`).
+
+**Slope.** $E_c^{\rm out}$ is a function of eight numbers: $t_0,t_1,t_2$ and the grid sums $\langle\rho^2\rangle$, $\langle\rho^3\rangle$,
+$\langle\rho\,\tau_{aa}\rangle$, $\langle\rho\rangle$, $\langle\tau_{aa}\rangle$ that set the width and $r$. Each is a functional of
+$\rho(r)$ and $\tau_{ab}(r)$ at fixed fields, so
+
+$$
+dE_c^{\rm out}=\sum_r\bigl[v(r)\,d\rho(r)+w_{ab}(r)\,d\tau_{ab}(r)\bigr]
+\tag{RF 25}
+$$
+
+with a local potential and a tensor on the grid. The table that the closure of [section 6](#closure) reads orbital by orbital has exactly
+these channels, $\psi^*\psi$ and $\partial_a\psi^*\partial_b\psi$, so the term joins that table and the backward pass goes on as before:
+rows on the occupied orbitals, the response problem (RF 18), the ionic force. The full traces and the grid sums give $v$ and $w$
+directly, from the convolutions that the energy has made. The traces inside $\mathcal P$ give matrices
+$s_0=-2(g_0C_0+g_1C_1+g_2C_2)$, $s_1=-2(g_1C_0+2g_2C_1)$, $s_2=-2g_2C_0$ per q, $g_p=\partial E/\partial t_p$, which go through the pull of
+the fields once more; of that second table only the channels without the orbital function $-V_{\rm NL}\psi$ are kept, which is what
+reading with the local Hamiltonian means. The polynomial changes with the orbitals as well, through the boundary of the space, the
+width and $r$: $E_c^{\rm out}$ goes roughly as $t_0^2/t_1$, and a slope at fixed $c_p$ would be wrong by as much as it is large. The
+code takes $\partial E/\partial(\text{number})$ by differences of the closed form. The term depends neither on the energies of the orbitals nor on
+the potential or the projectors, so no other part of (RF 4) changes. The kernels of the full traces are made even in $r$ before: over
+a wedge of q without the opposite of each, the energy is the same and the slope is not.
+
+As everywhere in the pass, the slope is taken at fixed $F_\mu$. $E_c$ between the fields and $E_c^{\rm out}$ both depend strongly on
+$\mathcal P$, their sum weakly; when the atoms move and $\mathcal P$ follows them, the two changes cancel in second order. The slope of either
+part alone is therefore not the derivative of that part by finite differences; the sum of both is that of the sum.
+
+**Measured.** Two-atom cells with displaced atoms, $2\times2\times2$ k points, 60 Ry for the orbitals and for the interaction, stored
+bands to 42 to 61 eV. The reference has no interpolation and all final states of a 120 Ry sphere around the occupied orbitals of the run,
+which is what the closure counts. $E_c$ minus the reference in meV, without and with the term, mean of two point sets (one at 200 in silicon):
+
+| interpolation points per occupied band | Si, 47 bands | MgO, 32 | NaCl, Na 2s2p, 49 | GaAs, Ga 3d, 53 |
+|---|---|---|---|---|
+| 50 | 282 → 15 | 343 → 67 | 489 → 95 | 491 → 171 |
+| 100 | 124 → 6 | 136 → 65 | 384 → 92 | 337 → 180 |
+| 200 | 69 → 4 | 102 → 64 | 348 → 89 | 311 → 179 |
+| functions in $\mathcal P$ of the plane waves, at 100 | 400 of 2,111 | 400 of 978 | 470 of 2,363 | 599 of 2,399 |
+
+With the term the energy hardly depends on the number of points any more: between 100 and 200 points per occupied band it changes by at most
+3 meV from five stored bands per occupied band on and by 9 meV below (all four crystals, 3 to 20 bands per occupied band), between 50 and 100
+by up to 26 meV. What is left is the same for every point
+set and falls with the stored bands (MgO 219, 144, 86, 65, 42, 29 meV with 11, 15, 24, 32, 49, 79 bands): the closure of the omitted bands
+itself, whose four moments give a lower bound of their response. Where $\mathcal P$ holds every plane wave of the interaction the term is
+zero and no force changes in any printed digit (NaCl with the interaction cut at 8 Ry, $-8\cdot10^{-5}$ meV; Si, MgO and GaAs at 20 Ry).
+NaCl at 20 Ry with 400 points has 13.9 meV outside, and $E_c$ with them is 75.8 meV above the reference, against 75.1 meV with 800
+points, where 0.3 meV are outside.
+
+Error of the $E_c$ force along the relative coordinate of the two atoms, in per cent of the exact one (0.156, 0.028, 0.014, 0.080 eV/Å), 100
+points per occupied band, without → with the term; then the distance between the forces of two point sets on the atom with the hardest
+shell, eV/Å:
+
+| | Si, 47 bands | Si, 80 | MgO, 32 | MgO, 79 | NaCl, 49 | NaCl, 65 | GaAs, 53 | GaAs, 108 |
+|---|---|---|---|---|---|---|---|---|
+| error, % | 1.4 → 1.2 | 0.4 → 0.1 | 6.5 → 0.9 | 4.3 → 1.5 | 24.6 → 3.5 | 29.0 → 4.1 | 1.1 → 0.8 | 0.8 → 0.3 |
+| two point sets | 0.0006 → 0.0000 | 0.0010 → 0.0004 | O: 0.0037 → 0.0001 | 0.0040 → 0.0015 | Na: 0.0099 → 0.0010 | 0.0112 → 0.0012 | Ga: 0.0025 → 0.0008 | 0.0017 → 0.0006 |
+
+The errors that stay are those of the bands: with fewer than about six stored bands per occupied band the force does not improve
+(MgO with 11 and 15 bands 13 to 30 % with and without the term), and MgO with 49 bands stays 5 to 6 % off (3.5 % with the interaction cut
+at 20 Ry, where nothing is outside).
+The sum of the $E_c$ forces over the atoms, which the fixed fields leave, falls as well (NaCl, 49 bands: 0.006 → 0.001 eV/Å), where the
+bands allow it.
+
+The slope was tested at fixed fields by the weights of the orbitals: the term's energy with the weight of one occupied band changed by
+$\pm1$ % in the orbital tables, against what the closure pass reads for that band from the term's table alone. In MgO (32 bands, 400
+points) the four bands agree to $1.4$ to $4.3\cdot10^{-8}$, in NaCl (49 bands, 800 points) the eight to $10^{-7}$ or better. Differences of the printed energies of displaced cells are no test of it, and
+none of the pass as a whole: with the same points in every cell the space $\mathcal P$ and the error of the fit move with the atoms. In that
+MgO cell $E_c$ over $\pm0.1$ bohr gives 10.69 meV/bohr along x where the slope is 12.10 and the exact derivative 12.17; with the term
+13.14 against 12.24.
+
+The term costs 5 more products per field where the closure moments are made and one more pass of the fields in the closure: 2 s of 52 s
+in silicon with 3,000 points.
+
 ## 7 States and energies follow the atoms {#following}
 
 First-order perturbation theory turns the changes of a state and of its energy into $dH$:

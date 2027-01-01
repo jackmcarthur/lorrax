@@ -3,7 +3,8 @@
 ``E_c`` of :mod:`gw.forces.energies` is made of the response ``K`` between the interpolation vectors.  The product of an
 occupied and an omitted state is not fitted, and a part of it lies outside of the space ``P`` of these vectors.  Beyond
 ``P`` the screening is a few per cent, so the second order in the interaction is enough (docs/theory/rpa-forces.md,
-section 6a).  With ``d mu(x)`` the measure of all transitions between Coulomb-normalized plane waves,
+"Pairs outside of the interpolation space").  With ``d mu(x)`` the measure of all transitions between
+Coulomb-normalized plane waves,
 
     E_out = -(g_s^2 / 2 N_k) sum_q int int { Tr[d mu(x) d mu(x')] - Tr[P d mu(x) P d mu(x')] } / (x + x') ,
 
@@ -43,13 +44,10 @@ from jax.sharding import PartitionSpec as P
 from lxkit import ordered_psum
 
 from common.host_spill import safe_delete
-from common.log import get_logger
 
 from .. import band_tail_algebra as algebra, band_tail_fields as btf, band_tail_outside as bto
 from ..band_tail_moments import N_LEFT
 from ..wave_rows import compiled
-
-log = get_logger(__name__)
 
 _FACE = P(None, "x", "y")
 _BY_ROW = P(None, ("x", "y"), None)
