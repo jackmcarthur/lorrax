@@ -526,22 +526,23 @@ Both belong to the state's own energy and use fitted products of the stored band
 (upper against lower estimate; with against without the outside term) to 0.001 meV in MgO, GaAs and hBN; the exact product of [5c](#exact) adds up to 0.1 meV to the first of these differences.
 
 **What they are worth**, measured against sums over all bands for the states within 2.5 eV of the band edges: 83 runs with a Coulomb cutoff of 25 Ry (Si, SiC, MgO, NaCl, GaAs,
-TiO$_2$ and a hBN sheet; 838 states; 2 to 13.5 stored bands per occupied band; up to six point sets at fixed bands) and 31 runs with the default cutoff (the five two-atom
-crystals; 282 states; 2 to 8 bands per occupied band; references with the final states above the plane-wave sphere).
+TiO$_2$ and a hBN sheet; 838 states; 2 to 13.5 stored bands per occupied band; up to six point sets at fixed bands) and 38 runs with the default cutoff (the five two-atom
+crystals; 349 states; 2 to 13.5 bands per occupied band; references with the final states above the plane-wave sphere).
 
 - `half_distance` follows the bands and nothing else: it falls by a factor of 3 to 21 along a band series, changes by 0 to 6 % between point sets at 25 Ry (up to 14 % at the default
   cutoff) and hardly with the Coulomb cutoff. It is not an estimate of the error but a ceiling for the part that the band sum of $\Sigma$ causes; the two estimates are placed so that their
-  errors cancel in the mean, and the median state is off by a tenth of it at 25 Ry and by a fifth at the default cutoff. At 25 Ry, where the interpolation space nearly fills the Coulomb sphere, the whole error of
+  errors cancel in the mean, and the median state is off by a tenth of it at 25 Ry and by a quarter at the default cutoff. At 25 Ry, where the interpolation space nearly fills the Coulomb sphere, the whole error of
   $\Sigma_x+{\rm Re}\,\Sigma_c$ stayed below 1.4 times its size in every state (0.7 times from 3.4 bands per occupied band on), and every run whose largest `half_distance` was below 6 meV
-  (15 runs) had a mean error below 1 meV. At the default cutoff this fails: GaAs with 56 and NaCl with 36 bands have errors of up to 1.6 and 1.0 times `half_distance` in single states, and
-  seven of the eight runs below 6 meV are off by more than 1 meV in the mean.
+  (15 runs) had a mean error below 1 meV. At the default cutoff this fails: single states of NaCl with 108, GaAs with 114 and GaAs with 56 bands have errors of 1.9, 1.9 and 1.6 times `half_distance`, and
+  12 of the 15 runs below 6 meV are off by more than 1 meV in the mean.
 - `outside` follows the point set (it changes by factors of 1.2 to 140 between sets at 25 Ry and by 1.3 to 1.4 between tolerances of 10 and 2 meV at the default cutoff) and the Coulomb
   cutoff (0 to 40 meV in the mean of a run at 25 Ry, 35 to 140 meV at the default). At 25 Ry the error does not follow it. At the default cutoff a tenth of its size was a ceiling: the error was below
   0.1 times `outside` for 96 % of the states and below 0.13 times for every state from 3.4 bands per occupied band on (0.35 times with 2.25), and in Si, SiC, NaCl and GaAs the error of
   three point sets at six bands per occupied band fell in the order of `outside`, which is also the order of their tolerances (in MgO it did not).
-- Together: the error was below $0.9\,(\vert$`half_distance`$\vert+0.1\,\vert$`outside`$\vert)$ for all 1,120 states of the 114 runs, below 0.64 times from 3.4 bands per occupied band on,
-  and 0.09 times at the median; the mean error of a run was at most 0.38 times the largest value of that sum among its states. This is a ceiling about ten times above the error. It
-  certifies 1 meV only where it is below about 6 meV itself, which no run at the default cutoff reached although thirteen of them have a mean error below 1 meV.
+- Together: the error was below $0.9\,(\vert$`half_distance`$\vert+0.1\,\vert$`outside`$\vert)$ for all 1,187 states of the 121 runs, below 0.64 times from 3.4 bands per occupied band on,
+  and 0.09 (25 Ry) and 0.14 times (default cutoff) at the median; the mean error of a run was at most 0.38 times the largest value of that sum among its states. This is a ceiling seven to
+  ten times above the error, and it certifies no more than these factors say: at 25 Ry all 15 runs in which the sum stayed below 6 meV had a mean error below 1 meV, but at the default
+  cutoff three of the four such runs (12.5 and more bands per occupied band) are at 1.1 to 1.4 meV.
 - As a ranking neither number adds to what is known without it: along a band series `half_distance` ranks the runs exactly as the number of bands does, and across crystals at equal
   bands per occupied band the rank correlation with the error is between $-1.0$ and $+0.8$.
 - Neither number contains the closure of the response in $W$ (section 3), nor the error of the fitted pairs of two filled bands in it, which is what separates point sets from six bands
