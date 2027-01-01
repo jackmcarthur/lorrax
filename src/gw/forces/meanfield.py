@@ -1175,8 +1175,12 @@ class MeanField:
             for orbitals, chi, _ in merged_slope:
                 if orbitals is not self.occupied:
                     local = local + self.density(orbitals, chi)
-            # L2: park bands (keeping occupied live) during CG so MeanField.psi stays resident at zero slowdown.
+            # L2: park bands (keeping occupied live) during CG when HBM headroom requires it, freeing
+            # self._psi before restoring bands so they never coexist; when headroom is ample, keep
+            # self._psi resident across RPA -> E_x-E_xc -> carriers to avoid recomputing occupied IFFTs.
             stored = getattr(self, "stored", None)
+            aside_fn = getattr(self.prep, "aside_needed", None)
+            drop_psi_after = True if not callable(aside_fn) else bool(aside_fn())
             bands_cm = (
                 stored.aside(keep_occupied=True)
                 if (stored is not None and hasattr(stored, "aside"))
@@ -1193,8 +1197,9 @@ class MeanField:
                     )
                     local = local + self.density(self.occupied, z)
                 finally:
-                    psi_tmp, self._psi = getattr(self, "_psi", None), None
-                    safe_delete(psi_tmp)
+                    if drop_psi_after:
+                        psi_tmp, self._psi = getattr(self, "_psi", None), None
+                        safe_delete(psi_tmp)
             merged_all = _merge_ket_pairs(
                 [(orb, chi) for orb, chi, _ in merged_slope] + [(self.occupied, z)],
                 occupied=self.occupied,

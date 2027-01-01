@@ -372,7 +372,12 @@ class Closure:
         n_mix, n_local, n_r = int(self.c.shape[2]), int(self.local.shape[1]), int(np.prod(crystal.grid))
         b_tail, c_tail = tuple(int(d) for d in self.b.shape[1:]), tuple(int(d) for d in self.c.shape[1:])
         eff_budget = _eff_budget(prep)
-        park_for_pulled = _aside_needed(prep)
+        half_est = float(n_own) * 8.0 * float(n_s) * 3.0 * float(atoms.rank)
+        park_for_pulled = (
+            bool(prep.aside_needed(need_bytes=half_est))
+            if hasattr(prep, "aside_needed")
+            else _aside_needed(prep)
+        )
         pulled_targets = self._pulled_park_targets(orbitals)
         parked_bytes = self._resident_targets_bytes(pulled_targets) if park_for_pulled else 0.0
         free_raw = memory.room_or_none(bucketed=True)               # the least of all ranks, in steps: it sets compiled shapes

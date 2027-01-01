@@ -649,7 +649,7 @@ class StoredBands:
         # L7-f: anchor act_ws (chunk & wide) to Dyson ceiling while saturating GPU GEMMs when headroom permits.
         eff_budget = _eff_target(prep)
         raw_budget = float(getattr(prep, "device_budget", 0.0) or 0.0) or eff_budget
-        act_cap = min(0.1 * raw_budget, 0.18 * eff_budget) if eff_budget > 0.0 else 0.1 * raw_budget
+        act_cap = min(0.1 * raw_budget, 0.22 * eff_budget) if eff_budget > 0.0 else 0.1 * raw_budget
         n_k, per_rank = len(spheres.k_crys), prep.n_mu // self.mesh.size
         fields = 16.0 * prep.n_q * _fields_ng
         others = 16.0 * 4 * n_k * spheres.spins**2 * spheres.g.shape[1]

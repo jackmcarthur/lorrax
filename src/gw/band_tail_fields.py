@@ -101,8 +101,8 @@ _R_SUPER_TILE_MAX_BYTES = 4 << 30
 #: Plane-block slab budget cap (monkeypatchable in tests to force ``n_blk > 1`` on small grids).
 _PLANE_SLAB_BYTES = 256 << 20
 _PLANE_SLAB_MAX_BYTES = 2 << 30
-#: Atom-tile width inside :func:`half_pull_program` (Lever L1: bounds ``upd`` temp while saturating cuBLAS).
-_HALF_PULL_ATOM_BLK = 16
+#: Atom-tile width inside :func:`half_pull_program` (Lever L1: eliminates ``+1.4x half`` einsum temp).
+_HALF_PULL_ATOM_BLK = 4
 #: Maximum per-GPU bytes of ``on_atoms`` in chunked atom projection (Lever L4-bt).
 _ON_ATOMS_CAP_BYTES = 2 << 30
 
