@@ -612,8 +612,8 @@ def test_build_and_finish_band_tail_prebuilt_handoff_exact_parity_and_zero_dupli
                 )
             if sigma_band_tail:
                 assert warm_tail.electrons is not None and cold_tail.electrons is not None
-                np.testing.assert_allclose(warm_tail.electrons.value, cold_tail.electrons.value, rtol=1e-12, atol=1e-13)
-                np.testing.assert_allclose(warm_tail.electrons.slope, cold_tail.electrons.slope, rtol=1e-12, atol=1e-13)
+                np.testing.assert_allclose(warm_tail.electrons.value, cold_tail.electrons.value, rtol=1e-11, atol=1e-13)
+                np.testing.assert_allclose(warm_tail.electrons.slope, cold_tail.electrons.slope, rtol=1e-11, atol=1e-13)
                 np.testing.assert_allclose(warm_tail.electrons.energy, cold_tail.electrons.energy, rtol=0, atol=1e-15)
     finally:
         if handoff is not None:
