@@ -1157,6 +1157,35 @@ def test_carriers_are_read_well_from_the_automatic_frequencies():
                 assert err < 5.0e-3
 
 
+def test_deep_carriers_are_read_well_at_a_gap_far_below_the_broadening():
+    """``Re 1/(X + w + i eta)`` for an electron 1.98 eV inside its band at gaps far below ``eta``, between the points of the fit.
+
+    With steps of ``eta / 8`` from the gap alone the rule was refused there: 10 % at 0.04 eV, the largest error in the first step.
+    """
+    top, edge, eta, far, depth = 30.0 / _RY, 29.0 / _RY, 0.25 / _RY, 8.0 / _RY, (1.98 / _RY, 0.0)
+    for g_ev in (0.04, 0.01):
+        gap = g_ev / _RY
+        nu = next(f for f in (quadrature.frequency_rule(n, 0.5 * gap) for n in range(8, 65, 2)) if f[2] < quadrature._FREQUENCY_ERROR)[0]
+        rule = quadrature.ResponseRule(nu, nu, np.zeros(0), np.zeros((len(nu), 4)), np.zeros(4), 0.0, 0.0)
+        line = quadrature.carrier_rule(rule, depth=depth, lowest=gap, far=(top - gap, far), edge=edge, eta=eta)
+        assert len(line.points) > 0 and line.error < 1.0e-2
+        rng, first = np.random.default_rng(11), 0
+        for window in line.windows:
+            n_ch = sum(1 if s is None else 2 for _, s in quadrature.channels(window.times))
+            c = line.c[:, first:first + n_ch]
+            first += n_ch
+            for (low, high), own, other, end in ((window.electrons, *depth, top - gap), (window.holes, *depth[::-1], far)):
+                if high == low:
+                    continue
+                stop = min(high, end) + gap + other
+                x = np.concatenate([rng.uniform(low - own, min(low - own + 1.0, stop), 300), rng.uniform(low - own, stop, 150)])
+                w = np.concatenate([rng.uniform(gap, gap + max(depth) + 0.4, 300), gap * (20.0 / gap) ** rng.uniform(0, 1, 300)])
+                d = x[:, None] + w
+                size = np.hypot(d, eta)
+                samples = quadrature._samples(w, rule.nu, line.points)
+                assert float((np.abs(quadrature._waves(window.times, x) @ c.T @ samples.T - d / size**2) * size).max()) < 2.0e-2
+
+
 # ---------------------------------------------------------------------------
 # Wave 2A Speedup #6: Real gauge at Gamma for scalar orbitals
 # ---------------------------------------------------------------------------

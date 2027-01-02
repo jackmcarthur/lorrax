@@ -82,7 +82,10 @@ poles of $W$ are never needed.
   multi-decade denominator spans. On unbroadened ($\eta=0$) windows, `quadrature._distances` anchors its first logarithmic
   step to the smallest denominator `scale = max(x_min + lowest, 1e-6)` via
   $\max(10^{-12}\,\mathrm{span}, \min(10^{-3}\,\mathrm{span}, 0.05\,\mathrm{scale}))$, keeping the collocation grid dense
-  where $X+\omega$ is smallest across both narrow- and wide-gap insulators. The forces need the slope of the fitted function
+  where $X+\omega$ is smallest across both narrow- and wide-gap insulators. In a window near a pole the excitation energies of the
+  grid have steps of $\eta/8$, and below $\eta$ as many points per factor $e$ (`quadrature._low_excitations`): a lowest
+  excitation far below $\eta$ would lie inside the first step, and the fit was then wrong between its two lowest points
+  (refused with 10 % at a gap of 0.04 eV). The forces need the slope of the fitted function
   in $X$, and next to a pole the slope is about $\ln(1/{\rm error})$ times less accurate than the value. So a rule that
   gives $\Sigma_c$ to 0.1 meV can still miss its slope by 10 %. The fit is damped, because large weights of opposite sign
   would amplify the errors of the samples. They are still several times larger than for shallow carriers. So with a deep

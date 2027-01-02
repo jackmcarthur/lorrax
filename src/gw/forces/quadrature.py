@@ -261,6 +261,18 @@ def _distances(low, high, eta, *, scale: float | None = None) -> np.ndarray:
                            first * (high / first) ** np.linspace(0.0, 1.0, 70)])
 
 
+def _low_excitations(lowest: float, eta: float) -> np.ndarray:
+    """Excitation energies from ``lowest`` up to the broadening: as many per factor e as there are per broadening above.
+
+    With steps of ``eta / _STEPS`` alone, a lowest excitation far below the broadening has its next neighbour many times
+    higher.  The samples at the lowest imaginary frequencies vary with ``w`` itself there, and a fit that knows only the two
+    ends of that step is wrong between them.
+    """
+    if not lowest < eta:
+        return np.zeros(0)
+    return lowest * (eta / lowest) ** np.linspace(0.0, 1.0, 2 + int(_STEPS * np.log(eta / lowest)))
+
+
 def _box_times(
     low: float, high: float, eta: float, close: bool, *, x_high: float | None = None,
 ) -> np.ndarray:
@@ -336,9 +348,10 @@ def carrier_rule(rule: ResponseRule, *, depth: tuple, lowest: float, far: tuple,
     for electrons, holes, x_min, x_max, close in plans:
         x, own = _distances(x_min, x_max, eta, scale=max(x_min + lowest, 1.0e-6)), -x_min
         w = lowest * (w_max / lowest) ** np.linspace(0.0, 1.0, 90)
-        if close:                                                   # dense up to the last point
+        if close:                                                   # dense up to the last point, and below eta
             w = np.unique(np.concatenate([
-                _distances(lowest, w_max, eta), np.arange(lowest, max(depth) + 8.0 * eta, eta / _STEPS)]))
+                _distances(lowest, w_max, eta), np.arange(lowest, max(depth) + 8.0 * eta, eta / _STEPS),
+                _low_excitations(lowest, eta)]))
         times = _box_times(
             x_min + lowest, x_max + (own + 4.0 * eta if close else w_max), eta, close,
             x_high=x_max + lowest,
