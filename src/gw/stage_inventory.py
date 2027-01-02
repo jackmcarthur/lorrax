@@ -646,16 +646,12 @@ def band_tail_plan(
     # stores plus max(pole_stage, pull, exact_finish) when n_sets == 2.
     s2_dense = (float(FACES_PER_Q) * real + (6.0 * real if n_sets >= 2 else 0.0)
                 + (10.0 * real if ind_spread else 0.0)) * M
-    n_pull_faces = (
-        float(n_mom)
-        + (2.0 if use_outside else 0.0)
-        + (5.0 if ind_spread else 0.0)
-        + (2.0 if ind_outside else 0.0)
-    )
+    n_pull_faces = float(n_mom) + (2.0 if use_outside else 0.0)
+    n_live_pull_faces = n_pull_faces + (5.0 if ind_spread else 0.0) + (3.0 if ind_outside else 0.0)
     turned = min(n_pull_faces * fields_1q, float(static_cap_bytes(
         BAND_TAIL_TURNED_FRAC, ceil=BAND_TAIL_TURNED_CEIL, budget_bytes=eff_budget)))
     s2_pull = (
-        n_pull_faces * real * M + slab_tile + 2.0 * float(tile_bytes) + fields_1q + turned
+        n_live_pull_faces * real * M + slab_tile + 2.0 * float(tile_bytes) + fields_1q + turned
         if n_sets >= 2 else 0.0
     )
     exact_finish_hbm = 0.0

@@ -751,25 +751,28 @@ class Potentials:
             self.mesh, self.crystal, plan=self.plan, **(dict(local=True) if with_local else {}))
 
     def pull_sets(self, accs: tuple, iq: int, f, s_list: tuple, paired: bool, *, waves=None) -> tuple:
-        """Share ``waves``, ``on_atoms``, ``_turned_rows``, and the 14 ``x`` IFFTs across ``accs`` in ONE pass.
+        """Share ``waves`` and ``on_atoms`` across ``accs`` using each set's own bounded single-kind pull kernel.
 
         Entries of ``accs`` may be :class:`btf.PulledG` accumulators or compact 26-row outside tables
-        (which carry zero atom contribution and skip ``atom_pulls_program``).
+        (which carry zero atom contribution and skip ``atom_pulls_program``).  Running one kind per
+        compiled kernel reuses cached non-indicator ``full5`` executables and avoids inflating
+        plane-slab / ``cyl_fin`` HBM by 2-5x when ``band_tail_indicators = true``.
         """
         own_w = waves is None
         w = self.waves(iq)[0] if own_w else waves
         try:
-            kinds = tuple(btf._pull_kind(a) for a in accs)
-            n_both = btf.N_SECOND + sum(btf._PULL_KINDS[k][1] for k in kinds)
-            n_s_tot = sum(int(s.shape[0]) for s in s_list)
-            block = self._block_units(paired, 48.0 * n_both / 26.0)
-            tables = tuple(a.table if isinstance(a, btf.PulledG) else a for a in accs)
             first_pg = next(a for a in accs if isinstance(a, btf.PulledG))
-            for start, n_rows in self.row_parts(f, paired, n_mats=n_s_tot):
-                tables = btf.multi_pull_program(self.mesh, self.plan, block, paired, n_rows, kinds)(
-                    tables, f, s_list, w, first_pg.g_grid, first_pg.g_tables, start)
-            accs = tuple(dataclasses.replace(a, table=t) if isinstance(a, btf.PulledG) else t
-                         for a, t in zip(accs, tables))
+            pulled = []
+            for a, s in zip(accs, s_list):
+                kind = btf._pull_kind(a)
+                n_both = btf.N_SECOND + btf._PULL_KINDS[kind][1]
+                block = self._block_units(paired, 48.0 * n_both / 26.0)
+                t = a.table if isinstance(a, btf.PulledG) else a
+                for start, n_rows in self.row_parts(f, paired, n_mats=int(s.shape[0])):
+                    t = btf.pull_table_program(self.mesh, self.plan, block, paired, n_rows, kind)(
+                        t, f, s, w, first_pg.g_grid, first_pg.g_tables, start)
+                pulled.append(dataclasses.replace(a, table=t) if isinstance(a, btf.PulledG) else t)
+            accs = tuple(pulled)
             if self.crystal.atoms is None or not any(isinstance(a, btf.PulledG) and a.kernel is not None for a in accs):
                 return accs
             on_atoms = self.on_atoms(f, w, paired)
