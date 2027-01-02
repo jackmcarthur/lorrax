@@ -324,7 +324,7 @@ class ExactProduct:
         r_f = (top - float(e[filled].min())) / tail.edge_ry
         r_e = (float(e[empty].max()) - bottom) / tail.edge_ry
         self.reach = (max(float(r_f), _MIN_REACH), max(float(r_e), _MIN_REACH))
-        self.rows, self.real, self.on_device = [], [], True
+        self.rows, self.real, self.partners, self.on_device = [], [], [], True
         self._rows_to_disk = False
         self._rows_real_store = None
         self._rows_cplx_store = None
@@ -337,6 +337,7 @@ class ExactProduct:
         if self.rows:
             release_spill_tree(self.rows)
             self.rows = []
+        self.partners = []
         for attr in ("_rows_real_store", "_rows_cplx_store"):
             st = getattr(self, attr, None)
             if st is not None:
@@ -364,7 +365,7 @@ class ExactProduct:
             setattr(self, attr, st)
         return st
 
-    def add(self, f, dressed, paired: bool) -> None:
+    def add(self, f, dressed, paired: bool, partner=None) -> None:
         """Rows ``Xi`` of the next q from its fields; ``dressed`` ``(matrix, mu, nu)``.
 
         Stays on device when all-q rows fit within 1/6 of the static budget (agreed across ranks);
@@ -378,6 +379,7 @@ class ExactProduct:
         iq = len(self.rows)
         x = _rows_program(self.mesh, bool(paired))(f, dressed)
         self.real.append(bool(paired))
+        self.partners.append(None if (not paired or partner is None) else np.asarray(partner, dtype=np.int32))
         if iq == 0:
             self._row_shape = tuple(int(d) for d in x.shape)
             every = float(x.nbytes) * (2.0 if paired else 1.0) * self.n_q / int(self.mesh.size)
@@ -502,11 +504,16 @@ class ExactProduct:
             if any(self.real):
                 partner_rows = []
                 for iq in range(self.n_q):
-                    w_iq = fields.waves(iq)[0]
-                    try:
-                        partner_rows.append(np.asarray(w_iq.partner, dtype=np.int32))
-                    finally:
-                        safe_delete(*jax.tree.leaves(w_iq))
+                    if not self.real[iq]:
+                        partner_rows.append(np.arange(g_z.shape[-1], dtype=np.int32))
+                    elif iq < len(self.partners) and self.partners[iq] is not None:
+                        partner_rows.append(self.partners[iq])
+                    else:
+                        w_iq = fields.waves(iq)[0]
+                        try:
+                            partner_rows.append(np.asarray(w_iq.partner, dtype=np.int32))
+                        finally:
+                            safe_delete(*jax.tree.leaves(w_iq))
                 mirror = np.stack(partner_rows)
             else:
                 mirror = np.zeros(g_z[:, 0].shape, np.int32)
@@ -592,6 +599,7 @@ class ExactProduct:
             if self.rows:
                 release_spill_tree(self.rows)
                 self.rows = []
+            self.partners = []
             for attr in ("_rows_real_store", "_rows_cplx_store"):
                 st = getattr(self, attr, None)
                 if st is not None:

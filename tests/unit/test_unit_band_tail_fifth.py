@@ -1130,3 +1130,128 @@ def test_stack_settle_releases_held_chunks_incrementally(monkeypatch):
     assert events.index(("release", 0)) < events.index(("get", 1, 0)), events
     assert events.index(("release", 1)) < events.index(("get", 2, 0)), events
 
+
+def test_fifth_nondivisible_r_gram_tile_and_stored_moment_q_batching(cpu_mesh_2x2, monkeypatch):
+    """Non-divisible ``_R_GRAM_BLK`` matches full-grid Gram to < 1e-13, and ``stored_moment`` batches q + packs m=4."""
+    mesh = cpu_mesh_2x2
+    toy = toys._toy(1)
+    blocks, ham, g_grid, g_tables, weights, n_k_raw = _fake_blocks(toy, mesh, ns=1, n_sets=2)
+
+    # 1. Non-divisible r_blk (13 does not divide N3 = 12^3 or 6*6*6) parity on Regime A, Regime B, and state_values.
+    ref_a = fifth.orbital_tables(blocks, weights, ham, g_grid, g_tables, n_k=n_k_raw, acc_cap_bytes=1 << 30)
+    ref_b = fifth.orbital_tables(blocks, weights, ham, g_grid, g_tables, n_k=n_k_raw, acc_cap_bytes=4096)
+    rng = np.random.default_rng(314)
+    raw_g = jax.device_put(
+        jnp.asarray(rng.standard_normal((g_grid.n_2z_pad, fifth.N_TABLE + btm.N_LEFT * fifth.N_FUNC))),
+        NamedSharding(mesh, btf._G_SHARD))
+    crystal = SimpleNamespace(blocks=blocks, hamiltonian=ham)
+    ref_v = fifth.state_values(crystal, raw_g, g_grid, g_tables, len(toy.f), mesh, stream_cap_bytes=1 << 30)
+    with monkeypatch.context() as mp:
+        mp.setattr(fifth, "_R_GRAM_BLK", 13)
+        fifth._table_program.cache_clear()
+        fifth._table_g_program.cache_clear()
+        fifth._values_program.cache_clear()
+        got_a = fifth.orbital_tables(blocks, weights, ham, g_grid, g_tables, n_k=n_k_raw, acc_cap_bytes=1 << 30)
+        got_b = fifth.orbital_tables(blocks, weights, ham, g_grid, g_tables, n_k=n_k_raw, acc_cap_bytes=4096)
+        got_v = fifth.state_values(crystal, raw_g, g_grid, g_tables, len(toy.f), mesh, stream_cap_bytes=1 << 30)
+    fifth._table_program.cache_clear()
+    fifth._table_g_program.cache_clear()
+    fifth._values_program.cache_clear()
+    for got, ref in ((np.asarray(got_a), np.asarray(ref_a)), (np.asarray(got_b), np.asarray(ref_b)), (got_v, ref_v)):
+        np.testing.assert_allclose(got, ref, atol=1e-13 * max(float(np.abs(ref).max()), 1.0))
+
+    # 2. stored_moment q-batching & packed m=4 (3 calls per batch instead of 4 * n_q) + exact value parity.
+    from gw import _bank_moments as bm
+    from gw import _bank_quadrature as bq
+    from gw import response_bank as rb
+    n_q, n_k_m, nb, n_mu = 3, 2, 4, 4
+    e_full = rng.uniform(-1.0, 2.0, (n_k_m, nb))
+    f_occ = np.array([[1.0, 1.0, 0.0, 0.0]] * n_k_m)
+    u_occ = 1.0 - f_occ
+    win = np.array([[0.5, 0.5, 0.5, 0.0]] * n_k_m)
+    q_weights = rng.uniform(0.5, 1.5, n_q)
+    calls = []
+    face4 = NamedSharding(mesh, P(None, None, "x", "y"))
+
+    def _fake_products(_wfns, _meta, left, right, *, waves, mesh_xy, q_ids, execute):
+        calls.append(tuple(q_ids))
+        # Deterministic synthetic bilinear form in (left, right) per q: sum_{k,i,a} left[s,k,i] right[s,k,a] * q_w * I
+        out = np.zeros((4, len(q_ids), n_mu, n_mu), dtype=np.complex128)
+        for qi, qid in enumerate(q_ids):
+            val = np.einsum("ski,ska->s", left, right) * q_weights[qid]
+            out[:, qi] = val[:, None, None] * np.eye(n_mu)[None]
+        return jax.device_put(jnp.asarray(out), face4)
+
+    placed = {}
+
+    class _FakeStore:
+        is_resident = True
+
+        def put_device(self, start, arr, delete=False):
+            arr_np = np.asarray(arr)
+            for j in range(arr_np.shape[0]):
+                placed[start + j] = arr_np[j].copy()
+
+        def flush(self, agree=True):
+            pass
+
+        def release(self):
+            pass
+
+    meta_m = SimpleNamespace(mu_basis=SimpleNamespace(n_packed=n_mu))
+    levels_m = SimpleNamespace(band_energy=e_full, window=win, n_internal=3)
+    with monkeypatch.context() as mp:
+        mp.setattr(bm, "stored_band_products", _fake_products)
+        mp.setattr(bq, "response_weights", lambda _w, _m: (e_full, f_occ, u_occ, 0.2, None))
+        mp.setattr(rb, "_bank_execution", lambda *_a, **_k: None)
+        fifth.stored_moment(None, meta_m, None, levels_m, (0, 1, 2), mesh, store=_FakeStore(),
+                            available_device_bytes=1e12)
+    # All 3 q-points batched into 1 batch -> exactly 3 calls (1 packed m=4 + 2 sets m=0..3), NOT 4 * 3 = 12!
+    assert calls == [(0, 1, 2), (0, 1, 2), (0, 1, 2)], calls
+    e_rel = e_full - 0.2
+    for s_i, (first_w, final_w) in enumerate((
+        (f_occ, np.ones_like(f_occ)),
+        (win, np.broadcast_to((np.arange(nb) < 3) * 1.0, e_full.shape)),
+    )):
+        for qi in range(n_q):
+            want = np.sum(first_w[:, :, None] * final_w[:, None, :] * (e_rel[:, None, :] - e_rel[:, :, None]) ** 4) * q_weights[qi]
+            np.testing.assert_allclose(placed[s_i * n_q + qi], want * np.eye(n_mu), atol=1e-12)
+
+
+def test_exact_product_caches_partner_during_add(cpu_mesh_2x2):
+    """``ExactProduct.add(..., partner=...)`` caches ``waves.partner`` so ``finish()`` skips ``fields.waves(iq)``."""
+    mesh = cpu_mesh_2x2
+    n_mu, n_g = 4, 6
+    waves_calls = []
+
+    def _boom_waves(iq):
+        waves_calls.append(iq)
+        raise AssertionError("fields.waves() must not be called when partner was cached in add()")
+
+    levels = SimpleNamespace(
+        band_energy=np.array([[0.0, 1.5]], dtype=np.float64),
+        occupation=np.array([[1.0, 0.0]], dtype=np.float64),
+        n_internal=2, top_ry=0.0,
+    )
+    pot = SimpleNamespace(
+        q=np.zeros((1, 3), dtype=np.float64),
+        live=np.ones((1, n_g), dtype=bool),
+        v=np.ones((1, n_g), dtype=np.float64),
+        g=np.zeros((1, 3, n_g), dtype=np.int32),
+        fixed=lambda iq: True,
+        waves=_boom_waves,
+    )
+    tail = SimpleNamespace(edge_ry=1.0, n_external=1, _park_to_disk=False,
+                           crystal=SimpleNamespace(levels=levels, grid=(6, 6, 6)), potentials=pot)
+    ex = bte.ExactProduct(tail, None, None, mesh, n_q=1)
+    rng = np.random.default_rng(9)
+    f_sh = jax.device_put(jnp.asarray(rng.standard_normal((1, n_mu, n_g))), NamedSharding(mesh, btf._BY_ROW))
+    d_sh = jax.device_put(jnp.asarray(rng.standard_normal((bte.N_MATRIX, n_mu, n_mu))), NamedSharding(mesh, btf._FACE))
+    partner = np.array([0, 2, 1, 4, 3, 5], dtype=np.int32)
+    ex.add(f_sh, d_sh, paired=True, partner=partner)
+    assert len(ex.partners) == 1
+    np.testing.assert_array_equal(ex.partners[0], partner)
+    assert waves_calls == []
+    ex.release()
+    assert ex.partners == []
+

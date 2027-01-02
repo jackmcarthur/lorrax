@@ -2120,7 +2120,8 @@ def test_first_stage_prebuilt_reads_qstore_fields_without_slice_q_span(cpu_mesh_
 
 
 def test_the_local_functions_leave_and_the_rest_of_the_states_stays():
-    """Nobody holds them afterwards; a crystal without states (tests, a prebuilt one) passes."""
+    """Nobody holds them afterwards; drops ``envelope`` too if present; a crystal without states passes."""
+    import dataclasses
     import gc
     import weakref
     from types import SimpleNamespace
@@ -2131,5 +2132,44 @@ def test_the_local_functions_leave_and_the_rest_of_the_states_stays():
     band_tail._drop_local_functions(crystal)
     gc.collect()
     assert local() is None and crystal.atom_states.local is None and crystal.atom_states.g == "g"
+
+    @dataclasses.dataclass
+    class _WithEnvelope:
+        g: str
+        local: object
+        envelope: object
+
+    c_env = SimpleNamespace(atom_states=_WithEnvelope("g", np.ones(3), np.ones(3)))
+    env_ref = weakref.ref(c_env.atom_states.envelope)
+    band_tail._drop_local_functions(c_env)
+    gc.collect()
+    assert c_env.atom_states.local is None and c_env.atom_states.envelope is None and env_ref() is None
     band_tail._drop_local_functions(SimpleNamespace())
     band_tail._drop_local_functions(SimpleNamespace(atom_states=None))
+
+
+def test_sequence_picks_merge_and_spread_result_stores(cpu_mesh_2x2, caplog):
+    """``_merge_sequence_picks`` records counts & warns only on picks > 0 or -1; ``_result_stores`` threads ``spread_stores``."""
+    import logging
+    from gw import band_tail
+
+    receipt = {}
+    with caplog.at_level(logging.WARNING, logger="gw.band_tail"):
+        band_tail._merge_sequence_picks(receipt, {"regular": np.array([0, 0])}, range(0, 2))
+    assert receipt["sequence_picks"] == {"regular": {"0": 2}}
+    assert not caplog.records
+    with caplog.at_level(logging.WARNING, logger="gw.band_tail"):
+        band_tail._merge_sequence_picks(receipt, {"regular": np.array([0, 2]), "clip": np.array([-1, 0])}, range(2, 4))
+    assert receipt["sequence_picks"]["regular"] == {"0": 3, "2": 1}
+    assert receipt["sequence_picks"]["clip"] == {"-1": 1, "0": 1}
+    assert len(caplog.records) == 1
+
+    res, low, sp = [], [], []
+    band_tail._result_stores(res, low, n_q=2, n=8, mesh_xy=cpu_mesh_2x2, line=True,
+                             host_bytes=0.0, device_bytes=1e12, n_poles=3, n_low=4,
+                             spread_stores=sp, n_spread=5)
+    try:
+        assert len(res) == 3 and len(low) == 4 and len(sp) == 5
+    finally:
+        for st in (*res, *low, *sp):
+            st.release()
