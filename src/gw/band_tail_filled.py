@@ -158,19 +158,20 @@ def _rows_program(mesh, plan, plan_z, b: int, n_loc: int, ns: int, terms: tuple,
 
     def local(psi, at, weights, first, index_k, k_of_grid, k_rel, index_q, q_arg1, q_arg2, partner):
         n_k = int(psi.shape[0])
+        ks = lax.optimization_barrier(jnp.arange(n_k, dtype=jnp.int32))
         chunk = (jnp.arange(p, dtype=jnp.int32)[:, None] * n_loc + first + jnp.arange(b, dtype=jnp.int32)[None]).reshape(-1)
         dens_k = lambda k: _density_k(psi, at, weights, index_k, k, chunk, plan, p, b, ns, n_w)
         if kfft_fwd is not None:
-            d_r = kfft_fwd(lax.map(lambda g: dens_k(k_of_grid[g]) * _phase(k_rel[g], grid), jnp.arange(n_k, dtype=jnp.int32)))
+            d_r = kfft_fwd(lax.map(lambda g: dens_k(k_of_grid[g]) * _phase(k_rel[g], grid), ks))
             conv_q = kfft_inv(_contract_terms(d_r, d_r, terms, n_out, (2, 3), True))
             out = lax.map(lambda x: _to_waves(conv_q[x[1]] * _phase(-x[2], grid), x[0], partner), (index_q, q_arg1, q_arg2))
         else:
-            dens = None if stream else lax.map(dens_k, jnp.arange(n_k, dtype=jnp.int32))
+            dens = None if stream else lax.map(dens_k, ks)
             one_q = lambda x: _to_waves(lax.scan(
                 lambda tot, k: (tot + _contract_terms(
                     dens_k(k) if stream else dens[k], dens_k(x[1][k]) if stream else dens[x[1][k]],
                     terms, n_out, (1, 2), False) * _phase(-x[2][k], grid), None),
-                jnp.zeros((n_out, b, *grid), jnp.complex128), jnp.arange(n_k, dtype=jnp.int32))[0], x[0], partner)
+                jnp.zeros((n_out, b, *grid), jnp.complex128), ks)[0], x[0], partner)
             out = lax.map(one_q, (index_q, q_arg1, q_arg2))
         return tuple(out[i] for i in range(n_q))
 
@@ -208,6 +209,7 @@ def _points_all_q_program(mesh, m_x: int, m_y: int, b_x: int, b_y: int, ns: int,
 
     def local(at, weights, k_of_grid, q_or_target):
         n_k, nb_loc = int(at.shape[0]), int(at.shape[1])
+        ks = lax.optimization_barrier(jnp.arange(n_k, dtype=jnp.int32))
 
         def _one_tile(r0, c0):
             all_r = (jnp.arange(p_x, dtype=jnp.int32)[:, None] * m_x + r0 + jnp.arange(b_x, dtype=jnp.int32)[None]).reshape(-1)
@@ -222,11 +224,11 @@ def _points_all_q_program(mesh, m_x: int, m_y: int, b_x: int, b_y: int, ns: int,
                 return ordered_psum_scatter(part, "y", scatter_dimension=3, tiled=True)
 
             if kfft_fwd is not None:
-                d_r = kfft_fwd(lax.map(lambda g: dens(k_of_grid[g]), jnp.arange(n_k, dtype=jnp.int32)))
+                d_r = kfft_fwd(lax.map(lambda g: dens(k_of_grid[g]), ks))
                 return kfft_inv(_contract_terms(d_r, d_r, terms, n_out, (2, 4), True))[q_or_target]
             return lax.scan(
                 lambda tot, k: (tot + _contract_terms(dens(k), dens(q_or_target[k]), terms, n_out, (1, 3), False), None),
-                jnp.zeros((n_out, b_x, b_y), jnp.complex128), jnp.arange(n_k, dtype=jnp.int32))[0][None]
+                jnp.zeros((n_out, b_x, b_y), jnp.complex128), ks)[0][None]
 
         if len(r_sched_np) == 1:
             s_all = _one_tile(jnp.int32(0), jnp.int32(0))
@@ -430,12 +432,15 @@ class FilledPairs:
         return halved
 
     def _points(self, iq: int):
-        from runtime.tiles import static_cap_bytes
+        from runtime.tiles import static_cap_bytes, tile_units
         p_x, p_y = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
         m_x, m_y, n_out = int(self.at.shape[-1]) // p_x, int(self.at.shape[-1]) // p_y, len(self.places)
-        side = max(1, int(np.sqrt(max(1, int(min(128 << 20, 0.25 * self._room)
-                                             // max(16.0 * self.n_w * self.ns * self.ns * max(p_x * p_y, self.n_k), 1.0))))))
-        b_x, b_y = -(-m_x // -(-m_x // min(m_x, side))), -(-m_y // -(-m_y // min(m_y, side)))
+        side = max(1, int(np.sqrt(tile_units(
+            16.0 * self.n_w * self.ns * self.ns * max(p_x * p_y, self.n_k),
+            max(m_x, m_y) ** 2, cap_bytes=min(128 << 20, int(0.25 * self._room)),
+        ))))
+        b_x = tile_units(1.0, m_x, balanced=True, cap_bytes=side)
+        b_y = tile_units(1.0, m_y, balanced=True, cap_bytes=side)
         kgrid = getattr(self, "_kgrid", None)
         if kgrid is None:
             fixed = (self._put(np.int32(0)), self._put(self._target[:, iq]))
@@ -447,7 +452,7 @@ class FilledPairs:
         if iq not in self._kept_s:
             n_all = int(self._q_flat.shape[0])
             s_room = self._rows_room if self._rows_room is not None else static_cap_bytes(1.0 / 6.0, floor=1 << 30, ceil=16 << 30)
-            n_q = max(1, min(n_all, int(s_room // max(16.0 * n_out * m_x * m_y, 1.0))))
+            n_q = tile_units(16.0 * n_out * m_x * m_y, n_all, cap_bytes=int(s_room))
             qs = [min(iq + j, n_all - 1) for j in range(n_q)]
             fixed = (self._put(self._k_of_grid), self._put(self._q_flat[qs]))
             try:

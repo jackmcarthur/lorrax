@@ -43,7 +43,8 @@ _FEW = 8
 #: Real-space tile width for BLAS-3 symmetric Gram / state contractions (L2-resident, zero 105-step HBM thrash).
 _R_GRAM_BLK = 2048
 #: Real-space ``(175, n_r)`` floor for :func:`state_values` streaming (scaled up to 8% HBM, ceil 4 GiB).
-_TABLE_RBOX_STREAM_BYTES = 256 << 20
+_DEFAULT_TABLE_RBOX_STREAM_BYTES = 256 << 20
+_TABLE_RBOX_STREAM_BYTES = _DEFAULT_TABLE_RBOX_STREAM_BYTES
 
 
 def second_functions(g):
@@ -536,8 +537,12 @@ def state_values(crystal, tables, g_grid, g_tables, n_external: int, mesh, *,
     blocks, n_req = crystal.blocks, min(int(n_external), crystal.blocks.n_bands)
     n_r = int(g_grid.n_r)
     n_tot = N_TABLE + btf.N_LEFT * N_FUNC
-    cap = (static_cap_bytes(0.08, floor=int(_TABLE_RBOX_STREAM_BYTES), ceil=4 << 30)
-           if stream_cap_bytes is None else max(1, int(stream_cap_bytes)))
+    if stream_cap_bytes is not None:
+        cap = max(1, int(stream_cap_bytes))
+    elif int(_TABLE_RBOX_STREAM_BYTES) != _DEFAULT_TABLE_RBOX_STREAM_BYTES:
+        cap = max(1, int(_TABLE_RBOX_STREAM_BYTES))
+    else:
+        cap = static_cap_bytes(0.08, floor=_DEFAULT_TABLE_RBOX_STREAM_BYTES, ceil=4 << 30)
     stream_g = bool((n_tot * 8 * n_r > cap) and (blocks.mesh == mesh))
     if stream_g:
         c_blk = 2 * max(1, min(4, int(cap) // max(16 * n_r, 1)))
@@ -589,7 +594,7 @@ def stored_moment(wfns, meta, config, levels, qids, mesh, *, store,
         avail = float(device_budget_bytes()) if available_device_bytes is None else max(0.0, float(available_device_bytes))
         ranks = max(1, int(mesh.size))
         avail_batch = max(0.0, avail - (16.0 * float(len(sets) * n_q * n * n) / ranks if store.is_resident else 0.0))
-        width = min(n_q, max(1, int(0.25 * avail_batch // max(1.0, 16.0 * 5.0 * float(n * n) / ranks))))
+        width = min(n_q, max(1, int(0.25 * avail_batch // max(1.0, 16.0 * 9.0 * float(n * n) / ranks))))
         # Pack both sets' m=4 terms into one stored_band_products call per q-batch.
         l4, r4 = np.zeros((4, *e.shape)), np.zeros((4, *e.shape))
         for i, (first, final) in enumerate(sets):
